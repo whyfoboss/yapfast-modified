@@ -15,8 +15,11 @@ states carry `self_stream`, which shows as a LIVE badge beside the person.
 The Stream Start sound plays when the worker reports that the share is live.
 Stream Stop plays when a share that went live ends. Both play even
 while deafened, at the volume chosen in Sounds.
-If the outgoing media connection drops, it retries up to three times using
-the same stream session; an expired session is not retried. Stopping the
+If the outgoing media connection drops or suffers transient voice close codes
+(`4006`, `4009`, `4015`) or heartbeat stalls, the existing capture emits
+periodic black keepalive frames while waiting on static screens and retries
+with bounded exponential backoff (resetting its failure budget after 60 seconds
+of healthy streaming); an expired terminal session is not retried. Stopping the
 share still ends the worker and its connection.
 Sharing starts from the call's controls or from the voice panel's Share
 button, which works wherever the window is; the panel says when the stream
@@ -26,7 +29,8 @@ stream. A stream being watched starts large, however watching began, and
 stays watched in its tile after a click beside it. While the call is off
 screen, the large tile's stream or camera, or else the stream being watched,
 or this account's own, shows in a corner (`StreamPip`), as Discord's
-picture in picture does. STREAM_CREATE and STREAM_UPDATE name a stream's
+picture in picture does; clicking `StreamPip` focuses that tile and opens
+the call stage even when viewing the voice channel's own text chat (`voice_chat`). STREAM_CREATE and STREAM_UPDATE name a stream's
 viewers in `viewer_ids`; Yapfast keeps them for the stream it shares and the one
 it watches, and shows them over the stream (`ViewerStack`) and as a count in
 the voice panel; a click on it returns to the call. This account's
@@ -148,9 +152,25 @@ upper limit, and keeps at least 500 kbit/s. RTCP receiver reports measure
 latency, loss, and the rate the server received. The controller lowers the
 encoding target when latency or loss rises and increases it on a clear link.
 It limits increases to a share of what the encoder is actually sending. Discord's client allows accounts without Nitro
-720p30, but trials 1080p30 at 3.5 or 5 Mbit/s for them. The worker converts
-captured frames to I420 with libyuv, scales them with libyuv's filtering
-scaler, and encodes those; the preview is the same picture scaled down to 720p.
+720p30, but trials 1080p30 at 3.5 or 5 Mbit/s for them. On the CPU capture
+path, the worker converts captured frames to I420 with libyuv, scales them with
+libyuv's filtering scaler, and encodes those. On Windows with hardware encoding
+enabled, screen, display, and window shares (`stream_worker::windows_capture`)
+stay on D3D11: `ID3D11VideoProcessorBlt` scales and converts BGRA captures to
+limited-range BT.601 NV12 textures on the encoder's shared `ID3D11Device`,
+avoiding per-frame GPU-to-CPU readbacks. The local call preview shows the
+picture scaled down to 720p while its tile or corner preview is visible (via a
+bounded staging `Readback` ring on the GPU path). Hiding both stops local frame
+publication and skips GPU readbacks; when the Windows window is unfocused with
+no incoming video or camera preview active, background local share preview
+refreshes throttle to every 150 ms (`BACKGROUND_PREVIEW_INTERVAL`), waking
+immediately on focus or reopening the preview even if a static desktop hasn't
+produced a new capture. The outgoing stream and its Discord thumbnail continue
+independently. Screen and window capture resume their configured cadence after a
+stall without replaying expired deadlines. `YAPFAST_CAPTURE_PROFILE=1` traces the
+capture, `gpu_convert_scale`, CPU `convert`/`scale`, `encode`, and
+`optional_preview_readback` stages; the Windows trace also reports native
+backend and cursor timings.
 
 Discord shows a still of each stream, in the call and to people outside it.
 Like Discord's client, Yapfast makes one once the stream connects and the
@@ -238,7 +258,40 @@ after decryption when it reuses the existing coded sequence. If AV1 or H265
 video packets keep arriving for four seconds without delivering a usable frame
 to the decoder, the viewer retries the media connection once with H264 and VP8.
 This applies at startup and during playback. A pause in incoming video resets
-the grace period. The connection
+the grace period. Watched streams also recover automatically across two failure modes: transient media drops (while the broadcaster remains live and without a terminal `STREAM_DELETE`) reconnect with bounded exponential backoff and worker generation guards, and stalled video playback escalates across three stages (3 s: RTCP PLI + FIR request; 6 s: RTP reorder/assembler/decoder pipeline reset + keyframe request; 12 s: worker reconnect). The stall clock starts when the stall is first suspected, not at the last picture, so a long static screen followed by loss still steps through every stage. Video packets or decoder errors without pictures, decoder feeds that return nothing, and stream audio arriving while video stays dark all count as a stall; a stream Discord marks `paused` in STREAM_UPDATE never does, and the worker hears of the pause (`Control::StreamPaused`).
+
+The voice connection tracks heartbeat ACKs (op 6): a heartbeat unanswered for
+the smaller of the heartbeat interval and 15 s ends the connection, as does a
+voice gateway write that takes longer than 10 s, so a half-open socket never
+leaves a stream looking connected. Windows' ICMP "port unreachable" errors on
+the connected UDP socket (`ConnectionReset`, `ConnectionRefused`) are ignored
+by calls and streams alike. A viewer that has no video SSRC yet still sends a
+UDP keepalive every 5 s, so the NAT binding outlives a quiet start. When the
+stream's sound keeps arriving but three `op 15` + PLI/FIR reassertions bring
+no video, the connection ends and the watch reconnects. After a DAVE commit,
+welcome or executed transition the viewer asks for a keyframe; if every video
+frame from the streamer fails DAVE decryption for 4 s, the MLS session is
+reinitialised with a new key package, and after 8 s the watch reconnects. A
+DAVE prepare-epoch above 1 that doesn't match the session's version or epoch
+reinitialises it too. A watch retries its stream server locally at most twice
+before asking Discord for a fresh one.
+
+The call outlives short gateway outages. While the gateway is offline or
+connecting, the call and its watched streams wait up to 30 s; a stream whose
+connection drops meanwhile is parked and reopened once the gateway is back.
+If the gateway resumed its session, everything carries on; if it came back
+with a new READY session, the call rejoins its channel and reopens the
+streams whose broadcasters are still live. Only a refused login or the
+identify limit ends the call at once. A server's `GUILD_DELETE` with
+`unavailable: true` keeps its voice states until GUILD_CREATE replaces them.
+Each stream being opened has its own 15 s deadline, so one timing out leaves
+the others waiting. Calls take their voice, stream and soundboard events from
+a channel of their own (`Discord::voice_live`), which presence updates can't
+fill; a lagging receiver logs and carries on. A watch whose broadcaster seems
+no longer live is rechecked for 5 s before it stops, and while the
+broadcaster is live a watch keeps reconnecting with backoff capped at 20 s.
+Restoring the window from its low-memory mode shows each stream's newest
+picture at once, even from a worker that reconnected while it was hidden. The connection
 sends a receiver report every second
 (packets lost, the highest received, and the streamer's last sender report
 echoed). With `YAPFAST_LOG=debug` it logs what it received every 5 s (`stream
@@ -322,18 +375,29 @@ With "Encode streams with the GPU" in Settings, Advanced, on unless turned off,
 a stream's H264 goes to the graphics card's encoder where it has one:
 `native/hwenc.c` opens FFmpeg's NVENC encoder, then on Windows its AMF one
 (AMD) and on Linux its VA-API one (AMD and Intel), and x264 when none opens.
-On Windows, NVENC first opens a Direct3D 11 device on the NVIDIA adapter.
-This avoids a dedicated CUDA context while keeping the same codec and
-encoding settings. If the device or encoder cannot open, NVENC tries CUDA.
-It's on by default because it takes almost no processor time and looks better
-than x264 at low bitrates. Intel graphics encode with x264 on Windows so far.
-The setting lives in `layout.json` and reaches the worker with each
-`Job::Share`; the camera stays on x264. When the GPU's H264 encoder fails
-during a stream, x264 takes over from that frame with a keyframe. The worker
-logs which encoder each stream got ("encoding the stream", `engine` and
-`codec`), and for each codec none opened for, why each GPU encoder failed
-("no GPU encoder opened"). The call's Stream tab shows the encoder and the
-codec Discord chose ([Voice](voice.md)).
+On Windows, desktop/display/window shares (`stream_worker::windows_capture`)
+initialize a multithreaded COM apartment (`COINIT_MULTITHREADED`) and
+per-monitor DPI awareness (`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`), then
+share one `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` `ID3D11Device` between GPU
+capture (DXGI Desktop Duplication for screens/displays, `Windows.Graphics.Capture`
+for windows), `ID3D11VideoProcessorBlt`, and FFmpeg's `AV_PIX_FMT_D3D11`
+encoder (`av_hwframe_ctx` allocating single-slice `NV12`
+`D3D11_BIND_RENDER_TARGET` surfaces via `d3d11va_alloc_single`, avoiding
+invalid D3D11 NV12 RTV array textures while pooling textures cleanly for
+`*_nvenc` / `*_amf`). If the shared source closes, sharing ends cleanly instead
+of dropping to CPU capture. On the CPU path (camera/file/test-pattern shares or
+D3D11 fallback), NVENC first opens a D3D11 device on the NVIDIA adapter to
+avoid a dedicated CUDA context, trying CUDA if D3D11 cannot open. Hardware
+encoding stays on by default because it takes almost no processor time and
+looks better than x264 at low bitrates; Intel graphics encode with x264 on
+Windows so far. The setting lives in `layout.json` and reaches the worker with
+each `Job::Share`; the camera stays on x264. When a GPU encoder rejects an
+offered codec during a stream, the remaining codecs down to H264 are tried
+before falling back to CPU capture/`x264` on the existing sender with a
+keyframe. The worker logs which encoder each stream got ("encoding the stream",
+`engine` and `codec`), and for each codec none opened for, why each GPU encoder
+failed ("no GPU encoder opened"). The call's Stream tab shows the encoder and
+the codec Discord chose ([Voice](voice.md)).
 
 FFmpeg is built from `vendor/ffmpeg-src` into the one binary, with only its
 hardware encoders and every symbol prefixed so it can't meet the FFmpeg

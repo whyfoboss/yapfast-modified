@@ -428,13 +428,50 @@ impl Gateway {
     /// With `channel`, Discord also sends that channel's member list, its
     /// first [`member_list::ROWS`] rows, as GUILD_MEMBER_LIST_UPDATE.
     pub async fn subscribe(&mut self, guild_id: &str, channel: Option<&str>) -> Result<()> {
+        match channel {
+            Some(channel) => {
+                self.subscribe_ranges(guild_id, channel, &[(0, member_list::ROWS - 1)])
+                    .await
+            }
+            None => self.subscribe_channels(guild_id, None).await,
+        }
+    }
+
+    /// Subscribes to up to three `[start, end]` member-list row slices for `channel`.
+    pub async fn subscribe_ranges(
+        &mut self,
+        guild_id: &str,
+        channel: &str,
+        ranges: &[(usize, usize)],
+    ) -> Result<()> {
+        let mut clean: Vec<[usize; 2]> = ranges
+            .iter()
+            .copied()
+            .filter(|(start, end)| start <= end && *end < member_list::MAX_ROWS)
+            .map(|(start, end)| [start, end])
+            .collect();
+        clean.sort_unstable();
+        clean.dedup();
+        clean.truncate(3);
+        if clean.is_empty() {
+            clean.push([0, member_list::ROWS - 1]);
+        }
+        self.subscribe_channels(guild_id, Some((channel, &clean)))
+            .await
+    }
+
+    async fn subscribe_channels(
+        &mut self,
+        guild_id: &str,
+        channel: Option<(&str, &[[usize; 2]])>,
+    ) -> Result<()> {
         let mut subscription = json!({
             "typing": true,
             "activities": true,
             "threads": true,
         });
-        if let Some(channel) = channel {
-            subscription["channels"] = json!({channel: [[0, member_list::ROWS - 1]]});
+        if let Some((channel, ranges)) = channel {
+            subscription["channels"] = json!({channel: ranges});
         }
         self.send(
             GUILD_SUBSCRIPTIONS_BULK,
@@ -612,13 +649,16 @@ impl Limiter {
 }
 
 pub(crate) fn soundcloud_track(presence: &Value) -> Option<&Value> {
-    presence["activities"].as_array()?.iter().find(|activity| {
-        activity["type"] == 2 && activity["name"] == "SoundCloud"
-    })
+    presence["activities"]
+        .as_array()?
+        .iter()
+        .find(|activity| activity["type"] == 2 && activity["name"] == "SoundCloud")
 }
 
 pub(crate) fn soundcloud_cover(track: &Value) -> bool {
-    track["assets"]["large_image"].as_str().is_some_and(|image| !image.is_empty())
+    track["assets"]["large_image"]
+        .as_str()
+        .is_some_and(|image| !image.is_empty())
 }
 
 // Artwork and clock corrections must leave room for a track change or pause.
@@ -631,14 +671,15 @@ fn soundcloud_refresh(previous: &Value, next: &Value) -> bool {
     };
     previous.len() == next.len()
         && previous.iter().zip(next).all(|(old, new)| {
-            old == new || (old["type"] == 2
-                && new["type"] == 2
-                && old["name"] == "SoundCloud"
-                && new["name"] == "SoundCloud"
-                && old["application_id"] == new["application_id"]
-                && old["details"] == new["details"]
-                && old["state"] == new["state"]
-                && old["timestamps"].is_object() == new["timestamps"].is_object())
+            old == new
+                || (old["type"] == 2
+                    && new["type"] == 2
+                    && old["name"] == "SoundCloud"
+                    && new["name"] == "SoundCloud"
+                    && old["application_id"] == new["application_id"]
+                    && old["details"] == new["details"]
+                    && old["state"] == new["state"]
+                    && old["timestamps"].is_object() == new["timestamps"].is_object())
         })
         && next.iter().any(|activity| activity["name"] == "SoundCloud")
 }
@@ -778,8 +819,8 @@ impl Connection {
             let now = Instant::now();
             let free_at = self.limiter.free_at(now);
             let earliest_legal = self.presences.free_at(now).max(free_at);
-            let mut presence_at = earliest_legal
-                .max(self.presence.as_ref().map_or(now, |(due, _)| *due));
+            let mut presence_at =
+                earliest_legal.max(self.presence.as_ref().map_or(now, |(due, _)| *due));
             let mut due_reason = if self.presences.free_at(now) > now {
                 "rate_limit"
             } else if free_at > now {
@@ -803,19 +844,21 @@ impl Connection {
                     .zip(soundcloud_track(pending))
                     .is_some_and(|(old, new)| !soundcloud_cover(old) && soundcloud_cover(new));
                 if missing_first_cover {
-                    let settle = (self.presences.window / 16).clamp(
-                        Duration::from_millis(350),
-                        Duration::from_millis(1200),
-                    );
+                    let settle = (self.presences.window / 16)
+                        .clamp(Duration::from_millis(350), Duration::from_millis(1200));
                     let last_sent = self.presences.sent.back().copied().unwrap_or(now);
                     let target = (last_sent + settle).min(window_end);
                     if target > presence_at {
                         presence_at = target;
                         due_reason = "reserve_slot_settle";
                     }
-                } else if window_end > presence_at {
-                    presence_at = window_end;
-                    due_reason = "reserve_slot_window";
+                } else {
+                    let last_sent = self.presences.sent.back().copied().unwrap_or(now);
+                    let target = (last_sent + Duration::from_millis(450)).min(window_end);
+                    if target > presence_at {
+                        presence_at = target;
+                        due_reason = "reserve_slot_window";
+                    }
                 }
             }
             tokio::select! {
@@ -1361,11 +1404,19 @@ mod tests {
         );
 
         let mut preview = gateway.presence_preview();
-        gateway.update_presence(json!({"activities": [
-            {"name": "SoundCloud", "type": 2, "details": "Track"}
-        ]})).await.unwrap();
+        gateway
+            .update_presence(json!({"activities": [
+                {"name": "SoundCloud", "type": 2, "details": "Track"}
+            ]}))
+            .await
+            .unwrap();
         assert_eq!(peer.command().await["op"], PRESENCE_UPDATE);
-        let sent = preview.wait_for(|state| state.sent.is_some()).await.unwrap().sent.clone();
+        let sent = preview
+            .wait_for(|state| state.sent.is_some())
+            .await
+            .unwrap()
+            .sent
+            .clone();
 
         // The connection drops without a close frame.
         drop(peer);
@@ -1725,12 +1776,14 @@ mod tests {
     async fn track_change_can_use_the_slot_reserved_from_cover_updates() {
         let discord = Discord::new().await;
         let (mut gateway, mut peer) = discord.session(SLOW_HEARTBEAT, limiter()).await;
-        let activity = |track: &str, cover: &str| json!({
-            "status": "online",
-            "activities": [{"type": 2, "name": "SoundCloud", "application_id": "42",
-                "details": track, "state": "Artist", "assets": {"large_image": cover},
-                "timestamps": {"start": 1000, "end": 124000}}]
-        });
+        let activity = |track: &str, cover: &str| {
+            json!({
+                "status": "online",
+                "activities": [{"type": 2, "name": "SoundCloud", "application_id": "42",
+                    "details": track, "state": "Artist", "assets": {"large_image": cover},
+                    "timestamps": {"start": 1000, "end": 124000}}]
+            })
+        };
         for n in 0..(PRESENCE_LIMIT - 1) {
             let presence = activity(&format!("Track {n}"), "old");
             gateway.update_presence(presence.clone()).await.unwrap();
@@ -1739,7 +1792,11 @@ mod tests {
 
         let cover = activity(&format!("Track {}", PRESENCE_LIMIT - 2), "loaded");
         gateway.update_presence(cover).await.unwrap();
-        assert!(timeout(Duration::from_millis(300), peer.command()).await.is_err());
+        assert!(
+            timeout(Duration::from_millis(300), peer.command())
+                .await
+                .is_err()
+        );
 
         let next = activity("New track", "new cover");
         gateway.update_presence(next.clone()).await.unwrap();
@@ -1749,24 +1806,41 @@ mod tests {
         assert_eq!(command["d"], next);
 
         let mut preview = gateway.presence_preview();
-        let sent = preview.wait_for(|state| {
-            state.sent.as_ref().is_some_and(|card| card.details.as_deref() == Some("New track"))
-        }).await.unwrap().sent.clone();
+        let sent = preview
+            .wait_for(|state| {
+                state
+                    .sent
+                    .as_ref()
+                    .is_some_and(|card| card.details.as_deref() == Some("New track"))
+            })
+            .await
+            .unwrap()
+            .sent
+            .clone();
         let queued_at = Instant::now();
         let obsolete = activity("Another track", "another cover");
         gateway.update_presence(obsolete).await.unwrap();
         let mut paused = next;
         paused["activities"][0]["state"] = json!("Paused");
-        paused["activities"][0].as_object_mut().unwrap().remove("timestamps");
+        paused["activities"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("timestamps");
         gateway.update_presence(paused.clone()).await.unwrap();
-        assert_eq!(preview.wait_for(|state| state.pending).await.unwrap().sent, sent);
+        assert_eq!(
+            preview.wait_for(|state| state.pending).await.unwrap().sent,
+            sent
+        );
         assert_eq!(peer.command().await["d"], paused);
         let state = preview.wait_for(|state| !state.pending).await.unwrap();
         let card = state.sent.as_ref().unwrap();
         assert_eq!(card.details.as_deref(), Some("New track"));
         assert_eq!(card.state.as_deref(), Some("Paused"));
         assert!(card.start.is_none() && card.end.is_none());
-        eprintln!("Coalesced pause to gateway peer with full limiter: {} ms", queued_at.elapsed().as_millis());
+        eprintln!(
+            "Coalesced pause to gateway peer with full limiter: {} ms",
+            queued_at.elapsed().as_millis()
+        );
     }
 
     /// Compresses payloads as Discord's gateway does, sharing one stream.
@@ -1820,7 +1894,12 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert!(preview.wait_for(|state| state.pending && state.sent.is_none()).await.is_ok());
+        assert!(
+            preview
+                .wait_for(|state| state.pending && state.sent.is_none())
+                .await
+                .is_ok()
+        );
 
         tokio::time::sleep(Duration::from_millis(35)).await;
         gateway
@@ -1841,17 +1920,27 @@ mod tests {
         let first_cmd = peer.command().await;
         let fast_sent_ms = fast_t0.elapsed().as_millis();
         assert!(first_cmd["d"].get("_artwork_pending").is_none());
-        assert_eq!(first_cmd["d"]["activities"][0]["details"], "Fast Cover Track");
+        assert_eq!(
+            first_cmd["d"]["activities"][0]["details"],
+            "Fast Cover Track"
+        );
         assert_eq!(
             first_cmd["d"]["activities"][0]["assets"]["large_image"],
             "mp:external/sig/https/i1.sndcdn.com/fast.jpg"
         );
-        let fast_state = preview.wait_for(|state| !state.pending).await.unwrap().clone();
+        let fast_state = preview
+            .wait_for(|state| !state.pending)
+            .await
+            .unwrap()
+            .clone();
         assert_eq!(
             fast_state.sent.as_ref().unwrap().details.as_deref(),
             Some("Fast Cover Track")
         );
-        eprintln!("[gateway] fast cover coalesced into 1 send in {}ms", fast_sent_ms);
+        eprintln!(
+            "[gateway] fast cover coalesced into 1 send in {}ms",
+            fast_sent_ms
+        );
 
         // 2. Slow cover (>200ms): track text sends at ~200ms without cover, cover sends immediately on arrival.
         let slow_t0 = Instant::now();
@@ -1872,7 +1961,10 @@ mod tests {
         let text_cmd = peer.command().await;
         let slow_text_ms = slow_t0.elapsed().as_millis();
         assert!(text_cmd["d"].get("_artwork_pending").is_none());
-        assert_eq!(text_cmd["d"]["activities"][0]["details"], "Slow Cover Track");
+        assert_eq!(
+            text_cmd["d"]["activities"][0]["details"],
+            "Slow Cover Track"
+        );
         assert!(text_cmd["d"]["activities"][0].get("assets").is_none());
         assert!(
             (210..480).contains(&slow_text_ms),
@@ -2078,14 +2170,16 @@ mod tests {
         );
 
         // Full window check with 500ms window: record earliest_legal, actual_send, remaining_wait, and preview!
-        let (mut gateway2, mut peer2) = discord
-            .session(SLOW_HEARTBEAT, limiter())
-            .await;
+        let (mut gateway2, mut peer2) = discord.session(SLOW_HEARTBEAT, limiter()).await;
         let mut preview2 = gateway2.presence_preview();
         let window_ms = presence_window().as_millis();
         let first_batch_t0 = Instant::now();
         for n in 0..PRESENCE_LIMIT {
-            let p = sc_card(&format!("Burst {n}"), "Artist", Some("mp:external/sig/https/i1.sndcdn.com/b.jpg"));
+            let p = sc_card(
+                &format!("Burst {n}"),
+                "Artist",
+                Some("mp:external/sig/https/i1.sndcdn.com/b.jpg"),
+            );
             gateway2.update_presence(p.clone()).await.unwrap();
             assert_eq!(peer2.command().await["d"], p);
         }
@@ -2124,7 +2218,11 @@ mod tests {
             coalesced_cmd["d"]["activities"][0]["state"],
             "Paused on 0:48"
         );
-        assert!(coalesced_cmd["d"]["activities"][0].get("timestamps").is_none());
+        assert!(
+            coalesced_cmd["d"]["activities"][0]
+                .get("timestamps")
+                .is_none()
+        );
         let confirmed_preview = preview2.wait_for(|s| !s.pending).await.unwrap().clone();
         assert_eq!(
             confirmed_preview.sent.as_ref().unwrap().details.as_deref(),
@@ -2139,6 +2237,72 @@ mod tests {
             earliest_legal_ms,
             actual_send_ms,
             actual_send_ms.saturating_sub(earliest_legal_ms)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_artwork_lookup_clears_update_pending_without_duplicate_send() {
+        let discord = Discord::new().await;
+        let (mut gateway, mut peer) = discord.session(SLOW_HEARTBEAT, limiter()).await;
+        let mut preview = gateway.presence_preview();
+
+        let pending_payload = json!({
+            "since": null,
+            "activities": [{
+                "type": 2,
+                "name": "SoundCloud",
+                "application_id": "1090770350251458592",
+                "details": "Coverless Track",
+                "state": "Artist",
+                "_artwork_pending": true
+            }],
+            "status": "online",
+            "afk": false
+        });
+        let settled_payload = json!({
+            "since": null,
+            "activities": [{
+                "type": 2,
+                "name": "SoundCloud",
+                "application_id": "1090770350251458592",
+                "details": "Coverless Track",
+                "state": "Artist"
+            }],
+            "status": "online",
+            "afk": false
+        });
+
+        gateway.update_presence(pending_payload).await.unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(2), peer.command())
+            .await
+            .expect("initial presence should be sent after coalesce window");
+        assert_eq!(sent["d"], settled_payload);
+        // Artwork lookup is still in flight so preview reports pending.
+        let while_pending = preview
+            .wait_for(|p| p.sent.is_some() && p.pending)
+            .await
+            .unwrap()
+            .clone();
+        assert!(while_pending.pending);
+
+        // External lookup fails and RPC republishes the exact same payload without `_artwork_pending`.
+        gateway.update_presence(settled_payload).await.unwrap();
+        let cleared =
+            tokio::time::timeout(Duration::from_secs(1), preview.wait_for(|p| !p.pending))
+                .await
+                .expect("republishing without _artwork_pending must clear pending")
+                .unwrap()
+                .clone();
+        assert!(!cleared.pending);
+        assert_eq!(
+            cleared.sent.as_ref().unwrap().details.as_deref(),
+            Some("Coverless Track")
+        );
+        // Must not emit a duplicate PRESENCE_UPDATE packet to Discord.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), peer.command())
+                .await
+                .is_err()
         );
     }
 }

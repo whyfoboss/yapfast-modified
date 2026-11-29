@@ -29,6 +29,14 @@ thread_local! {
 /// The most pictures a card keeps; Discord's cards come one at a time.
 const MOST_PICTURES: usize = 32;
 
+/// Clears cached enlarged Twemoji card images (rebuilt on demand when opened).
+pub fn forget_cards() {
+    CARDS.with_borrow_mut(|cards| {
+        cards.clear();
+        cards.shrink_to_fit();
+    });
+}
+
 /// The link that opens the card of the emoji with these code points.
 pub fn unicode_link(emoji: &str) -> String {
     let points: Vec<String> = emoji

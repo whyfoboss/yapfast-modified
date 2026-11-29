@@ -26,6 +26,10 @@ impl Default for FontCache {
 }
 
 impl FontCache {
+    pub fn clear(&mut self) {
+        self.fonts.clear();
+    }
+
     pub fn font_with_variations(
         &mut self,
         font: &parley::FontData,

@@ -218,7 +218,14 @@ impl super::Surface for OpenGLSurface {
 
     fn free_gpu_resources(&self) {
         if self.ensure_context_current().is_ok() {
-            self.gr_context.borrow_mut().free_gpu_resources();
+            let mut gr_context = self.gr_context.borrow_mut();
+            gr_context.perform_deferred_cleanup(
+                std::time::Duration::ZERO,
+                Some(skia_safe::gpu::PurgeResourceOptions::AllResources),
+            );
+            gr_context
+                .purge_unlocked_resources(skia_safe::gpu::PurgeResourceOptions::AllResources);
+            gr_context.free_gpu_resources();
         }
     }
 }
@@ -294,6 +301,7 @@ impl OpenGLSurface {
             skia_safe::gpu::direct_contexts::make_gl(gl_interface, Some(&options)).ok_or_else(|| {
                 "Skia Renderer: Internal Error: Could not create Skia Direct Context from GL interface".to_string()
             })?;
+        gr_context.set_resource_cache_limit(28 * 1024 * 1024);
 
         let width: i32 = size.width.try_into().map_err(|e| {
                 format!("Attempting to create window surface with width that doesn't fit into non-zero i32: {e}")

@@ -822,7 +822,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             let weak = Rc::downgrade(&state);
             state.borrow_mut().dialog(async move {
                 let files = rfd::AsyncFileDialog::new()
-                    .set_title("Choose files")
+                    .set_title(super::i18n::tr("Choose files", "Выберите файлы"))
                     .pick_files()
                     .await;
                 if let (Some(files), Some(adapter)) = (files, weak.upgrade()) {
@@ -1405,7 +1405,9 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             let adapter = adapter.clone();
             slint::Timer::single_shot(Duration::ZERO, move || {
                 if let Some(window) = weak.upgrade() {
-                    adapter.borrow_mut().action(&window, Action::OpenProfileTab(tab));
+                    adapter
+                        .borrow_mut()
+                        .action(&window, Action::OpenProfileTab(tab));
                 }
             });
         });
@@ -1585,10 +1587,17 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             state.borrow_mut().dialog(async move {
                 let file = rfd::AsyncFileDialog::new()
                     .set_title(match kind {
-                        ProfilePicture::Avatar => "Change Avatar",
-                        ProfilePicture::Banner => "Change Banner",
+                        ProfilePicture::Avatar => {
+                            super::i18n::tr("Change Avatar", "Сменить аватар")
+                        }
+                        ProfilePicture::Banner => {
+                            super::i18n::tr("Change Banner", "Сменить баннер")
+                        }
                     })
-                    .add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp"])
+                    .add_filter(
+                        super::i18n::tr("Pictures", "Изображения"),
+                        &["png", "jpg", "jpeg", "gif", "webp"],
+                    )
                     .pick_file()
                     .await;
                 if let (Some(file), Some(adapter)) = (file, weak.upgrade()) {
@@ -1771,6 +1780,18 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     {
         let adapter = adapter.clone();
         let weak = window.as_weak();
+        window.on_members_viewport_changed(move |top, bottom| {
+            let Some(window) = weak.upgrade() else { return };
+            let start = usize::try_from(top.max(0)).unwrap_or(0);
+            let end = usize::try_from(bottom.max(top).max(0)).unwrap_or(start);
+            adapter
+                .borrow_mut()
+                .action(&window, Action::MembersViewport { start, end });
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
         window.on_search_viewport_changed(move |top, bottom| {
             let Some(window) = weak.upgrade() else { return };
             let start = usize::try_from(top.max(0)).unwrap_or(0);
@@ -1863,7 +1884,8 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         } else {
                             yapfast_core::chat::SearchUserFilter::From
                         };
-                        let norm = super::search::normalized_binding_token(&item.token, &item.label);
+                        let norm =
+                            super::search::normalized_binding_token(&item.token, &item.label);
                         adapter
                             .search_bindings
                             .retain(|b| !(b.filter == filter && b.token == norm));
@@ -1871,13 +1893,13 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                             &new_query,
                             &mut adapter.search_bindings,
                         );
-                        adapter.search_bindings.push(
-                            yapfast_core::chat::SearchUserBinding {
+                        adapter
+                            .search_bindings
+                            .push(yapfast_core::chat::SearchUserBinding {
                                 filter,
                                 token: norm,
                                 user_id: item.user_id.into(),
-                            },
-                        );
+                            });
                     } else {
                         super::search::prune_search_bindings(
                             &new_query,
@@ -1885,8 +1907,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         );
                     }
                     window.set_search_text(new_query.as_str().into());
-                    window.set_search_suggestion_caret(i32::try_from(new_query.len()).unwrap_or(i32::MAX));
-                    window.set_search_suggestion_edit(window.get_search_suggestion_edit().wrapping_add(1));
+                    window.set_search_suggestion_caret(
+                        i32::try_from(new_query.len()).unwrap_or(i32::MAX),
+                    );
+                    window.set_search_suggestion_edit(
+                        window.get_search_suggestion_edit().wrapping_add(1),
+                    );
                     let role_colors = adapter.layout.role_colors_everywhere;
                     let next_suggestions = super::search::compute_search_suggestions(
                         &adapter.app.state,
@@ -1903,7 +1929,10 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     } else {
                         window.set_search_suggestion_index(-1);
                     }
-                    window.set_search_dropdown_open(!new_query.ends_with(' ') && adapter.models.search_filter_suggestions.row_count() > 0);
+                    window.set_search_dropdown_open(
+                        !new_query.ends_with(' ')
+                            && adapter.models.search_filter_suggestions.row_count() > 0,
+                    );
                 }
             }
         });
@@ -2453,6 +2482,13 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     });
     let state = adapter.clone();
     let weak = window.as_weak();
+    window.on_choose_ui_theme(move |id| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().choose_ui_theme(&window, &id);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
     window.on_choose_theme(move |id| {
         if let Some(window) = weak.upgrade() {
             state.borrow_mut().choose_theme(&window, &id);
@@ -2528,10 +2564,21 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let Some(window) = weak.upgrade() else { return };
         let mut adapter = state.borrow_mut();
         let layout = &mut adapter.layout;
+        let previous_language = layout.language_choice();
         layout.twelve_hour_clock = window.get_twelve_hour_clock();
         layout.clock_seconds = window.get_clock_seconds();
         layout.date_format = Some(window.get_date_format()).filter(|&index| index >= 0);
         layout.apply_date_format();
+        layout.language = Some(
+            if window.get_language() == 1 {
+                "ru"
+            } else {
+                "en"
+            }
+            .to_owned(),
+        );
+        let language = layout.apply_language(&window);
+        let language_changed = language != previous_language;
         layout.text_size = Some(window.get_text_size());
         layout.link_previews = Some(window.get_link_previews());
         layout.boost_gems = Some(window.get_boost_gems());
@@ -2579,16 +2626,32 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         layout.multiple_windows = window.get_multiple_windows();
         layout.developer_mode = window.get_developer_mode();
         adapter.layout.write(&adapter.root);
+        adapter.run_emoji_animations(&window);
         adapter.watch_keybinds(&window);
         let start = window.get_start_on_sign_in();
         if AUTOSTART.get() && start != autostart::enabled() {
             match autostart::set(start) {
-                Ok(()) => tracing::info!(start, "starting at sign-in changed"),
+                Ok(()) => {
+                    tracing::info!(start, "starting at sign-in changed");
+                    window.set_autostart_note(super::autostart_hint(true));
+                }
                 Err(error) => {
                     tracing::warn!(%error, "could not change starting at sign-in");
                     window.set_start_on_sign_in(!start);
+                    window.set_autostart_note(
+                        format!(
+                            "{}: {error}",
+                            super::i18n::tr(
+                                "Could not update sign-in startup",
+                                "Не удалось изменить автозапуск при входе"
+                            )
+                        )
+                        .into(),
+                    );
                 }
             }
+        } else if AUTOSTART.get() {
+            window.set_autostart_note(super::autostart_hint(true));
         }
         let discord_links = window.get_discord_links();
         if PROTOCOL.get() && discord_links != crate::protocol::discord_enabled(&adapter.root) {
@@ -2608,11 +2671,21 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             .app
             .dispatch(Action::HideNameplates(!window.get_show_nameplates()));
         adapter.restyle = true;
-        if !adapter.layout.better_animations || adapter.layout.animate == Animate::Never {
-            adapter.nav_transition.phase = NavPhase::Idle;
-            adapter.nav_transition.target = None;
-            adapter.nav_transition.timer.stop();
-            window.set_nav_motion_phase(0);
+        if language_changed {
+            window.set_ui_themes(theme::ui_theme_cards());
+            adapter.show_title(&window);
+            adapter.show_account(&window);
+            adapter.show_sidebar(&window);
+        }
+        if !adapter.layout.better_animations
+            || adapter.layout.animate == Animate::Never
+            || if window.get_nav_motion_direction() == 1 {
+                adapter.layout.anim.workspace_style == 0
+            } else {
+                adapter.layout.anim.switch_style == 0
+            }
+        {
+            adapter.cancel_nav_transition(&window);
         }
         // It refreshes the window, and asks for what the profile switches
         // may now show.
@@ -2747,17 +2820,59 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     });
     let state = adapter.clone();
     let weak = window.as_weak();
+    window.on_member_count_plugin_toggled(move |on| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.member_count_plugin = Some(on);
+        adapter.layout.write(&adapter.root);
+        if let Some(window) = weak.upgrade() {
+            window.set_member_count_plugin(on);
+            adapter.show_member_counts(&window);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_auto_update_toggled(move |on| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.auto_update = on;
+        adapter.layout.write(&adapter.root);
+        if let Some(window) = weak.upgrade() {
+            window.set_auto_update(on);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_check_for_updates(move || {
+        super::updater::start_check(&state, &weak, true);
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_install_update(move || {
+        super::updater::start_install(&state, &weak);
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
     window.on_fake_deafen_plugin_toggled(move |on| {
         let mut adapter = state.borrow_mut();
         adapter.layout.fake_deafen_plugin = Some(on);
         adapter.layout.write(&adapter.root);
         if let Some(window) = weak.upgrade() {
             window.set_fake_deafen_plugin(on);
-            if !on && adapter.app.state.voice.active() && adapter.app.state.voice.fake_deafen {
-                adapter.action(&window, Action::Voice(voice::Command::FakeDeafen(false)));
-            } else {
-                adapter.refresh(&window);
-            }
+            adapter.action(&window, Action::SetFakeDeafenPlugin(on));
+            adapter.show_voice(&window);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_custom_activity_plugin_toggled(move |on| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.custom_activity_plugin = on;
+        adapter.layout.write(&adapter.root);
+        let custom = on.then(|| adapter.layout.custom_activity.clone());
+        adapter.activity_manager.set_custom_activity(custom);
+        if let Some(window) = weak.upgrade() {
+            window.set_custom_activity_plugin(on);
+            games::refresh_game_activity(&mut adapter, &window);
+            adapter.refresh_own_activity(&window);
         }
     });
     let state = adapter.clone();
@@ -2827,7 +2942,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             let weak = Rc::downgrade(&state);
             state.borrow_mut().dialog(async move {
                 let files = rfd::AsyncFileDialog::new()
-                    .set_title("Attach files")
+                    .set_title(super::i18n::tr("Attach files", "Прикрепить файлы"))
                     .pick_files()
                     .await;
                 if let (Some(files), Some(adapter)) = (files, weak.upgrade()) {
@@ -2949,7 +3064,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             // device name/ADS stream, or reverse how its extension reads.
             let name = sanitize_attachment_filename(&name);
             let file = rfd::AsyncFileDialog::new()
-                .set_title("Save attachment")
+                .set_title(super::i18n::tr("Save attachment", "Сохранить вложение"))
                 .set_file_name(name)
                 .save_file()
                 .await;
@@ -3014,7 +3129,11 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let Some(window) = weak.upgrade() else { return };
         let mut adapter = state.borrow_mut();
         if let Some(order) = refresh::move_rail_server(
-            &adapter.app.state, &adapter.layout.server_rail_order, &source, &target, before,
+            &adapter.app.state,
+            &adapter.layout.server_rail_order,
+            &source,
+            &target,
+            before,
         ) {
             adapter.layout.server_rail_order = order;
             adapter.layout.write(&adapter.root);
@@ -3772,22 +3891,26 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let weak = window.as_weak();
     let mut rgba_scratch = Vec::new();
     let mut share_pool = FramePool::new();
-    let mut watch_pools: std::collections::HashMap<_, FramePool> =
-        std::collections::HashMap::new();
+    let mut watch_pools: std::collections::HashMap<_, FramePool> = std::collections::HashMap::new();
     let mut video_pool = FramePool::new();
     window.on_stream_tick(move || {
         let Some(window) = weak.upgrade() else {
             return;
         };
-        let adapter = state.borrow();
+        let Ok(adapter) = state.try_borrow() else {
+            return;
+        };
         let voice = &adapter.app.state.voice;
-        let minimized = window.window().is_minimized();
+        let surface_hidden = window.get_stream_surface_hidden()
+            || window.window().is_minimized()
+            || super::SURFACE_PAUSED.get();
         let grid_shown = window.get_grid_shown();
         let pip_shown = window.get_pip_shown();
         let pip_kind = window.get_pip_kind();
         let voice_grid_mode = window.get_voice_grid_mode();
         let compact_call = window.get_compact_call();
-        let streams_visible = !minimized && (grid_shown || pip_shown);
+        let streams_visible = !surface_hidden && (grid_shown || pip_shown);
+        let force_refresh = streams_visible && adapter.stream_refresh_needed.replace(false);
         let stream_count = voice.watching.len() + usize::from(voice.sharing.is_some());
         let mut any_scaled_target = false;
 
@@ -3808,13 +3931,26 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             Some(Some(STRIP_BOUNDS))
         };
 
+        if let Some(sharing) = voice.sharing.as_ref() {
+            sharing
+                .frames
+                .set_preview_demand(
+                    share_target.is_some() && window.window().is_visible(),
+                    cfg!(windows) && !super::FOCUSED.get(),
+                );
+        }
         if let Some(target) = share_target {
             if target.is_some() {
                 any_scaled_target = true;
             }
             if let Some(sharing) = voice.sharing.as_ref()
-                && let Some((frame, _)) =
-                    fill_stream_frame(&sharing.frames, &mut share_pool, target, &mut rgba_scratch)
+                && let Some((frame, _)) = fill_stream_frame(
+                    &sharing.frames,
+                    &mut share_pool,
+                    target,
+                    &mut rgba_scratch,
+                    force_refresh || window.get_share_frame().size().width == 0,
+                )
             {
                 window.set_share_frame(frame);
             }
@@ -3879,9 +4015,19 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     }
                     if let Some(frames) = watching.frames.as_ref() {
                         let pool = watch_pools.entry(person.id.clone()).or_default();
-                        if let Some((frame, _)) =
-                            fill_stream_frame(frames, pool, target, &mut rgba_scratch)
-                        {
+                        let needs_current = force_refresh
+                            || (is_focused && window.get_watch_frame().size().width == 0)
+                            || (index < stream_frames.row_count()
+                                && stream_frames
+                                    .row_data(index)
+                                    .is_none_or(|img| img.size().width == 0));
+                        if let Some((frame, _)) = fill_stream_frame(
+                            frames,
+                            pool,
+                            target,
+                            &mut rgba_scratch,
+                            needs_current,
+                        ) {
                             let is_first_frame = index < stream_frames.row_count()
                                 && stream_frames
                                     .row_data(index)
@@ -4108,12 +4254,10 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let weak = window.as_weak();
     window.on_toggle_fake_deafen(move || {
         if let Some(window) = weak.upgrade() {
-            let mut adapter = state.borrow_mut();
-            if !adapter.app.state.voice.active() {
+            if !window.get_fake_deafen_plugin() {
                 return;
             }
-            let enabled = adapter.app.state.voice.fake_deafen;
-            adapter.action(&window, Action::Voice(voice::Command::FakeDeafen(!enabled)));
+            state.borrow_mut().action(&window, Action::ToggleFakeDeafen);
         }
     });
     let state = adapter.clone();
@@ -4385,9 +4529,15 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         if let (Some(window), Some(meter)) = (weak.upgrade(), &state.borrow().meter) {
             window.set_input_level(meter.level());
             window.set_meter_note(SharedString::from(if !meter::AVAILABLE {
-                "The level meter isn't available on this system yet."
+                super::i18n::tr(
+                    "The level meter isn't available on this system yet.",
+                    "Индикатор уровня громкости пока недоступен в этой системе.",
+                )
             } else if meter.failed() {
-                "Yapfast can't read this microphone. Check that it's connected, or choose another."
+                super::i18n::tr(
+                    "Yapfast can't read this microphone. Check that it's connected, or choose another.",
+                    "Yapfast не может получить звук с этого микрофона. Проверьте подключение или выберите другой.",
+                )
             } else {
                 ""
             }));
@@ -4410,9 +4560,15 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 window.set_gate_sending(meter.sending());
                 window.set_gate_meter_note(SharedString::from(
                     if !yapfast_core::discord_audio::AVAILABLE {
-                        "Discord voice and its level aren't available on this system yet."
+                        super::i18n::tr(
+                            "Discord voice and its level aren't available on this system yet.",
+                            "Голосовой чат Discord и индикатор уровня пока недоступны в этой системе.",
+                        )
                     } else if meter.failed() {
-                        "Yapfast can't read this microphone. Check that it's connected, or choose another."
+                        super::i18n::tr(
+                            "Yapfast can't read this microphone. Check that it's connected, or choose another.",
+                            "Yapfast не может получить звук с этого микрофона. Проверьте подключение или выберите другой.",
+                        )
                     } else {
                         ""
                     },
@@ -4717,8 +4873,9 @@ fn fill_stream_frame(
     pool: &mut FramePool,
     max_size: Option<(u32, u32)>,
     rgba_scratch: &mut Vec<u8>,
+    force_current: bool,
 ) -> Option<(slint::Image, bool)> {
-    if pool.bounds_changed(max_size) {
+    let filled = if force_current || pool.bounds_changed(max_size) || pool.frames_changed(frames) {
         frames
             .take_stream(|w, h, pixels, pic| pool.fill(w, h, pixels, pic, max_size, rgba_scratch))
             .or_else(|| {
@@ -4728,7 +4885,11 @@ fn fill_stream_frame(
             })
     } else {
         frames.take_stream(|w, h, pixels, pic| pool.fill(w, h, pixels, pic, max_size, rgba_scratch))
+    };
+    if filled.is_some() {
+        pool.note_frames(frames);
     }
+    filled
 }
 
 #[derive(Default)]
@@ -4737,6 +4898,7 @@ struct FramePool {
     next: usize,
     last_target: Option<(u32, u32)>,
     last_bounds: Option<Option<(u32, u32)>>,
+    last_frames_ptr: usize,
 }
 
 impl FramePool {
@@ -4749,6 +4911,7 @@ impl FramePool {
         self.next = 0;
         self.last_target = None;
         self.last_bounds = None;
+        self.last_frames_ptr = 0;
     }
 
     fn is_empty(&self) -> bool {
@@ -4756,10 +4919,19 @@ impl FramePool {
             && self.slots[1].is_none()
             && self.last_target.is_none()
             && self.last_bounds.is_none()
+            && self.last_frames_ptr == 0
     }
 
     fn bounds_changed(&self, max_size: Option<(u32, u32)>) -> bool {
         self.last_bounds != Some(max_size)
+    }
+
+    fn frames_changed(&self, frames: &yapfast_core::frames::Frames) -> bool {
+        self.last_frames_ptr != std::ptr::from_ref(frames) as usize
+    }
+
+    fn note_frames(&mut self, frames: &yapfast_core::frames::Frames) {
+        self.last_frames_ptr = std::ptr::from_ref(frames) as usize;
     }
 
     fn fill(
@@ -4786,9 +4958,7 @@ impl FramePool {
         let slot = self.next;
         self.next ^= 1;
         let mut buffer = match self.slots[slot].take() {
-            Some(existing)
-                if existing.width() == dst_width && existing.height() == dst_height =>
-            {
+            Some(existing) if existing.width() == dst_width && existing.height() == dst_height => {
                 existing
             }
             _ => slint::SharedPixelBuffer::new(dst_width, dst_height),
@@ -4850,10 +5020,12 @@ mod tests {
             strides: [w, w / 2, w / 2],
         };
 
-        let (full_img, full_scaled) =
-            pool.fill(w, h, &packed, Some(pic), None, &mut scratch);
+        let (full_img, full_scaled) = pool.fill(w, h, &packed, Some(pic), None, &mut scratch);
         assert!(!full_scaled);
-        assert_eq!((full_img.size().width, full_img.size().height), (1920, 1080));
+        assert_eq!(
+            (full_img.size().width, full_img.size().height),
+            (1920, 1080)
+        );
         assert!(pool.slots[0].is_some());
 
         // Switching to STRIP_BOUNDS drops the old 1080p slot immediately and scales.
@@ -4875,15 +5047,20 @@ mod tests {
         assert!(pip_scaled);
         assert_eq!((pip_img.size().width, pip_img.size().height), (480, 270));
 
-        let (grid_img, grid_scaled) =
-            pool.fill(w, h, &packed, Some(pic), Some(MULTI_GRID_BOUNDS), &mut scratch);
+        let (grid_img, grid_scaled) = pool.fill(
+            w,
+            h,
+            &packed,
+            Some(pic),
+            Some(MULTI_GRID_BOUNDS),
+            &mut scratch,
+        );
         assert!(grid_scaled);
         assert_eq!((grid_img.size().width, grid_img.size().height), (1280, 720));
 
         // Legacy RGBA leaves size untouched even when bounds are supplied.
         let rgba = vec![7u8; 8 * 8 * 4];
-        let (legacy_img, legacy_scaled) =
-            pool.fill(8, 8, &rgba, None, Some((4, 4)), &mut scratch);
+        let (legacy_img, legacy_scaled) = pool.fill(8, 8, &rgba, None, Some((4, 4)), &mut scratch);
         assert!(!legacy_scaled);
         assert_eq!((legacy_img.size().width, legacy_img.size().height), (8, 8));
     }
@@ -4901,7 +5078,10 @@ mod tests {
     #[test]
     fn sanitizes_attachment_filenames_against_traversal_and_windows_hazards() {
         assert_eq!(sanitize_attachment_filename("../../evil.png"), "evil.png");
-        assert_eq!(sanitize_attachment_filename(r"a\b\note.txt:Zone.Identifier"), "note.txtZone.Identifier");
+        assert_eq!(
+            sanitize_attachment_filename(r"a\b\note.txt:Zone.Identifier"),
+            "note.txtZone.Identifier"
+        );
         assert_eq!(sanitize_attachment_filename(".hidden.txt."), "hidden.txt");
         assert_eq!(sanitize_attachment_filename("CON.txt"), "_CON.txt");
         assert_eq!(sanitize_attachment_filename("lpt1"), "_lpt1");

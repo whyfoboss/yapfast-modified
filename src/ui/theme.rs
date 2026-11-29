@@ -594,76 +594,1052 @@ const SAKURA: Theme = Theme {
     avatar: rgb(0xc08aa2),
 };
 
+/// Scalar layout geometry and visual chrome tokens applied via `ThemeStyle`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Style {
+    pub font_family: &'static str,
+    pub panel_radius: f32,
+    pub card_radius: f32,
+    pub button_radius: f32,
+    pub input_radius: f32,
+    pub panel_gap: f32,
+    pub window_pad: f32,
+    pub border_width: f32,
+    pub panel_border_width: f32,
+    pub rail_radius: f32,
+    pub server_tile_radius: f32,
+    pub avatar_radius_ratio: f32,
+    pub activity_radius: f32,
+    /// `0` Standard, `1` IDE bordered, `2` Pill, `3` Wireframe, `4` Ghost, `5` Fluent.
+    pub button_style: i32,
+    /// `0` Fill, `1` Left bar, `2` Pill, `3` Bracket/terminal.
+    pub nav_indicator_style: i32,
+    pub show_dividers: bool,
+    pub compact_density: bool,
+    pub flat_surfaces: bool,
+    pub tooltip_radius: f32,
+    pub badge_tip_radius: f32,
+    pub header_style: i32,
+    pub composer_style: i32,
+    pub toggle_style: i32,
+    pub message_inset: f32,
+    pub message_group_gap: f32,
+    pub message_cards: bool,
+    pub mac_window_controls: bool,
+    pub spotify_dock: bool,
+    pub server_accent_ring: bool,
+    pub server_tile_border: bool,
+    pub fluent_elevation: bool,
+    pub accent_headings: bool,
+    pub github_headers: bool,
+    pub message_dividers: bool,
+    pub flat_monolith: bool,
+    pub footer_height: f32,
+    pub footer_pad: f32,
+    pub rail_full_height: bool,
+    pub night_chrome: bool,
+    pub scrollbar_width: f32,
+    pub subtle_control_borders: bool,
+    pub default_folder_color: Color,
+    pub folder_surface: Color,
+    pub inset_composer: bool,
+    pub separate_chat_header: bool,
+    pub header_height: f32,
+    pub full_width_header: bool,
+    pub tui_chrome: bool,
+    pub rail_cards: bool,
+    pub square_scrollbars: bool,
+    pub focus_only_input_borders: bool,
+}
+
+impl Style {
+    pub const DEFAULT: Self = Self {
+        font_family: "",
+        panel_radius: 0.0,
+        card_radius: 12.0,
+        button_radius: 6.0,
+        input_radius: 10.0,
+        panel_gap: 0.0,
+        window_pad: 0.0,
+        border_width: 1.0,
+        panel_border_width: 0.0,
+        rail_radius: 0.0,
+        server_tile_radius: 14.0,
+        avatar_radius_ratio: 0.5,
+        activity_radius: 10.0,
+        button_style: 0,
+        nav_indicator_style: 0,
+        show_dividers: true,
+        compact_density: false,
+        flat_surfaces: false,
+        tooltip_radius: 6.0,
+        badge_tip_radius: 8.0,
+        header_style: 0,
+        composer_style: 0,
+        toggle_style: 0,
+        message_inset: 0.0,
+        message_group_gap: 0.0,
+        message_cards: false,
+        mac_window_controls: false,
+        spotify_dock: false,
+        server_accent_ring: false,
+        server_tile_border: false,
+        fluent_elevation: false,
+        accent_headings: false,
+        github_headers: false,
+        message_dividers: false,
+        flat_monolith: false,
+        footer_height: 0.0,
+        footer_pad: -1.0,
+        rail_full_height: false,
+        night_chrome: false,
+        scrollbar_width: 4.0,
+        subtle_control_borders: false,
+        default_folder_color: rgb(0x5865f2),
+        folder_surface: rgba(0),
+        inset_composer: false,
+        separate_chat_header: false,
+        header_height: 0.0,
+        full_width_header: false,
+        tui_chrome: false,
+        rail_cards: false,
+        square_scrollbars: false,
+        focus_only_input_borders: false,
+    };
+
+    pub fn apply(&self, window: &YapfastWindow) {
+        let style = window.global::<yapfast_ui::ThemeStyle>();
+        if style.get_font_family().as_str() != self.font_family {
+            style.set_font_family(self.font_family.into());
+        }
+        if (style.get_panel_radius() - self.panel_radius).abs() > f32::EPSILON {
+            style.set_panel_radius(self.panel_radius);
+        }
+        if (style.get_card_radius() - self.card_radius).abs() > f32::EPSILON {
+            style.set_card_radius(self.card_radius);
+        }
+        if (style.get_button_radius() - self.button_radius).abs() > f32::EPSILON {
+            style.set_button_radius(self.button_radius);
+        }
+        if (style.get_input_radius() - self.input_radius).abs() > f32::EPSILON {
+            style.set_input_radius(self.input_radius);
+        }
+        if (style.get_panel_gap() - self.panel_gap).abs() > f32::EPSILON {
+            style.set_panel_gap(self.panel_gap);
+        }
+        if (style.get_window_pad() - self.window_pad).abs() > f32::EPSILON {
+            style.set_window_pad(self.window_pad);
+        }
+        if (style.get_border_width() - self.border_width).abs() > f32::EPSILON {
+            style.set_border_width(self.border_width);
+        }
+        if (style.get_panel_border_width() - self.panel_border_width).abs() > f32::EPSILON {
+            style.set_panel_border_width(self.panel_border_width);
+        }
+        if (style.get_rail_radius() - self.rail_radius).abs() > f32::EPSILON {
+            style.set_rail_radius(self.rail_radius);
+        }
+        if (style.get_server_tile_radius() - self.server_tile_radius).abs() > f32::EPSILON {
+            style.set_server_tile_radius(self.server_tile_radius);
+        }
+        if (style.get_avatar_radius_ratio() - self.avatar_radius_ratio).abs() > f32::EPSILON {
+            style.set_avatar_radius_ratio(self.avatar_radius_ratio);
+        }
+        if (style.get_activity_radius() - self.activity_radius).abs() > f32::EPSILON {
+            style.set_activity_radius(self.activity_radius);
+        }
+        if style.get_button_style() != self.button_style {
+            style.set_button_style(self.button_style);
+        }
+        if style.get_nav_indicator_style() != self.nav_indicator_style {
+            style.set_nav_indicator_style(self.nav_indicator_style);
+        }
+        if style.get_show_dividers() != self.show_dividers {
+            style.set_show_dividers(self.show_dividers);
+        }
+        if style.get_compact_density() != self.compact_density {
+            style.set_compact_density(self.compact_density);
+        }
+        if style.get_flat_surfaces() != self.flat_surfaces {
+            style.set_flat_surfaces(self.flat_surfaces);
+        }
+        if style.get_tooltip_radius() != self.tooltip_radius {
+            style.set_tooltip_radius(self.tooltip_radius);
+        }
+        if style.get_badge_tip_radius() != self.badge_tip_radius {
+            style.set_badge_tip_radius(self.badge_tip_radius);
+        }
+        if style.get_header_style() != self.header_style {
+            style.set_header_style(self.header_style);
+        }
+        if style.get_composer_style() != self.composer_style {
+            style.set_composer_style(self.composer_style);
+        }
+        if style.get_toggle_style() != self.toggle_style {
+            style.set_toggle_style(self.toggle_style);
+        }
+        if style.get_message_inset() != self.message_inset {
+            style.set_message_inset(self.message_inset);
+        }
+        if style.get_message_group_gap() != self.message_group_gap {
+            style.set_message_group_gap(self.message_group_gap);
+        }
+        if style.get_message_cards() != self.message_cards {
+            style.set_message_cards(self.message_cards);
+        }
+        if style.get_mac_window_controls() != self.mac_window_controls {
+            style.set_mac_window_controls(self.mac_window_controls);
+        }
+        if style.get_spotify_dock() != self.spotify_dock {
+            style.set_spotify_dock(self.spotify_dock);
+        }
+        if style.get_server_accent_ring() != self.server_accent_ring {
+            style.set_server_accent_ring(self.server_accent_ring);
+        }
+        if style.get_server_tile_border() != self.server_tile_border {
+            style.set_server_tile_border(self.server_tile_border);
+        }
+        if style.get_fluent_elevation() != self.fluent_elevation {
+            style.set_fluent_elevation(self.fluent_elevation);
+        }
+        if style.get_accent_headings() != self.accent_headings {
+            style.set_accent_headings(self.accent_headings);
+        }
+        if style.get_github_headers() != self.github_headers {
+            style.set_github_headers(self.github_headers);
+        }
+        if style.get_message_dividers() != self.message_dividers {
+            style.set_message_dividers(self.message_dividers);
+        }
+        if style.get_flat_monolith() != self.flat_monolith {
+            style.set_flat_monolith(self.flat_monolith);
+        }
+        if (style.get_footer_height() - self.footer_height).abs() > f32::EPSILON {
+            style.set_footer_height(self.footer_height);
+        }
+        if (style.get_footer_pad() - self.footer_pad).abs() > f32::EPSILON {
+            style.set_footer_pad(self.footer_pad);
+        }
+        if style.get_rail_full_height() != self.rail_full_height {
+            style.set_rail_full_height(self.rail_full_height);
+        }
+        if style.get_night_chrome() != self.night_chrome {
+            style.set_night_chrome(self.night_chrome);
+        }
+        if (style.get_scrollbar_width() - self.scrollbar_width).abs() > f32::EPSILON {
+            style.set_scrollbar_width(self.scrollbar_width);
+        }
+        if style.get_subtle_control_borders() != self.subtle_control_borders {
+            style.set_subtle_control_borders(self.subtle_control_borders);
+        }
+        if style.get_default_folder_color() != self.default_folder_color {
+            style.set_default_folder_color(self.default_folder_color);
+        }
+        if style.get_folder_surface() != self.folder_surface {
+            style.set_folder_surface(self.folder_surface);
+        }
+        if style.get_inset_composer() != self.inset_composer {
+            style.set_inset_composer(self.inset_composer);
+        }
+        if style.get_separate_chat_header() != self.separate_chat_header {
+            style.set_separate_chat_header(self.separate_chat_header);
+        }
+        if (style.get_header_height() - self.header_height).abs() > f32::EPSILON {
+            style.set_header_height(self.header_height);
+        }
+        if style.get_tui_chrome() != self.tui_chrome {
+            style.set_tui_chrome(self.tui_chrome);
+        }
+        if style.get_full_width_header() != self.full_width_header {
+            style.set_full_width_header(self.full_width_header);
+        }
+        if style.get_rail_cards() != self.rail_cards {
+            style.set_rail_cards(self.rail_cards);
+        }
+        if style.get_square_scrollbars() != self.square_scrollbars {
+            style.set_square_scrollbars(self.square_scrollbars);
+        }
+        if style.get_focus_only_input_borders() != self.focus_only_input_borders {
+            style.set_focus_only_input_borders(self.focus_only_input_borders);
+        }
+    }
+}
+
+const DARK_PLUS: Theme = Theme {
+    dark: true,
+    rail: rgb(0x151517),
+    sidebar: rgb(0x18181b),
+    panel: rgb(0x2c2b2f),
+    chat: rgb(0x1b1b1d),
+    stage: rgb(0x1b1b1d),
+    raised: rgb(0x2c2b2f),
+    field: rgb(0x2c2b2f),
+    sunken: rgb(0x151517),
+    hover: rgb(0x28262d),
+    active: rgb(0x332f3d),
+    row_hover: rgb(0x343239),
+    line: rgb(0x3b3a3f),
+    outline: rgb(0x3b3a3f),
+    outline_chat: rgb(0x3b3a3f),
+    outline_field: rgb(0x3b3a3f),
+    edge: rgb(0x151517),
+    text: rgb(0xf2effa),
+    secondary: rgb(0xc8c2d6),
+    muted: rgb(0xa9a2b8),
+    faint: rgb(0x6e6a7a),
+    accent: rgb(0xbb86fc),
+    accent_hover: rgb(0xd2a8ff),
+    on_accent: rgb(0x140d1f),
+    accent_soft: rgba(0xbb86fc26),
+    mentioned: rgba(0xbb86fc1f),
+    mentioned_hover: rgba(0xbb86fc29),
+    danger: rgb(0xf87171),
+    danger_hover: rgb(0xfca5a5),
+    on_danger: rgb(0x140608),
+    live: rgb(0x4ade80),
+    loud: rgb(0xfb923c),
+    link: rgb(0xcdaef3),
+    button_default: rgb(0x2c2b2f),
+    button_default_hover: rgb(0x39373f),
+    overlay: rgb(0xffffff),
+    shimmer: rgba(0xffffff10),
+    reply_spine: rgb(0x4c4857),
+    tooltip: rgb(0x151517),
+    avatar: rgb(0x5f5a6e),
+};
+
+const DARK_PLUS_STYLE: Style = Style {
+    font_family: "",
+    panel_radius: 0.0,
+    card_radius: 12.0,
+    button_radius: 10.0,
+    input_radius: 12.0,
+    panel_gap: 0.0,
+    window_pad: 0.0,
+    border_width: 1.0,
+    panel_border_width: 0.0,
+    rail_radius: 0.0,
+    server_tile_radius: 12.0,
+    avatar_radius_ratio: 0.5,
+    activity_radius: 10.0,
+    button_style: 1,
+    nav_indicator_style: 1,
+    show_dividers: true,
+    compact_density: false,
+    flat_surfaces: true,
+    tooltip_radius: 10.0,
+    badge_tip_radius: 10.0,
+    header_style: 2,
+    composer_style: 0,
+    toggle_style: 0,
+    message_inset: 12.0,
+    message_group_gap: 10.0,
+    message_cards: true,
+    accent_headings: true,
+    subtle_control_borders: true,
+    footer_height: 56.0,
+    footer_pad: 8.0,
+    ..Style::DEFAULT
+};
+
+const DISCORD_NIGHT: Theme = Theme {
+    dark: true,
+    rail: rgb(0x1b1b1b),
+    sidebar: rgb(0x161616),
+    panel: rgb(0x1b1b1b),
+    chat: rgb(0x111111),
+    stage: rgb(0x111111),
+    raised: rgb(0x202020),
+    field: rgb(0x1b1b1b),
+    sunken: rgb(0x141414),
+    hover: rgb(0x222222),
+    active: rgb(0x262626),
+    row_hover: rgb(0x141414),
+    line: rgb(0x212121),
+    outline: rgb(0x212121),
+    outline_chat: rgb(0x212121),
+    outline_field: rgb(0x212121),
+    edge: rgb(0x1b1b1b),
+    text: rgb(0xdcddde),
+    secondary: rgb(0xcccccc),
+    muted: rgb(0x8e9297),
+    faint: rgb(0x5e5f66),
+    accent: rgb(0xf5c542),
+    accent_hover: rgb(0xffd561),
+    on_accent: rgb(0x141208),
+    accent_soft: rgba(0xf5c54226),
+    mentioned: rgba(0xfaa61a0d),
+    mentioned_hover: rgba(0xfaa61a14),
+    danger: rgb(0xf56565),
+    danger_hover: rgb(0xf88080),
+    on_danger: rgb(0x120506),
+    live: rgb(0x43b581),
+    loud: rgb(0xfaa61a),
+    link: rgb(0xf8cf5d),
+    button_default: rgb(0x1c1c1c),
+    button_default_hover: rgb(0x242424),
+    overlay: rgb(0xffffff),
+    shimmer: rgba(0xffffff10),
+    reply_spine: rgb(0x2c2c2c),
+    tooltip: rgb(0x141414),
+    avatar: rgb(0x4f545c),
+};
+
+const DISCORD_NIGHT_STYLE: Style = Style {
+    font_family: "",
+    panel_radius: 0.0,
+    card_radius: 5.0,
+    button_radius: 3.0,
+    input_radius: 0.0,
+    panel_gap: 0.0,
+    window_pad: 0.0,
+    border_width: 1.0,
+    panel_border_width: 0.0,
+    rail_radius: 0.0,
+    server_tile_radius: 4.0,
+    avatar_radius_ratio: 0.5,
+    activity_radius: 6.0,
+    button_style: 4,
+    nav_indicator_style: 1,
+    show_dividers: false,
+    compact_density: true,
+    flat_surfaces: true,
+    tooltip_radius: 4.0,
+    badge_tip_radius: 6.0,
+    header_style: 0,
+    composer_style: 3,
+    toggle_style: 0,
+    message_inset: 0.0,
+    message_group_gap: 0.0,
+    message_cards: false,
+    flat_monolith: true,
+    night_chrome: true,
+    footer_height: 58.0,
+    footer_pad: 0.0,
+    ..Style::DEFAULT
+};
+
+const SPOTIFY_DISCORD: Theme = Theme {
+    dark: true,
+    rail: rgb(0x000000),
+    sidebar: rgb(0x171717),
+    panel: rgb(0x171717),
+    chat: rgb(0x171717),
+    stage: rgb(0x171717),
+    raised: rgb(0x252525),
+    field: rgb(0x2c2c2c),
+    sunken: rgb(0x141414),
+    hover: rgb(0x323232),
+    active: rgb(0x3a3a3a),
+    row_hover: rgb(0x1f1f1f),
+    line: rgb(0x303030),
+    outline: rgb(0x303030),
+    outline_chat: rgb(0x303030),
+    outline_field: rgb(0x404040),
+    edge: rgb(0x000000),
+    text: rgb(0xf5f5f5),
+    secondary: rgb(0xc8c8c8),
+    muted: rgb(0xa8a8a8),
+    faint: rgb(0x737373),
+    accent: rgb(0x1ed760),
+    accent_hover: rgb(0x3be477),
+    on_accent: rgb(0x041208),
+    accent_soft: rgba(0x1ed76026),
+    mentioned: rgba(0x1ed7601f),
+    mentioned_hover: rgba(0x1ed76029),
+    danger: rgb(0xfc8187),
+    danger_hover: rgb(0xfe9ba0),
+    on_danger: rgb(0x0e0406),
+    live: rgb(0x1ed760),
+    loud: rgb(0xfb923c),
+    link: rgb(0x74caff),
+    button_default: rgb(0x2f2f2f),
+    button_default_hover: rgb(0x3b3b3b),
+    overlay: rgb(0xffffff),
+    shimmer: rgba(0xffffff10),
+    reply_spine: rgb(0x404040),
+    tooltip: rgb(0x090909),
+    avatar: rgb(0x5e5e5e),
+};
+
+const SPOTIFY_DISCORD_STYLE: Style = Style {
+    font_family: "",
+    panel_radius: 10.0,
+    card_radius: 12.0,
+    button_radius: 16.0,
+    input_radius: 16.0,
+    panel_gap: 8.0,
+    window_pad: 8.0,
+    border_width: 0.0,
+    panel_border_width: 0.0,
+    rail_radius: 10.0,
+    server_tile_radius: 20.0,
+    avatar_radius_ratio: 0.5,
+    activity_radius: 12.0,
+    button_style: 2,
+    nav_indicator_style: 2,
+    show_dividers: false,
+    compact_density: false,
+    flat_surfaces: true,
+    tooltip_radius: 16.0,
+    badge_tip_radius: 14.0,
+    header_style: 3,
+    composer_style: 2,
+    toggle_style: 2,
+    message_inset: 0.0,
+    message_group_gap: 2.0,
+    message_cards: false,
+    spotify_dock: true,
+    footer_height: 104.0,
+    footer_pad: 0.0,
+    scrollbar_width: 12.0,
+    header_height: 60.0,
+    full_width_header: true,
+    folder_surface: rgb(0x292929),
+    rail_cards: true,
+    square_scrollbars: true,
+    focus_only_input_borders: true,
+    ..Style::DEFAULT
+};
+
+const MIDNIGHT: Theme = Theme {
+    dark: true,
+    rail: rgb(0x14161d),
+    sidebar: rgb(0x14161d),
+    panel: rgb(0x14161d),
+    chat: rgb(0x14161d),
+    stage: rgb(0x14161d),
+    raised: rgb(0x1f232e),
+    field: rgb(0x1e212b),
+    sunken: rgb(0x1e212b),
+    hover: rgb(0x222632),
+    active: rgb(0x282d3b),
+    row_hover: rgb(0x1a1d26),
+    line: rgb(0x282d3b),
+    outline: rgb(0x282d3b),
+    outline_chat: rgb(0x282d3b),
+    outline_field: rgb(0x282d3b),
+    edge: rgb(0x1e212b),
+    text: rgb(0xd8dfee),
+    secondary: rgb(0xb4bfd8),
+    muted: rgb(0x99a6c2),
+    faint: rgb(0x636e88),
+    accent: rgb(0x7ea9dc),
+    accent_hover: rgb(0x96bce8),
+    on_accent: rgb(0x101218),
+    accent_soft: rgba(0x7ea9dc26),
+    mentioned: rgba(0x7ea9dc1f),
+    mentioned_hover: rgba(0x7ea9dc29),
+    danger: rgb(0xee8595),
+    danger_hover: rgb(0xf49ead),
+    on_danger: rgb(0x101218),
+    live: rgb(0x6ac4a8),
+    loud: rgb(0xd8b46e),
+    link: rgb(0x8cb8e8),
+    button_default: rgb(0x1f232e),
+    button_default_hover: rgb(0x282d3b),
+    overlay: rgb(0xffffff),
+    shimmer: rgba(0xffffff10),
+    reply_spine: rgb(0x363c4f),
+    tooltip: rgb(0x101218),
+    avatar: rgb(0x555f78),
+};
+
+const MIDNIGHT_STYLE: Style = Style {
+    font_family: "",
+    panel_radius: 14.0,
+    card_radius: 14.0,
+    button_radius: 10.0,
+    input_radius: 12.0,
+    panel_gap: 12.0,
+    window_pad: 12.0,
+    border_width: 0.0,
+    panel_border_width: 0.0,
+    rail_radius: 14.0,
+    server_tile_radius: 14.0,
+    avatar_radius_ratio: 0.5,
+    activity_radius: 12.0,
+    button_style: 4,
+    nav_indicator_style: 2,
+    show_dividers: false,
+    compact_density: false,
+    flat_surfaces: false,
+    tooltip_radius: 12.0,
+    badge_tip_radius: 12.0,
+    header_style: 3,
+    composer_style: 2,
+    toggle_style: 0,
+    message_inset: 0.0,
+    message_group_gap: 2.0,
+    message_cards: false,
+    mac_window_controls: true,
+    default_folder_color: rgb(0x4e9fac),
+    folder_surface: rgb(0x222735),
+    inset_composer: true,
+    separate_chat_header: true,
+    focus_only_input_borders: true,
+    footer_height: 58.0,
+    footer_pad: 0.0,
+    ..Style::DEFAULT
+};
+
+const SYSTEM24: Theme = Theme {
+    dark: true,
+    rail: rgb(0x0a0b0e),
+    sidebar: rgb(0x0f1116),
+    panel: rgb(0x0c0d11),
+    chat: rgb(0x0c0d11),
+    stage: rgb(0x0c0d11),
+    raised: rgb(0x161922),
+    field: rgb(0x11151c),
+    sunken: rgb(0x07080b),
+    hover: rgb(0x151b22),
+    active: rgb(0x182b2a),
+    row_hover: rgb(0x12141a),
+    line: rgb(0x283238),
+    outline: rgb(0x283238),
+    outline_chat: rgb(0x283238),
+    outline_field: rgb(0x2e3c42),
+    edge: rgb(0x050608),
+    text: rgb(0xeaf0f2),
+    secondary: rgb(0xb4c2ca),
+    muted: rgb(0x8c9ca6),
+    faint: rgb(0x5f6d76),
+    accent: rgb(0x34d399),
+    accent_hover: rgb(0x52e0ac),
+    on_accent: rgb(0x05140c),
+    accent_soft: rgba(0x34d39926),
+    mentioned: rgba(0x34d3991f),
+    mentioned_hover: rgba(0x34d39929),
+    danger: rgb(0xf87171),
+    danger_hover: rgb(0xfca5a5),
+    on_danger: rgb(0x140606),
+    live: rgb(0x34d399),
+    loud: rgb(0xf59e0b),
+    link: rgb(0x5eead4),
+    button_default: rgb(0x172426),
+    button_default_hover: rgb(0x1e3032),
+    overlay: rgb(0xffffff),
+    shimmer: rgba(0xffffff10),
+    reply_spine: rgb(0x303b42),
+    tooltip: rgb(0x07080b),
+    avatar: rgb(0x536068),
+};
+
+const SYSTEM24_STYLE: Style = Style {
+    tui_chrome: true,
+    square_scrollbars: true,
+    scrollbar_width: 6.0,
+    font_family: "",
+    header_height: 54.0,
+    panel_radius: 0.0,
+    card_radius: 0.0,
+    button_radius: 0.0,
+    input_radius: 0.0,
+    panel_gap: 4.0,
+    window_pad: 4.0,
+    border_width: 1.0,
+    panel_border_width: 1.0,
+    rail_radius: 0.0,
+    server_tile_radius: 0.0,
+    avatar_radius_ratio: 0.5,
+    activity_radius: 0.0,
+    button_style: 3,
+    nav_indicator_style: 3,
+    show_dividers: true,
+    compact_density: true,
+    flat_surfaces: true,
+    tooltip_radius: 0.0,
+    badge_tip_radius: 0.0,
+    header_style: 1,
+    composer_style: 4,
+    toggle_style: 1,
+    message_inset: 0.0,
+    message_group_gap: 0.0,
+    message_cards: false,
+    server_tile_border: true,
+    footer_height: 58.0,
+    footer_pad: 0.0,
+    ..Style::DEFAULT
+};
+
 /// A theme Yapfast comes with: the id a layout stores and the name Appearance
 /// shows.
 pub struct BuiltIn {
     pub id: &'static str,
     pub name: &'static str,
     pub theme: Theme,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub style: Style,
 }
 
 /// The themes Yapfast comes with, as Appearance lists them: the dark ones, then
 /// the light ones. The palettes credited in docs/themes.md are MIT licensed.
-pub const BUILT_IN: [BuiltIn; 11] = [
+pub const BUILT_IN: [BuiltIn; 16] = [
     BuiltIn {
         id: "yap",
         name: "Yap",
         theme: YAP,
+        style: Style::DEFAULT,
     },
     BuiltIn {
         id: "onyx",
         name: "Onyx",
         theme: ONYX,
+        style: Style::DEFAULT,
     },
     BuiltIn {
         id: "bonfire",
         name: "Bonfire",
         theme: BONFIRE,
+        style: Style::DEFAULT,
+    },
+    BuiltIn {
+        id: "dark-plus",
+        name: "Dark+",
+        theme: DARK_PLUS,
+        style: DARK_PLUS_STYLE,
+    },
+    BuiltIn {
+        id: "discord-night",
+        name: "DiscordNight",
+        theme: DISCORD_NIGHT,
+        style: DISCORD_NIGHT_STYLE,
+    },
+    BuiltIn {
+        id: "spotify-discord",
+        name: "Spotify Discord",
+        theme: SPOTIFY_DISCORD,
+        style: SPOTIFY_DISCORD_STYLE,
+    },
+    BuiltIn {
+        id: "midnight",
+        name: "Midnight",
+        theme: MIDNIGHT,
+        style: MIDNIGHT_STYLE,
+    },
+    BuiltIn {
+        id: "system24",
+        name: "System24",
+        theme: SYSTEM24,
+        style: SYSTEM24_STYLE,
     },
     BuiltIn {
         id: "catppuccin-mocha",
         name: "Catppuccin Mocha",
         theme: CATPPUCCIN_MOCHA,
+        style: Style::DEFAULT,
     },
     BuiltIn {
         id: "dracula",
         name: "Dracula",
         theme: DRACULA,
+        style: Style::DEFAULT,
     },
     BuiltIn {
         id: "nord",
         name: "Nord",
         theme: NORD,
+        style: Style::DEFAULT,
     },
     BuiltIn {
         id: "gruvbox-dark",
         name: "Gruvbox Dark",
         theme: GRUVBOX_DARK,
+        style: Style::DEFAULT,
     },
     BuiltIn {
         id: "tokyo-night",
         name: "Tokyo Night",
         theme: TOKYO_NIGHT,
+        style: Style::DEFAULT,
     },
     BuiltIn {
         id: "catppuccin-latte",
         name: "Catppuccin Latte",
         theme: CATPPUCCIN_LATTE,
+        style: Style::DEFAULT,
     },
     BuiltIn {
         id: "rose-pine-dawn",
         name: "Rosé Pine Dawn",
         theme: ROSE_PINE_DAWN,
+        style: Style::DEFAULT,
     },
     BuiltIn {
         id: "sakura",
         name: "Sakura",
         theme: SAKURA,
+        style: Style::DEFAULT,
     },
 ];
 
 pub fn find(id: &str) -> Option<&'static BuiltIn> {
     BUILT_IN.iter().find(|theme| theme.id == id)
+}
+
+/// Scalar visual geometry + palette defaults for the selectable `CUSTOM THEMES`.
+pub struct UiTheme {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub tagline: &'static str,
+    pub default_palette: &'static str,
+    pub style: Style,
+}
+
+/// Visual/layout themes offered separately from colour palettes in Appearance.
+pub const UI_THEMES: [UiTheme; 6] = [
+    UiTheme {
+        id: "default",
+        name: "Default",
+        tagline: "Standard",
+        default_palette: "bonfire",
+        style: Style::DEFAULT,
+    },
+    UiTheme {
+        id: "dark-plus",
+        name: "Dark+",
+        tagline: "Matte & Lavender",
+        default_palette: "dark-plus",
+        style: DARK_PLUS_STYLE,
+    },
+    UiTheme {
+        id: "discord-night",
+        name: "DiscordNight",
+        tagline: "Pure Night",
+        default_palette: "discord-night",
+        style: DISCORD_NIGHT_STYLE,
+    },
+    UiTheme {
+        id: "spotify-discord",
+        name: "Spotify Discord",
+        tagline: "Pill & Green",
+        default_palette: "spotify-discord",
+        style: SPOTIFY_DISCORD_STYLE,
+    },
+    UiTheme {
+        id: "midnight",
+        name: "Midnight",
+        tagline: "Floating Islands",
+        default_palette: "midnight",
+        style: MIDNIGHT_STYLE,
+    },
+    UiTheme {
+        id: "system24",
+        name: "System24",
+        tagline: "TUI Grid",
+        default_palette: "system24",
+        style: SYSTEM24_STYLE,
+    },
+];
+
+pub fn find_ui_theme(id: &str) -> Option<&'static UiTheme> {
+    UI_THEMES.iter().find(|entry| entry.id == id)
+}
+
+pub(super) fn retired_theme(id: Option<&str>) -> bool {
+    matches!(id, Some("minimalcord" | "discord-dark" | "discord-11"))
+}
+
+pub fn chosen_ui_theme(id: Option<&str>) -> &'static UiTheme {
+    id.and_then(find_ui_theme).unwrap_or(&UI_THEMES[0])
+}
+
+pub fn ui_style(id: Option<&str>) -> Style {
+    chosen_ui_theme(id).style
+}
+
+fn luma(c: Color) -> f32 {
+    0.2126 * (c.red() as f32 / 255.0)
+        + 0.7152 * (c.green() as f32 / 255.0)
+        + 0.0722 * (c.blue() as f32 / 255.0)
+}
+
+fn rgb_dist(a: Color, b: Color) -> u16 {
+    a.red()
+        .abs_diff(b.red())
+        .max(a.green().abs_diff(b.green()))
+        .max(a.blue().abs_diff(b.blue())) as u16
+}
+
+fn mix_rgb(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |u: u8, v: u8| -> u8 {
+        ((u as f32) + ((v as f32) - (u as f32)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color::from_argb_u8(
+        0xff,
+        lerp(a.red(), b.red()),
+        lerp(a.green(), b.green()),
+        lerp(a.blue(), b.blue()),
+    )
+}
+
+/// Adapts non-native `(ui_theme, palette)` surface/frame/input contrast so custom UI
+/// chromes keep distinct frames, inputs and dividers without changing native pairs or
+/// the core palette identity (`chat`, `panel`, `raised`, `text`, `accent`, `dark`).
+pub fn adapt_for_ui(ui_theme_id: Option<&str>, palette_id: &str, mut palette: Theme) -> Theme {
+    let ui = chosen_ui_theme(ui_theme_id);
+    if ui.id == UI_THEMES[0].id || ui.default_palette == palette_id {
+        return palette;
+    }
+
+    let dark = palette.dark;
+    let base = if dark {
+        if luma(palette.panel) < luma(palette.chat) {
+            palette.panel
+        } else {
+            palette.chat
+        }
+    } else if luma(palette.panel) > luma(palette.chat) {
+        palette.panel
+    } else {
+        palette.chat
+    };
+
+    let contrast_line = |colour: Color, bg: Color| -> Color {
+        if rgb_dist(colour, bg) >= 14 {
+            colour
+        } else if dark {
+            mix_rgb(bg, palette.text, 0.16)
+        } else {
+            mix_rgb(bg, palette.text, 0.22)
+        }
+    };
+
+    match ui.id {
+        "spotify-discord" => {
+            if dark {
+                if luma(palette.edge) >= luma(base) - 0.02 || rgb_dist(palette.edge, base) < 12 {
+                    palette.edge = mix_rgb(base, rgb(0x000000), 0.55);
+                    if rgb_dist(palette.edge, base) < 8 {
+                        palette.edge = rgb(0x000000);
+                    }
+                }
+                palette.rail = palette.edge;
+                if rgb_dist(palette.sunken, palette.edge) < 8
+                    || luma(palette.sunken) > luma(palette.chat) + 0.01
+                {
+                    palette.sunken = mix_rgb(palette.chat, palette.edge, 0.45);
+                }
+                if rgb_dist(palette.field, palette.chat) < 14
+                    || rgb_dist(palette.field, palette.raised) < 6
+                    || rgb_dist(palette.field, palette.edge) < 10
+                {
+                    palette.field = mix_rgb(palette.raised, palette.text, 0.08);
+                }
+            } else {
+                if luma(palette.edge) >= luma(base) - 0.025 || rgb_dist(palette.edge, base) < 12 {
+                    palette.edge = mix_rgb(base, palette.text, 0.14);
+                }
+                palette.rail = palette.edge;
+                if rgb_dist(palette.sunken, palette.edge) < 8 {
+                    palette.sunken = mix_rgb(palette.chat, palette.edge, 0.4);
+                }
+                if rgb_dist(palette.field, palette.chat) < 12
+                    || rgb_dist(palette.field, palette.raised) < 6
+                {
+                    let lighter = mix_rgb(palette.chat, rgb(0xffffff), 0.55);
+                    palette.field = if rgb_dist(lighter, palette.chat) >= 12
+                        && rgb_dist(lighter, palette.raised) >= 6
+                    {
+                        lighter
+                    } else {
+                        mix_rgb(palette.chat, palette.text, 0.08)
+                    };
+                }
+            }
+            if rgb_dist(palette.sidebar, palette.chat) < 6 {
+                palette.sidebar =
+                    mix_rgb(palette.chat, palette.raised, if dark { 0.22 } else { 0.35 });
+            }
+        }
+        "midnight" => {
+            if rgb_dist(palette.edge, palette.chat) < 10
+                || rgb_dist(palette.edge, palette.panel) < 10
+            {
+                palette.edge = if dark {
+                    let lifted = mix_rgb(palette.chat, palette.raised, 0.65);
+                    if rgb_dist(lifted, palette.chat) >= 12 && rgb_dist(lifted, palette.panel) >= 10
+                    {
+                        lifted
+                    } else {
+                        mix_rgb(palette.chat, palette.text, 0.08)
+                    }
+                } else {
+                    mix_rgb(base, palette.text, 0.12)
+                };
+            }
+            if rgb_dist(palette.field, palette.chat) < 10 {
+                palette.field = if dark {
+                    mix_rgb(palette.raised, palette.text, 0.06)
+                } else {
+                    mix_rgb(palette.chat, palette.text, 0.08)
+                };
+            }
+        }
+        "system24" | "discord-night" | "dark-plus" => {
+            if dark
+                && (luma(palette.edge) > luma(palette.chat) + 0.02
+                    || rgb_dist(palette.edge, palette.chat) < 6)
+            {
+                palette.edge = mix_rgb(base, rgb(0x000000), 0.45);
+            }
+            if rgb_dist(palette.field, palette.chat) < 10 {
+                palette.field =
+                    mix_rgb(palette.raised, palette.text, if dark { 0.08 } else { 0.06 });
+            }
+        }
+        _ => {}
+    }
+
+    palette.line = contrast_line(palette.line, palette.chat);
+    palette.outline = contrast_line(palette.outline, palette.panel);
+    palette.outline_chat = contrast_line(palette.outline_chat, palette.chat);
+    palette.outline_field = contrast_line(palette.outline_field, palette.field);
+    palette
+}
+
+/// Scalar geometry tokens for a theme id (built in, or the base of a custom theme).
+#[cfg(test)]
+pub fn style_for(id: Option<&str>, custom: &[Custom]) -> Style {
+    let Some(id) = id else {
+        return BUILT_IN[0].style;
+    };
+    if let Some(ui) = find_ui_theme(id) {
+        return ui.style;
+    }
+    if let Some(built_in) = find(id) {
+        return built_in.style;
+    }
+    custom
+        .iter()
+        .find(|entry| entry.id == id)
+        .and_then(|entry| {
+            find_ui_theme(entry.base)
+                .map(|ui| ui.style)
+                .or_else(|| find(entry.base).map(|b| b.style))
+        })
+        .unwrap_or(BUILT_IN[0].style)
+}
+
+/// Migrates a legacy saved palette choice into `ui_theme` if it points at one
+/// of the 8 custom UI themes (or a fork based on one).
+pub fn migrated_ui_theme(theme_id: Option<&str>, custom: &[Custom]) -> Option<String> {
+    let id = theme_id?;
+    if let Some(ui) = find_ui_theme(id)
+        && ui.id != UI_THEMES[0].id
+    {
+        return Some(ui.id.to_owned());
+    }
+    custom
+        .iter()
+        .find(|entry| entry.id == id)
+        .and_then(|entry| find_ui_theme(entry.base))
+        .filter(|ui| ui.id != UI_THEMES[0].id)
+        .map(|ui| ui.id.to_owned())
 }
 
 /// A theme Appearance offers, built in or the person's own, and its id.
@@ -752,7 +1728,12 @@ struct Stored {
 
 impl From<Stored> for Custom {
     fn from(stored: Stored) -> Self {
-        let base = find(&stored.base).unwrap_or(&BUILT_IN[0]);
+        let base_id = if retired_theme(Some(&stored.base)) {
+            "bonfire"
+        } else {
+            stored.base.as_str()
+        };
+        let base = find(base_id).unwrap_or(&BUILT_IN[0]);
         let mut theme = base.theme;
         theme.dark = stored.dark.unwrap_or(theme.dark);
         for (token, text) in &stored.colours {
@@ -925,6 +1906,52 @@ pub fn cards(custom: &[Custom]) -> ModelRc<yapfast_ui::ThemeCard> {
                 .iter()
                 .map(|custom| card(&custom.id, &custom.name, true, &custom.theme)),
         )
+        .collect();
+    ModelRc::new(VecModel::from(cards))
+}
+
+/// Visual custom themes offered separately from colour palettes in Appearance.
+pub fn ui_theme_cards() -> ModelRc<yapfast_ui::UiThemeCard> {
+    let cards: Vec<_> = UI_THEMES
+        .iter()
+        .enumerate()
+        .map(|(index, ui)| {
+            let palette = find(ui.default_palette)
+                .map(|built_in| built_in.theme)
+                .unwrap_or(YAP);
+            let name = match ui.id {
+                "default" => super::i18n::tr("Default", "Стандартная"),
+                _ => ui.name,
+            };
+            let tagline = match ui.id {
+                "default" => super::i18n::tr("Standard", "Стандарт"),
+                "dark-plus" => super::i18n::tr("Matte & Lavender", "Матовый лавандовый"),
+                "discord-night" => super::i18n::tr("Pure Night", "Чистая ночь"),
+                "spotify-discord" => super::i18n::tr("Pill & Green", "Капсулы и зелёный"),
+                "midnight" => super::i18n::tr("Floating Islands", "Парящие острова"),
+                "system24" => super::i18n::tr("TUI Grid", "TUI-сетка"),
+                _ => ui.tagline,
+            };
+            yapfast_ui::UiThemeCard {
+                id: ui.id.into(),
+                name: name.into(),
+                tagline: tagline.into(),
+                style_kind: index as i32,
+                rail: palette.rail,
+                sidebar: palette.sidebar,
+                chat: palette.chat,
+                raised: palette.raised,
+                accent: palette.accent,
+                text: palette.text,
+                muted: palette.muted,
+                panel_gap: ui.style.panel_gap,
+                panel_radius: ui.style.panel_radius,
+                button_radius: ui.style.button_radius,
+                border_width: ui.style.panel_border_width.max(ui.style.border_width),
+                left_bar: ui.style.nav_indicator_style == 1 || ui.style.nav_indicator_style == 3,
+                avatar_round: ui.style.avatar_radius_ratio >= 0.45,
+            }
+        })
         .collect();
     ModelRc::new(VecModel::from(cards))
 }

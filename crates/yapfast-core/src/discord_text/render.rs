@@ -722,11 +722,19 @@ pub(super) fn chat_profile(
         recent: Vec::new(),
         recent_asked: false,
         handle: profile.username,
-        id: profile.user_id,
-        // What the member list knows; the profile doesn't say.
-        presence: None,
-        activity: None,
-        activities: Default::default(),
+        id: profile.user_id.clone(),
+        // Fill presence and activities from the shared cache when available.
+        ..{
+            let known = discord.known_presence(&profile.user_id);
+            Profile {
+                presence: known
+                    .as_ref()
+                    .map(|known| discord::presence(known.presence)),
+                activity: known.as_ref().and_then(|known| known.activity.clone()),
+                activities: known.map(|known| known.activities).unwrap_or_default(),
+                ..Default::default()
+            }
+        }
     }
 }
 

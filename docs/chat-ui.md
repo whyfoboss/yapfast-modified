@@ -336,10 +336,11 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   Delete asks for confirmation, then
   redacts the message for everyone. Replies quote the original; edits are marked
   "(edited)". Reply and edit modes show above the composer, with Cancel;
-  Escape cancels too, wherever the focus is, once no suggestions or anything
-  over the conversation are open: first the search, then the channel's reply or
-  edit, then the thread's beside it, then the new thread's form.
-  Cancelling an edit restores the draft it replaced.
+  Escape cancels in stages from inner text inputs outward once no popups or
+  suggestions are open: first blurring focused search/composer/new-thread inputs
+  while preserving drafts, then cancelling reply/edit or closing the search or
+  new-thread panel in priority order (search -> reply/edit -> thread reply/edit ->
+  new-thread form). Cancelling an edit restores the draft it replaced.
 - The timeline and thread show message actions while the pointer is over the
   message or its buttons. Scrolling clears pointer hover. Keyboard selection
   in the timeline also shows actions. A pending message stays muted while
@@ -602,6 +603,10 @@ The window follows Discord's arrangement:
   Duplicating asks for the copy's name. Deleting asks first, in red. Text
   channel names become lower case with dashes, as Discord makes them, and
   a text channel made opens. The dialogs are in `ui/server.slint`.
+- The native Slint timeline estimates its scroll extent using measured row heights
+  even after those rows leave the viewport. Width changes and model updates
+  invalidate the affected estimates. History prepend and explicit jumps keep
+  their existing anchors.
 - Menus (`ContextMenu` in `ui/controls.slint`) are as wide as their rows'
   text, from 188 to 320px, and each row may open a submenu of its own,
   beside the menu, or on its left near the window's right edge. A row can
@@ -721,6 +726,31 @@ Space. Matrix standalone rooms outside Spaces, channel discovery, room
 creation, threads, video and audio playback, and deleting other people's
 messages remain later work. Closing the last window exits Yapfast.
 
+The main timeline keeps the measured height of each row, including while a
+changed row waits for layout. Rows the viewport has yet to measure use one
+estimate, the median of the first measured rows after the first (whose height
+includes the padding that holds a short history down). The timeline's thumb
+size comes from the message count rather than the estimated extent, so it
+stays the same while rows of mixed height are measured, and holds during a
+drag. Scrolling up, even by a pixel or over the scrollbar, stops following
+the newest message; only reaching the end again resumes it. The virtual list
+owns the scroll anchor and follows the last message.
+
+Dark+ uses one width for each author group. Plain text, reply lines,
+attachments and reactions contribute to its width. Tall and wide content
+still fits the viewport, and interactive cards can use its full width.
+Timeline message rows switch hover backgrounds instantaneously (`0 ms`) rather
+than fading across `400 ms`. On `Spotify Discord`, the bottom footer bar,
+reserve spacer, right dock, and aside handle collapse to the bottom edge on
+non-composer views (`StageView`, voice, and forum channels), animating smoothly
+over `180 ms` when `Better Animations` is enabled (even when Sidebar motion is
+`Off`) and snapping at `0 ms` when disabled.
+
+`Motion.surface-paused` gates repeating UI timers (`SmoothCaret`, `media-player-timer`,
+`stream-tick`, and `activity-clock`) alongside `emoji_animation::Animations::sync`
+when minimized or occluded on Windows 11 after a `4 s` debounce, while keeping
+the window in the taskbar and `Alt+Tab` switcher until restored.
+
 ## Validation
 
 The Matrix chat integration tests in `crates/yapfast-core/src/matrix_chat.rs`
@@ -746,9 +776,10 @@ emoji fonts are taken out (`emoji_font::register_emoji`). So an emoji in any
 text, a name, a status or the composer's draft, draws Twemoji's picture, a
 flag, a keycap or a skin tone joined into its one picture by the font's
 ligatures; symbols the UI typeface lacks that have an emoji form, such as ♥,
-show as Twemoji's. Reactions, poll answers and an emoji shown on its own pass
-their text through `Twemoji.text` (`ui/theme.slint`), which rewrites each emoji
-to its picture's glyph as message text is. Linux uses the prebuilt Skia with
+show as Twemoji's in message content. Reactions, poll answers and emoji shown
+alone also use the bundle. Channel and category names, UI headings, role labels,
+thread titles and composer placeholders keep Unicode text and use platform font
+fallback. Linux uses the prebuilt Skia with
 Skia's own FreeType, which draws COLRv1 (issue #32), as
 `skia_draws_colrv1_glyphs_in_colour` checks; custom emoji fonts are CBDT.
 
@@ -756,10 +787,67 @@ On Windows, fontique falls back by script, with a sample of each script, and
 its sans-serif and UI lists are only Arial and Segoe UI. Emoji, most symbols
 and the styled letters of Unicode's mathematical alphabets that Discord names
 use, such as 𝓯𝓪𝓷𝓬𝔂, are all of the Common script, so they would show as boxes.
-Yapfast puts Segoe UI, Segoe UI Symbol, Cambria Math and Segoe UI Historic at
-the front of both lists (`emoji::WINDOWS_FALLBACK`), after Twemoji's font, and
-not Segoe UI Emoji.
+Yapfast keeps Segoe UI and the Windows symbol fallbacks and uses Segoe UI Emoji
+ahead of the bundled emoji family for Unicode emoji. Explicit Twemoji mappings
+in message content continue to use the bundle's private-use glyphs.
 
-With Better Animations on, the tooltip starts eight pixels below its anchor
-with its right edge angled down. The text and pill fade in together over
-150 ms as the pill straightens. The hover delay is the same with animations off.
+Under **Settings → Plugins → Better Animations**, a persisted expandable card
+(`settings_expanded` in `Layout.anim`, v1 schema with automatic migration of
+legacy v0 navigation preset indices) offers a selective 4-tile **Live Preview**
+stage (`AnimPreviewStage` — triggering `Switch`, `Modal`, `Overlay` for
+Tooltip/Menu/Panel/Message, and `Hover` independently) and independent presets
+for tooltips (`Ribbon Unroll`, `Point Bloom`, `Pendulum`,
+`Slip`), **Server & DM Switch** (`Off`, `Slide`, `Iris / Portal`, `Whip-Flip`),
+**Channel Switch** (`Off`, `Slide`, continuous `340 ms` dual-face 3D `Cube Turn`
+rendering up to 10 live outgoing `MessageContent` rows on the retreating top face,
+`Iris / Portal`, `Whip-Flip`), modals and settings (`Scale`, `Card Flip`,
+`Shutter Unfold`, `Out-of-bounds`, `Iris Pop`), menus and popovers (`Accordion`,
+`Fan / Pivot`, `Point Bloom`, `Slip`, `Layer Build`), sidebars (`Drawer Slide`, `Accordion`,
+`Cube Edge`), new timeline messages (`Slip Up`, `Accordion Pop`, `Slide In`),
+and hover (`Subtle`, `Lift` animating icon and label together across channel rows,
+`Nudge`, `Accent Sweep`, `Pop / Spin`). On server
+and folder tiles, hover `Accent Sweep` underlines are suppressed when
+`server-tile-border` or `server-accent-ring` is active. When the Software
+renderer is active (`Popup.fade == false`), transitions remain visible via
+a clipped `Cube Turn` with full-height content and a shaded seam, clip-wipes (`Iris / Portal`),
+corner-anchored scaling (`Point Bloom`), pixel translations, and
+settled-state `drop-shadow-blur` gating rather than depending on opacity fade
+layers. Tooltips animate from their trigger anchor (`transform-origin`) without
+changing the hover delay. Ribbon Unroll reveals width from its anchor with a
+moving accent edge. Point Bloom scales the whole pill. Layer Build reveals the
+menu shell, row plates, icons and then labels over 300 ms at normal speed.
+Rows keep their resting position. The software renderer uses thresholded
+reveals for staged parts while the GPU renderer fades them in.
+Previously saved indices for either staged preset migrate to Layer Build.
+The composer and voice dock follow the Sidebar motion setting, with a 180 ms
+entrance at normal speed and no animation when the setting is Off. Sidebar motion (`SlidingPanel`) animates outer width via
+a one-shot `16 ms` open timer with fixed inner `panel-width` so panes expand and
+close smoothly without text reflow; navigation cancels any unfinished close
+(`Adapter::cancel_nav_transition`). **Built-in Smooth Typing Caret** (`SmoothCaret`
+in `Composer` and `TextField`) glides at `55 ms`, pauses blinking while typing (`380 ms`
+hold / `525 ms` blink), and stops all timers when blurred, disabled, selecting text,
+or when `Looks.moving` is off.
+Message entrances apply to the tail of the current timeline while following the
+latest messages. Server header banners eagerly call `PictureStore.request` on
+server switches (`changed banner-url`) with a gradient placeholder while
+decoding and remain protected across `trim_offscreen_pictures`, alongside live
+`Activity — N` card avatars and `small_picture`-normalized activity thumbnails
+when `Action::CloseProfile` triggers a trim. The main profile
+editor's `ProfileCustomize` column renders at `264 px`, and `RECENT ACTIVITY`
+cards display resolved game/application icons using `ShowcasePicture`.
+
+**Easing curve** chooses Expo Out, Quart Out, Spring / Back, or Smooth.
+**Duration** ranges from Snappy to Slow. Each module can be turned off while
+the others remain active. The choices are stored in `Layout.anim` in
+`layout.json`. **High-FPS / Ultra-Smooth Animations**, inside the expanded Better Animations settings, uses a `12 ms` UI tick
+(`10 ms` minimum animated-emoji delay) and displays a Software renderer notice
+with a shortcut to **Settings → Advanced**.
+
+## Interface language
+
+**Settings → Appearance** includes a **Language** selector (`English` /
+`Русский`, persisted as `layout.language` in `layout.json`). Switching updates
+`I18n.ru`, `yapfast_core::clock::Language`, theme cards, window chrome, and
+formatted timestamps live without restarting. In Russian mode, the nine top-level
+toggle labels under **Settings → Plugins** keep their English plugin names
+while headings, descriptions, and sub-settings translate cleanly.

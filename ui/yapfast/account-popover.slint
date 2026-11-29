@@ -1,5 +1,5 @@
 import { ScrollView } from "../scrollview.slint";
-import { Theme, Middle, Popup, Looks } from "../theme.slint";
+import { Theme, ThemeStyle, Middle, Popup, Looks, AnimConfig, Tip, I18n } from "../theme.slint";
 import { Avatar, MenuItem, StatusText, StyledName, ServerTagChip, AccountLook } from "../controls.slint";
 import { ProfileData, ProfileBadge, ProfileBadgeRow, BadgeTipCard, ProfileTheme } from "../people.slint";
 import { StatusDot } from "../rail.slint";
@@ -57,7 +57,7 @@ export component AccountPopover inherits Rectangle {
     in property <string> game-duration;
     /// The account's own profile; its id is empty until it has come.
     in property <ProfileData> profile;
-    property <bool> themed: root.profile.has-theme;
+    property <bool> themed: root.profile.has-theme && !ThemeStyle.night-chrome;
     property <bool> light: root.themed && ProfileTheme.light(root.profile.theme-primary);
     property <color> theme-start: ProfileTheme.wash(root.profile.theme-primary, root.light);
     /// The text on the theme, whatever Yapfast's own theme is.
@@ -66,9 +66,17 @@ export component AccountPopover inherits Rectangle {
     callback opened;
     callback open-link(string);
     init => { root.opened(); self.enter-amount = 1; }
+    in property <bool> opens-above: true;
     property <float> enter-amount: Looks.better-animations ? 0 : 1;
-    animate enter-amount { duration: Popup.popover-enter; easing: ease-out; }
-    opacity: Looks.better-animations ? (0.2 + 0.8 * self.enter-amount) : 1;
+    animate enter-amount { duration: Popup.popover-enter; easing: Popup.staged-menu ? linear : AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo; }
+    opacity: Popup.menu-surface-opacity(self.enter-amount);
+    transform-scale-x: Popup.popover-scale-x(self.enter-amount);
+    transform-scale-y: Popup.popover-scale-y(self.enter-amount);
+    transform-rotation: Popup.popover-rotation(self.enter-amount, false);
+    transform-origin: {
+        x: AnimConfig.menu-style == 2 ? 0px : AnimConfig.menu-style == 3 ? self.width * 0.25 : self.width / 2,
+        y: (AnimConfig.menu-style == 1 || AnimConfig.menu-style == 2 || AnimConfig.menu-style == 3) ? self.height : self.height / 2
+    };
     in-out property <bool> expanded;
     in property <length> available-height: 100000px;
     callback choose(string);
@@ -77,17 +85,21 @@ export component AccountPopover inherits Rectangle {
     callback settings;
     callback copy-id;
     callback game-duration-due;
-    property <string> presence-label: root.status == "idle" ? "Idle" : root.status == "dnd" ? "Do Not Disturb" : root.status == "invisible" ? "Invisible" : "Online";
+    property <string> presence-label: root.status == "idle" ? I18n.t("Idle", "Не активен") : root.status == "dnd" ? I18n.t("Do Not Disturb", "Не беспокоить") : root.status == "invisible" ? I18n.t("Invisible", "Невидимка") : I18n.t("Online", "В сети");
     background: root.themed
         ? @linear-gradient(180deg, root.theme-start 0%, ProfileTheme.wash(root.profile.theme-secondary, root.light) 100%)
-        : Theme.panel;
-    border-radius: 8px;
-    border-width: 1px; border-color: root.themed ? root.profile.theme-primary : Theme.line;
-    drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
-    accessible-role: groupbox; accessible-label: "Account";
+        : ThemeStyle.night-chrome ? Theme.sidebar : Theme.panel;
+    border-radius: ThemeStyle.night-chrome ? 4px : 8px;
+    border-width: ThemeStyle.tui-chrome ? 1px : 0px; border-color: root.themed ? root.profile.theme-primary : ThemeStyle.night-chrome ? Theme.line : Theme.line;
+    drop-shadow-blur: Popup.shadow-blur(24px, self.enter-amount >= 0.999);
+    drop-shadow-color: Popup.shadow-color(#00000080, self.enter-amount >= 0.999);
+    drop-shadow-offset-y: 8px;
+    accessible-role: groupbox; accessible-label: I18n.t("Account", "Аккаунт");
     property <ProfileBadgeRow> hovered-badge;
     property <length> badge-x;
     property <length> badge-y;
+    property <bool> badges-expanded: false;
+    changed user-id => { root.badges-expanded = false; }
     height: min(root.available-height, content.preferred-height);
     ScrollView {
         expand-scrollbars: false;
@@ -96,85 +108,133 @@ export component AccountPopover inherits Rectangle {
         content := VerticalLayout {
             spacing: 0px;
             header := Rectangle {
-                property <length> banner-height: 120px;
+                property <length> banner-height: ThemeStyle.night-chrome ? 88px : 120px;
                 height: self.banner-height + 76px;
                 property <color> banner-colour: root.profile.has-accent ? root.profile.accent : root.themed ? root.profile.theme-primary : Theme.sunken;
-                property <color> ring: root.themed ? root.theme-start : Theme.panel;
+                property <color> ring: root.themed ? root.theme-start : ThemeStyle.night-chrome ? Theme.sidebar : Theme.panel;
                 Rectangle {
-                    y: 0px; height: header.banner-height; background: header.banner-colour;
-                    border-top-left-radius: 8px; border-top-right-radius: 8px; clip: true;
+                    y: 0px; opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.0, root.opens-above, 2)); height: header.banner-height; background: header.banner-colour;
+                    border-top-left-radius: ThemeStyle.night-chrome ? 4px : 8px; border-top-right-radius: self.border-top-left-radius; clip: true;
                     if root.profile.banner.width > 0: Image { width: parent.width; height: parent.height; source: root.profile.banner; image-fit: cover; }
                     AccountImageEdit {
                         width: parent.width; height: parent.height;
-                        banner: true; label: "Edit profile banner";
+                        banner: true; label: I18n.t("Edit profile banner", "Изменить баннер профиля");
                         activated => { root.edit-profile(); }
                     }
                 }
                 Rectangle {
-                    x: 12px; y: header.banner-height - 44px; width: 88px; height: 88px;
+                    x: 12px; y: header.banner-height - 44px; opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.16, root.opens-above, 2)); width: 88px; height: 88px;
                     border-radius: 44px; background: header.ring;
                     Avatar { size: 80px; initial: root.initial; tint: root.tint; picture: root.picture; decoration-url: AccountLook.decoration-url; animate: true; dimmed: avatar-edit.highlighted; }
                     avatar-edit := AccountImageEdit {
                         x: 4px; y: 4px; width: 80px; height: 80px;
-                        label: "Edit profile avatar";
+                        label: I18n.t("Edit profile avatar", "Изменить аватар профиля");
                         activated => { root.edit-profile(); }
                     }
                     StatusDot { x: 66px; y: 65px; width: 20px; height: 20px; border-radius: 10px; presence: root.status == "invisible" ? "offline" : root.status; ring: header.ring; }
                 }
                 HorizontalLayout {
-                    x: 16px; y: header.banner-height + 48px; width: parent.width - 32px; height: 24px; spacing: 6px; alignment: start;
+                    x: 16px; y: header.banner-height + 48px; opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.28, root.opens-above, 1)); width: parent.width - 32px; height: 24px; spacing: 6px; alignment: start;
                     if root.profile.name-style.length == 0: Text { text: root.name; color: root.ink; font-size: 20px; font-weight: 700; overflow: elide; }
                     if root.profile.name-style.length > 0: StyledName { text: root.name; styles: root.profile.name-style; ink: root.ink; font-size: 20px; font-weight: 700; }
                     if root.profile.tag != "": Middle { ServerTagChip { text: root.profile.tag; badge: root.profile.tag-badge; fill: root.light ? #ffffff3d : #97979f33; } }
                 }
             }
-            // Its badges, in Discord's pills.
+            // Its badges wrapped neatly across up to two rows without early truncation.
             if root.profile.badges.length > 0: HorizontalLayout {
-                padding-left: 16px; spacing: 4px; alignment: start;
-                for badge[index] in root.profile.badges: Rectangle {
-                    width: index < 6 ? 20px : 0px; height: 20px;
-                    if index < 6: ProfileBadge {
-                        badge: badge; local-tip: true;
-                        show-tip(info, x, y) => {
-                            root.badge-x = x - root.absolute-position.x;
-                            root.badge-y = y - root.absolute-position.y;
-                            root.hovered-badge = info;
+                opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.40, root.opens-above, 2));
+                padding-left: 16px; padding-right: 16px; padding-top: 4px;
+                badge-grid := Rectangle {
+                    horizontal-stretch: 1;
+                    property <int> cols: 7;
+                    property <bool> overflowed: !root.badges-expanded && root.profile.badges.length > 14;
+                    property <int> shown: self.overflowed ? 14 : root.profile.badges.length;
+                    property <int> slots: self.shown + (self.overflowed ? 1 : 0);
+                    property <int> rows: max(1, ceil(self.slots / self.cols));
+                    height: self.rows * 24px - 2px;
+                    for badge[index] in root.profile.badges: Rectangle {
+                        x: mod(index, badge-grid.cols) * 24px;
+                        y: floor(index / badge-grid.cols) * 24px;
+                        width: index < badge-grid.shown ? 22px : 0px;
+                        height: index < badge-grid.shown ? 22px : 0px;
+                        visible: index < badge-grid.shown;
+                        if index < badge-grid.shown: ProfileBadge {
+                            x: 1px; y: 1px; width: 20px; height: 20px;
+                            badge: badge; local-tip: true;
+                            show-tip(info, x, y) => {
+                                root.badge-x = x - root.absolute-position.x;
+                                root.badge-y = y - root.absolute-position.y;
+                                root.hovered-badge = info;
+                            }
+                            hide-tip => { root.hovered-badge = {}; }
+                            open-link(url) => { root.open-link(url); }
                         }
-                        hide-tip => { root.hovered-badge = {}; }
-                        open-link(url) => { root.open-link(url); }
+                    }
+                    if badge-grid.overflowed: Rectangle {
+                        x: mod(14, badge-grid.cols) * 24px;
+                        y: floor(14 / badge-grid.cols) * 24px;
+                        width: 28px; height: 22px; border-radius: 11px;
+                        background: badge-more-touch.has-hover ? Theme.active : Theme.raised;
+                        border-width: 1px; border-color: Theme.line;
+                        accessible-role: button;
+                        accessible-label: I18n.t("Show all ", "Показать все значки: ") + root.profile.badges.length + I18n.t(" badges", "");
+                        accessible-action-default => { Tip.text = ""; root.badges-expanded = true; }
+                        Text {
+                            text: "+" + (root.profile.badges.length - 14);
+                            color: Theme.secondary; font-size: 11px; font-weight: 700;
+                        }
+                        badge-more-touch := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { Tip.text = ""; root.badges-expanded = true; }
+                            changed has-hover => {
+                                if self.has-hover {
+                                    Tip.text = I18n.t("Show all ", "Показать все значки: ") + root.profile.badges.length + I18n.t(" badges", "");
+                                    Tip.side = 0;
+                                    Tip.x = self.absolute-position.x + self.width / 2;
+                                    Tip.y = self.absolute-position.y;
+                                } else if Tip.text == I18n.t("Show all ", "Показать все значки: ") + root.profile.badges.length + I18n.t(" badges", "") {
+                                    Tip.text = "";
+                                }
+                            }
+                        }
                     }
                 }
             }
             VerticalLayout {
                 padding: 16px; padding-top: 8px; spacing: 12px;
-                if root.has-custom-status: StatusText { text: root.custom-text; emoji-url: root.custom-emoji; color: root.themed ? root.ink : Theme.muted; }
+                if root.has-custom-status: StatusText { opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.50, root.opens-above, 1)); text: root.custom-text; emoji-url: root.custom-emoji; color: root.themed ? root.ink : Theme.muted; }
                 if root.game-name != "": Rectangle {
-                    height: 80px; border-radius: 8px; background: Theme.raised;
+                    opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.55, root.opens-above, 0)); height: 80px; border-radius: ThemeStyle.night-chrome ? 3px : 8px; background: ThemeStyle.night-chrome ? Theme.panel : Theme.raised;
+                    border-width: ThemeStyle.night-chrome ? 1px : 0px; border-color: Theme.line;
                     VerticalLayout {
                         padding: 12px; spacing: 4px; alignment: center;
-                        Text { text: "Playing"; color: Theme.secondary; font-size: 12px; font-weight: 700; }
+                        opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.55, root.opens-above, 1));
+                        Text { text: I18n.t("Playing", "Играет"); color: Theme.secondary; font-size: 12px; font-weight: 700; }
                         Text { text: root.game-name; color: Theme.text; font-size: 15px; font-weight: 600; overflow: elide; }
                         if root.game-duration != "": Text { text: root.game-duration; color: Theme.live; font-size: 12px; }
                     }
                     Timer { interval: 20s; running: root.game-duration != ""; triggered => { root.game-duration-due(); } }
                 }
                 Rectangle {
-                    background: Theme.raised; border-radius: 8px;
+                    opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.74, root.opens-above, 0));
+                    background: ThemeStyle.night-chrome ? Theme.panel : Theme.raised; border-radius: ThemeStyle.night-chrome ? 3px : 8px;
+                    border-width: ThemeStyle.night-chrome ? 1px : 0px; border-color: Theme.line;
                     VerticalLayout {
                         padding: 8px; spacing: 4px;
-                        MenuItem { height: 40px; text: "Edit Profile"; icon: @image-url("../icons/pencil.svg"); clicked => { root.edit-profile(); } }
+                        MenuItem { build: root.enter-amount; build-position: 0.65; build-above: root.opens-above; height: 40px; text: I18n.t("Edit Profile", "Редактировать профиль"); icon: @image-url("../icons/pencil.svg"); clicked => { root.edit-profile(); } }
                         Rectangle { height: 1px; background: Theme.line; }
                         Rectangle {
                             height: 40px; border-radius: 4px;
+                            opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.74, root.opens-above, 1));
                             background: status-touch.has-hover ? Theme.active : transparent;
                             border-width: status-focus.has-focus ? 2px : 0px; border-color: Theme.accent;
-                            accessible-role: button; accessible-label: "Change status"; accessible-description: root.presence-label;
+                            accessible-role: button; accessible-label: I18n.t("Change status", "Сменить статус"); accessible-description: root.presence-label;
                             accessible-expanded: root.expanded;
                             accessible-action-default => { root.expanded = !root.expanded; }
                             forward-focus: status-focus;
                             HorizontalLayout {
                                 padding-left: 8px; padding-right: 8px; spacing: 8px;
-                                Middle { StatusDot { presence: root.status == "invisible" ? "offline" : root.status; ring: Theme.raised; } }
+                                Middle { StatusDot { presence: root.status == "invisible" ? "offline" : root.status; ring: ThemeStyle.night-chrome ? Theme.panel : Theme.raised; } }
                                 Text { text: root.presence-label; color: Theme.secondary; font-size: 15px; vertical-alignment: center; horizontal-stretch: 1; }
                                 Image { source: root.expanded ? @image-url("../icons/chevron-down.svg") : @image-url("../icons/chevron-right.svg"); width: 16px; image-fit: contain; colorize: Theme.muted; }
                             }
@@ -189,24 +249,26 @@ export component AccountPopover inherits Rectangle {
                         if root.expanded: VerticalLayout {
                             spacing: 2px;
                             for option in [
-                                { key: "online", name: "Online", note: "" },
-                                { key: "idle", name: "Idle", note: "" },
-                                { key: "dnd", name: "Do Not Disturb", note: "You won't get message notifications." },
-                                { key: "invisible", name: "Invisible", note: "You'll appear offline." },
+                                { key: "online", name: I18n.t("Online", "В сети"), note: "" },
+                                { key: "idle", name: I18n.t("Idle", "Не активен"), note: "" },
+                                { key: "dnd", name: I18n.t("Do Not Disturb", "Не беспокоить"), note: I18n.t("You won't get message notifications.", "Уведомления о сообщениях отключены.") },
+                                { key: "invisible", name: I18n.t("Invisible", "Невидимка"), note: I18n.t("You'll appear offline.", "Вы будете отображаться не в сети.") },
                             ]: StatusOption {
                                 key: option.key; name: option.name; note: option.note; checked: root.status == option.key;
                                 clicked => { root.choose(option.key); }
                             }
                         }
-                        MenuItem { height: 40px; text: root.has-custom-status ? "Change custom status" : "Set a custom status"; icon: @image-url("../icons/smile-plus.svg"); clicked => { root.custom-status(); } }
+                        MenuItem { build: root.enter-amount; build-position: 0.81; build-above: root.opens-above; height: 40px; text: root.has-custom-status ? I18n.t("Change custom status", "Изменить свой статус") : I18n.t("Set a custom status", "Задать свой статус"); icon: @image-url("../icons/smile-plus.svg"); clicked => { root.custom-status(); } }
                     }
                 }
                 Rectangle {
-                    background: Theme.raised; border-radius: 8px;
+                    opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 1.0, root.opens-above, 0));
+                    background: ThemeStyle.night-chrome ? Theme.panel : Theme.raised; border-radius: ThemeStyle.night-chrome ? 3px : 8px;
+                    border-width: ThemeStyle.night-chrome ? 1px : 0px; border-color: Theme.line;
                     VerticalLayout {
                         padding: 8px; spacing: 4px;
-                        if root.user-id != "": MenuItem { height: 40px; text: "Copy User ID"; icon: @image-url("../icons/copy.svg"); clicked => { root.copy-id(); } }
-                        MenuItem { height: 40px; text: "User Settings"; icon: @image-url("../icons/settings.svg"); clicked => { root.settings(); } }
+                        if root.user-id != "": MenuItem { build: root.enter-amount; build-position: 0.92; build-above: root.opens-above; height: 40px; text: I18n.t("Copy User ID", "Копировать ID пользователя"); icon: @image-url("../icons/copy.svg"); clicked => { root.copy-id(); } }
+                        MenuItem { build: root.enter-amount; build-position: 1.0; build-above: root.opens-above; height: 40px; text: I18n.t("User Settings", "Настройки пользователя"); icon: @image-url("../icons/settings.svg"); clicked => { root.settings(); } }
                     }
                 }
             }

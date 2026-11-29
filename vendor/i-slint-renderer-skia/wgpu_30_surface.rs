@@ -132,9 +132,10 @@ impl WGPUSurface {
 
         let backend = Backend::new(adapter, device)?;
 
-        let gr_context = backend
+        let mut gr_context = backend
             .make_context(adapter, device, queue)
             .ok_or_else(|| PlatformError::from("Failed to create Skia context from WGPU"))?;
+        gr_context.set_resource_cache_limit(28 * 1024 * 1024);
 
         Ok(Self {
             gr_context: gr_context.into(),
@@ -623,7 +624,17 @@ impl crate::Surface for WGPUSurface {
     }
 
     fn free_gpu_resources(&self) {
-        self.gr_context.borrow_mut().free_gpu_resources();
+        {
+            let mut gr_context = self.gr_context.borrow_mut();
+            gr_context.perform_deferred_cleanup(
+                std::time::Duration::ZERO,
+                Some(skia_safe::gpu::PurgeResourceOptions::AllResources),
+            );
+            gr_context
+                .purge_unlocked_resources(skia_safe::gpu::PurgeResourceOptions::AllResources);
+            gr_context.free_gpu_resources();
+        }
+        let _ = self.wgpu.device.poll(wgpu::PollType::Poll);
     }
 }
 

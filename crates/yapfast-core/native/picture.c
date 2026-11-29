@@ -27,6 +27,18 @@ void yapfast_i420_pack(const struct yapfast_picture *picture, unsigned char *out
             out, width, u, chroma, v, chroma, width, height, kFilterBilinear);
 }
 
+/* Scales `picture` into caller-owned I420 planes without allocating per frame. */
+void yapfast_i420_scale(const struct yapfast_picture *picture,
+                        unsigned char *dst_y, int dst_y_stride,
+                        unsigned char *dst_u, int dst_u_stride,
+                        unsigned char *dst_v, int dst_v_stride,
+                        int width, int height) {
+  I420Scale(picture->y, picture->y_stride, picture->u, picture->u_stride,
+            picture->v, picture->v_stride, picture->width, picture->height,
+            dst_y, dst_y_stride, dst_u, dst_u_stride, dst_v, dst_v_stride,
+            width, height, kFilterBilinear);
+}
+
 /* Scales `picture` into `scratch`, an I420 buffer of `width` by `height`,
  * unless it's that size already, and converts it to RGBA in `rgba`, whose
  * rows are `stride` bytes apart. */

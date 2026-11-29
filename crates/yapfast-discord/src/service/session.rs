@@ -34,7 +34,9 @@ use crate::{
 pub(super) struct Shared {
     pub(super) snapshots: watch::Sender<Arc<Snapshot>>,
     pub(super) live: broadcast::Sender<Live>,
+    pub(super) voice_live: broadcast::Sender<Live>,
     pub(super) names: Arc<RwLock<Names>>,
+    pub(super) presences: Arc<RwLock<super::PresenceCache>>,
     /// The notes this account has read: USER_NOTE_UPDATE changes them, and a
     /// new session, which may have missed some, forgets them.
     pub(super) notes: super::Notes,
@@ -45,6 +47,7 @@ pub(super) struct Shared {
     /// The game this account plays, as Rich Presence or detection says.
     pub(super) activity: watch::Receiver<Option<Arc<Value>>>,
     pub(super) music_playback: Option<crate::own_activity::MusicPlayback>,
+    pub(super) custom_activity: Option<crate::own_activity::CustomPresence>,
     /// Whether the account shares it, which runs or stops what finds it.
     pub(super) show_game: watch::Sender<bool>,
     /// Nobody has used Yapfast since then, in Unix milliseconds, and whether
@@ -54,6 +57,15 @@ pub(super) struct Shared {
     /// kept through reconnecting.
     pub(super) viewing: Option<(String, String)>,
     pub(super) beside: Option<(String, String)>,
+}
+
+impl Shared {
+    fn send_live(&self, event: Live) {
+        if event.is_voice_control() && self.voice_live.receiver_count() > 0 {
+            let _ = self.voice_live.send(event.clone());
+        }
+        let _ = self.live.send(event);
+    }
 }
 
 pub(super) async fn run(
@@ -83,14 +95,17 @@ pub(super) async fn run(
         snapshots.send_modify(|snapshot| {
             let snapshot = Arc::make_mut(snapshot);
             snapshot.status = Status::Connecting;
+            snapshot.offline_fatal = false;
             snapshot.presence_preview = Default::default();
         });
         let connect = async {
             let playing = *shared.show_game.borrow();
-            crate::own_activity::merge(
+            let _ = crate::own_activity::merge_with_custom(
                 &mut shared.presence,
                 shared.activity.borrow().as_deref().filter(|_| playing),
                 shared.music_playback.as_ref(),
+                shared.custom_activity.as_ref().filter(|_| playing),
+                true,
             );
             Gateway::connect(&token, shared.presence.clone(), &mut reconnects).await
         };
@@ -128,6 +143,8 @@ pub(super) async fn run(
             snapshots.send_modify(|snapshot| {
                 let snapshot = Arc::make_mut(snapshot);
                 snapshot.status = Status::Offline(reason.into());
+                snapshot.offline_fatal = true;
+                snapshot.gateway_session = None;
                 snapshot.voice.clear();
                 snapshot.presence_preview = Default::default();
             });
@@ -140,6 +157,7 @@ pub(super) async fn run(
         snapshots.send_modify(|snapshot| {
             let snapshot = Arc::make_mut(snapshot);
             snapshot.status = Status::Offline("Can't reach Discord. Reconnecting...".into());
+            snapshot.offline_fatal = false;
             snapshot.voice.clear();
             snapshot.presence_preview = Default::default();
         });
@@ -195,6 +213,7 @@ fn refuse(request: Request, shared: &mut Shared) {
             shared.inactive = since.map(|since| (since, show_idle));
         }
         Request::MusicPlayback(playback) => shared.music_playback = playback,
+        Request::CustomActivity(custom) => shared.custom_activity = custom,
         // The settings changed already; what finds the game stops or
         // runs now, and the next READY says the same.
         Request::ShowGame(shown) => {
@@ -232,6 +251,7 @@ async fn connected_session(
     };
     let started = tokio::time::Instant::now();
     let mut tracker = Tracker::from_ready(me, &ready, shared.names.clone());
+    tracker.share_presences(shared.presences.clone());
     shared
         .notes
         .lock()
@@ -280,6 +300,7 @@ async fn connected_session(
         had_soundcloud_rpc_client,
         disabled_games: crate::game_detection::custom_games::subscribe_disabled(),
         queued_presence,
+        queued_artwork_pending: false,
         smtc_supersedes_rpc: shared.music_playback.is_some(),
         waiting_for_rpc: false,
         rpc_catchup: Box::pin(tokio::time::sleep(until(None))),
@@ -366,6 +387,7 @@ struct Session<'a> {
     had_soundcloud_rpc_client: bool,
     disabled_games: watch::Receiver<Vec<String>>,
     queued_presence: Value,
+    queued_artwork_pending: bool,
     smtc_supersedes_rpc: bool,
     waiting_for_rpc: bool,
     rpc_catchup: Pin<Box<Sleep>>,
@@ -455,7 +477,27 @@ impl Session<'_> {
                             self.gateway.set_presence_pending(false);
                             self.show_presence().await
                         }
-                        Some(_) if self.waiting_for_rpc => Ok(()),
+                        Some(_) if self.waiting_for_rpc => {
+                            let matches_music = {
+                                let act_ref = self.shared.activity.borrow();
+                                act_ref
+                                    .as_deref()
+                                    .zip(self.shared.music_playback.as_ref())
+                                    .and_then(|(act, music)| {
+                                        crate::activity::activity(act).map(|rpc| music.matches(&rpc))
+                                    })
+                                    .unwrap_or(false)
+                            };
+                            if matches_music {
+                                self.smtc_supersedes_rpc = false;
+                                self.waiting_for_rpc = false;
+                                self.waiting_for_smtc_pause = false;
+                                self.gateway.set_presence_pending(false);
+                                self.show_presence().await
+                            } else {
+                                Ok(())
+                            }
+                        }
                         Some(_) => {
                             self.waiting_for_smtc_pause = false;
                             self.show_presence().await
@@ -487,7 +529,7 @@ impl Session<'_> {
                                 self.waiting_for_smtc_pause = true;
                                 self.smtc_pause_catchup
                                     .as_mut()
-                                    .reset(Instant::now() + Duration::from_millis(250));
+                                    .reset(Instant::now() + Duration::from_millis(100));
                                 self.gateway.set_presence_pending(true);
                                 Ok(())
                             } else {
@@ -674,6 +716,12 @@ impl Session<'_> {
                 self.publisher.changed();
                 Ok(())
             }
+            Request::PutChannel { guild, channel } => {
+                if self.tracker.put_channel(&guild, &channel) {
+                    self.publisher.changed();
+                }
+                Ok(())
+            }
             Request::Beside { guild, thread } => {
                 if self.tracker.beside(thread.as_deref()) {
                     self.publisher.changed();
@@ -693,6 +741,19 @@ impl Session<'_> {
                 if listed || threads {
                     self.publisher.changed();
                 }
+                Ok(())
+            }
+            Request::MemberRange {
+                guild,
+                channel,
+                start,
+                end,
+            } => {
+                let channel = self.tracker.listed_channel(&guild, channel);
+                self.shared
+                    .lists
+                    .member_range(&self.tracker, gateway, &guild, &channel, start, end)
+                    .await?;
                 Ok(())
             }
             Request::MarkRead {
@@ -776,30 +837,26 @@ impl Session<'_> {
                 self.smtc_supersedes_rpc = self.shared.music_playback.is_some();
                 self.waiting_for_smtc_pause = false;
                 let await_rpc = self.tracker.show_game
-                    && self
-                        .shared
-                        .music_playback
-                        .as_ref()
-                        .is_some_and(|music| {
-                            music.soundcloud_source
-                                && music.start_ms.is_some()
-                                && !music.title.trim().is_empty()
-                                && self.shared.activity.borrow().as_deref().is_some_and(|act| {
-                                    act["name"]
-                                        .as_str()
-                                        .is_some_and(|n| n.eq_ignore_ascii_case("SoundCloud"))
-                                        && act["type"] == 2
-                                        && crate::activity::activity(act)
-                                            .is_some_and(|rpc| !music.matches(&rpc))
-                                })
-                        });
+                    && self.shared.music_playback.as_ref().is_some_and(|music| {
+                        music.soundcloud_source
+                            && music.start_ms.is_some()
+                            && !music.title.trim().is_empty()
+                            && self.shared.activity.borrow().as_deref().is_some_and(|act| {
+                                act["name"]
+                                    .as_str()
+                                    .is_some_and(|n| n.eq_ignore_ascii_case("SoundCloud"))
+                                    && act["type"] == 2
+                                    && crate::activity::activity(act)
+                                        .is_some_and(|rpc| !music.matches(&rpc))
+                            })
+                    });
                 // Give RPC one chance to supply the new track and its cover.
                 // Timeline corrections must not extend or restart that wait.
                 if await_rpc && !same_running_track {
                     self.waiting_for_rpc = true;
                     self.rpc_catchup
                         .as_mut()
-                        .reset(Instant::now() + Duration::from_millis(650));
+                        .reset(Instant::now() + Duration::from_millis(350));
                 }
                 if await_rpc && self.waiting_for_rpc {
                     self.gateway.set_presence_pending(true);
@@ -808,6 +865,17 @@ impl Session<'_> {
                     self.waiting_for_rpc = false;
                     self.gateway.set_presence_pending(false);
                     self.show_presence().await
+                }
+            }
+            Request::CustomActivity(custom) => {
+                if self.shared.custom_activity != custom {
+                    self.shared.custom_activity = custom;
+                    self.waiting_for_rpc = false;
+                    self.waiting_for_smtc_pause = false;
+                    self.gateway.set_presence_pending(false);
+                    self.show_presence().await
+                } else {
+                    Ok(())
                 }
             }
             Request::ShowGame(shown) => {
@@ -905,7 +973,21 @@ impl Session<'_> {
                     refresh_after_ms: data["refresh_after_ms"].as_u64(),
                 });
             }
-            Event::PresenceUpdate => self.shared.lists.presence(&self.tracker, data),
+            Event::PresenceUpdate => {
+                self.shared.lists.presence(&self.tracker, data);
+                if let Some(user) = data["user"]["id"].as_str() {
+                    let presence = super::tracker::parse_known(data);
+                    self.shared
+                        .presences
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(user, presence.clone());
+                    let _ = self.shared.live.send(Live::Presence {
+                        user: user.to_owned(),
+                        presence,
+                    });
+                }
+            }
             Event::GuildMemberListUpdate => {
                 if self.shared.lists.update(&self.tracker, data) {
                     self.publisher.changed();
@@ -921,6 +1003,9 @@ impl Session<'_> {
             .then(|| message::parse(data))
             .flatten();
         let (me, session) = (&self.tracker.me, self.tracker.session.as_deref());
+        if *event == Event::Resumed {
+            self.shared.send_live(Live::GatewayResumed);
+        }
         for live in live_events(
             me,
             session,
@@ -929,7 +1014,7 @@ impl Session<'_> {
             data,
             message.as_ref(),
         ) {
-            let _ = self.shared.live.send(live);
+            self.shared.send_live(live);
         }
         // A message request shows its latest message.
         let previewed = match (event, &message) {
@@ -967,7 +1052,7 @@ impl Session<'_> {
             let _ = self.shared.live.send(Live::Names);
         }
         if !awaited && let Some(moved) = self.tracker.moved(event, data) {
-            let _ = self.shared.live.send(moved);
+            self.shared.send_live(moved);
         }
         if *event == Event::UserGuildSettingsUpdate {
             self.mutes_changed();
@@ -1049,19 +1134,27 @@ impl Session<'_> {
             self.last_soundcloud = None;
             activity
         };
-        crate::own_activity::merge_with_fallback(
+        let used_custom = crate::own_activity::merge_with_custom(
             &mut presence,
             activity.as_deref(),
             self.shared.music_playback.as_ref(),
+            self.shared
+                .custom_activity
+                .as_ref()
+                .filter(|_| self.tracker.show_game),
             self.smtc_supersedes_rpc && !self.waiting_for_rpc,
         );
         let shown_activity = presence["activities"]
             .as_array()
             .and_then(|list| list.iter().find(|item| item["type"] != 4));
-        self.show_playing(shown_activity);
+        self.show_playing(shown_activity, used_custom);
         let mut clean = presence.clone();
         let artwork_pending = crate::gateway::take_artwork_pending(&mut clean);
-        if !crate::own_activity::same_effective_presence(&self.queued_presence, &clean)
+        let effective_changed =
+            !crate::own_activity::same_effective_presence(&self.queued_presence, &clean);
+        let pending_changed = self.queued_artwork_pending != artwork_pending;
+        if effective_changed
+            || pending_changed
             || (artwork_pending && self.queued_presence != clean)
         {
             if let Some(track) = crate::gateway::soundcloud_track(&clean) {
@@ -1074,20 +1167,22 @@ impl Session<'_> {
             }
             self.gateway.update_presence(presence).await?;
             self.queued_presence = clean;
+            self.queued_artwork_pending = artwork_pending;
         }
         Ok(())
     }
 
     /// Runs or stops what finds the game as the settings say, and shows the
     /// game played.
-    fn show_playing(&mut self, activity: Option<&Value>) {
+    fn show_playing(&mut self, activity: Option<&Value>, used_custom: bool) {
         let shown = self.tracker.show_game;
         self.shared.show_game.send_if_modified(|old| {
             let changed = *old != shown;
             *old = shown;
             changed
         });
-        let playing = activity.and_then(crate::own_activity::Playing::of);
+        let playing =
+            activity.and_then(|item| crate::own_activity::Playing::of_own(item, used_custom));
         if self.tracker.playing.as_deref() != playing.as_ref() {
             self.tracker.playing = playing.map(Arc::new);
             self.publisher.changed();

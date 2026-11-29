@@ -127,6 +127,34 @@ unsafe extern "C" {
     fn yapfast_hwenc_free(encoder: *mut Raw);
 }
 
+#[cfg(all(windows, hwenc))]
+unsafe extern "C" {
+    fn yapfast_hwenc_new_d3d11(
+        codec: c_uint,
+        width: c_uint,
+        height: c_uint,
+        fps: c_uint,
+        kbps: c_uint,
+        device: *mut std::ffi::c_void,
+        context: *mut std::ffi::c_void,
+        vendor: c_uint,
+        report: *mut std::ffi::c_char,
+        report_size: usize,
+    ) -> *mut Raw;
+    fn yapfast_hwenc_d3d11_surface(
+        encoder: *mut Raw,
+        texture: *mut *mut std::ffi::c_void,
+        slice: *mut c_uint,
+    ) -> c_int;
+    fn yapfast_hwenc_encode_d3d11(
+        encoder: *mut Raw,
+        keyframe: c_int,
+        out: *mut c_uchar,
+        capacity: usize,
+        is_key: *mut c_int,
+    ) -> c_long;
+}
+
 /// RTP's video clock.
 pub const CLOCK: u64 = 90_000;
 
@@ -143,6 +171,8 @@ pub enum Effort {
 
 pub struct Encoder {
     raw: *mut Raw,
+    #[cfg(all(windows, hwenc))]
+    d3d11: bool,
     codec: Codec,
     effort: Effort,
     /// Which encoder runs: "libvpx", "x264", or FFmpeg's name for a
@@ -189,17 +219,45 @@ impl Encoder {
         effort: Effort,
         hardware: bool,
     ) -> Result<Self> {
+        Self::from_backend(codec, width, height, fps, kbps, effort, || {
+            match hardware.then(|| open_hardware(codec, width, height, fps, kbps)) {
+                Some(Some(opened)) => Ok(opened),
+                _ => open_software(codec, width, height, fps, kbps, effort),
+            }
+        })
+    }
+
+    fn from_backend(
+        codec: Codec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        kbps: u32,
+        effort: Effort,
+        open: impl FnOnce() -> Result<Opened>,
+    ) -> Result<Self> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             bail!("{codec:?} frames need an even size, not {width}x{height}");
         }
-        let opened = match hardware.then(|| open_hardware(codec, width, height, fps, kbps)) {
-            Some(Some(opened)) => opened,
-            _ => open_software(codec, width, height, fps, kbps, effort)?,
-        };
-        let (raw, encode, set_bitrate, free, engine) = opened;
-        let pixels = (width * height) as usize;
+        if fps == 0 {
+            bail!("{codec:?} encoder requires fps > 0");
+        }
+        if width > c_int::MAX as u32 || height > c_int::MAX as u32 {
+            bail!("{codec:?} frame size {width}x{height} exceeds FFI bounds");
+        }
+        let pixels = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .ok_or_else(|| anyhow::anyhow!("{codec:?} frame size {width}x{height} overflowed"))?;
+        let out_len = pixels
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(4096))
+            .ok_or_else(|| anyhow::anyhow!("{codec:?} output buffer size overflowed"))?;
+        let (raw, encode, set_bitrate, free, engine) = open()?;
         Ok(Self {
             raw,
+            #[cfg(all(windows, hwenc))]
+            d3d11: false,
             codec,
             effort,
             engine,
@@ -212,8 +270,99 @@ impl Encoder {
             fps,
             planes: Vec::new(),
             // Even a keyframe of noise fits.
-            out: vec![0; pixels * 2 + 4096],
+            out: vec![0; out_len],
         })
+    }
+
+    #[cfg(all(windows, hwenc))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_d3d11(
+        codec: Codec,
+        size: (u32, u32),
+        fps: u32,
+        kbps: u32,
+        effort: Effort,
+        device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+        vendor: u32,
+    ) -> Result<Self> {
+        use windows::core::Interface;
+        let mut encoder = Self::from_backend(codec, size.0, size.1, fps, kbps, effort, || {
+            let number = match codec {
+                Codec::H264 => 0,
+                Codec::H265 => 1,
+                Codec::Av1 => 2,
+                Codec::Vp8 => bail!("VP8 has no D3D11 encoder"),
+            };
+            let mut report = [0u8; 512];
+            // SAFETY: both COM interfaces are live and the shim takes its own references.
+            let raw = unsafe {
+                yapfast_hwenc_new_d3d11(
+                    number,
+                    size.0,
+                    size.1,
+                    fps,
+                    kbps,
+                    device.as_raw(),
+                    context.as_raw(),
+                    vendor,
+                    report.as_mut_ptr().cast(),
+                    report.len(),
+                )
+            };
+            let engine = std::ffi::CStr::from_bytes_until_nul(&report)
+                .map(|text| text.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if raw.is_null() {
+                bail!("could not open the {codec:?} D3D11 encoder: {engine}");
+            }
+            Ok((
+                raw,
+                yapfast_hwenc_encode,
+                yapfast_hwenc_set_bitrate,
+                yapfast_hwenc_free,
+                engine,
+            ))
+        })?;
+        encoder.d3d11 = true;
+        Ok(encoder)
+    }
+
+    #[cfg(all(windows, hwenc))]
+    pub(crate) fn encode_d3d11(
+        &mut self,
+        keyframe: bool,
+        render: impl FnOnce(&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, u32) -> Result<()>,
+    ) -> Result<Option<Frame<'_>>> {
+        use windows::{Win32::Graphics::Direct3D11::ID3D11Texture2D, core::Interface};
+        anyhow::ensure!(self.d3d11, "the encoder does not accept D3D11 surfaces");
+        let mut raw = std::ptr::null_mut();
+        let mut slice = 0;
+        // SAFETY: the live D3D11 encoder owns its rented AVFrame until submission.
+        let status = unsafe { yapfast_hwenc_d3d11_surface(self.raw, &mut raw, &mut slice) };
+        anyhow::ensure!(status >= 0, "could not rent an encoder surface ({status})");
+        // SAFETY: the rented AVFrame keeps the texture live for the render call.
+        let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }
+            .ok_or_else(|| anyhow::anyhow!("the encoder returned a null D3D11 texture"))?;
+        render(texture, slice)?;
+        let mut is_key = 0;
+        // SAFETY: the frame has been rendered and out is writable through its given capacity.
+        let size = unsafe {
+            yapfast_hwenc_encode_d3d11(
+                self.raw,
+                keyframe.into(),
+                self.out.as_mut_ptr(),
+                self.out.len(),
+                &mut is_key,
+            )
+        };
+        if size < 0 {
+            bail!(
+                "the {:?} encoder refused a D3D11 frame ({size})",
+                self.codec
+            );
+        }
+        self.frame((size > 0).then_some((size as usize, is_key != 0)))
     }
 
     /// Which encoder runs: "libvpx", "x264", or FFmpeg's name for a
@@ -323,6 +472,9 @@ impl Encoder {
         if picture.width < self.width || picture.height < self.height {
             bail!("a picture smaller than the encoder's");
         }
+        if let Err(reason) = picture.validate_planes() {
+            bail!("{reason}");
+        }
         let [y_stride, u_stride, v_stride] = picture.strides;
         let encoded = self.encode_planes(
             [
@@ -334,6 +486,28 @@ impl Encoder {
             keyframe,
         );
         self.frame(encoded?)
+    }
+
+    fn verify_planes_for_ffi(&self, planes: [(&[u8], u32); 3]) -> Result<()> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let expected = [(w, h), (w / 2, h / 2), (w / 2, h / 2)];
+        for ((slice, stride), (min_w, rows)) in planes.into_iter().zip(expected) {
+            if stride > c_int::MAX as u32 {
+                bail!("encoder plane stride exceeds c_int::MAX");
+            }
+            let stride = stride as usize;
+            if stride < min_w {
+                bail!("encoder plane stride is smaller than frame width");
+            }
+            let needed = stride
+                .checked_mul(rows)
+                .ok_or_else(|| anyhow::anyhow!("encoder plane size overflowed"))?;
+            if slice.len() < needed {
+                bail!("encoder plane buffer is shorter than frame dimensions");
+            }
+        }
+        Ok(())
     }
 
     /// Encodes three planes, each with its stride, into `out`: the encoded
@@ -364,7 +538,10 @@ impl Encoder {
         pts: u64,
         keyframe: bool,
     ) -> Result<Option<(usize, bool)>> {
+        self.verify_planes_for_ffi([(y, y_stride), (u, u_stride), (v, v_stride)])?;
         let mut is_key: c_int = 0;
+        #[cfg(all(windows, hwenc))]
+        anyhow::ensure!(!self.d3d11, "the encoder requires a D3D11 surface");
         // SAFETY: the planes hold a picture of this encoder's size at these
         // strides, and the output buffer is sized for its frames; all stay
         // put during the call.
@@ -642,5 +819,58 @@ mod tests {
     fn encodes_h264_on_the_gpu_or_falls_back() {
         let engine = check_h264(Effort::Light, (320, 180), true);
         eprintln!("encoded with {engine}");
+    }
+
+    #[test]
+    fn rejects_invalid_fps_and_overflowing_dimensions() {
+        assert!(Encoder::new(Codec::Vp8, 64, 36, 0, 200, Effort::Light, false).is_err());
+        assert!(Encoder::new(Codec::H264, 64, 36, 0, 200, Effort::Light, false).is_err());
+        assert!(
+            Encoder::new(Codec::Vp8, u32::MAX, 36, 30, 200, Effort::Light, false).is_err(),
+            "odd/overflowing width must fail cleanly"
+        );
+        let huge = (c_int::MAX as u32) & !1;
+        assert!(
+            Encoder::new(Codec::Vp8, huge, huge, 30, 200, Effort::Light, false).is_err(),
+            "pixel-count overflow must fail before allocation or FFI"
+        );
+    }
+
+    #[test]
+    fn encode_picture_rejects_short_planes_and_bad_strides_before_ffi() {
+        let mut encoder = Encoder::new(Codec::Vp8, 64, 36, 30, 200, Effort::Light, false).unwrap();
+        let good_y = vec![0u8; 64 * 36];
+        let good_u = vec![128u8; 32 * 18];
+        let good_v = vec![128u8; 32 * 18];
+
+        let short_y = crate::picture::I420 {
+            width: 64,
+            height: 36,
+            y: &good_y[..64 * 35],
+            u: &good_u,
+            v: &good_v,
+            strides: [64, 32, 32],
+        };
+        assert!(encoder.encode_picture(&short_y, 0, true).is_err());
+
+        let short_u = crate::picture::I420 {
+            width: 64,
+            height: 36,
+            y: &good_y,
+            u: &good_u[..32 * 17],
+            v: &good_v,
+            strides: [64, 32, 32],
+        };
+        assert!(encoder.encode_picture(&short_u, 0, true).is_err());
+
+        let bad_stride = crate::picture::I420 {
+            width: 64,
+            height: 36,
+            y: &good_y,
+            u: &good_u,
+            v: &good_v,
+            strides: [32, 32, 32],
+        };
+        assert!(encoder.encode_picture(&bad_stride, 0, true).is_err());
     }
 }

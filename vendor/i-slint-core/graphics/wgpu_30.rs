@@ -307,10 +307,16 @@ fn device_descriptor_from_settings<'a>(
 }
 
 fn default_device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+    let mut limits = adapter.limits();
+    if cfg!(windows) && adapter.get_info().backend == wgpu::Backend::Dx12 {
+        // Slint's swapchain and presentation pipelines need far fewer views than a game.
+        // wgpu-hal reserves a shader-visible heap of this capacity at device creation.
+        limits.max_non_sampler_bindings = limits.max_non_sampler_bindings.min(65_536);
+    }
     wgpu::DeviceDescriptor {
         label: None,
         required_features: adapter.features() - wgpu::Features::all_experimental_mask(),
-        required_limits: adapter.limits(),
+        required_limits: limits,
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         memory_hints: wgpu::MemoryHints::MemoryUsage,
         trace: wgpu::Trace::default(),

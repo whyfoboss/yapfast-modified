@@ -511,6 +511,7 @@ impl Application {
         let showing = state
             .selected_room()
             .is_some_and(|room| room.id == id && state.in_scope(room))
+            && !state.voice_chat
             && state.dm_screen.is_none()
             && state.browse.is_none();
         if showing {
@@ -882,6 +883,7 @@ impl Application {
             // As in Discord's client, a failed control's line goes with
             // the channel.
             self.state.interaction_failed = None;
+            self.last_member_range = None;
         }
         effects.extend(self.show_room(id, chat));
         effects.extend(self.ask_activity());

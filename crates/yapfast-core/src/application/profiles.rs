@@ -456,6 +456,25 @@ impl Application {
         }
     }
 
+    /// Fills any open profile view of `user` when live presence updates arrive.
+    pub(super) fn apply_presence(
+        &mut self,
+        user: &str,
+        presence: crate::chat::Presence,
+        activity: Option<String>,
+        activities: crate::chat::Activities,
+    ) {
+        for view in [&mut self.state.profile, &mut self.state.panel_profile]
+            .into_iter()
+            .flatten()
+            .filter(|view| view.profile.id == user)
+        {
+            view.profile.presence = Some(presence);
+            view.profile.activity.clone_from(&activity);
+            view.profile.activities.clone_from(&activities);
+        }
+    }
+
     /// Saves this account's note on a Discord user, which the profiles on
     /// screen show at once; Discord keeps no empty notes.
     pub(super) fn save_note(&mut self, user: String, note: String) -> Vec<Effect> {
@@ -506,8 +525,15 @@ fn fill_profile(view: &mut ProfileView, profile: &Profile) {
             profile.note.clone()
         },
         presence: profile.presence.or(view.profile.presence),
-        activity: profile.activity.clone().or(view.profile.activity.take()),
-        activities: std::mem::take(&mut view.profile.activities),
+        activity: profile
+            .activity
+            .clone()
+            .or_else(|| view.profile.activity.take()),
+        activities: if profile.activities.is_empty() {
+            std::mem::take(&mut view.profile.activities)
+        } else {
+            profile.activities.clone()
+        },
         ..profile.clone()
     };
     filled.recent = std::mem::take(&mut view.profile.recent);

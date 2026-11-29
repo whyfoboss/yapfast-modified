@@ -56,6 +56,7 @@ pub mod stream;
 pub mod stream_connection;
 pub mod token;
 pub mod unread;
+pub mod updater;
 pub mod voice;
 mod voice_connection;
 mod websocket;

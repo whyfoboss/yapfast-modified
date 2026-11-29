@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc as channel,
     },
     time::Duration,
@@ -25,7 +25,9 @@ use crate::{
     congestion::{self, Controller},
     rtp::{self, Assembler, Codec, Packetizer},
     stream::{self, StreamServer},
-    voice_connection::{Closed, Connection, Identity, lock, receive, send_json},
+    voice_connection::{
+        Closed, Connection, Identity, lock, receive, recv_udp, send_json, send_out,
+    },
 };
 
 /// How often a viewer may ask for a keyframe while frames are lost.
@@ -39,6 +41,18 @@ const VIDEO_PACKET_GAP: Duration = Duration::from_secs(1);
 const SIMULCAST_SWITCH_GAP: Duration = Duration::from_millis(250);
 /// How often a streamer sends an RTCP sender report.
 const SENDER_REPORTS: Duration = Duration::from_secs(1);
+/// How often a streamer sends an RTCP keepalive even when the shared screen is static.
+const STATIC_KEEPALIVE: Duration = Duration::from_secs(5);
+/// How often a viewer sends a lightweight UDP keepalive when no video SSRC is active yet.
+const VIEWER_UDP_KEEPALIVE: Duration = Duration::from_secs(5);
+/// Unsuccessful `op 15` + PLI/FIR cycles while audio flows without video before reconnecting.
+const MAX_SINK_REASSERTS: u32 = 3;
+/// Sustained DAVE video decryption failures before trying an in-place MLS reinit.
+const DAVE_REINIT_AFTER: Duration = Duration::from_secs(4);
+/// Sustained DAVE video decryption failures before forcing a stream reconnect.
+const DAVE_RECONNECT_AFTER: Duration = Duration::from_secs(8);
+/// Upper bound on quick local reconnects reusing the same `StreamServer`.
+const MAX_LOCAL_RECEIVE_RETRIES: u32 = 2;
 /// How often a viewer logs what it received while no picture comes through.
 const LOG_EVERY: Duration = Duration::from_secs(5);
 /// The most packets resent for one NACK, which can name hundreds.
@@ -162,6 +176,13 @@ struct Shared {
     watch_decoded: AtomicBool,
     decoded: AtomicU64,
     unsupported_codec: AtomicBool,
+    /// Receiving telemetry for freeze detection & pipeline recovery.
+    video_packets: AtomicU64,
+    audio_packets: AtomicU64,
+    transport_errors: AtomicU64,
+    reset_pipeline: AtomicBool,
+    paused: AtomicBool,
+    fir_seq: AtomicU8,
 }
 
 impl Shared {
@@ -180,6 +201,12 @@ impl Shared {
             watch_decoded: AtomicBool::new(false),
             decoded: AtomicU64::new(0),
             unsupported_codec: AtomicBool::new(false),
+            video_packets: AtomicU64::new(0),
+            audio_packets: AtomicU64::new(0),
+            transport_errors: AtomicU64::new(0),
+            reset_pipeline: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            fir_seq: AtomicU8::new(1),
         })
     }
 }
@@ -419,6 +446,27 @@ impl StreamReceiver {
         self.shared.unsupported_codec.store(true, Ordering::Relaxed);
     }
 
+    /// Returns `(video_packets, audio_packets, transport_errors)` counters for freeze detection.
+    pub fn telemetry(&self) -> (u64, u64, u64) {
+        (
+            self.shared.video_packets.load(Ordering::Relaxed),
+            self.shared.audio_packets.load(Ordering::Relaxed),
+            self.shared.transport_errors.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Clears stale RTP reorder/assembler state for all codecs, re-asserts
+    /// media sink wants, and requests a fresh keyframe via PLI + FIR.
+    pub fn reset_video_pipeline(&self) {
+        self.shared.reset_pipeline.store(true, Ordering::Relaxed);
+        self.shared.keyframe.store(true, Ordering::Relaxed);
+    }
+
+    /// Records whether Discord currently marks the watched stream as paused.
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::Relaxed);
+    }
+
     pub fn link(&self) -> Link {
         lock(&self.shared.link).clone()
     }
@@ -544,18 +592,32 @@ async fn send(
         match send_once(server, user, channel, fps, shared, &mut frames, &mut sounds).await {
             Ok(()) => return Ok(()),
             Err(error) => {
-                if frames.is_closed() { return Ok(()); }
+                if frames.is_closed() {
+                    return Ok(());
+                }
                 if stream_session_ended(&error) {
                     return Err(error);
                 }
-                if started.elapsed() >= Duration::from_secs(30) { failures = 0; }
+                if started.elapsed() >= Duration::from_secs(30) {
+                    failures = 0;
+                }
                 failures += 1;
-                if failures > 3 { return Err(error); }
+                if failures > 4 {
+                    return Err(error);
+                }
                 tracing::warn!(attempt = failures, error = %error, "stream connection dropped; reconnecting");
                 *lock(&shared.link) = Link::Connecting;
                 shared.keyframe.store(true, Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_millis(500 * u64::from(failures))).await;
-                if frames.is_closed() { return Ok(()); }
+                let backoff = match failures {
+                    1 => 500,
+                    2 => 1000,
+                    3 => 2000,
+                    _ => 3000,
+                };
+                tokio::time::sleep(Duration::from_millis(backoff)).await;
+                if frames.is_closed() {
+                    return Ok(());
+                }
                 // Discard the backlog once. The capture thread can keep adding
                 // packets, including the next keyframe, while we reconnect.
                 for _ in 0..frames.len() {
@@ -570,7 +632,12 @@ async fn send(
 }
 
 fn stream_session_ended(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<Closed>().and_then(|closed| closed.code) == Some(4006)
+    matches!(
+        error
+            .downcast_ref::<Closed>()
+            .and_then(|closed| closed.code),
+        Some(4006 | 4009 | 4014 | 4022)
+    )
 }
 
 async fn send_once(
@@ -626,6 +693,8 @@ async fn send_once(
     let mut encrypted = None;
     let mut sent = Sent::default();
     let mut log = tokio::time::interval_at(Instant::now() + LOG_EVERY, LOG_EVERY);
+    let mut keepalive =
+        tokio::time::interval_at(Instant::now() + STATIC_KEEPALIVE, STATIC_KEEPALIVE);
     // The sound's RTP numbering and sender report counts, on the audio SSRC.
     let mut sound_sequence: u16 = rand::random();
     let (mut sound_packets, mut sound_octets) = (0u32, 0u32);
@@ -636,7 +705,11 @@ async fn send_once(
     let mut pending: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
     let mut pending_timestamp = 0u32;
     loop {
+        let ack_deadline = connection.ack_deadline();
         tokio::select! {
+            _ = tokio::time::sleep_until(ack_deadline.unwrap_or_else(Instant::now)), if ack_deadline.is_some() => {
+                connection.check_heartbeat_ack()?;
+            }
             frame = frames.recv(), if pending.is_empty() => {
                 let Some(frame) = frame else {
                     let _ = connection.ws.close(None).await;
@@ -713,6 +786,25 @@ async fn send_once(
                 }
             }
             _ = heartbeat.tick() => connection.heartbeat().await?,
+            _ = keepalive.tick() => {
+                // Keep UDP NAT bindings & SFU session alive even when the captured screen is static.
+                if pending.is_empty() && reported.elapsed() >= STATIC_KEEPALIVE {
+                    reported = Instant::now();
+                    let mut report = rtp::sender_report(
+                        video,
+                        std::time::SystemTime::now(),
+                        pending_timestamp,
+                        packets,
+                        octets,
+                    );
+                    if let Some(&(_, middle)) = rtp::sender_reports(&report).first() {
+                        echoed[reports_sent % ECHOED] = (middle, std::time::Instant::now());
+                        reports_sent += 1;
+                    }
+                    connection.transport.seal(&mut report, rtp::RTCP_CLEAR)?;
+                    connection.udp.send(&report).await?;
+                }
+            }
             message = receive(&mut connection.ws, &mut connection.seq) => {
                 // Not heartbeat acks, nor the keys in the ready message and
                 // session description.
@@ -767,7 +859,7 @@ async fn send_once(
                     connection.udp.send(&report).await?;
                 }
             }
-            received = connection.udp.recv(&mut datagram) => {
+            received = recv_udp(&connection.udp, &mut datagram) => {
                 let packet = &datagram[..received?];
                 if !rtp::is_rtcp(packet) {
                     sent.rtp_back += 1;
@@ -942,8 +1034,9 @@ impl Streamer {
             // Video: the streamer's SSRCs.
             12 => {
                 if let Some(expected) = self.user
-                    && let Some(announced) =
-                        data["user_id"].as_str().and_then(|id| id.parse::<u64>().ok())
+                    && let Some(announced) = data["user_id"]
+                        .as_str()
+                        .and_then(|id| id.parse::<u64>().ok())
                     && announced != expected
                 {
                     return;
@@ -966,18 +1059,17 @@ impl Streamer {
                                 .then_some((media, ssrc(&stream["rtx_ssrc"]), stream))
                         })
                         .collect();
-                    let offered =
-                        active_layers
-                            .iter()
-                            .copied()
-                            .max_by_key(|(media, _, stream)| {
-                                (
-                                    stream["active"] == true,
-                                    stream["quality"].as_u64().unwrap_or(0),
-                                    Some(*media) == video,
-                                    Some(*media) == self.video,
-                                )
-                            });
+                    let offered = active_layers
+                        .iter()
+                        .copied()
+                        .max_by_key(|(media, _, stream)| {
+                            (
+                                stream["active"] == true,
+                                stream["quality"].as_u64().unwrap_or(0),
+                                Some(*media) == video,
+                                Some(*media) == self.video,
+                            )
+                        });
                     if let Some((media, layer_rtx, _)) = offered {
                         let top_video = video;
                         let top_rtx = rtx;
@@ -985,7 +1077,9 @@ impl Streamer {
                             .iter()
                             .map(|&(layer_media, announced_rtx, _)| {
                                 let resolved_rtx = announced_rtx.or_else(|| {
-                                    (Some(layer_media) == top_video).then_some(top_rtx).flatten()
+                                    (Some(layer_media) == top_video)
+                                        .then_some(top_rtx)
+                                        .flatten()
                                 });
                                 (layer_media, resolved_rtx)
                             })
@@ -1093,6 +1187,19 @@ impl Video {
     }
 }
 
+async fn send_keyframe_request(
+    connection: &mut Connection,
+    shared: &Shared,
+    media: u32,
+) -> Result<()> {
+    let mut request = rtp::picture_loss(connection.ssrc, media);
+    let seq = shared.fir_seq.fetch_add(1, Ordering::Relaxed);
+    request.extend_from_slice(&rtp::full_intra_request(connection.ssrc, media, seq));
+    connection.transport.seal(&mut request, rtp::RTCP_CLEAR)?;
+    connection.udp.send(&request).await?;
+    Ok(())
+}
+
 async fn receive_stream(
     server: &StreamServer,
     user: u64,
@@ -1106,19 +1213,56 @@ async fn receive_stream(
     ),
     mut stopped: oneshot::Receiver<()>,
 ) -> Result<()> {
-    let fallback = receive_stream_once(
-        server, user, channel, streamer_id, shared, (&frames, &sounds), &mut stopped,
-    )
-    .await?;
-    if fallback {
-        lock(&shared.offers).retain(|codec| !matches!(codec, Codec::Av1 | Codec::H265));
-        shared.keyframe.store(true, Ordering::Relaxed);
-        receive_stream_once(
-            server, user, channel, streamer_id, shared, (&frames, &sounds), &mut stopped,
+    let mut failures = 0u32;
+    let mut ever_connected = false;
+    loop {
+        let started = Instant::now();
+        match receive_stream_once(
+            server,
+            user,
+            channel,
+            streamer_id,
+            shared,
+            (&frames, &sounds),
+            &mut stopped,
         )
-        .await?;
+        .await
+        {
+            Ok(false) => return Ok(()),
+            Ok(true) => {
+                ever_connected = true;
+                lock(&shared.offers).retain(|codec| !matches!(codec, Codec::Av1 | Codec::H265));
+                shared.keyframe.store(true, Ordering::Relaxed);
+                failures = 0;
+                continue;
+            }
+            Err(error) => {
+                if matches!(*lock(&shared.link), Link::Connected) {
+                    ever_connected = true;
+                }
+                if !ever_connected || stream_session_ended(&error) {
+                    return Err(error);
+                }
+                failures += 1;
+                // Cap quick local retries on the same StreamServer so a stale
+                // endpoint/token escalates to a fresh `discord.watch(&key)` instead
+                // of looping forever on dead credentials.
+                if failures > MAX_LOCAL_RECEIVE_RETRIES
+                    || (failures > 1 && started.elapsed() < Duration::from_secs(30))
+                {
+                    return Err(error);
+                }
+                tracing::warn!(attempt = failures, error = %error, "watch stream connection dropped; reconnecting");
+                *lock(&shared.link) = Link::Connecting;
+                shared.keyframe.store(true, Ordering::Relaxed);
+                let backoff = Duration::from_millis(500 * u64::from(failures));
+                tokio::select! {
+                    _ = &mut stopped => return Ok(()),
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+            }
+        }
     }
-    Ok(())
 }
 
 /// Returns true when the same watch should reconnect without AV1 and H265.
@@ -1158,10 +1302,14 @@ async fn receive_stream_once(
     let mut last_video: Option<Instant> = None;
     let mut last_audio: Option<Instant> = None;
     let mut last_sink_wants = Instant::now();
+    let mut sink_reasserts = 0u32;
+    let mut last_udp_keepalive = Instant::now();
+    let mut dave_decrypt_failed_since: Option<Instant> = None;
+    let mut dave_reinit_attempted = false;
     let mut last_decoded = shared.decoded.load(Ordering::Relaxed);
     let interval = connection.interval;
     let mut heartbeat = tokio::time::interval_at(Instant::now() + interval, interval);
-    let mut recovering = false;
+    let mut recovering = connection.dave.take_keyframe_needed();
     // Gives up on missing packets and asks for them again even while
     // nothing arrives.
     let mut repairs = tokio::time::interval(Duration::from_millis(20));
@@ -1182,14 +1330,28 @@ async fn receive_stream_once(
     // First and latest video packet in a stretch without a usable frame.
     let mut stalled_video = None;
     loop {
+        let ack_deadline = connection.ack_deadline();
         tokio::select! {
             _ = &mut *stopped => {
                 let _ = connection.ws.close(None).await;
                 return Ok(false);
             }
+            _ = tokio::time::sleep_until(ack_deadline.unwrap_or_else(Instant::now)), if ack_deadline.is_some() => {
+                connection.check_heartbeat_ack()?;
+            }
             _ = heartbeat.tick() => connection.heartbeat().await?,
             message = receive(&mut connection.ws, &mut connection.seq) => {
-                if let Some((op, data)) = connection.handle(message?).await? {
+                let handled = connection.handle(message?).await?;
+                if connection.dave.take_keyframe_needed() {
+                    recovering = true;
+                    asked = Instant::now() - KEYFRAME_REQUESTS;
+                    tracing::info!(
+                        target: "yapfast_stream",
+                        dave = connection.dave.status(),
+                        "DAVE transition applied; requesting stream keyframe"
+                    );
+                }
+                if let Some((op, data)) = handled {
                     if !matches!(op, 2 | 4 | 6) {
                         tracing::debug!(op, "the stream server said");
                     }
@@ -1205,6 +1367,7 @@ async fn receive_stream_once(
                         selected_since = Instant::now();
                         last_selected_packet = None;
                         stalled_video = None;
+                        sink_reasserts = 0;
                         last_sink_wants = Instant::now();
                         send_json(&mut connection.ws, 15, streamer.media_sink_wants()).await?;
                     }
@@ -1212,14 +1375,31 @@ async fn receive_stream_once(
             }
             _ = repairs.tick() => {}
             _ = reports.tick() => {
-                if last_audio.is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+                if shared.paused.load(Ordering::Relaxed) {
+                    sink_reasserts = 0;
+                    last_sink_wants = Instant::now();
+                } else if last_audio.is_some_and(|at| at.elapsed() < Duration::from_secs(2))
                     && last_video.is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
                     && last_sink_wants.elapsed() >= Duration::from_secs(5)
                 {
+                    sink_reasserts += 1;
+                    if sink_reasserts >= MAX_SINK_REASSERTS {
+                        tracing::warn!(
+                            target: "yapfast_stream",
+                            cycles = sink_reasserts,
+                            audio_silent_ms = last_audio.map(|at| at.elapsed().as_millis() as u64),
+                            video_silent_ms = last_video.map(|at| at.elapsed().as_millis() as u64),
+                            video_ssrc = ?streamer.video,
+                            codec = ?streamer.codec,
+                            "stream video stayed silent despite active audio and media sink reasserts; reconnecting"
+                        );
+                        bail!("stream video stopped arriving while stream audio remained active");
+                    }
                     last_sink_wants = Instant::now();
                     recovering = true;
                     tracing::info!(
                         target: "yapfast_stream",
+                        cycle = sink_reasserts,
                         audio_silent_ms = last_audio.map(|at| at.elapsed().as_millis() as u64),
                         video_silent_ms = last_video.map(|at| at.elapsed().as_millis() as u64),
                         video_ssrc = ?streamer.video,
@@ -1230,12 +1410,18 @@ async fn receive_stream_once(
                     if let Some(media) = streamer.video {
                         asked = Instant::now();
                         received.keyframe_requests += 1;
-                        let mut request = rtp::picture_loss(connection.ssrc, media);
-                        connection.transport.seal(&mut request, rtp::RTCP_CLEAR)?;
-                        connection.udp.send(&request).await?;
+                        send_keyframe_request(&mut connection, shared, media).await?;
                     }
                 }
-                let Some(media) = streamer.video else { continue };
+                let Some(media) = streamer.video else {
+                    if last_udp_keepalive.elapsed() >= VIEWER_UDP_KEEPALIVE {
+                        last_udp_keepalive = Instant::now();
+                        let mut packet = [0u8; 8];
+                        packet[..4].copy_from_slice(&connection.ssrc.to_be_bytes());
+                        connection.udp.send(&packet).await?;
+                    }
+                    continue;
+                };
                 let (highest, lost_count, fraction) = if let Some(video) = incoming.get_mut(&media) {
                     if let Some((highest, lost)) = video.reorder.counts() {
                         let (expected, missed) = (
@@ -1259,6 +1445,7 @@ async fn receive_stream_once(
                 report.extend_from_slice(&remb);
                 connection.transport.seal(&mut report, rtp::RTCP_CLEAR)?;
                 connection.udp.send(&report).await?;
+                last_udp_keepalive = Instant::now();
             }
             _ = log.tick() => {
                 tracing::info!(target: "yapfast_stream", packets = received.packets,
@@ -1289,7 +1476,7 @@ async fn receive_stream_once(
                 }
                 flowing = received.decoded;
             }
-            length = connection.udp.recv(&mut datagram) => {
+            length = recv_udp(&connection.udp, &mut datagram) => {
                 let packet = &datagram[..length?];
                 received.packets += 1;
                 if rtp::is_rtcp(packet) {
@@ -1308,6 +1495,7 @@ async fn receive_stream_once(
                 };
                 let Some(plain) = connection.transport.open(packet, clear) else {
                     received.unopened += 1;
+                    shared.transport_errors.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
                 let Some(packet) = rtp::parse(&plain) else {
@@ -1320,6 +1508,7 @@ async fn receive_stream_once(
                 }
                 if packet.payload_type == rtp::OPUS {
                     received.sounds += 1;
+                    shared.audio_packets.fetch_add(1, Ordering::Relaxed);
                     last_audio = Some(Instant::now());
                     match connection.dave.decrypt_opus(streamer_id, packet.payload.to_vec()) {
                         // A full queue drops sound the player can't keep up with.
@@ -1392,6 +1581,7 @@ async fn receive_stream_once(
                     last_selected_packet = Some(arrived);
                 }
                 last_video = Some(arrived);
+                sink_reasserts = 0;
                 if can_fallback && !resent {
                     match codec {
                         Codec::Av1 | Codec::H265 => {
@@ -1406,6 +1596,7 @@ async fn receive_stream_once(
                 // Keep the codec inferred at arrival across session updates and reordering.
                 held.payload_type = codec.payload_types().0;
                 received.video += 1;
+                shared.video_packets.fetch_add(1, Ordering::Relaxed);
                 // Packets can name any SSRC: past a few, a new one isn't
                 // given buffers of its own.
                 if incoming.len() >= MAX_SSRCS && !incoming.contains_key(&held.ssrc) {
@@ -1425,6 +1616,22 @@ async fn receive_stream_once(
                 }
             }
         }
+        if shared.reset_pipeline.swap(false, Ordering::Relaxed) {
+            tracing::info!(
+                target: "yapfast_stream",
+                codec = ?streamer.codec,
+                video_ssrc = ?streamer.video,
+                "resetting stream video reorder/assembler pipeline"
+            );
+            for video in incoming.values_mut() {
+                video.reorder.clear();
+                video.assembler.reset();
+            }
+            recovering = true;
+            stalled_video = None;
+            asked = Instant::now() - KEYFRAME_REQUESTS;
+            send_json(&mut connection.ws, 15, streamer.media_sink_wants()).await?;
+        }
         if let Some(media) = streamer.video
             && shared.keyframe.swap(false, Ordering::Relaxed)
         {
@@ -1441,7 +1648,12 @@ async fn receive_stream_once(
                 continue;
             }
             let (ready, skipped) = video.reorder.ready(now);
-            received.given_up += skipped;
+            if skipped > 0 {
+                received.given_up += skipped;
+                shared
+                    .transport_errors
+                    .fetch_add(skipped, Ordering::Relaxed);
+            }
             for held in ready {
                 let Some(codec) = streamer.codec(&held.packet()) else {
                     continue;
@@ -1452,14 +1664,32 @@ async fn receive_stream_once(
                 received.frames += 1;
                 let Some(data) = connection.dave.decrypt(streamer_id, frame.data) else {
                     received.unreadable += 1;
+                    shared.transport_errors.fetch_add(1, Ordering::Relaxed);
                     // A single DAVE failure does not imply packet loss. Keep
                     // H264 frames flowing while asking the sender for an IDR.
                     if codec != Codec::H264 {
                         video.assembler.wait_for_keyframe();
                     }
                     recovering = true;
+                    if connection.dave.protocol_version() != 0 {
+                        let failed_since = *dave_decrypt_failed_since.get_or_insert(Instant::now());
+                        if !dave_reinit_attempted && failed_since.elapsed() >= DAVE_REINIT_AFTER {
+                            dave_reinit_attempted = true;
+                            let out = connection.dave.force_reinit();
+                            if !out.is_empty() {
+                                send_out(&mut connection.ws, out).await?;
+                            }
+                            asked = Instant::now() - KEYFRAME_REQUESTS;
+                        } else if dave_reinit_attempted
+                            && failed_since.elapsed() >= DAVE_RECONNECT_AFTER
+                        {
+                            bail!("DAVE decryption failed continuously for stream video");
+                        }
+                    }
                     continue;
                 };
+                dave_decrypt_failed_since = None;
+                dave_reinit_attempted = false;
                 let keyframe = frame.keyframe
                     || (codec == Codec::Av1 && recovering && rtp::av1_recovery_keyframe(&data));
                 if codec == Codec::Av1 && recovering && !keyframe {
@@ -1481,6 +1711,7 @@ async fn receive_stream_once(
                     }
                     Err(channel::TrySendError::Full(_)) => {
                         received.behind += 1;
+                        shared.transport_errors.fetch_add(1, Ordering::Relaxed);
                         video.assembler.wait_for_keyframe();
                         recovering = true;
                     }
@@ -1516,9 +1747,7 @@ async fn receive_stream_once(
         {
             asked = Instant::now();
             received.keyframe_requests += 1;
-            let mut request = rtp::picture_loss(connection.ssrc, media);
-            connection.transport.seal(&mut request, rtp::RTCP_CLEAR)?;
-            connection.udp.send(&request).await?;
+            send_keyframe_request(&mut connection, shared, media).await?;
         }
         if stalled_video.is_some_and(|(started, latest)| {
             started.elapsed() >= VIDEO_RECOVERY_GRACE && latest.elapsed() < VIDEO_PACKET_GAP
@@ -1538,10 +1767,26 @@ mod tests {
 
     #[test]
     fn expired_stream_session_does_not_retry() {
-        let expired = anyhow::Error::new(Closed { code: Some(4006), reason: String::new() });
-        let dropped = anyhow::Error::new(Closed { code: None, reason: String::new() });
+        let expired = anyhow::Error::new(Closed {
+            code: Some(4006),
+            reason: String::new(),
+        });
+        let timed_out = anyhow::Error::new(Closed {
+            code: Some(4009),
+            reason: String::new(),
+        });
+        let dropped = anyhow::Error::new(Closed {
+            code: None,
+            reason: String::new(),
+        });
+        let crashed = anyhow::Error::new(Closed {
+            code: Some(4015),
+            reason: String::new(),
+        });
         assert!(stream_session_ended(&expired));
+        assert!(stream_session_ended(&timed_out));
         assert!(!stream_session_ended(&dropped));
+        assert!(!stream_session_ended(&crashed));
         assert!(!stream_session_ended(&anyhow::anyhow!("connection reset")));
     }
 

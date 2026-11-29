@@ -27,7 +27,9 @@ use crate::{
     dave::Dave,
     opus, rtp,
     voice::{FRAME, Listener, MOVE_GRACE, Surplus},
-    voice_connection::{Closed, Connection, Identity, lock, receive, send_json},
+    voice_connection::{
+        Closed, Connection, Identity, is_transient_udp_error, lock, receive, recv_udp, send_json,
+    },
 };
 
 /// The microphone's bit rate and mode: stereo at 128 kbit/s in Opus's music
@@ -398,7 +400,11 @@ impl Media {
             }
             self.watching.ask(connection).await?;
             loop {
+                let ack_deadline = connection.ack_deadline();
                 tokio::select! {
+                    _ = tokio::time::sleep_until(ack_deadline.unwrap_or_else(Instant::now)), if ack_deadline.is_some() => {
+                        connection.check_heartbeat_ack()?;
+                    }
                     order = orders.recv() => match order {
                         None | Some(Order::Leave) => return Ok(Ended::Left),
                         Some(Order::Move(to, reply)) => return Ok(Ended::Moved(to, reply)),
@@ -450,6 +456,10 @@ impl Media {
                             match connection.udp.try_recv(&mut datagram) {
                                 Ok(length) => self.receive(connection, &datagram[..length]).await?,
                                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(error) if is_transient_udp_error(&error) => {
+                                    tracing::debug!(%error, "ignoring transient UDP receive error");
+                                    continue;
+                                }
                                 Err(error) => return Err(error.into()),
                             }
                         }
@@ -479,7 +489,7 @@ impl Media {
                             }
                         }
                     }
-                    length = connection.udp.recv(&mut datagram) => {
+                    length = recv_udp(&connection.udp, &mut datagram) => {
                         self.receive(connection, &datagram[..length?]).await?;
                     }
                 }

@@ -58,6 +58,46 @@ pub(crate) fn is_disabled(disabled: &[String], name: &str) -> bool {
     !disabled.is_empty() && disabled.contains(&activity_key(name))
 }
 
+fn priority_order() -> &'static watch::Sender<Vec<Vec<String>>> {
+    static CHANNEL: OnceLock<watch::Sender<Vec<Vec<String>>>> = OnceLock::new();
+    CHANNEL.get_or_init(|| watch::channel(Vec::new()).0)
+}
+
+/// Sets the ordered activity priority groups (each entry lists equivalent keys
+/// such as executable name, display name, or music source name).
+pub fn set_priority_order(order: Vec<Vec<String>>) {
+    let normalized: Vec<Vec<String>> = order
+        .into_iter()
+        .map(|group| {
+            let mut keys: Vec<String> = group.into_iter().map(|name| activity_key(&name)).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        })
+        .filter(|group| !group.is_empty())
+        .collect();
+    priority_order().send_if_modified(|old| {
+        if *old == normalized {
+            false
+        } else {
+            *old = normalized;
+            true
+        }
+    });
+}
+
+pub(crate) fn subscribe_priority_order() -> watch::Receiver<Vec<Vec<String>>> {
+    priority_order().subscribe()
+}
+
+pub(crate) fn priority_rank(order: &[Vec<String>], name: &str) -> Option<usize> {
+    if order.is_empty() {
+        return None;
+    }
+    let key = activity_key(name);
+    order.iter().position(|group| group.contains(&key))
+}
+
 pub fn activity_key(name: &str) -> String {
     let basename = name
         .rsplit(['/', '\\'])

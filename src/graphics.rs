@@ -35,13 +35,21 @@ pub fn plan(requested: Option<Renderer>, saved_gpu: bool, relaunch_reason: Optio
     let failed = renderer == Renderer::Software && relaunch_reason.is_some();
     Plan {
         renderer,
-        notice: failed.then(|| NOTICE.into()),
+        notice: failed.then(|| notice_text().into()),
         forget_gpu: failed && saved_gpu,
     }
 }
 
 /// The technical reason stays in the log; the notice is for people.
+#[cfg(test)]
 const NOTICE: &str = "GPU rendering failed to start, so Yapfast is using software rendering.";
+
+fn notice_text() -> &'static str {
+    yapfast_core::clock::tr(
+        "GPU rendering failed to start, so Yapfast is using software rendering.",
+        "Не удалось запустить GPU-рендеринг, поэтому Yapfast использует программный рендеринг.",
+    )
+}
 
 #[cfg(test)]
 mod tests {

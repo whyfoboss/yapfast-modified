@@ -13,38 +13,7 @@
 // that has `content-y`, `content-height`, `content-width`, `visible-height` and
 // `visible-width` lengths, so this ListView is virtualized as the std-widgets
 // one is.
-import { Theme } from "theme.slint";
-
-component ScrollBarButton inherits TouchArea {
-    in property <image> icon;
-    in property <bool> horizontal;
-
-    width: root.horizontal ? 6px : 8px;
-    height: root.horizontal ? 8px : 6px;
-
-    icon := Image {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        width: parent.width;
-        source: root.icon;
-        colorize: Theme.dark ? #FFFFFF14 : #00000073;
-        accessible-role: none;
-
-        animate colorize, opacity { duration: 150ms; }
-        animate width, height { duration: 150ms; easing: ease-out; }
-    }
-
-    states [
-        pressed when root.pressed : {
-            opacity: 1;
-            icon.width: root.width - 2px;
-        }
-        hover when root.has-hover : {
-            opacity: 1;
-            icon.colorize: Theme.dark ? #FFFFFFC9 : #00000099;
-        }
-    ]
-}
+import { Theme, ThemeStyle } from "theme.slint";
 
 component ScrollBar inherits Rectangle {
     in-out property <bool> horizontal;
@@ -54,35 +23,32 @@ component ScrollBar inherits Rectangle {
     in property <ScrollBarPolicy> policy: ScrollBarPolicy.as-needed;
     in property <bool> enabled;
 
-    in property <bool> expand-on-hover: true;
+    in property <bool> expand-on-hover: false;
+    in property <bool> stabilize-thumb;
+    in property <int> item-count;
     callback scrolled();
 
-    property <length> offset: 16px;
-    property <length> size: 2px;
-    property <length> track-size: root.horizontal ? root.width - 2 * root.offset : root.height - 2 * offset;
-    property <length> step-size: 10px;
-    property <length> thumb-length: root.maximum <= 0phx ? 0phx
-        : max(min(16px, root.horizontal ? root.width : root.height), root.track-size * root.page-size / (root.maximum + root.page-size));
+    property <length> offset: ThemeStyle.square-scrollbars ? 0px : 4px;
+    property <length> size: max(4px, ThemeStyle.scrollbar-width);
+    property <length> track-size: root.horizontal ? root.width - 2 * root.offset : root.height - 2 * root.offset;
+    property <length> min-thumb-length: min(16px, root.horizontal ? root.width : root.height);
+    property <length> stable-thumb-extent: max(root.page-size + 1px, root.item-count * 64px);
+    property <length> estimated-thumb-length: root.maximum <= 0phx ? 0phx
+        : (root.stabilize-thumb && root.item-count > 0
+            ? min(root.track-size * 0.75, max(root.min-thumb-length, root.track-size * root.page-size / root.stable-thumb-extent))
+            : max(root.min-thumb-length, root.track-size * root.page-size / (root.maximum + root.page-size)));
+    out property <length> thumb-length:
+        root.stabilize-thumb && touch-area.pressed ? touch-area.pressed-length : root.estimated-thumb-length;
     // How far the thumb can move along the track.
     property <length> travel: root.track-size - root.thumb-length;
     property <float> share: root.maximum <= 0phx ? 0 : -root.value / root.maximum;
 
-    border-width: 1px;
-    border-radius: 7px;
+    background: transparent;
+    border-width: 0px;
+    border-radius: ThemeStyle.square-scrollbars ? 0px : root.size / 2;
     // Under a pixel is a fractional width's rounding, not something to scroll.
     visible: (self.policy == ScrollBarPolicy.always-on) || (self.policy == ScrollBarPolicy.as-needed && self.maximum > 1px);
     clip: true;
-
-    states [
-        hover when root.expand-on-hover && (touch-area.has-hover || down-scroll-button.has-hover || up-scroll-button.has-hover) : {
-            root.background: Theme.dark ? #2C2C2C : #f0f0f0;
-            root.size: 6px;
-            up-scroll-button.opacity: 1;
-            down-scroll-button.opacity: 1;
-        }
-    ]
-
-    animate size { duration: 150ms; easing: ease-out; }
 
     // A ListView's rows, measured as they come into view, change its estimate of
     // their height all through a drag; the thumb stays with the pointer.
@@ -91,25 +57,40 @@ component ScrollBar inherits Rectangle {
     thumb := Rectangle {
         width: !root.horizontal ? root.size : root.thumb-length;
         height: root.horizontal ? root.size : root.thumb-length;
-        x: !root.horizontal ? parent.width - 4px - self.width : root.offset + root.travel * root.share;
-        y: root.horizontal ? parent.height - 4px - self.height : root.offset + root.travel * root.share;
-        border-radius: (root.horizontal ? self.height : self.width) / 2;
-        background: Theme.dark ? #FFFFFF14 : #00000073;
+        x: !root.horizontal
+            ? (ThemeStyle.square-scrollbars ? parent.width - root.size : parent.width - root.size - 2px)
+            : root.offset + root.travel * root.share;
+        y: root.horizontal
+            ? (ThemeStyle.square-scrollbars ? parent.height - root.size : parent.height - root.size - 2px)
+            : root.offset + root.travel * root.share;
+        border-radius: ThemeStyle.square-scrollbars ? 0px : root.size / 2;
+        background: ThemeStyle.tui-chrome ? (touch-area.pressed || touch-area.has-hover ? Theme.accent : Theme.muted)
+            : ThemeStyle.square-scrollbars
+            ? Theme.text.mix(Theme.chat, touch-area.pressed ? 0.58 : touch-area.has-hover ? 0.48 : 0.30)
+            : ThemeStyle.spotify-dock
+            ? Theme.text.mix(Theme.chat, touch-area.pressed ? 0.54 : touch-area.has-hover ? 0.44 : 0.28)
+            : ThemeStyle.accent-headings
+            ? (touch-area.pressed ? Theme.accent.with-alpha(0.85) : touch-area.has-hover ? Theme.accent.with-alpha(0.65) : Theme.accent.with-alpha(0.40))
+            : touch-area.pressed ? (Theme.dark ? #FFFFFF66 : #00000099)
+            : touch-area.has-hover ? (Theme.dark ? #FFFFFF44 : #0000006E)
+            : (Theme.dark ? #FFFFFF22 : #00000040);
 
-        animate width, height { duration: 150ms; easing: ease-out; }
+        animate background { duration: 150ms; }
     }
 
     touch-area := TouchArea {
         // Where the thumb and the pointer were along the track when the drag began.
         property <length> pressed-thumb;
         property <length> pressed-pointer;
+        property <length> pressed-length;
 
         width: parent.width;
         height: parent.height;
 
         pointer-event(event) => {
             if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
-                self.pressed-thumb = root.travel * root.share;
+                self.pressed-length = root.estimated-thumb-length;
+                self.pressed-thumb = (root.track-size - self.pressed-length) * root.share;
                 self.pressed-pointer = root.horizontal ? self.mouse-x : self.mouse-y;
             }
         }
@@ -128,45 +109,24 @@ component ScrollBar inherits Rectangle {
         scroll-event(event) => {
             if (root.horizontal && event.delta-x != 0) {
                 root.value = max(-root.maximum, min(0px, root.value + event.delta-x));
+                root.scrolled();
                 return accept;
             } else if (!root.horizontal && event.delta-y != 0) {
                 root.value = max(-root.maximum, min(0px, root.value + event.delta-y));
+                root.scrolled();
                 return accept;
             }
             reject
-        }
-    }
-
-    up-scroll-button := ScrollBarButton {
-        enabled: root.expand-on-hover; visible: root.expand-on-hover;
-        opacity: 0;
-        x: !root.horizontal ? (parent.width - self.width) / 2 : 4px;
-        y: root.horizontal ? (parent.height - self.height) / 2 : 4px;
-        icon: root.horizontal ? @image-url("icons/scroll-left.svg") : @image-url("icons/scroll-up.svg");
-        horizontal: root.horizontal;
-
-        clicked => {
-            root.value = min(0px, root.value + root.step-size);
-        }
-    }
-
-    down-scroll-button := ScrollBarButton {
-        enabled: root.expand-on-hover; visible: root.expand-on-hover;
-        opacity: 0;
-        x: !root.horizontal ? (parent.width - self.width) / 2 : root.width - self.width - 4px;
-        y: root.horizontal ? (parent.height - self.height) / 2 : root.height - self.height - 4px;
-        icon: root.horizontal ? @image-url("icons/scroll-right.svg") : @image-url("icons/scroll-down.svg");
-        horizontal: root.horizontal;
-
-        clicked => {
-            root.value = max(-root.maximum, root.value - root.step-size);
         }
     }
 }
 
 export component ScrollView {
     in property <bool> enabled: true;
-    in property <bool> expand-scrollbars: true;
+    in property <bool> expand-scrollbars: false;
+    in property <bool> stabilize-thumb;
+    in property <int> item-count;
+    out property <length> vertical-thumb-length: vertical-bar.thumb-length;
     out property <length> visible-width <=> flickable.width;
     out property <length> visible-height <=> flickable.height;
     in-out property <length> content-width <=> flickable.content-width;
@@ -198,8 +158,10 @@ export component ScrollView {
 
     vertical-bar := ScrollBar {
         enabled: root.enabled;
+        stabilize-thumb: root.stabilize-thumb;
+        item-count: root.item-count;
         expand-on-hover: root.expand-scrollbars;
-        width: 14px;
+        width: ThemeStyle.square-scrollbars ? max(12px, ThemeStyle.scrollbar-width) : max(10px, ThemeStyle.scrollbar-width + 4px);
         x: flickable.width + flickable.x - self.width;
         y: flickable.y;
         height: horizontal-bar.visible ? parent.height - horizontal-bar.height : parent.height;
@@ -214,7 +176,7 @@ export component ScrollView {
         enabled: root.enabled;
         expand-on-hover: root.expand-scrollbars;
         width: vertical-bar.visible ? parent.width - vertical-bar.width : parent.width;
-        height: 14px;
+        height: ThemeStyle.square-scrollbars ? max(12px, ThemeStyle.scrollbar-width) : max(10px, ThemeStyle.scrollbar-width + 4px);
         y: flickable.height + flickable.y - self.height;
         x: flickable.x;
         horizontal: true;

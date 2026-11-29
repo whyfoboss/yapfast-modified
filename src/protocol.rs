@@ -21,7 +21,12 @@ pub fn set_discord_enabled(root: &Path, enabled: bool) -> std::io::Result<()> {
 
 /// Points a claimed registration at this Yapfast after its folder moved
 /// or an update replaced it. A handler someone else chose since is left.
+/// Skipped for isolated `--data-dir`, `--preview`, or `--smoke-test` runs so
+/// disposable instances never repoint system `discord:`/`yapfast:` links.
 pub fn refresh(root: &Path) {
+    if !crate::autostart::should_refresh_system_integrations(std::env::args()) {
+        return;
+    }
     if let Err(error) = platform::refresh(root) {
         tracing::warn!(%error, "could not update Discord link handling");
     }

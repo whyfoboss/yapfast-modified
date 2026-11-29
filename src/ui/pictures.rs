@@ -120,16 +120,23 @@ pub(super) fn avatar_picture(url: &str) -> slint::Image {
 /// switches hold collectibles still, a collectible has none, so its APNG is
 /// never asked for.
 pub(super) fn animated_url(url: &str) -> String {
-    match url.strip_suffix("/static") {
-        Some(base) if url.contains("/collectibles-shop/") => {
-            if MOVING_COLLECTIBLES.get() {
-                format!("{base}/animated")
-            } else {
-                String::new()
-            }
-        }
-        _ => url.to_owned(),
+    if let Some(base) = url.strip_suffix("/static")
+        && url.contains("/collectibles-shop/")
+    {
+        return if MOVING_COLLECTIBLES.get() {
+            format!("{base}/animated")
+        } else {
+            String::new()
+        };
     }
+    if url.contains("/avatar-decoration-presets/") && url.contains("passthrough=false") {
+        return if MOVING_COLLECTIBLES.get() {
+            url.replacen("passthrough=false", "passthrough=true", 1)
+        } else {
+            String::new()
+        };
+    }
+    url.to_owned()
 }
 
 /// Whether decorations and nameplates may play; see [`animated_url`].
@@ -266,7 +273,7 @@ impl Model for ImageCells {
     }
 }
 
-/// Converted previews shared across row rebuilds, with an eight MiB limit.
+/// Converted previews shared across row rebuilds, with a three MiB limit.
 /// Visible Slint components keep their own handles after cache eviction.
 #[derive(Default)]
 struct Previews {
@@ -281,7 +288,7 @@ struct CachedPreview {
     bytes: usize,
 }
 
-const PREVIEW_CACHE_BYTES: usize = 5 * 1024 * 1024;
+const PREVIEW_CACHE_BYTES: usize = 3 * 1024 * 1024;
 
 impl Previews {
     fn image(&mut self, source: &Arc<Picture>, spoiler: bool) -> slint::Image {
@@ -357,6 +364,16 @@ pub(super) fn preview_cache_stats() -> (usize, usize) {
     PREVIEWS.with_borrow(|cache| (cache.images.len(), cache.bytes))
 }
 
+/// Clears cached thumbnail/avatar preview wrappers held outside visible items.
+pub(super) fn purge_previews() {
+    PREVIEWS.with_borrow_mut(|cache| {
+        cache.images.clear();
+        cache.images.shrink_to_fit();
+        cache.bytes = 0;
+    });
+    prune_dead_previews();
+}
+
 /// An animation's frames for Slint and how long each shows, in milliseconds;
 /// both empty for a still picture. The frames decode as they show.
 pub(super) fn animation(picture: &Arc<Picture>) -> (ModelRc<slint::Image>, ModelRc<i32>) {
@@ -403,6 +420,8 @@ const IDLE_FRAMES: Duration = Duration::from_secs(1);
 /// How many places one animation plays from at once, each at its own frame,
 /// as the same GIF posted twice does.
 const CURSORS: usize = 4;
+/// Global cap on simultaneously active frame-decoder threads across all animations.
+const MAX_GLOBAL_CURSORS: usize = 8;
 /// How many frames a run may be behind the frame asked for and still give
 /// it, its decoder passing over the ones between; further back, the asker
 /// is another place showing the animation at its own frame.
@@ -578,6 +597,9 @@ impl Frames {
                     .map(|(at, _)| at)
             });
         let at = at.unwrap_or_else(|| {
+            if cursors.len() < CURSORS {
+                evict_excess_global_cursors(self, cursors.len());
+            }
             let fresh = Cursor::start(&self.picture, row, now);
             if cursors.len() < CURSORS {
                 cursors.push(fresh);
@@ -599,6 +621,77 @@ impl Frames {
             .shown
             .as_ref()
             .map_or_else(|| picture(&self.picture), |(_, image)| image.clone())
+    }
+}
+
+/// Evicts the least-recently-used decoders on other animations so starting one
+/// on `current` stays within `MAX_GLOBAL_CURSORS`.
+fn evict_excess_global_cursors(current: *const Frames, current_len: usize) {
+    loop {
+        let mut total = current_len;
+        let mut oldest: Option<(Duration, Rc<Frames>, usize)> = None;
+        FRAMES.with_borrow(|cache| {
+            for weak in cache {
+                let Some(other) = weak.upgrade() else {
+                    continue;
+                };
+                if std::ptr::eq(Rc::as_ptr(&other), current) {
+                    continue;
+                }
+                let Ok(decoding) = other.decoding.try_borrow() else {
+                    continue;
+                };
+                total += decoding.cursors.len();
+                if let Some((index, cursor)) = decoding
+                    .cursors
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, cursor)| cursor.used)
+                    && oldest
+                        .as_ref()
+                        .is_none_or(|(best, _, _)| cursor.used < *best)
+                {
+                    oldest = Some((cursor.used, other.clone(), index));
+                }
+            }
+        });
+        if total < MAX_GLOBAL_CURSORS {
+            break;
+        }
+        let Some((_, target, index)) = oldest else {
+            break;
+        };
+        let Ok(mut decoding) = target.decoding.try_borrow_mut() else {
+            break;
+        };
+        if index < decoding.cursors.len() {
+            decoding.cursors.swap_remove(index);
+            if decoding.cursors.is_empty() {
+                *decoding = Decoding::default();
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+/// Immediately drops expired previews and stops idle (or all) animated frame decoders.
+pub(super) fn sweep_now(evict_all_decoders: bool) {
+    prune_dead_previews();
+    let active = if evict_all_decoders {
+        FRAMES.with_borrow(|cache| {
+            for frames in cache.iter().filter_map(std::rc::Weak::upgrade) {
+                if let Ok(mut decoding) = frames.decoding.try_borrow_mut() {
+                    *decoding = Decoding::default();
+                }
+            }
+        });
+        false
+    } else {
+        sweep(i_slint_core::animations::current_tick().into())
+    };
+    if !active {
+        FRAME_SWEEP.with(slint::Timer::stop);
     }
 }
 
@@ -1047,6 +1140,13 @@ mod tests {
         set_moving_collectibles(true);
         assert_eq!(animated_url(still), animated);
         assert_eq!(animated_url(animated), animated);
+        let preset_still = "https://cdn.discordapp.com/avatar-decoration-presets/a_sparkle.png?size=240&passthrough=false";
+        let preset_anim = "https://cdn.discordapp.com/avatar-decoration-presets/a_sparkle.png?size=240&passthrough=true";
+        set_moving_collectibles(false);
+        assert_eq!(animated_url(preset_still), "");
+        set_moving_collectibles(true);
+        assert_eq!(animated_url(preset_still), preset_anim);
+        assert_eq!(animated_url(preset_anim), preset_anim);
         let avatar = "https://cdn.discordapp.com/avatars/5/abc.png/static";
         assert_eq!(animated_url(avatar), avatar, "only collectibles have one");
         // Until it arrives, no frames.
@@ -1111,5 +1211,38 @@ mod tests {
         assert_eq!(runs(), 0);
         show(4);
         assert_eq!(runs(), 1);
+        // Immediate sweep drops active decoders right away without waiting for IDLE_FRAMES.
+        sweep_now(true);
+        assert_eq!(runs(), 0);
+        FRAME_SWEEP.with(|timer| assert!(!timer.running()));
+    }
+
+    #[test]
+    fn global_cursor_budget_caps_concurrent_animated_decoders() {
+        i_slint_backend_testing::init_no_event_loop();
+        sweep_now(true);
+        let file = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testing/fixtures/gif-h264.mp4"),
+        )
+        .unwrap();
+        let make = || {
+            let pic = Arc::new(yapfast_core::chat::decode_picture(&file, 32, 32).unwrap());
+            let (frames, _) = animation(&pic);
+            (pic, frames)
+        };
+        let entries: Vec<_> = (0..(MAX_GLOBAL_CURSORS + 4)).map(|_| make()).collect();
+        for (idx, (_, frames)) in entries.iter().enumerate() {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(10 + idx as u64));
+            assert!(frames.row_data(0).is_some());
+        }
+        let total_cursors: usize = FRAMES.with_borrow(|cache| {
+            cache
+                .iter()
+                .filter_map(std::rc::Weak::upgrade)
+                .map(|m| m.decoding.borrow().cursors.len())
+                .sum()
+        });
+        assert!(total_cursors <= MAX_GLOBAL_CURSORS);
+        sweep_now(true);
     }
 }

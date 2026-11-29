@@ -1,5 +1,5 @@
-import { Theme, Middle } from "theme.slint";
-import { ActionButton, IconButton, Avatar, SpoilerCover, ContextMenu, MenuRow } from "controls.slint";
+import { Theme, ThemeStyle, Middle, Looks, MenuSurface, I18n } from "theme.slint";
+import { ActionButton, IconButton, Avatar, SpoilerCover, ContextMenu, MenuRow, SmoothCaret } from "controls.slint";
 import { EmojiCell, EmojiFace } from "messages.slint";
 import { CommandOptionPill, CommandPills } from "app_commands.slint";
 
@@ -16,7 +16,7 @@ export component StagedTile inherits Rectangle {
     callback toggle-spoiler;
     width: 120px; height: 140px; border-radius: 8px; background: Theme.raised;
     accessible-role: groupbox;
-    accessible-label: root.file.name + ", " + root.file.size + (root.file.spoiler ? ", spoiler" : "");
+    accessible-label: root.file.name + ", " + root.file.size + (root.file.spoiler ? I18n.t(", spoiler", ", спойлер") : "");
     VerticalLayout {
         padding: 6px; spacing: 2px;
         Rectangle {
@@ -36,7 +36,7 @@ export component StagedTile inherits Rectangle {
         background: #000000b3;
         IconButton {
             icon: root.file.spoiler ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
-            label: root.file.spoiler ? "Stop covering " + root.file.name : "Mark " + root.file.name + " as a spoiler";
+            label: root.file.spoiler ? I18n.t("Stop covering ", "Снять спойлер с ") + root.file.name : I18n.t("Mark ", "Отметить ") + root.file.name + I18n.t(" as a spoiler", " как спойлер");
             size: 28px; glyph: 16px; radius: 14px; tint: #ffffff;
             clicked => { root.toggle-spoiler(); }
         }
@@ -45,7 +45,7 @@ export component StagedTile inherits Rectangle {
         x: parent.width - self.width - 4px; y: 4px; width: 28px; height: 28px; border-radius: 14px;
         background: #000000b3;
         IconButton {
-            icon: @image-url("icons/x.svg"); label: "Remove " + root.file.name;
+            icon: @image-url("icons/x.svg"); label: I18n.t("Remove ", "Убрать ") + root.file.name;
             size: 28px; glyph: 16px; radius: 14px; tint: #ffffff;
             clicked => { root.remove(); }
         }
@@ -87,6 +87,8 @@ export component Composer inherits Rectangle {
     callback command-closed(bool);
     /// The field has the keys, which the box around it shows.
     out property <bool> focused: input.has-focus;
+    out property <bool> smooth-caret-active: composer-caret.active;
+    out property <length> smooth-caret-x: composer-caret.x;
     callback edited(string);
     callback accepted;
     // The text and the cursor's byte offset in it, after an edit or a move.
@@ -109,8 +111,10 @@ export component Composer inherits Rectangle {
     callback expressions(int);
     public function paste-text() { input.paste(); }
     public function focus-input() { input.focus(); }
+    public function blur-input() { input.clear-focus(); }
     public function place-caret(offset: int) { input.set-selection-offsets(offset, offset); }
     in property <length> pad: 12px;
+    in property <length> base-height: 48px;
     // Room above and below the text inside the part that scrolls and clips it, as an
     // emoji is taller than its line.
     property <length> overhang: 4px;
@@ -119,21 +123,24 @@ export component Composer inherits Rectangle {
     // The command's pills, over the text, in as many rows as they take.
     property <length> pills: root.commanding ? pill-rows.preferred-height + 6px : 0px;
     property <CommandOptionPill> focused-pill: root.command-options[root.command-focus];
+    property <length> top-pad: ThemeStyle.footer-height > 0px && !root.commanding && input.preferred-height <= root.line + 4px
+        ? max(root.pad, (root.height - root.line) / 2)
+        : root.pad;
     // Where the menu opens: the pointer, from the composer's corner.
     property <length> menu-x;
     property <length> menu-y;
     property <bool> has-selection: input.anchor-position-byte-offset != input.cursor-position-byte-offset;
-    property <MenuRow> paste-row: { id: "paste", text: "Paste", icon: @image-url("icons/clipboard-paste.svg") };
-    property <MenuRow> select-all-row: { id: "select-all", text: "Select All", icon: @image-url("icons/text-select.svg") };
+    property <MenuRow> paste-row: { id: "paste", text: I18n.t("Paste", "Вставить"), icon: @image-url("icons/clipboard-paste.svg") };
+    property <MenuRow> select-all-row: { id: "select-all", text: I18n.t("Select All", "Выделить всё"), icon: @image-url("icons/text-select.svg") };
     property <[MenuRow]> menu-rows: root.has-selection
         ? [
-            { id: "cut", text: "Cut", icon: @image-url("icons/scissors.svg") },
-            { id: "copy", text: "Copy", icon: @image-url("icons/copy.svg") },
+            { id: "cut", text: I18n.t("Cut", "Вырезать"), icon: @image-url("icons/scissors.svg") },
+            { id: "copy", text: I18n.t("Copy", "Копировать"), icon: @image-url("icons/copy.svg") },
             root.paste-row, root.select-all-row,
         ]
         : [root.paste-row, root.select-all-row];
     horizontal-stretch: 1;
-    height: root.pills + max(48px, min(input.preferred-height + 2 * root.pad, 10 * root.line + 2 * root.pad));
+    height: root.pills + max(root.base-height, min(input.preferred-height + 2 * root.pad, 10 * root.line + 2 * root.pad));
     pill-rows := CommandPills {
         x: 6px; y: root.pad - 4px; width: root.width - 12px; height: self.preferred-height;
         visible: root.commanding;
@@ -144,17 +151,19 @@ export component Composer inherits Rectangle {
         }
     }
     Text {
-        x: 6px; y: root.pills + root.pad; width: root.width - 12px; height: root.line;
+        x: 6px; y: root.pills + root.top-pad; width: root.width - 12px; height: root.line;
         visible: root.text == "";
+        accessible-label: !root.commanding ? root.placeholder : self.text;
         text: !root.commanding ? root.placeholder
-            : root.command-options.length == 0 ? "Press Enter to run /" + root.command-name
-            : root.focused-pill.file ? "Press Enter to choose a file for " + root.focused-pill.name
-            : root.focused-pill.description; color: root.enabled ? Theme.placeholder : Theme.faint; font-size: root.text-size;
+            : root.command-options.length == 0 ? I18n.t("Press Enter to run /", "Нажмите Enter для запуска /") + root.command-name
+            : root.focused-pill.file ? I18n.t("Press Enter to choose a file for ", "Нажмите Enter, чтобы выбрать файл для ") + root.focused-pill.name
+            : root.focused-pill.description;
+        color: root.enabled ? (ThemeStyle.accent-headings ? Theme.accent.with-alpha(0.85) : Theme.placeholder) : Theme.faint; font-size: root.text-size;
         vertical-alignment: center; overflow: elide;
     }
     FocusScope {
-        x: 6px; y: root.pills + root.pad - root.overhang; width: root.width - 12px;
-        height: root.height - root.pills - 2 * root.pad + 2 * root.overhang;
+        x: 6px; y: root.pills + root.top-pad - root.overhang; width: root.width - 12px;
+        height: root.height - root.pills - 2 * root.top-pad + 2 * root.overhang;
         capture-key-pressed(event) => {
             if root.suggesting {
                 if event.text == Key.UpArrow { root.suggestion-moved(-1); return accept; }
@@ -177,7 +186,11 @@ export component Composer inherits Rectangle {
                     return accept;
                 }
             }
-            if event.text == Key.Escape && root.escaped() { return accept; }
+            if event.text == Key.Escape {
+                if root.escaped() { return accept; }
+                input.clear-focus();
+                return accept;
+            }
             if event.text == Key.UpArrow && event.modifiers.alt { root.up-to-messages(); return accept; }
             if event.text == Key.UpArrow && root.text == "" && !event.modifiers.shift && !event.modifiers.control {
                 root.up-from-empty();
@@ -198,10 +211,12 @@ export component Composer inherits Rectangle {
             }
             return reject;
         }
-        // Behind the field, which leaves it right clicks.
+        // Behind the field, which leaves it right clicks and margin left clicks.
         TouchArea {
             pointer-event(event) => {
-                if event.button == PointerEventButton.right && event.kind == PointerEventKind.down && root.enabled {
+                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down && root.enabled {
+                    input.focus();
+                } else if event.button == PointerEventButton.right && event.kind == PointerEventKind.down && root.enabled {
                     input.focus();
                     root.menu-x = self.absolute-position.x - root.absolute-position.x + self.mouse-x;
                     root.menu-y = self.absolute-position.y - root.absolute-position.y + self.mouse-y;
@@ -214,6 +229,9 @@ export component Composer inherits Rectangle {
             // Mouse presses go to the field, or with the right button past it.
             mouse-drag-pan-enabled: false;
             input := TextInput {
+                property <length> caret-x: 0px;
+                property <length> caret-y: 0px;
+                property <int> caret-tick: 0;
                 y: root.overhang;
                 width: flick.width;
                 height: max(flick.height - 2 * root.overhang, self.preferred-height);
@@ -223,12 +241,25 @@ export component Composer inherits Rectangle {
                 wrap: word-wrap;
                 font-size: root.text-size;
                 color: root.enabled ? Theme.text : Theme.muted;
+                text-cursor-width: Looks.moving ? 0px : 1px;
                 selection-background-color: Theme.accent.with-alpha(0.35);
                 selection-foreground-color: Theme.text;
                 accessible-label: root.label;
-                changed has-focus => { if self.has-focus { root.got-focus(); } }
-                edited => { root.edited(self.text); root.caret(self.text, self.cursor-position-byte-offset); }
+                changed has-focus => {
+                    if self.has-focus {
+                        self.caret-tick += 1;
+                        root.got-focus();
+                    }
+                }
+                edited => {
+                    self.caret-tick += 1;
+                    root.edited(self.text);
+                    root.caret(self.text, self.cursor-position-byte-offset);
+                }
                 cursor-position-changed(position) => {
+                    self.caret-x = position.x;
+                    self.caret-y = position.y;
+                    self.caret-tick += 1;
                     root.caret(self.text, self.cursor-position-byte-offset);
                     if position.y + flick.content-y < 0px {
                         flick.content-y = -position.y;
@@ -236,6 +267,15 @@ export component Composer inherits Rectangle {
                         flick.content-y = flick.height - position.y - root.line - 2 * root.overhang;
                     }
                 }
+            }
+            composer-caret := SmoothCaret {
+                active: input.has-focus && root.enabled && Looks.moving
+                    && input.cursor-position-byte-offset == input.anchor-position-byte-offset;
+                caret-x: max(0px, min(max(0px, flick.width - 2px), input.caret-x));
+                caret-y: root.overhang + input.caret-y;
+                caret-height: max(16px, root.text-size * 1.25);
+                move-tick: input.caret-tick;
+                caret-color: Theme.text;
             }
         }
     }
@@ -281,7 +321,8 @@ export struct MentionRow {
 
 // Suggestions just above the composer, as wide as it: Up and Down choose, Tab or
 // Enter or a click takes one, Escape closes them.
-export component SuggestionFrame inherits Rectangle {
+export component SuggestionFrame inherits MenuSurface {
+    from-bottom: true;
     background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 8px;
     drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
 }
@@ -301,6 +342,7 @@ export component MentionList inherits SuggestionFrame {
     suggestions := VerticalLayout {
         padding: 6px; spacing: 0px;
         for mention[index] in root.mentions: VerticalLayout {
+            opacity: root.part(index / max(1, root.mentions.length - 1), 1);
             if mention.heading != "": HorizontalLayout { padding-left: 6px; SuggestionHeading { text: mention.heading; } }
             Rectangle {
                 height: 36px; border-radius: 6px;
@@ -347,8 +389,9 @@ export component EmojiSuggestions inherits SuggestionFrame {
     height: suggestions.preferred-height;
     suggestions := VerticalLayout {
         padding: 6px; spacing: 0px;
-        HorizontalLayout { padding-left: 6px; SuggestionHeading { text: "EMOJI MATCHING :" + root.query; } }
+        HorizontalLayout { padding-left: 6px; SuggestionHeading { text: I18n.t("EMOJI MATCHING :", "ЭМОДЗИ ПО ЗАПРОСУ :") + root.query; } }
         for cell[index] in root.emoji: Rectangle {
+            opacity: root.part(index / max(1, root.emoji.length - 1), 1);
             height: 36px; border-radius: 6px;
             background: index == root.emoji-index ? Theme.active : pick.has-hover ? Theme.hover : transparent;
             pick := TouchArea {
@@ -381,9 +424,9 @@ export component RequestBar inherits Rectangle {
             alignment: center; spacing: 2px; horizontal-stretch: 1;
             // One line each: a wrapped line would spill over the hint below.
             Text { text: root.request-title; color: Theme.text; font-size: 15px; font-weight: 700; overflow: elide; }
-            Text { text: "Accept to reply. Ignoring removes it without telling them."; color: Theme.secondary; font-size: 14px; overflow: elide; }
+            Text { text: I18n.t("Accept to reply. Ignoring removes it without telling them.", "Примите, чтобы ответить. Игнорирование удалит запрос без уведомления."); color: Theme.secondary; font-size: 14px; overflow: elide; }
         }
-        Middle { ActionButton { text: "Ignore"; label: "Ignore the message request"; clicked => { root.ignore-request(); } } }
-        Middle { ActionButton { text: "Accept"; label: "Accept the message request"; primary: true; clicked => { root.accept-request(); } } }
+        Middle { ActionButton { text: I18n.t("Ignore", "Игнорировать"); label: I18n.t("Ignore the message request", "Игнорировать запрос"); clicked => { root.ignore-request(); } } }
+        Middle { ActionButton { text: I18n.t("Accept", "Принять"); label: I18n.t("Accept the message request", "Принять запрос"); primary: true; clicked => { root.accept-request(); } } }
     }
 }

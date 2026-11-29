@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -21,6 +21,66 @@ mod steam;
 use catalog::{Catalog, GameInfo};
 
 const STEAM_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_CACHED_EXE_PATHS: usize = 64;
+
+static DETECTED_EXE_PATHS: LazyLock<Mutex<Vec<(String, PathBuf)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn normalize_exe_lookup(text: &str) -> String {
+    let trimmed = text.trim();
+    let tail = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let stem = tail
+        .strip_suffix(".exe")
+        .or_else(|| tail.strip_suffix(".EXE"))
+        .unwrap_or(tail);
+    stem.to_ascii_lowercase()
+}
+
+fn record_detected_exe(path: &str, game_name: &str) {
+    let candidate = Path::new(path);
+    if !candidate.is_file() {
+        return;
+    }
+    let key_game = normalize_exe_lookup(game_name);
+    let key_exe = normalize_exe_lookup(path);
+    if let Ok(mut map) = DETECTED_EXE_PATHS.lock() {
+        for key in [key_game, key_exe] {
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(pos) = map.iter().position(|(k, _)| k == &key) {
+                map[pos].1 = candidate.to_path_buf();
+            } else {
+                if map.len() >= MAX_CACHED_EXE_PATHS {
+                    map.remove(0);
+                }
+                map.push((key, candidate.to_path_buf()));
+            }
+        }
+    }
+}
+
+/// Returns a recently seen local executable path matching an app id or name.
+pub fn executable_path(id_or_name: &str) -> Option<PathBuf> {
+    let direct = Path::new(id_or_name.trim());
+    if direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    let key = normalize_exe_lookup(id_or_name);
+    if key.is_empty() {
+        return None;
+    }
+    DETECTED_EXE_PATHS
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.iter()
+                .rev()
+                .find(|(k, _)| k == &key)
+                .map(|(_, p)| p.clone())
+        })
+        .filter(|path| path.is_file())
+}
 
 /// How often the running processes are looked at: every 15 seconds, or
 /// every half second against the test server, where detection runs only
@@ -551,20 +611,23 @@ impl Detector {
             let Some(process) = system.process(pid) else {
                 continue;
             };
-            let game = path.and_then(|path| {
-                custom_match(&self.executables, &path, wine || windows).or_else(|| {
-                    if ignored(&path) {
+            let game = path.as_deref().and_then(|path| {
+                custom_match(&self.executables, path, wine || windows).or_else(|| {
+                    if ignored(path) {
                         return None;
                     }
                     self.catalog
-                        .matches(&path, process.cmd(), wine || windows)
-                        .or_else(|| self.steam.matches(&path))
+                        .matches(path, process.cmd(), wine || windows)
+                        .or_else(|| self.steam.matches(path))
                         .or_else(|| {
                             let cwd = process.cwd().filter(|_| wine)?;
                             self.steam.matches(&cwd.to_string_lossy())
                         })
                 })
             });
+            if let (Some(exe), Some(matched)) = (path.as_deref(), game.as_ref()) {
+                record_detected_exe(exe, &matched.name);
+            }
             self.known.insert(
                 pid.as_u32(),
                 Known {
@@ -837,8 +900,14 @@ mod tests {
         assert!(!detector.check_active_exit(), "a running game stays shown");
         child.0.kill().unwrap();
         child.0.wait().unwrap();
-        assert!(!detector.check_active_exit(), "one missing sample is tolerated");
-        assert!(detector.check_active_exit(), "two checks confirm the game exited");
+        assert!(
+            !detector.check_active_exit(),
+            "one missing sample is tolerated"
+        );
+        assert!(
+            detector.check_active_exit(),
+            "two checks confirm the game exited"
+        );
         assert!(detector.scan(crate::service::now_ms()).is_none());
         assert!(!detector.check_active_exit(), "nothing to check after exit");
     }

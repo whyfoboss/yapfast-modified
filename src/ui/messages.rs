@@ -46,6 +46,7 @@ pub(super) struct Marks<'a> {
     pub revealed: &'a HashSet<String>,
     /// Every row is built again, as for a new layout.
     pub restyle: bool,
+    pub card_font_size: Option<f32>,
     /// Decorations show around authors' avatars, as the profile switches say.
     pub decorations: bool,
 }
@@ -84,6 +85,71 @@ impl Decoration<'_> {
         }
         changed
     }
+}
+
+// A conservative width hint for the group background. Rich interactive layouts
+// keep their normal width. Text still wraps at the real viewport limit.
+fn card_width(row: &MessageRow, font_size: f32) -> i32 {
+    if row.has_command
+        || row.has_poll
+        || row.cards.row_count() > 0
+        || !row.notice.is_empty()
+        || row.delivery_failed
+        || row.ephemeral
+        || !row.thread_room.is_empty()
+    {
+        return i32::MAX;
+    }
+    let text_width = |text: &str, em: f32| {
+        let longest = text
+            .lines()
+            .map(|line| {
+                line.chars()
+                    .map(|ch| match ch {
+                        'i' | 'l' | 'I' | '!' | '.' | ',' => 35,
+                        ' ' => 40,
+                        'W' | 'M' | '@' => 105,
+                        c if c.is_ascii() => 73,
+                        _ => 125,
+                    })
+                    .sum::<u32>()
+            })
+            .max()
+            .unwrap_or(0);
+        (longest as f32 * em / 100.0).ceil() as i32
+    };
+    let body = text_width(&row.body, if row.jumbo { 36.0 } else { font_size })
+        + if row.edited { 45 } else { 0 };
+    let author = if row.first {
+        text_width(&row.author, font_size)
+            + text_width(&row.time, font_size - 4.0)
+            + 20
+            + if row.bot { 45 } else { 0 }
+            + if row.tag.is_empty() { 0 } else { 58 }
+    } else {
+        0
+    };
+    let reply = if row.has_reply {
+        34 + text_width(&row.reply_author, 12.0) + text_width(&row.reply_body, 12.0)
+    } else {
+        0
+    };
+    let attachments =
+        row.gallery_width
+            .max(if row.files.row_count() > 0 || row.embeds.row_count() > 0 {
+                440
+            } else if row.stickers.row_count() > 0 {
+                168
+            } else {
+                0
+            });
+    let reactions = (row.reactions.row_count().min(64) as i32) * 52;
+    84 + body
+        .max(author)
+        .max(reply)
+        .max(attachments)
+        .max(reactions)
+        .max(60)
 }
 
 /// Shows `messages` in `model`, which shows `rows`, built for `shown`. A row
@@ -161,6 +227,9 @@ pub(super) fn show_timeline(
                 built.picture = slint::Image::default();
                 built.reply_picture = slint::Image::default();
                 decoration.apply(&mut built);
+                if let Some(previous) = &row {
+                    built.card_width = previous.card_width;
+                }
                 let dirty = row.is_none_or(|row| row != built);
                 (built, dirty)
             }
@@ -169,6 +238,28 @@ pub(super) fn show_timeline(
         changed.push(dirty);
         before = Some(message);
         before_date = date;
+    }
+    if let Some(font_size) = marks.card_font_size {
+        let mut start = 0;
+        while start < rows.len() {
+            let count = 1 + rows[start + 1..]
+                .iter()
+                .take_while(|row| !row.first)
+                .count();
+            let group = &mut rows[start..start + count];
+            let desired = group
+                .iter()
+                .map(|row| card_width(row, font_size))
+                .max()
+                .unwrap_or(0);
+            for (row, changed) in group.iter_mut().zip(&mut changed[start..start + count]) {
+                if row.card_width != desired {
+                    row.card_width = desired;
+                    *changed = true;
+                }
+            }
+            start += count;
+        }
     }
     let update = || {
         let same = |old: usize, new: usize| shown[old].id == messages[new].id;
@@ -366,11 +457,23 @@ pub(super) fn notice_text(
     let text = match &notice.kind {
         NoticeKind::Pinned(item) => {
             let jump = item.as_ref().map(|item| format!("{JUMP_LINK}{item}"));
-            format!(
-                " pinned {} to this channel. See all {}.",
-                strong("a message", theme::text_color(), jump.as_deref()),
-                strong("pinned messages", theme::text_color(), Some(PINS_LINK)),
-            )
+            if super::i18n::is_ru() {
+                format!(
+                    " закрепил(а) {} в этом канале. Посмотреть все {}.",
+                    strong("сообщение", theme::text_color(), jump.as_deref()),
+                    strong(
+                        "закреплённые сообщения",
+                        theme::text_color(),
+                        Some(PINS_LINK)
+                    ),
+                )
+            } else {
+                format!(
+                    " pinned {} to this channel. See all {}.",
+                    strong("a message", theme::text_color(), jump.as_deref()),
+                    strong("pinned messages", theme::text_color(), Some(PINS_LINK)),
+                )
+            }
         }
         // A possessive follows the name without a space.
         _ if notice.text.starts_with('\'') => escape_markdown(&notice.text),
@@ -506,7 +609,7 @@ pub(super) fn message_row_with_role_colors(
 
 /// [`message_row`] with its pictures, and its link previews', shrunk to fit
 /// `fit` pixels beside the avatar, as the narrow thread beside a channel has.
-#[cfg(test)]
+#[cfg(all(test, feature = "discord"))]
 pub(super) fn message_row_within(
     message: &ChatMessage,
     revealed: &HashSet<String>,
@@ -676,8 +779,13 @@ pub(super) fn message_row_within_with_role_colors(
             .map(|(index, attachment)| {
                 let size = attachment.size.map(file_size);
                 let detail = match (attachment.image, attachment.preview_failed, size) {
-                    (true, true, Some(size)) => format!("{size} · Preview unavailable"),
-                    (true, true, None) => "Preview unavailable".into(),
+                    (true, true, Some(size)) => format!(
+                        "{size} · {}",
+                        super::i18n::tr("Preview unavailable", "Предпросмотр недоступен")
+                    ),
+                    (true, true, None) => {
+                        super::i18n::tr("Preview unavailable", "Предпросмотр недоступен").into()
+                    }
                     (_, _, Some(size)) => size,
                     _ => String::new(),
                 };
@@ -690,9 +798,13 @@ pub(super) fn message_row_within_with_role_colors(
                         .filter(|points| !points.is_empty())
                         .map_or_else(ModelRc::default, |points| {
                             let stride = points.len().div_ceil(40);
-                            let bars = points.chunks(stride).map(|chunk| {
-                                f32::from(chunk.iter().copied().max().unwrap_or_default()) / 255.
-                            }).collect::<Vec<_>>();
+                            let bars = points
+                                .chunks(stride)
+                                .map(|chunk| {
+                                    f32::from(chunk.iter().copied().max().unwrap_or_default())
+                                        / 255.
+                                })
+                                .collect::<Vec<_>>();
                             ModelRc::new(VecModel::from(bars))
                         }),
                     duration: attachment
@@ -724,13 +836,24 @@ pub(super) fn message_row_within_with_role_colors(
         .collect();
     let (delivery, can_retry) = match message.delivery {
         Delivery::Sent => ("", false),
-        Delivery::Sending => ("Sending...", false),
+        Delivery::Sending => (super::i18n::tr("Sending...", "Отправка..."), false),
         Delivery::Waiting => (
-            "Not sent yet. Yapfast sends it when the connection returns.",
+            super::i18n::tr(
+                "Not sent yet. Yapfast sends it when the connection returns.",
+                "Ещё не отправлено. Yapfast отправит сообщение при восстановлении связи.",
+            ),
             false,
         ),
-        Delivery::Failed if message.item.starts_with("c:") => ("Not sent.", true),
-        Delivery::Failed => ("Not sent. The server refused this message.", true),
+        Delivery::Failed if message.item.starts_with("c:") => {
+            (super::i18n::tr("Not sent.", "Не отправлено."), true)
+        }
+        Delivery::Failed => (
+            super::i18n::tr(
+                "Not sent. The server refused this message.",
+                "Не отправлено. Сервер отклонил это сообщение.",
+            ),
+            true,
+        ),
     };
     let reply_author = message
         .reply
@@ -793,6 +916,7 @@ pub(super) fn message_row_within_with_role_colors(
         own: message.own,
         // Grouping depends on the neighbouring messages; refresh sets both.
         first: true,
+        card_width: 0,
         day: SharedString::default(),
         unread_start: false,
         // A reply to this account's is highlighted too while it's new; refresh knows.
@@ -934,23 +1058,32 @@ pub(super) fn message_row_within_with_role_colors(
     };
     if collapsed(message, revealed) {
         // Discord shows nothing of a blocked message until asked.
-        let note = format!(
-            "*Blocked message.* [Show it](<{BLOCKED_LINK}{}>)",
-            message.item
-        );
+        let note = if super::i18n::is_ru() {
+            format!(
+                "*Заблокированное сообщение.* [Показать](<{BLOCKED_LINK}{}>)",
+                message.item
+            )
+        } else {
+            format!(
+                "*Blocked message.* [Show it](<{BLOCKED_LINK}{}>)",
+                message.item
+            )
+        };
+        let blocked_user = super::i18n::tr("Blocked user", "Заблокированный пользователь");
+        let blocked_msg = super::i18n::tr("Blocked message.", "Заблокированное сообщение.");
         return MessageRow {
-            author: "Blocked user".into(),
+            author: blocked_user.into(),
             sender: SharedString::default(),
-            author_styled: bold("Blocked user"),
+            author_styled: bold(blocked_user),
             initial: "?".into(),
             tint: Default::default(),
             color: Default::default(),
             has_color: false,
             bot: false,
             forwarded: false,
-            body: "Blocked message.".into(),
+            body: blocked_msg.into(),
             styled: slint::StyledText::from_markdown(&note)
-                .unwrap_or_else(|_| slint::StyledText::from_plain_text("Blocked message.")),
+                .unwrap_or_else(|_| slint::StyledText::from_plain_text(blocked_msg)),
             has_reply: false,
             has_command: false,
             reactions: ModelRc::default(),
@@ -1264,6 +1397,22 @@ fn blocks_of(
 /// how many more.
 pub(super) fn reaction_tip(emoji: &str, names: &[String], count: usize) -> String {
     let others = count.saturating_sub(names.len());
+    if super::i18n::is_ru() {
+        let more = format!("ещё {others}");
+        let people = match (names, others) {
+            ([one], 0) => one.clone(),
+            ([one], _) => format!("{one} и {more}"),
+            ([one, two], 0) => format!("{one} и {two}"),
+            ([one, two], _) => format!("{one}, {two} и {more}"),
+            ([one, two, three], 0) => format!("{one}, {two} и {three}"),
+            ([one, two, three, ..], _) => format!("{one}, {two}, {three} и {more}"),
+            _ => format!(
+                "{count} {}",
+                super::i18n::ru_plural(count as u64, "человек", "человека", "человек")
+            ),
+        };
+        return format!("{emoji} — отреагировали: {people}");
+    }
     let more = match others {
         1 => "1 other".to_owned(),
         others => format!("{others} others"),
@@ -1283,14 +1432,18 @@ pub(super) fn reaction_tip(emoji: &str, names: &[String], count: usize) -> Strin
 fn thread_detail(thread: &yapfast_core::chat::ThreadLink) -> String {
     let count = match thread.messages {
         None => None,
-        Some(0) => Some("No messages yet".to_owned()),
-        Some(1) => Some("1 message".to_owned()),
+        Some(0) => Some(super::i18n::tr("No messages yet", "Пока нет сообщений").to_owned()),
+        Some(1) => Some(super::i18n::tr("1 message", "1 сообщение").to_owned()),
+        Some(count) if super::i18n::is_ru() => Some(format!(
+            "{count} {}",
+            super::i18n::ru_plural(count, "сообщение", "сообщения", "сообщений")
+        )),
         Some(count) => Some(format!("{count} messages")),
     };
     match (count, thread.archived) {
-        (Some(count), true) => format!("{count}, archived"),
+        (Some(count), true) => format!("{count}, {}", super::i18n::tr("archived", "в архиве")),
         (Some(count), false) => count,
-        (None, true) => "Archived".into(),
+        (None, true) => super::i18n::tr("Archived", "В архиве").into(),
         (None, false) => String::new(),
     }
 }
@@ -1451,14 +1604,23 @@ pub(super) fn collapsed(message: &ChatMessage, revealed: &HashSet<String>) -> bo
     message.blocked && !revealed.contains(&format!("{}/blocked", message.item))
 }
 
-/// A Unicode emoji's card says it can be used anywhere.
-const DEFAULT_EMOJI: &str = "This is a default emoji. It can be used anywhere.";
-/// A server's emoji, in the card of one whose server this account knows.
-const SERVER_EMOJI: &str = "This emoji is from one of your servers.";
-/// A server's emoji, in the card of one whose server this account can't reach:
-/// one it never joined, or one that's gone. Its card says only this, with no
-/// count of who's online and no separator, since Discord tells it nothing.
-const OTHER_EMOJI: &str = "Invite-Only Server";
+fn default_emoji() -> &'static str {
+    super::i18n::tr(
+        "This is a default emoji. It can be used anywhere.",
+        "Это стандартный эмодзи. Его можно использовать везде.",
+    )
+}
+
+fn server_emoji() -> &'static str {
+    super::i18n::tr(
+        "This emoji is from one of your servers.",
+        "Этот эмодзи с одного из ваших серверов.",
+    )
+}
+
+fn other_emoji() -> &'static str {
+    super::i18n::tr("Invite-Only Server", "Сервер только по приглашению")
+}
 
 /// The card a click on an emoji in a message's text opens: what the emoji is,
 /// and, for one of a server's, the server it is from.
@@ -1476,7 +1638,7 @@ pub(super) fn emoji_card(
                 // The font's own 136px rendition, so a larger card and a
                 // doubled display both draw it from more pixels than they show.
                 picture: emoji_text::picture(emoji).unwrap_or_default(),
-                description: DEFAULT_EMOJI.into(),
+                description: default_emoji().into(),
                 ..Default::default()
             };
         }
@@ -1526,9 +1688,9 @@ pub(super) fn emoji_card(
             .map(|emoji| cached_picture(pictures, state, Some(&emoji.picture)))
             .unwrap_or_default(),
         description: if server.is_some() {
-            SERVER_EMOJI
+            server_emoji()
         } else {
-            OTHER_EMOJI
+            other_emoji()
         }
         .into(),
         server: server_id,
@@ -1537,10 +1699,16 @@ pub(super) fn emoji_card(
         server_initial: server_letter,
         server_online: preview
             .and_then(|preview| preview.online)
-            .map_or_else(String::new, |online| format!("{} Online", grouped(online)))
+            .map_or_else(String::new, |online| {
+                if super::i18n::is_ru() {
+                    format!("{} в сети", grouped(online))
+                } else {
+                    format!("{} Online", grouped(online))
+                }
+            })
             .into(),
         server_note: if discoverable {
-            "Discoverable Server"
+            super::i18n::tr("Discoverable Server", "Публичный сервер")
         } else {
             ""
         }
@@ -1549,11 +1717,19 @@ pub(super) fn emoji_card(
     }
 }
 
-/// A default sticker's card: Discord's own packs are usable anywhere.
-const DEFAULT_STICKER: &str = "This is a default sticker. It can be used anywhere.";
+fn default_sticker() -> &'static str {
+    super::i18n::tr(
+        "This is a default sticker. It can be used anywhere.",
+        "Это стандартный стикер. Его можно использовать везде.",
+    )
+}
 
-/// A server's sticker's card, when the server is one this account can reach.
-const SERVER_STICKER: &str = "This sticker is from one of your servers.";
+fn server_sticker() -> &'static str {
+    super::i18n::tr(
+        "This sticker is from one of your servers.",
+        "Этот стикер с одного из ваших серверов.",
+    )
+}
 
 /// The id of the sticker a message's attachment is, from its picture's
 /// address: `/stickers/{id}.png?size=160`, `.gif` or `.json`.
@@ -1612,18 +1788,24 @@ pub(super) fn sticker_card(app: &Application, item: &str, index: usize) -> Messa
         delays,
         server_online: preview
             .and_then(|preview| preview.online)
-            .map_or_else(String::new, |online| format!("{} Online", grouped(online)))
+            .map_or_else(String::new, |online| {
+                if super::i18n::is_ru() {
+                    format!("{} в сети", grouped(online))
+                } else {
+                    format!("{} Online", grouped(online))
+                }
+            })
             .into(),
         server_note: if discoverable {
-            "Discoverable Server"
+            super::i18n::tr("Discoverable Server", "Публичный сервер")
         } else {
             ""
         }
         .into(),
         description: if server.is_some() {
-            SERVER_STICKER
+            server_sticker()
         } else {
-            DEFAULT_STICKER
+            default_sticker()
         }
         .into(),
         server: server

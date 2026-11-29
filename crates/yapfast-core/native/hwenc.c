@@ -23,6 +23,11 @@
 #include "libavutil/hwcontext.h"
 #include "libavutil/opt.h"
 #include "libavutil/time.h"
+#ifdef _WIN32
+#define COBJMACROS
+#include <d3d10_1.h>
+#include "libavutil/hwcontext_d3d11va.h"
+#endif
 
 /* The codecs, as Rust numbers them. */
 enum { CODEC_H264, CODEC_HEVC, CODEC_AV1 };
@@ -38,6 +43,9 @@ struct yapfast_hwenc {
   int64_t index;
   /* AMF hands a frame back a little after taking it, and is polled for it. */
   int poll;
+#ifdef _WIN32
+  ID3D10Multithread *multithread;
+#endif
 };
 
 /* FFmpeg's first error on this thread since it was cleared, for saying why
@@ -65,6 +73,10 @@ static void close_encoder(struct yapfast_hwenc *h) {
   av_frame_free(&h->frame);
   av_packet_free(&h->packet);
   av_buffer_unref(&h->device);
+#ifdef _WIN32
+  if (h->multithread) ID3D10Multithread_Release(h->multithread);
+  h->multithread = NULL;
+#endif
 }
 
 /* A render node for VA-API, and the libva driver for it. */
@@ -95,9 +107,52 @@ static int open_vaapi(struct yapfast_hwenc *h, AVCodecContext *codec, struct va_
   return h->surface ? 0 : AVERROR(ENOMEM);
 }
 
+#ifdef _WIN32
+static void d3d11_lock(void *context) {
+  ID3D10Multithread_Enter((ID3D10Multithread *)context);
+}
+
+static void d3d11_unlock(void *context) {
+  ID3D10Multithread_Leave((ID3D10Multithread *)context);
+}
+
+static int open_d3d11(struct yapfast_hwenc *h, AVCodecContext *codec,
+                      ID3D11Device *device, ID3D11DeviceContext *context) {
+  h->device = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
+  if (!h->device) return AVERROR(ENOMEM);
+  static const GUID multithread_id = {
+    0x9b7e4e00, 0x342c, 0x4106, {0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}
+  };
+  if (FAILED(ID3D11DeviceContext_QueryInterface(context, &multithread_id,
+                                                (void **)&h->multithread)))
+    return AVERROR(ENOSYS);
+  AVD3D11VADeviceContext *d3d = ((AVHWDeviceContext *)h->device->data)->hwctx;
+  ID3D11Device_AddRef(device);
+  ID3D11DeviceContext_AddRef(context);
+  d3d->device = device;
+  d3d->device_context = context;
+  d3d->lock = d3d11_lock;
+  d3d->unlock = d3d11_unlock;
+  d3d->lock_ctx = h->multithread;
+  int ret = av_hwdevice_ctx_init(h->device);
+  if (ret < 0) return ret;
+  codec->hw_frames_ctx = av_hwframe_ctx_alloc(h->device);
+  if (!codec->hw_frames_ctx) return AVERROR(ENOMEM);
+  AVHWFramesContext *pool = (AVHWFramesContext *)codec->hw_frames_ctx->data;
+  pool->format = AV_PIX_FMT_D3D11;
+  pool->sw_format = AV_PIX_FMT_NV12;
+  pool->width = codec->width;
+  pool->height = codec->height;
+  pool->initial_pool_size = 0;
+  ((AVD3D11VAFramesContext *)pool->hwctx)->BindFlags = D3D11_BIND_RENDER_TARGET;
+  codec->pix_fmt = AV_PIX_FMT_D3D11;
+  return av_hwframe_ctx_init(codec->hw_frames_ctx);
+}
+#endif
+
 static int open_encoder(struct yapfast_hwenc *h, const AVCodec *found, struct va_device device,
                         unsigned codec_id, unsigned width, unsigned height, unsigned fps,
-                        unsigned kbps, int directx) {
+                        unsigned kbps, int directx, void *shared_device, void *shared_context) {
   int vaapi = device.path != NULL, amf = strstr(found->name, "_amf") != NULL;
   AVCodecContext *codec = h->codec = avcodec_alloc_context3(found);
   if (!codec) return AVERROR(ENOMEM);
@@ -159,6 +214,15 @@ static int open_encoder(struct yapfast_hwenc *h, const AVCodec *found, struct va
     av_opt_set_int(options, "forced-idr", 1, 0);
     if (codec_id == CODEC_H264) av_opt_set(options, "profile", "main", 0);
   }
+#ifdef _WIN32
+  if (shared_device) {
+    ret = open_d3d11(h, codec, shared_device, shared_context);
+    if (ret < 0) return ret;
+  }
+#else
+  (void)shared_device;
+  (void)shared_context;
+#endif
   if (directx) {
     AVDictionary *device_options = NULL;
     av_dict_set(&device_options, "vendor_id", "0x10de", 0);
@@ -172,6 +236,7 @@ static int open_encoder(struct yapfast_hwenc *h, const AVCodec *found, struct va
   h->frame = av_frame_alloc();
   h->packet = av_packet_alloc();
   if (!h->frame || !h->packet) return AVERROR(ENOMEM);
+  if (shared_device) return 0;
   h->frame->format = vaapi || amf ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
   h->frame->width = (int)width;
   h->frame->height = (int)height;
@@ -238,7 +303,7 @@ static struct yapfast_hwenc *try_open(struct opening *o, const AVCodec *found,
   int ret;
 #ifdef _WIN32
   if (strstr(found->name, "_nvenc")) {
-    ret = open_encoder(h, found, device, o->codec_id, o->width, o->height, o->fps, o->kbps, 1);
+    ret = open_encoder(h, found, device, o->codec_id, o->width, o->height, o->fps, o->kbps, 1, NULL, NULL);
     if (ret >= 0) {
       snprintf(o->report, o->report_size, "%s (D3D11)", label);
       return h;
@@ -247,7 +312,7 @@ static struct yapfast_hwenc *try_open(struct opening *o, const AVCodec *found,
   }
 #endif
   first_error[0] = 0;
-  ret = open_encoder(h, found, device, o->codec_id, o->width, o->height, o->fps, o->kbps, 0);
+  ret = open_encoder(h, found, device, o->codec_id, o->width, o->height, o->fps, o->kbps, 0, NULL, NULL);
   if (ret >= 0) {
     snprintf(o->report, o->report_size, "%s", label);
     return h;
@@ -297,6 +362,46 @@ struct yapfast_hwenc *yapfast_hwenc_new(unsigned codec_id, unsigned width, unsig
   return NULL;
 }
 
+#ifdef _WIN32
+struct yapfast_hwenc *yapfast_hwenc_new_d3d11(unsigned codec_id, unsigned width, unsigned height,
+                                            unsigned fps, unsigned kbps, void *device,
+                                            void *context, unsigned vendor, char *report,
+                                            size_t report_size) {
+  if (codec_id > CODEC_AV1 || !device || !context) return NULL;
+  unsigned slot = vendor == 0x10de ? 0 : vendor == 0x1002 ? 1 : 3;
+  const char *name = ENCODERS[codec_id][slot];
+  if (!name) return NULL;
+  const AVCodec *found = avcodec_find_encoder_by_name(name);
+  if (!found) return NULL;
+  struct yapfast_hwenc *h = av_mallocz(sizeof *h);
+  if (!h) return NULL;
+  av_log_set_level(AV_LOG_ERROR);
+  av_log_set_callback(keep_error);
+  first_error[0] = 0;
+  int ret = open_encoder(h, found, (struct va_device){0}, codec_id,
+                         width, height, fps, kbps, 0, device, context);
+  if (ret < 0) {
+    if (!first_error[0]) av_strerror(ret, first_error, sizeof first_error);
+    snprintf(report, report_size, "%s (D3D11 surfaces): %s", name, first_error);
+    close_encoder(h);
+    av_free(h);
+    return NULL;
+  }
+  snprintf(report, report_size, "%s (D3D11 surfaces)", name);
+  return h;
+}
+
+int yapfast_hwenc_d3d11_surface(struct yapfast_hwenc *h, void **texture, unsigned *slice) {
+  av_frame_unref(h->frame);
+  int ret = av_hwframe_get_buffer(h->codec->hw_frames_ctx, h->frame, 0);
+  if (ret >= 0) {
+    *texture = h->frame->data[0];
+    *slice = (unsigned)(uintptr_t)h->frame->data[1];
+  }
+  return ret;
+}
+#endif
+
 /* Copies an I420 picture into the frame the encoder reads: as it is for
  * NVENC, with its chroma planes interleaved for VA-API's and AMF's NV12. */
 static int fill(struct yapfast_hwenc *h, const uint8_t *y, int y_stride, const uint8_t *u,
@@ -323,6 +428,9 @@ static int fill(struct yapfast_hwenc *h, const uint8_t *y, int y_stride, const u
   return 0;
 }
 
+static long encode_frame(struct yapfast_hwenc *h, AVFrame *frame, int keyframe,
+                         unsigned char *out, size_t capacity, int *is_key);
+
 /* Encodes one I420 frame into `out`. Returns the encoded size, 0 when the
  * encoder gave no frame, or a negative number on failure. `pts` and
  * `duration` are unused: frames are timed by the frame rate. */
@@ -342,6 +450,22 @@ long yapfast_hwenc_encode(struct yapfast_hwenc *h, const unsigned char *y, int y
     if (ret < 0) return -1;
     frame = h->surface;
   }
+  return encode_frame(h, frame, keyframe, out, capacity, is_key);
+}
+
+#ifdef _WIN32
+long yapfast_hwenc_encode_d3d11(struct yapfast_hwenc *h, int keyframe,
+                                unsigned char *out, size_t capacity, int *is_key) {
+  if (!h->frame->buf[0]) return AVERROR(EINVAL);
+  long result = encode_frame(h, h->frame, keyframe, out, capacity, is_key);
+  av_frame_unref(h->frame);
+  return result;
+}
+#endif
+
+static long encode_frame(struct yapfast_hwenc *h, AVFrame *frame, int keyframe,
+                         unsigned char *out, size_t capacity, int *is_key) {
+  int ret;
   frame->pts = h->index++;
   frame->pict_type = keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
   if (avcodec_send_frame(h->codec, frame) < 0) return -1;

@@ -155,3 +155,286 @@ fn fake_deafen_state_transitions_and_wire_self_state() {
     assert!(!hearing.is_deafened());
     assert_eq!(wire_self_state(&state), (false, false, false));
 }
+
+#[test]
+fn reconnect_budget_caps_attempts_and_resets_after_healthy_window() {
+    let schedule = [1, 2, 4, 8, 10];
+    let mut budget = ReconnectBudget::default();
+    let t0 = std::time::Instant::now();
+
+    assert_eq!(
+        budget.next_delay(t0, &schedule),
+        Some(Duration::from_secs(1))
+    );
+    assert_eq!(
+        budget.next_delay(t0 + Duration::from_secs(1), &schedule),
+        Some(Duration::from_secs(2))
+    );
+    assert_eq!(
+        budget.next_delay(t0 + Duration::from_secs(3), &schedule),
+        Some(Duration::from_secs(4))
+    );
+    assert_eq!(
+        budget.next_delay(t0 + Duration::from_secs(7), &schedule),
+        Some(Duration::from_secs(8))
+    );
+    assert_eq!(
+        budget.next_delay(t0 + Duration::from_secs(15), &schedule),
+        Some(Duration::from_secs(10))
+    );
+    assert_eq!(
+        budget.next_delay(t0 + Duration::from_secs(20), &schedule),
+        None
+    );
+
+    // Reaching healthy state for >= 60 seconds resets the reconnect budget.
+    let mut recovered = ReconnectBudget::default();
+    let s0 = std::time::Instant::now();
+    assert_eq!(
+        recovered.next_delay(s0, &schedule),
+        Some(Duration::from_secs(1))
+    );
+    assert_eq!(
+        recovered.next_delay(s0 + Duration::from_secs(2), &schedule),
+        Some(Duration::from_secs(2))
+    );
+    recovered.mark_healthy(s0 + Duration::from_secs(5));
+    assert_eq!(
+        recovered.next_delay(s0 + Duration::from_secs(66), &schedule),
+        Some(Duration::from_secs(1))
+    );
+
+    // Waiting >= 60 seconds since the last reconnect attempt also resets the schedule.
+    assert_eq!(
+        recovered.next_delay(s0 + Duration::from_secs(130), &schedule),
+        Some(Duration::from_secs(1))
+    );
+}
+
+#[test]
+fn permanent_watch_end_distinguishes_terminal_and_transient_reasons() {
+    for reason in [
+        "stream_ended",
+        "user_requested",
+        "call_ended",
+        "unauthorized",
+        "unavailable",
+    ] {
+        assert!(is_permanent_watch_end(Some(reason)), "{reason}");
+    }
+    for reason in [None, Some("server_migrating"), Some("connection_lost")] {
+        assert!(!is_permanent_watch_end(reason), "{reason:?}");
+    }
+}
+
+#[test]
+fn gateway_grace_survives_transient_offline_and_distinguishes_session_recovery() {
+    let t0 = tokio::time::Instant::now();
+    let mut grace = GatewayGrace::new(Some("sess-1".into()));
+
+    // Transient Offline enters grace instead of ending the call.
+    assert_eq!(
+        grace.on_snapshot(
+            &Status::Offline("Can't reach Discord. Reconnecting...".into()),
+            false,
+            Some("sess-1"),
+            t0,
+        ),
+        GatewayTransition::EnterGrace
+    );
+    assert!(grace.is_offline());
+
+    // Connecting while already in grace keeps waiting without resetting.
+    assert_eq!(
+        grace.on_snapshot(
+            &Status::Connecting,
+            false,
+            Some("sess-1"),
+            t0 + Duration::from_secs(3)
+        ),
+        GatewayTransition::NoChange
+    );
+    assert!(grace.is_offline());
+
+    // Returning Online with the same session keeps the call and active watches alive.
+    assert_eq!(
+        grace.on_snapshot(
+            &Status::Online,
+            false,
+            Some("sess-1"),
+            t0 + Duration::from_secs(6)
+        ),
+        GatewayTransition::RecoveredSameSession
+    );
+    assert!(!grace.is_offline());
+
+    // Returning Online with a new READY session triggers voice rejoin & watch reopen.
+    assert_eq!(
+        grace.on_snapshot(
+            &Status::Offline("Can't reach Discord. Reconnecting...".into()),
+            false,
+            Some("sess-1"),
+            t0 + Duration::from_secs(10),
+        ),
+        GatewayTransition::EnterGrace
+    );
+    assert_eq!(
+        grace.on_snapshot(
+            &Status::Online,
+            false,
+            Some("sess-2"),
+            t0 + Duration::from_secs(15)
+        ),
+        GatewayTransition::RecoveredNewSession
+    );
+    assert!(!grace.is_offline());
+
+    // A coalesced Online -> Online session change is also caught.
+    assert_eq!(
+        grace.on_snapshot(
+            &Status::Online,
+            false,
+            Some("sess-3"),
+            t0 + Duration::from_secs(20)
+        ),
+        GatewayTransition::RecoveredNewSession
+    );
+
+    // Fatal Offline exits immediately.
+    assert_eq!(
+        grace.on_snapshot(
+            &Status::Offline("Discord refused the saved login.".into()),
+            true,
+            None,
+            t0 + Duration::from_secs(25),
+        ),
+        GatewayTransition::FatalOffline
+    );
+}
+
+#[test]
+fn concurrent_watches_survive_gateway_blip_network_degradation_and_voice_state_flicker() {
+    let t0 = std::time::Instant::now();
+    let mut watch_a_budget = ReconnectBudget::default();
+    let mut watch_b_budget = ReconnectBudget::default();
+    let mut watch_a_absent = None;
+    let mut watch_b_absent = None;
+
+    // 1. Both watches lose transport during a transient Gateway Offline -> both park, neither stops.
+    assert_eq!(
+        decide_watch_recovery(
+            false,
+            false,
+            false,
+            &mut watch_a_absent,
+            &mut watch_a_budget,
+            false,
+            t0
+        ),
+        WatchRecovery::ParkForGateway
+    );
+    assert_eq!(
+        decide_watch_recovery(
+            false,
+            false,
+            false,
+            &mut watch_b_absent,
+            &mut watch_b_budget,
+            false,
+            t0
+        ),
+        WatchRecovery::ParkForGateway
+    );
+
+    // 2. Gateway returns Online; during a 60s+ network degradation watches back off up to 20s
+    //    and never permanently drop after 4-5 failures while broadcasters remain live.
+    let mut now = t0 + Duration::from_secs(5);
+    let mut observed = Vec::new();
+    for _ in 0..8 {
+        match decide_watch_recovery(
+            true,
+            false,
+            true,
+            &mut watch_a_absent,
+            &mut watch_a_budget,
+            false,
+            now,
+        ) {
+            WatchRecovery::Reconnect(delay) => {
+                observed.push(delay.as_secs());
+                now += delay;
+            }
+            other => panic!("watch A must keep reconnecting while live: {other:?}"),
+        }
+    }
+    assert_eq!(observed, [1, 2, 4, 8, 15, 20, 20, 20]);
+
+    // After 60 s healthy, backoff resets back to 1 s.
+    watch_a_budget.mark_healthy(now);
+    assert_eq!(
+        decide_watch_recovery(
+            true,
+            false,
+            true,
+            &mut watch_a_absent,
+            &mut watch_a_budget,
+            false,
+            now + Duration::from_secs(61),
+        ),
+        WatchRecovery::Reconnect(Duration::from_secs(1))
+    );
+
+    // 3. Transient voice_state flicker (streamer_live == false briefly) uses grace recheck
+    //    instead of immediately killing watch B, then stops once confirmed past STREAMER_ABSENT_GRACE.
+    let flicker_start = now + Duration::from_secs(70);
+    assert_eq!(
+        decide_watch_recovery(
+            true,
+            false,
+            false,
+            &mut watch_b_absent,
+            &mut watch_b_budget,
+            false,
+            flicker_start
+        ),
+        WatchRecovery::Reconnect(STREAMER_ABSENT_RECHECK)
+    );
+    assert_eq!(
+        decide_watch_recovery(
+            true,
+            false,
+            false,
+            &mut watch_b_absent,
+            &mut watch_b_budget,
+            false,
+            flicker_start + Duration::from_secs(3),
+        ),
+        WatchRecovery::Reconnect(STREAMER_ABSENT_RECHECK)
+    );
+    assert_eq!(
+        decide_watch_recovery(
+            true,
+            false,
+            false,
+            &mut watch_b_absent,
+            &mut watch_b_budget,
+            false,
+            flicker_start + STREAMER_ABSENT_GRACE,
+        ),
+        WatchRecovery::Stop
+    );
+
+    // 4. Permanent StreamEnded stops immediately with zero grace.
+    assert_eq!(
+        decide_watch_recovery(
+            true,
+            true,
+            true,
+            &mut watch_a_absent,
+            &mut watch_a_budget,
+            false,
+            flicker_start
+        ),
+        WatchRecovery::Stop
+    );
+}

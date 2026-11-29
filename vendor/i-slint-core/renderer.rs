@@ -301,6 +301,9 @@ pub trait RendererSealed {
         Ok(())
     }
 
+    /// Clear all internal renderer caches (CPU and GPU) without destroying the window.
+    fn purge_caches(&self) {}
+
     /// Mark a given region as dirty regardless whether the items actually are dirty.
     ///
     /// Example: when a PopupWindow disappears, the region under the popup needs to be redrawn

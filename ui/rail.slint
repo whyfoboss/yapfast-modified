@@ -1,7 +1,7 @@
 import { DmHeading } from "yapfast/dm-heading.slint";
 import { ClientStyle } from "yapfast/style.slint";
 import { ListView, ScrollView } from "scrollview.slint";
-import { Theme, Tip, Middle, Label, Popup, Looks } from "theme.slint";
+import { Theme, ThemeStyle, TuiHeaderBar, AnimConfig, Tip, Middle, Label, Popup, Looks, I18n } from "theme.slint";
 import { Avatar, Nameplate, PictureStore, StatusText, StyledName, NameStyleRow, VoiceSpot, ServerTagChip } from "controls.slint";
 import { DiscordBadge } from "discord.slint";
 import { PersonRow, LivePill } from "voice.slint";
@@ -25,6 +25,7 @@ export struct ServerRow {
     folder: bool, open: bool, nested: bool, last: bool,
     /// The folder's colour, on a folder and its servers.
     tint: color,
+    folder-default-color: bool,
     /// A closed folder's first four servers.
     preview: [FolderServer],
     /// An unread DM above the servers, as in Discord: `id` is its room's,
@@ -99,7 +100,7 @@ export struct RoomRow {
 // needs at this size.
 component CallBubble inherits Rectangle {
     width: 20px; height: 20px; border-radius: self.width / 2;
-    background: Theme.rail;
+    background: ThemeStyle.rail-cards ? Theme.sidebar : Theme.rail;
     Rectangle {
         width: 16px; height: 16px; border-radius: self.width / 2;
         background: Theme.live;
@@ -169,10 +170,21 @@ export component RailItem inherits Rectangle {
     }
     // A picture only changes shape when lit, as in Discord.
     tile := Rectangle {
-        x: root.tile-left; width: root.tile-size; height: root.tile-size;
-        border-radius: ClientStyle.enabled ? 12px : root.lit ? 16px : 24px;
-        background: root.lit && root.shown-picture.width == 0 ? Theme.accent : Theme.raised;
-        animate border-radius, background { duration: 160ms; easing: ease-out; }
+        x: root.tile-left + Popup.hover-shift(pointer.has-hover) * 0.5;
+        y: (parent.height - self.height) / 2 + Popup.hover-lift(pointer.has-hover);
+        width: root.tile-size; height: root.tile-size;
+        border-radius: ThemeStyle.button-style == 0 && ThemeStyle.nav-indicator-style == 0 && ThemeStyle.panel-gap == 0px
+            ? (ClientStyle.enabled ? 12px : root.lit ? 16px : 24px)
+            : ThemeStyle.server-tile-radius == 0px ? 0px
+            : root.lit ? max(6px, ThemeStyle.server-tile-radius - 4px) : ThemeStyle.server-tile-radius;
+        background: root.lit && root.shown-picture.width == 0 ? Theme.accent
+            : ThemeStyle.rail-cards ? Theme.field : Theme.raised;
+        border-width: ThemeStyle.server-accent-ring && root.lit ? 2px : ThemeStyle.server-tile-border ? 1px : 0px;
+        border-color: (ThemeStyle.server-accent-ring && root.lit) || (ThemeStyle.server-tile-border && root.lit) ? Theme.accent : Theme.outline;
+        transform-scale: Popup.hover-scale(pointer.has-hover);
+        animate x, y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+        animate transform-scale { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: AnimConfig.hover-style == 5 ? ease-out-back : AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo; }
+        animate border-radius, background { duration: Theme.quick; easing: ease-out; }
         clip: true;
         if root.shown-picture.width > 0: Image {
             source: root.shown-picture; width: root.tile-size; height: root.tile-size; image-fit: cover;
@@ -180,10 +192,18 @@ export component RailItem inherits Rectangle {
         if root.icon.width > 0: Image {
             source: root.icon; width: root.icon-size; height: root.icon-size;
             colorize: root.lit ? Theme.on-accent : root.icon-color;
+            transform-rotation: Popup.hover-spin(pointer.has-hover, 8deg);
+            animate transform-rotation { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
         }
         if root.icon.width == 0 && root.shown-picture.width == 0: Text {
             text: root.initial; font-size: ClientStyle.enabled ? 16px : 17px; font-weight: ClientStyle.enabled ? 500 : 700;
             color: root.lit ? Theme.on-accent : Theme.text;
+        }
+        if Popup.hover-accent-sweep(true) && !ThemeStyle.server-tile-border && !ThemeStyle.server-accent-ring: Rectangle {
+            x: (parent.width - self.width) / 2; y: parent.height - 2px; height: 2px;
+            width: Popup.hover-accent-sweep(pointer.has-hover) ? parent.width - 8px : 0px;
+            border-radius: 1px; background: Theme.accent;
+            animate width { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
         }
         // The focus ring, drawn over the picture.
         Rectangle {
@@ -196,14 +216,14 @@ export component RailItem inherits Rectangle {
     // colour so it reads as a tag.
     if root.discord: DiscordBadge {
         x: root.tile-left - 2px; y: (parent.height - root.tile-size) / 2 - 2px;
-        size: 16px; ring: Theme.rail;
+        size: 16px; ring: ThemeStyle.rail-cards ? Theme.sidebar : Theme.rail;
     }
     if root.call: CallBubble { x: root.tile-left + root.tile-size + 3px - self.width; y: (parent.height - root.tile-size) / 2 - 3px; }
     // The mention count, on a ring of the rail's colour.
     if root.badge != "": Rectangle {
         x: root.tile-left + root.tile-size + 4px - self.width; y: (parent.height + root.tile-size) / 2 + 4px - self.height;
         width: max(16px, badge-text.preferred-width + 8px) + 6px; height: 16px + 6px; border-radius: self.height / 2;
-        background: Theme.rail;
+        background: ThemeStyle.rail-cards ? Theme.sidebar : Theme.rail;
         Rectangle {
             width: parent.width - 6px; height: parent.height - 6px; border-radius: self.height / 2;
             background: Theme.danger;
@@ -301,11 +321,30 @@ component FolderItem inherits Rectangle {
         animate height { duration: 200ms; easing: ease-out; }
     }
     tile := Rectangle {
-        x: root.tile-left; width: root.tile-size; height: root.tile-size; border-radius: ClientStyle.folder-radius;
-        background: root.open ? transparent : root.tint.with-alpha(pointer.has-hover ? 0.55 : 0.4);
+        x: root.tile-left + Popup.hover-shift(pointer.has-hover) * 0.5;
+        y: (parent.height - self.height) / 2 + Popup.hover-lift(pointer.has-hover);
+        width: root.tile-size; height: root.tile-size;
+        transform-scale: Popup.hover-scale(pointer.has-hover);
+        animate x, y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+        animate transform-scale { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: AnimConfig.hover-style == 5 ? ease-out-back : AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo; }
+        border-radius: ThemeStyle.server-tile-radius == 0px ? 0px
+            : ThemeStyle.button-style == 0 && ThemeStyle.nav-indicator-style == 0 && ThemeStyle.panel-gap == 0px ? ClientStyle.folder-radius
+            : min(ClientStyle.folder-radius, ThemeStyle.server-tile-radius + 2px);
+        property <color> custom-folder-bg: Theme.dark ? ThemeStyle.folder-surface : Theme.raised;
+        background: ThemeStyle.folder-surface != transparent
+            ? (pointer.has-hover ? (Theme.dark ? self.custom-folder-bg.brighter(0.15) : self.custom-folder-bg.darker(0.06)) : root.open ? transparent : self.custom-folder-bg)
+            : root.open ? transparent : root.tint.with-alpha(pointer.has-hover ? 0.55 : 0.4);
         animate background { duration: 160ms; easing: ease-out; }
         if root.open: Image {
             source: @image-url("icons/folder.svg"); width: 24px; height: 24px; colorize: root.tint;
+            transform-rotation: Popup.hover-spin(pointer.has-hover, 8deg);
+            animate transform-rotation { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
+        }
+        if Popup.hover-accent-sweep(true) && !ThemeStyle.server-tile-border && !ThemeStyle.server-accent-ring: Rectangle {
+            x: (parent.width - self.width) / 2; y: parent.height - 2px; height: 2px;
+            width: Popup.hover-accent-sweep(pointer.has-hover) ? parent.width - 10px : 0px;
+            border-radius: 1px; background: Theme.accent;
+            animate width { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
         }
         if !root.open: Rectangle {
             for server[index] in root.servers: Avatar {
@@ -325,13 +364,13 @@ component FolderItem inherits Rectangle {
     // Its servers are Discord's, so it carries Discord's mark as they do.
     if !root.open: DiscordBadge {
         x: root.tile-left - 2px; y: (parent.height - root.tile-size) / 2 - 2px;
-        size: 16px; ring: Theme.rail;
+        size: 16px; ring: ThemeStyle.rail-cards ? Theme.sidebar : Theme.rail;
     }
     if root.call && !root.open: CallBubble { x: root.tile-left + root.tile-size + 3px - self.width; y: (parent.height - root.tile-size) / 2 - 3px; }
     if root.badge != "" && !root.open: Rectangle {
         x: root.tile-left + root.tile-size + 4px - self.width; y: (parent.height + root.tile-size) / 2 + 4px - self.height;
         width: max(16px, badge-text.preferred-width + 8px) + 6px; height: 16px + 6px; border-radius: self.height / 2;
-        background: Theme.rail;
+        background: ThemeStyle.rail-cards ? Theme.sidebar : Theme.rail;
         Rectangle {
             width: parent.width - 6px; height: parent.height - 6px; border-radius: self.height / 2;
             background: Theme.danger;
@@ -396,7 +435,7 @@ export component StatusDot inherits Rectangle {
     width: 16px; height: 16px; border-radius: 8px;
     background: root.mobile ? transparent : root.ring;
     accessible-role: image;
-    accessible-label: root.presence == "dnd" ? "Do not disturb" : root.presence == "idle" ? "Idle" : root.presence == "online" ? "Online" : root.mobile ? "Online on mobile" : "Offline";
+    accessible-label: root.presence == "dnd" ? I18n.t("Do not disturb", "Не беспокоить") : root.presence == "idle" ? I18n.t("Idle", "Не активен") : root.presence == "online" ? I18n.t("Online", "В сети") : root.mobile ? I18n.t("Online on mobile", "В сети с телефона") : I18n.t("Offline", "Не в сети");
     // Idle is Discord's yellow whatever the accent is, and its moon a size larger.
     if !root.mobile: Rectangle {
         width: root.presence == "idle" ? 12px : 10px; height: self.width; border-radius: self.width / 2;
@@ -502,20 +541,52 @@ export component ChannelRow inherits Rectangle {
     property <bool> in-voice: root.voice-channel != "";
     property <bool> has-detail: root.detail != "" || root.detail-emoji != "";
     property <bool> offers-wave: root.wave != "" && (pointer.has-hover || root.selected);
-    property <length> hover-shift: (Looks.better-animations && pointer.has-hover) ? 6px : 0px;
+    property <length> hover-shift: Popup.hover-shift(pointer.has-hover);
     animate hover-shift { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out; }
-    height: root.person ? ClientStyle.dm-row-height : ClientStyle.channel-row-height;
-    border-radius: 6px;
+    height: root.person
+        ? (ThemeStyle.compact-density ? min(36px, ClientStyle.dm-row-height) : ClientStyle.dm-row-height)
+        : (ThemeStyle.compact-density ? min(28px, ClientStyle.channel-row-height) : ClientStyle.channel-row-height);
+    border-radius: ThemeStyle.nav-indicator-style == 2 ? self.height / 2
+        : ThemeStyle.nav-indicator-style == 3 ? 0px
+        : ThemeStyle.button-radius == 0px ? 0px : min(10px, max(3px, ThemeStyle.button-radius));
     background: root.voice-drop-hovered ? Theme.accent.with-alpha(0.25) : (root.selected || root.voice-connected) ? Theme.active : pointer.has-hover ? Theme.hover : transparent;
     animate background { duration: (Looks.better-animations ? 120ms : 90ms); }
-    border-width: root.voice-drop-hovered ? 2px : focus.has-focus ? 2px : root.voice-drop-target ? 1px : 0px;
-    border-color: root.voice-drop-hovered ? Theme.accent : focus.has-focus ? Theme.accent : root.voice-drop-target ? Theme.accent.with-alpha(0.45) : transparent;
+    border-width: root.voice-drop-hovered ? 2px : focus.has-focus ? 2px : root.voice-drop-target ? 1px
+        : (root.selected && ThemeStyle.nav-indicator-style == 3) ? 1px : 0px;
+    border-color: root.voice-drop-hovered ? Theme.accent
+        : focus.has-focus ? (ThemeStyle.subtle-control-borders ? Theme.outline.brighter(0.35) : Theme.accent)
+        : (root.selected && ThemeStyle.nav-indicator-style == 3) ? Theme.accent.with-alpha(0.6)
+        : root.voice-drop-target ? Theme.accent.with-alpha(0.45) : transparent;
     animate border-color { duration: (Looks.better-animations ? 120ms : 0ms); }
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
     forward-focus: focus;
-    property <color> ink: root.danger ? Theme.danger : root.locked ? (root.selected ? Theme.muted : Theme.faint) : root.selected || root.voice-connected || root.unread ? Theme.text : pointer.has-hover ? Theme.secondary : Theme.muted;
+    property <color> ink: root.danger ? Theme.danger
+        : ThemeStyle.accent-headings && !root.person ? (
+            root.locked ? Theme.accent.with-alpha(0.45)
+            : (root.selected || root.voice-connected || root.unread) ? Theme.accent-hover
+            : pointer.has-hover ? Theme.link : Theme.accent
+        )
+        : root.locked ? (root.selected ? Theme.muted : Theme.faint)
+        : ThemeStyle.accent-headings && (root.selected || root.voice-connected || root.unread) ? Theme.accent.mix(Theme.text, 0.45)
+        : root.selected || root.voice-connected || root.unread ? Theme.text
+        : pointer.has-hover ? Theme.secondary : Theme.muted;
+    // VS Code Dark+, Discord Dark, Win11 Fluent, DiscordNight bar, or System24 selection stripe.
+    if (root.selected || root.voice-connected) && ThemeStyle.flat-monolith: Rectangle {
+        x: 0px; y: 0px;
+        width: 3px; height: parent.height;
+        border-radius: 0px;
+        background: Theme.accent;
+    }
+    if (root.selected || root.voice-connected) && !ThemeStyle.flat-monolith && (ThemeStyle.nav-indicator-style == 1 || ThemeStyle.nav-indicator-style == 3 || ThemeStyle.nav-indicator-style == 4): Rectangle {
+        x: 0px;
+        y: ThemeStyle.nav-indicator-style == 4 ? (parent.height - self.height) / 2 : ThemeStyle.nav-indicator-style == 3 ? 2px : 5px;
+        width: ThemeStyle.nav-indicator-style == 3 ? 2px : 3px;
+        height: ThemeStyle.nav-indicator-style == 4 ? 16px : max(8px, parent.height - (ThemeStyle.nav-indicator-style == 3 ? 4px : 10px));
+        border-radius: ThemeStyle.nav-indicator-style == 3 ? 0px : 1.5px;
+        background: Theme.accent;
+    }
     // Discord's client draws a DM row's plate only while the row is selected,
     // pointed at or focused, so a long list holds none. It stops short of the
     // focus ring.
@@ -533,6 +604,12 @@ export component ChannelRow inherits Rectangle {
         // A thread sits further in, past the line from its channel.
         x: root.thread ? -36px : -8px; y: (parent.height - self.height) / 2; width: 4px; height: 8px;
         border-top-right-radius: 4px; border-bottom-right-radius: 4px; background: Theme.text;
+    }
+    if Popup.hover-accent-sweep(true): Rectangle {
+        x: 0px; y: (parent.height - self.height) / 2; width: 3px;
+        height: Popup.hover-accent-sweep(pointer.has-hover) ? parent.height - 8px : 0px;
+        border-radius: 1.5px; background: Theme.accent;
+        animate height { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
     }
     focus := FocusScope {
         key-pressed(event) => {
@@ -576,31 +653,52 @@ export component ChannelRow inherits Rectangle {
             }
             // The row's contents sit in its pointer area, so a voice spot in
             // them takes its own clicks while the row stays hovered.
-            HorizontalLayout {
-                padding-left: 8px; padding-right: 8px; spacing: root.person ? 12px : 8px;
-                opacity: root.muted && !root.selected && !pointer.has-hover ? 0.5 : 1;
-                if root.person: Middle {
-                    Avatar {
-                        size: 32px; initial: root.initial; tint: root.tint; picture: root.picture; picture-url: root.picture-url;
-                        decoration-url: root.decoration-url; animate: pointer.has-hover;
-                        if root.discord: DiscordBadge {
-                            x: -2px; y: -2px; size: 13px;
-                            ring: root.selected ? Theme.active : pointer.has-hover ? Theme.hover : Theme.sidebar;
-                        }
-                        if root.presence != "": StatusDot {
-                            x: 20px; y: 20px; presence: root.presence;
-                            ring: root.selected ? Theme.active : pointer.has-hover ? Theme.hover : Theme.sidebar;
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                y: !root.person ? Popup.hover-lift(pointer.has-hover) : 0px;
+                transform-scale: !root.person && AnimConfig.hover-style == 2 ? Popup.hover-row-scale(pointer.has-hover) : 1.0;
+                transform-origin: { x: 16px, y: self.height / 2 };
+                animate y, transform-scale { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+                HorizontalLayout {
+                    width: parent.width; height: parent.height;
+                    padding-left: 8px; padding-right: 8px; spacing: root.person ? 12px : 8px;
+                    opacity: root.muted && !root.selected && !pointer.has-hover ? 0.5 : 1;
+                    if root.person: Middle {
+                        Avatar {
+                            size: 32px; initial: root.initial; tint: root.tint; picture: root.picture; picture-url: root.picture-url;
+                            decoration-url: root.decoration-url; animate: pointer.has-hover;
+                            if root.discord: DiscordBadge {
+                                x: -2px; y: -2px; size: 13px;
+                                ring: root.selected ? Theme.active : pointer.has-hover ? Theme.hover : Theme.sidebar;
+                            }
+                            if root.presence != "": StatusDot {
+                                x: 20px; y: 20px; presence: root.presence;
+                                ring: root.selected ? Theme.active : pointer.has-hover ? Theme.hover : Theme.sidebar;
+                            }
                         }
                     }
-                }
-                if !root.person && !root.thread: Image { source: root.icon; width: 20px; image-fit: contain; colorize: root.danger ? Theme.danger : (root.voice-connected || (root.selected && ClientStyle.enabled)) ? Theme.text : root.selected || root.unread ? Theme.secondary : Theme.faint; }
+                    if !root.person && !root.thread: Image {
+                        source: root.icon; width: 20px; image-fit: contain;
+                        colorize: root.danger ? Theme.danger
+                            : ThemeStyle.accent-headings ? (
+                                root.locked ? Theme.accent.with-alpha(0.45)
+                                : (root.voice-connected || root.selected || root.unread || pointer.has-hover) ? Theme.accent-hover
+                                : Theme.accent
+                            )
+                            : (root.voice-connected || (root.selected && ClientStyle.enabled)) ? Theme.text
+                            : root.selected || root.unread ? Theme.secondary : Theme.faint;
+                        transform-scale: AnimConfig.hover-style == 2 ? 1.0 : Popup.hover-scale(pointer.has-hover);
+                        transform-rotation: Popup.hover-spin(pointer.has-hover, 8deg);
+                        animate transform-scale, transform-rotation { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
+                    }
                 text-column := VerticalLayout {
                     alignment: center; spacing: 0px; horizontal-stretch: 1;
                     HorizontalLayout {
                         padding-left: root.hover-shift;
                         alignment: start; spacing: 4px;
                         if root.name-style.length == 0: Text {
-                            text: root.text; color: root.ink; font-size: ClientStyle.text-size; font-weight: ClientStyle.enabled ? 500 : root.unread ? 700 : root.selected ? 700 : 500;
+                            text: root.text; accessible-label: root.text; color: root.ink; font-size: ClientStyle.text-size; font-weight: ClientStyle.enabled ? 500 : root.unread ? 700 : root.selected ? 700 : 500;
                             vertical-alignment: center; overflow: elide; horizontal-stretch: 0;
                         }
                         if root.name-style.length > 0: StyledName {
@@ -611,17 +709,17 @@ export component ChannelRow inherits Rectangle {
                             Rectangle {
                                 // Discord's verified-style badge: blurple, 16px, a check and OFFICIAL.
                                 height: 16px; width: official-text.preferred-width + 24px; border-radius: 4px; background: Theme.accent;
-                                accessible-role: AccessibleRole.text; accessible-label: "OFFICIAL";
+                                accessible-role: AccessibleRole.text; accessible-label: I18n.t("OFFICIAL", "ОФИЦИАЛЬНО");
                                 HorizontalLayout {
                                     padding-left: 4px; padding-right: 4px; spacing: 2px; alignment: center;
                                     Middle { Image { source: @image-url("icons/check.svg"); width: 12px; height: 12px; colorize: Theme.on-accent; accessible-role: none; } }
-                                    official-text := Text { text: "OFFICIAL"; color: Theme.on-accent; font-size: 10px; font-weight: 700; vertical-alignment: center; }
+                                    official-text := Text { text: I18n.t("OFFICIAL", "ОФИЦ."); color: Theme.on-accent; font-size: 10px; font-weight: 700; vertical-alignment: center; }
                                 }
                             }
                         }
                     }
                     if root.official && !root.has-detail && !root.in-voice: Text {
-                        text: "Official Discord Message"; color: Theme.muted; font-size: 12px; overflow: elide;
+                        text: I18n.t("Official Discord Message", "Официальное сообщение Discord"); color: Theme.muted; font-size: 12px; overflow: elide;
                     }
                     // Their voice channel in full when nothing else is said here,
                     // else a speaker before what is, as the friends list has it.
@@ -646,12 +744,12 @@ export component ChannelRow inherits Rectangle {
                     Rectangle {
                         height: 24px; width: wave-label.preferred-width + 40px; border-radius: 4px;
                         background: wave-touch.has-hover ? Theme.accent-hover : Theme.accent;
-                        accessible-role: button; accessible-label: "Wave";
+                        accessible-role: button; accessible-label: I18n.t("Wave", "Помахать");
                         accessible-action-default => { root.waved(); }
                         HorizontalLayout {
                             padding-left: 8px; padding-right: 8px; spacing: 4px; alignment: center;
                             Middle { Image { source: @image-url("icons/hand.svg"); width: 14px; height: 14px; colorize: Theme.on-accent; accessible-role: none; } }
-                            wave-label := Text { text: "Wave"; color: Theme.on-accent; font-size: 12px; font-weight: 500; vertical-alignment: center; }
+                            wave-label := Text { text: I18n.t("Wave", "Помахать"); color: Theme.on-accent; font-size: 12px; font-weight: 500; vertical-alignment: center; }
                         }
                         wave-touch := TouchArea {
                             mouse-cursor: MouseCursor.pointer;
@@ -661,7 +759,7 @@ export component ChannelRow inherits Rectangle {
                 }
                 if root.call: Image {
                     source: @image-url("icons/phone.svg"); width: 16px; image-fit: contain; colorize: Theme.live;
-                    accessible-role: image; accessible-label: "In a call";
+                    accessible-role: image; accessible-label: I18n.t("In a call", "В звонке");
                 }
                 if root.pinned: Image {
                     source: @image-url("icons/pin.svg"); width: 14px; image-fit: contain; colorize: Theme.faint;
@@ -681,7 +779,7 @@ export component ChannelRow inherits Rectangle {
                         width: 24px; height: 24px; border-radius: 6px;
                         background: chat-pointer.has-hover ? Theme.overlay.with-alpha(0.08) : transparent;
                         accessible-role: button;
-                        accessible-label: "Open chat";
+                        accessible-label: I18n.t("Open chat", "Открыть чат");
                         accessible-action-default => { root.open-chat(); }
                         chat-icon := Image {
                             source: @image-url("icons/message-square-text.svg"); width: 16px; height: 16px;
@@ -692,13 +790,14 @@ export component ChannelRow inherits Rectangle {
                             clicked => { Tip.text = ""; root.open-chat(); }
                             changed has-hover => {
                                 if self.has-hover {
-                                    Tip.text = "Open chat";
+                                    Tip.text = I18n.t("Open chat", "Открыть чат");
                                     Tip.side = 0;
                                     Tip.x = chat-icon.absolute-position.x + chat-icon.width / 2;
                                     Tip.y = chat-icon.absolute-position.y;
-                                } else if Tip.text == "Open chat" {
+                                } else if Tip.text == I18n.t("Open chat", "Открыть чат") {
                                     Tip.text = "";
                                 }
+                            }
                             }
                         }
                     }
@@ -733,18 +832,27 @@ component CategoryHeading inherits Rectangle {
     // Discord keeps 17px above a category's name, then 21px for its line.
     height: 38px;
     accessible-role: button;
-    accessible-label: root.text + (root.collapsed ? ", collapsed" : ", expanded");
+    accessible-label: root.text + (root.collapsed ? I18n.t(", collapsed", ", свёрнуто") : I18n.t(", expanded", ", развёрнуто"));
     accessible-action-default => { root.toggled(); }
     forward-focus: focus;
     /// This account may create a channel in it, which a "+" offers while the
     /// pointer is over it.
     in property <bool> can-create;
     callback create;
-    property <color> ink: touch.has-hover ? Theme.secondary : Theme.muted;
+    property <color> ink: ThemeStyle.accent-headings || ThemeStyle.tui-chrome
+        ? (touch.has-hover ? Theme.accent-hover : Theme.accent)
+        : touch.has-hover ? (ThemeStyle.spotify-dock ? Theme.text : Theme.secondary)
+        : ThemeStyle.spotify-dock ? Theme.text.with-alpha(0.85)
+        : Theme.muted;
     HorizontalLayout {
         padding-left: 16px; padding-right: 8px; padding-top: 17px; spacing: 4px;
         Text {
-            text: root.text; color: root.ink; font-size: 14px; font-weight: 600; letter-spacing: 0px;
+            text: ThemeStyle.tui-chrome ? "> " + root.text.to-uppercase() : root.text;
+            accessible-label: root.text; color: root.ink;
+            font-family: ThemeStyle.tui-chrome ? "Consolas" : ThemeStyle.font-family;
+            font-size: ThemeStyle.tui-chrome ? 11px : 12px;
+            font-weight: ThemeStyle.tui-chrome ? 700 : 600;
+            letter-spacing: ThemeStyle.tui-chrome ? 0.5px : 0px;
             vertical-alignment: center; overflow: elide; horizontal-stretch: 0;
         }
         Image {
@@ -834,7 +942,7 @@ export component ServerHeader inherits Rectangle {
     border-radius: 6px;
     background: touch.has-hover || root.open ? Theme.hover : transparent;
     accessible-role: button;
-    accessible-label: root.name + ", server menu";
+    accessible-label: root.name + I18n.t(", server menu", ", меню сервера");
     accessible-action-default => { root.clicked(); }
     keys := FocusScope {
         key-pressed(event) => {
@@ -862,14 +970,15 @@ export component ServerHeader inherits Rectangle {
         HorizontalLayout {
             spacing: ClientStyle.enabled ? 0px : 6px;
             Text {
-                text: root.name; font-size: ClientStyle.text-size;
-                font-weight: ClientStyle.enabled ? 600 : 700;
-                color: root.on-banner ? #ffffff : Theme.text;
+                text: root.name; accessible-label: root.name; font-size: ThemeStyle.tui-chrome ? 14px : ClientStyle.text-size;
+                font-family: ThemeStyle.font-family;
+                font-weight: ThemeStyle.spotify-dock ? 700 : ClientStyle.enabled ? 600 : 700;
+                color: root.on-banner ? #ffffff : ThemeStyle.accent-headings ? Theme.accent : Theme.text;
                 vertical-alignment: center; overflow: elide;
             }
             Image {
                 source: @image-url("icons/chevron-down.svg"); width: ClientStyle.enabled ? 16px : 20px; height: ClientStyle.enabled ? 16px : 20px; y: (parent.height - self.height) / 2;
-                colorize: root.on-banner ? #ffffff : ClientStyle.enabled ? Theme.secondary : Theme.muted; transform-rotation: root.open ? 180deg : 0deg;
+                colorize: root.on-banner ? #ffffff : ThemeStyle.accent-headings ? Theme.link : ClientStyle.enabled ? Theme.secondary : Theme.muted; transform-rotation: root.open ? 180deg : 0deg;
                 animate transform-rotation { duration: 120ms; easing: ease-out; }
             }
         }
@@ -879,7 +988,8 @@ export component ServerHeader inherits Rectangle {
         clicked => { keys.focus(); root.clicked(); }
     }
     if keys.has-focus: Rectangle {
-        border-radius: root.border-radius; border-width: 2px; border-color: Theme.accent;
+        border-radius: root.border-radius; border-width: 2px;
+        border-color: ThemeStyle.subtle-control-borders ? Theme.outline.brighter(0.35) : Theme.accent;
     }
 }
 
@@ -891,7 +1001,7 @@ component ReadAllButton inherits Rectangle {
     background: area.has-hover ? Theme.hover : Theme.raised;
     animate background { duration: Theme.quick; }
     accessible-role: button;
-    accessible-label: "Read all";
+    accessible-label: I18n.t("Read all", "Прочитать всё");
     accessible-action-default => { root.clicked(); }
 
     area := TouchArea {
@@ -979,140 +1089,173 @@ export component ServerRail inherits Rectangle {
     /// Whether the "+" at the foot offers to join a Discord server.
     in property <bool> can-join;
     callback join-server;
-    width: 72px; background: Theme.rail;
+    width: 72px; background: ThemeStyle.rail-cards ? Theme.edge : Theme.rail;
+    border-radius: ThemeStyle.rail-cards ? 0px : ThemeStyle.rail-radius;
+    border-width: ThemeStyle.panel-border-width;
+    border-color: Theme.outline;
+    clip: !ThemeStyle.rail-cards && ThemeStyle.rail-radius > 0px;
+    if ThemeStyle.tui-chrome: TuiHeaderBar {
+        x: ThemeStyle.panel-border-width; y: ThemeStyle.panel-border-width; z: 3;
+        width: max(0px, parent.width - 2 * ThemeStyle.panel-border-width);
+        label: "~ SYS";
+    }
     VerticalLayout {
-        padding-top: 12px; padding-bottom: 12px; spacing: 8px;
-        RailItem {
-            // The app's logo, as Discord puts its own here.
-            icon: @image-url("icons/logo.svg"); icon-color: Theme.accent; icon-size: ClientStyle.enabled ? 24px : 32px;
-            label: "Direct messages" + (root.dms-badge != "" ? ", " + root.dms-badge + " waiting" : root.dms-unread ? ", unread" : "");
-            tip: "Direct messages";
-            selected: root.dms-selected; unread: root.dms-unread; badge: root.dms-badge;
-            clicked => { root.navigate-dms(); }
-        }
-        if root.read-all-enabled: HorizontalLayout {
-            alignment: center;
-            ReadAllButton {
-                clicked => { root.read-all(); }
+        padding-top: ThemeStyle.rail-cards ? 0px : ThemeStyle.tui-chrome ? 26px : 12px;
+        padding-bottom: ThemeStyle.rail-cards ? 0px : 12px;
+        spacing: ThemeStyle.rail-cards ? ThemeStyle.panel-gap : 8px;
+        Rectangle {
+            background: ThemeStyle.rail-cards ? Theme.sidebar : transparent;
+            border-radius: ThemeStyle.rail-cards ? ThemeStyle.panel-radius : 0px;
+            clip: ThemeStyle.rail-cards;
+            VerticalLayout {
+                padding-top: ThemeStyle.rail-cards ? 10px : 0px;
+                padding-bottom: ThemeStyle.rail-cards ? 10px : 0px;
+                spacing: 8px;
+                RailItem {
+                    // The app's logo, as Discord puts its own here.
+                    icon: @image-url("icons/logo.svg"); icon-color: ThemeStyle.rail-cards ? Theme.text : Theme.accent; icon-size: ClientStyle.enabled ? 24px : 32px;
+                    label: I18n.t("Direct messages", "Личные сообщения") + (root.dms-badge != "" ? ", " + root.dms-badge + I18n.t(" waiting", " непрочит.") : root.dms-unread ? I18n.t(", unread", ", есть непрочитанные") : "");
+                    tip: I18n.t("Direct messages", "Личные сообщения");
+                    selected: root.dms-selected; unread: root.dms-unread; badge: root.dms-badge;
+                    clicked => { root.navigate-dms(); }
+                }
+                if root.read-all-enabled: HorizontalLayout {
+                    alignment: center;
+                    ReadAllButton {
+                        clicked => { root.read-all(); }
+                    }
+                }
+                if ClientStyle.enabled && ThemeStyle.show-dividers && !ThemeStyle.rail-cards: Rectangle {
+                    height: 1px;
+                    Rectangle { width: 32px; height: 1px; background: Theme.outline; }
+                }
             }
         }
-        if ClientStyle.enabled: Rectangle {
-            height: 1px;
-            Rectangle { width: 32px; height: 1px; background: Theme.outline; }
-        }
-        // Keep dragged items alive while the rail scrolls. Unread DMs scroll with them.
-        list := ScrollView {
+        Rectangle {
             vertical-stretch: 1;
-            expand-scrollbars: false;
-            content-height: rail-items.preferred-height;
-            rail-items := VerticalLayout {
-            width: list.visible-width;
-            for server[index] in root.servers: server-slot := Rectangle {
-                TouchArea {
-                    scroll-event(event) => {
-                        if event.delta-y != 0 {
-                            list.content-y = max(min(0px, list.visible-height - list.content-height), min(0px, list.content-y + event.delta-y));
-                            return accept;
+            background: ThemeStyle.rail-cards ? Theme.sidebar : transparent;
+            border-radius: ThemeStyle.rail-cards ? ThemeStyle.panel-radius : 0px;
+            clip: ThemeStyle.rail-cards;
+            VerticalLayout {
+                padding-top: ThemeStyle.rail-cards ? 10px : 0px;
+                padding-bottom: ThemeStyle.rail-cards ? 10px : 0px;
+                spacing: 8px;
+                // Keep dragged items alive while the rail scrolls. Unread DMs scroll with them.
+                list := ScrollView {
+                    vertical-stretch: 1;
+                    expand-scrollbars: false;
+                    content-height: rail-items.preferred-height;
+                    rail-items := VerticalLayout {
+                    width: list.visible-width;
+                    for server[index] in root.servers: server-slot := Rectangle {
+                        TouchArea {
+                            scroll-event(event) => {
+                                if event.delta-y != 0 {
+                                    list.content-y = max(min(0px, list.visible-height - list.content-height), min(0px, list.content-y + event.delta-y));
+                                    return accept;
+                                }
+                                reject
+                            }
                         }
-                        reject
+                        property <color> folder-tint: server.folder-default-color ? ThemeStyle.default-folder-color : server.tint;
+                        property <length> middle: self.absolute-position.y + self.height / 2;
+                        property <bool> picture-nearby:
+                            self.absolute-position.y + self.height > list.absolute-position.y - ClientStyle.rail-tile
+                            && self.absolute-position.y < list.absolute-position.y + list.visible-height + ClientStyle.rail-tile;
+                        property <bool> pointed: root.drag-id != "" && !server.dm && !server.divider
+                            && root.within-rail(root.drag-x, root.drag-y)
+                            && root.drag-y >= self.absolute-position.y && root.drag-y < self.absolute-position.y + self.height;
+                        function report-target() {
+                            if self.pointed {
+                                root.target-id = server.id;
+                                root.target-middle = self.middle;
+                            } else if root.target-id == server.id {
+                                root.target-id = "";
+                            }
+                        }
+                        changed pointed => { self.report-target(); }
+                        changed middle => { self.report-target(); }
+                        // Home already has a pinned separator. Keep the model's line
+                        // only when it separates unread DMs from servers below them.
+                        height: server.divider ? (ClientStyle.enabled && index == 0 ? 0px : (ClientStyle.enabled ? 1px : 2px) + 8px) : (server.folder ? ClientStyle.folder-tile : ClientStyle.rail-tile) + (ClientStyle.enabled && ((server.folder && server.open) || (server.nested && server.last)) ? 4px : 0px) + (ClientStyle.enabled && server.folder && server.open ? 0px : 8px);
+                        if server.divider && (!ClientStyle.enabled || index > 0): Rectangle {
+                            x: (72px - self.width) / 2; y: 0px; width: 32px; height: ClientStyle.enabled ? 1px : 2px; border-radius: ClientStyle.enabled ? 0px : 1px; background: ClientStyle.enabled ? Theme.outline : Theme.line;
+                        }
+                        // An open folder's servers sit on a strip of its colour,
+                        // from its folder down to its last server.
+                        if server.open || server.nested: Rectangle {
+                            x: (72px - ClientStyle.folder-tile) / 2; y: 0px; width: ClientStyle.folder-tile; height: server.last ? ClientStyle.rail-tile + (ClientStyle.enabled ? 4px : 0px) : parent.height;
+                            border-top-left-radius: server.open ? (ClientStyle.enabled ? 12px : 16px) : 0px;
+                            border-top-right-radius: self.border-top-left-radius;
+                            border-bottom-left-radius: server.last ? (ClientStyle.enabled ? 12px : 16px) : 0px;
+                            border-bottom-right-radius: self.border-bottom-left-radius;
+                            background: ThemeStyle.folder-surface != transparent ? ThemeStyle.folder-surface : server-slot.folder-tint.with-alpha(0.16);
+                        }
+                        if server.folder: FolderItem {
+                            y: 0px;
+                            label: server.name + I18n.t(" folder, ", " — папка, ") + (server.open ? I18n.t("open", "открыта") : I18n.t("closed", "закрыта")) + (server.call && !server.open ? I18n.t(", in a call", ", в звонке") : "")
+                                + (server.badge != "" ? ", " + server.badge + I18n.t(" mentions", " упомин.") : server.unread ? I18n.t(", unread", ", непрочитано") : "");
+                            tip: server.name;
+                            open: server.open; tint: server-slot.folder-tint;
+                            servers: server-slot.picture-nearby ? server.preview : [];
+                            selected: server.selected; unread: server.unread; badge: server.badge; call: server.call;
+                            clicked => { root.toggle-folder(server.id); }
+                            drag-start => { root.target-id = ""; root.drag-id = server.id; }
+                            drag-move(x, y) => { root.drag-x = x; root.drag-y = y; }
+                            drag-end(x, y) => { root.finish-drag(server.id, x, y); }
+                            context-menu(x, y) => { root.open-server-menu(server.id, x, y); }
+                        }
+                        if server.dm: RailItem {
+                            y: 0px;
+                            initial: server.initial;
+                            picture-url: server-slot.picture-nearby ? server.picture-url : "";
+                            label: server.name + (server.discord && root.matrix-build ? ", Discord" : "")
+                                + (server.badge != "" ? ", " + server.badge + I18n.t(" unread", " непрочит.") : I18n.t(", unread", ", непрочитано"));
+                            tip: server.discord && root.matrix-build ? server.name + " (Discord)" : server.name;
+                            unread: true; badge: server.badge; discord: server.discord;
+                            clicked => { root.open-dm(server.id); }
+                            context-menu(x, y) => { root.open-server-menu(server.id, x, y); }
+                        }
+                        if !server.folder && !server.dm && !server.divider: RailItem {
+                            y: 0px;
+                            reorderable: true;
+                            server-tip: true;
+                            initial: server.initial; picture: server.picture;
+                            picture-url: server-slot.picture-nearby ? server.picture-url : "";
+                            label: server.name + (server.discord && root.matrix-build ? ", Discord" : "") + (server.unavailable ? I18n.t(", unavailable", ", недоступен") : "")
+                                + (server.call ? I18n.t(", in a call", ", в звонке") : "")
+                                + (server.badge != "" ? ", " + server.badge + I18n.t(" mentions", " упомин.") : server.unread ? I18n.t(", unread", ", непрочитано") : "");
+                            tip: server.unavailable ? server.name + I18n.t(" (unavailable in a Discord outage)", " (недоступен из-за сбоя Discord)") : server.discord && root.matrix-build ? server.name + " (Discord)" : server.name;
+                            selected: server.selected; unread: server.unread; badge: server.badge; discord: server.discord;
+                            call: server.call;
+                            opacity: server.unavailable || root.drag-id == server.id ? 0.5 : 1;
+                            clicked => { root.navigate-server(server.id); }
+                            context-menu(x, y) => { root.open-server-menu(server.id, x, y); }
+                            drag-start(x, y, picture) => {
+                                root.target-id = "";
+                                root.drag-id = server.id;
+                                root.grab-x = x;
+                                root.grab-y = y;
+                                root.preview-picture = picture;
+                                root.preview-initial = server.initial;
+                                root.preview-active = true;
+                            }
+                            drag-move(x, y) => { root.drag-x = x; root.drag-y = y; }
+                            drag-end(x, y) => { root.finish-drag(server.id, x, y); }
+                        }
+                        if server-slot.pointed && root.drag-id != server.id: Rectangle {
+                            x: 9px; y: root.drag-y < server-slot.middle ? 0px : parent.height - 2px;
+                            width: parent.width - 18px; height: 2px; border-radius: 1px; background: Theme.accent;
+                        }
+                    }
                     }
                 }
-                property <length> middle: self.absolute-position.y + self.height / 2;
-                property <bool> picture-nearby:
-                    self.absolute-position.y + self.height > list.absolute-position.y - ClientStyle.rail-tile
-                    && self.absolute-position.y < list.absolute-position.y + list.visible-height + ClientStyle.rail-tile;
-                property <bool> pointed: root.drag-id != "" && !server.dm && !server.divider
-                    && root.within-rail(root.drag-x, root.drag-y)
-                    && root.drag-y >= self.absolute-position.y && root.drag-y < self.absolute-position.y + self.height;
-                function report-target() {
-                    if self.pointed {
-                        root.target-id = server.id;
-                        root.target-middle = self.middle;
-                    } else if root.target-id == server.id {
-                        root.target-id = "";
-                    }
-                }
-                changed pointed => { self.report-target(); }
-                changed middle => { self.report-target(); }
-                // Home already has a pinned separator. Keep the model's line
-                // only when it separates unread DMs from servers below them.
-                height: server.divider ? (ClientStyle.enabled && index == 0 ? 0px : (ClientStyle.enabled ? 1px : 2px) + 8px) : (server.folder ? ClientStyle.folder-tile : ClientStyle.rail-tile) + (ClientStyle.enabled && ((server.folder && server.open) || (server.nested && server.last)) ? 4px : 0px) + (ClientStyle.enabled && server.folder && server.open ? 0px : 8px);
-                if server.divider && (!ClientStyle.enabled || index > 0): Rectangle {
-                    x: (72px - self.width) / 2; y: 0px; width: 32px; height: ClientStyle.enabled ? 1px : 2px; border-radius: ClientStyle.enabled ? 0px : 1px; background: ClientStyle.enabled ? Theme.outline : Theme.line;
-                }
-                // An open folder's servers sit on a strip of its colour,
-                // from its folder down to its last server.
-                if server.open || server.nested: Rectangle {
-                    x: (72px - ClientStyle.folder-tile) / 2; y: 0px; width: ClientStyle.folder-tile; height: server.last ? ClientStyle.rail-tile + (ClientStyle.enabled ? 4px : 0px) : parent.height;
-                    border-top-left-radius: server.open ? (ClientStyle.enabled ? 12px : 16px) : 0px;
-                    border-top-right-radius: self.border-top-left-radius;
-                    border-bottom-left-radius: server.last ? (ClientStyle.enabled ? 12px : 16px) : 0px;
-                    border-bottom-right-radius: self.border-bottom-left-radius;
-                    background: server.tint.with-alpha(0.16);
-                }
-                if server.folder: FolderItem {
-                    y: 0px;
-                    label: server.name + " folder, " + (server.open ? "open" : "closed") + (server.call && !server.open ? ", in a call" : "")
-                        + (server.badge != "" ? ", " + server.badge + " mentions" : server.unread ? ", unread" : "");
-                    tip: server.name;
-                    open: server.open; tint: server.tint;
-                    servers: server-slot.picture-nearby ? server.preview : [];
-                    selected: server.selected; unread: server.unread; badge: server.badge; call: server.call;
-                    clicked => { root.toggle-folder(server.id); }
-                    drag-start => { root.target-id = ""; root.drag-id = server.id; }
-                    drag-move(x, y) => { root.drag-x = x; root.drag-y = y; }
-                    drag-end(x, y) => { root.finish-drag(server.id, x, y); }
-                    context-menu(x, y) => { root.open-server-menu(server.id, x, y); }
-                }
-                if server.dm: RailItem {
-                    y: 0px;
-                    initial: server.initial;
-                    picture-url: server-slot.picture-nearby ? server.picture-url : "";
-                    label: server.name + (server.discord && root.matrix-build ? ", Discord" : "")
-                        + (server.badge != "" ? ", " + server.badge + " unread" : ", unread");
-                    tip: server.discord && root.matrix-build ? server.name + " (Discord)" : server.name;
-                    unread: true; badge: server.badge; discord: server.discord;
-                    clicked => { root.open-dm(server.id); }
-                    context-menu(x, y) => { root.open-server-menu(server.id, x, y); }
-                }
-                if !server.folder && !server.dm && !server.divider: RailItem {
-                    y: 0px;
-                    reorderable: true;
-                    server-tip: true;
-                    initial: server.initial; picture: server.picture;
-                    picture-url: server-slot.picture-nearby ? server.picture-url : "";
-                    label: server.name + (server.discord && root.matrix-build ? ", Discord" : "") + (server.unavailable ? ", unavailable" : "")
-                        + (server.call ? ", in a call" : "")
-                        + (server.badge != "" ? ", " + server.badge + " mentions" : server.unread ? ", unread" : "");
-                    tip: server.unavailable ? server.name + " (unavailable in a Discord outage)" : server.discord && root.matrix-build ? server.name + " (Discord)" : server.name;
-                    selected: server.selected; unread: server.unread; badge: server.badge; discord: server.discord;
-                    call: server.call;
-                    opacity: server.unavailable || root.drag-id == server.id ? 0.5 : 1;
-                    clicked => { root.navigate-server(server.id); }
-                    context-menu(x, y) => { root.open-server-menu(server.id, x, y); }
-                    drag-start(x, y, picture) => {
-                        root.target-id = "";
-                        root.drag-id = server.id;
-                        root.grab-x = x;
-                        root.grab-y = y;
-                        root.preview-picture = picture;
-                        root.preview-initial = server.initial;
-                        root.preview-active = true;
-                    }
-                    drag-move(x, y) => { root.drag-x = x; root.drag-y = y; }
-                    drag-end(x, y) => { root.finish-drag(server.id, x, y); }
-                }
-                if server-slot.pointed && root.drag-id != server.id: Rectangle {
-                    x: 9px; y: root.drag-y < server-slot.middle ? 0px : parent.height - 2px;
-                    width: parent.width - 18px; height: 2px; border-radius: 1px; background: Theme.accent;
+                if root.can-join: RailItem {
+                    icon: @image-url("icons/circle-plus.svg"); icon-color: ThemeStyle.rail-cards ? Theme.secondary : Theme.accent; icon-size: 24px;
+                    label: I18n.t("Join a server", "Войти на сервер"); tip: I18n.t("Join a server", "Войти на сервер");
+                    clicked => { root.join-server(); }
                 }
             }
-            }
-        }
-        if root.can-join: RailItem {
-            icon: @image-url("icons/circle-plus.svg"); icon-color: Theme.accent; icon-size: 24px;
-            label: "Join a server"; tip: "Join a server";
-            clicked => { root.join-server(); }
         }
     }
 }
@@ -1129,14 +1272,14 @@ component DmScreenLinks inherits VerticalLayout {
     callback open-requests;
     padding-top: 6px; padding-bottom: 6px; spacing: 2px;
     ChannelRow {
-        text: "Friends";
+        text: I18n.t("Friends", "Друзья");
         icon: @image-url("icons/users.svg");
         selected: root.friends-open;
         clicked => { root.open-friends(); }
     }
     ChannelRow {
-        text: "Requests";
-        label: "Requests" + (root.requests-badge != "" ? ", " + root.requests-badge + " waiting" : "");
+        text: I18n.t("Requests", "Запросы");
+        label: I18n.t("Requests", "Запросы") + (root.requests-badge != "" ? ", " + root.requests-badge + I18n.t(" waiting", " ожидает") : "");
         icon: @image-url("icons/inbox.svg");
         selected: root.requests-current; badge: root.requests-badge;
         clicked => { root.open-requests(); }
@@ -1150,7 +1293,7 @@ component BrowseLink inherits VerticalLayout {
     callback open-browse;
     padding-top: 6px; padding-bottom: 6px;
     ChannelRow {
-        text: "Browse channels";
+        text: I18n.t("Browse channels", "Просмотр каналов");
         icon: @image-url("icons/hash.svg");
         selected: root.browsing;
         clicked => { root.open-browse(); }
@@ -1207,6 +1350,8 @@ export component RoomList inherits Rectangle {
     callback create-channel(string);
     /// A category's menu was asked for, by its first channel's id.
     callback open-category-menu(string, length, length);
+    /// Empty channel list area was right-clicked: where in the window.
+    callback open-empty-menu(length, length);
     /// Dragging a Discord server's channels and categories, by their rows'
     /// places: `start-arranging` asks whether one may be dragged, and
     /// `arranging` is the one being dragged, 0 for none, with the places it
@@ -1334,6 +1479,13 @@ export component RoomList inherits Rectangle {
     }
     min-height: 96px; vertical-stretch: 1;
     property <bool> screens: root.dms-selected && root.discord-linked && !root.preview;
+    if !root.dms-selected && !root.preview: TouchArea {
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                root.open-empty-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
     VerticalLayout {
         // With no rooms the list is empty; what it would start with shows above it.
         if root.rooms.length == 0 && (root.screens || root.browse-offered || root.sidebar-empty != ""): VerticalLayout {
@@ -1376,7 +1528,7 @@ export component RoomList inherits Rectangle {
                     open-browse => { root.open-browse(); }
                 }
                 // A server's pinned channels end with a line, as in Discord.
-                if index > 0 && !room.direct && !room.pinned && root.rooms[index - 1].pinned: Rectangle {
+                if index > 0 && !room.direct && !room.pinned && root.rooms[index - 1].pinned && ThemeStyle.show-dividers: Rectangle {
                     height: 9px;
                     Rectangle { height: 1px; background: Theme.line; }
                 }
@@ -1384,7 +1536,13 @@ export component RoomList inherits Rectangle {
                 if room.heading != "" && room.pinned && !room.direct: HorizontalLayout {
                     height: 36px; padding-left: 16px;
                     Text {
-                        text: room.heading; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px;
+                        text: ThemeStyle.tui-chrome ? "> " + room.heading.to-uppercase() : room.heading;
+                        accessible-label: room.heading;
+                        color: ThemeStyle.accent-headings || ThemeStyle.tui-chrome ? Theme.accent : Theme.muted;
+                        font-family: ThemeStyle.tui-chrome ? "Consolas" : ThemeStyle.font-family;
+                        font-size: ThemeStyle.tui-chrome ? 11px : 12px;
+                        font-weight: ThemeStyle.tui-chrome ? 700 : 600;
+                        letter-spacing: ThemeStyle.tui-chrome ? 0.5px : 0px;
                         vertical-alignment: center; overflow: elide; accessible-role: text;
                     }
                 }
@@ -1431,8 +1589,8 @@ export component RoomList inherits Rectangle {
                         tracking: root.arranging > 0;
                         dragged(y) => { root.drag-y = y; }
                         dropped => { root.finish(); }
-                        label: room.name + ", thread" + (room.muted ? ", muted" : "")
-                            + (room.badge != "" ? ", " + room.badge + " mentions" : room.unread ? ", unread" : "");
+                        label: room.name + I18n.t(", thread", ", ветка") + (room.muted ? I18n.t(", muted", ", без звука") : "")
+                            + (room.badge != "" ? ", " + room.badge + I18n.t(" mentions", " упомин.") : room.unread ? I18n.t(", unread", ", непрочитано") : "");
                         selected: room.selected; unread: room.unread; badge: room.badge; muted: room.muted;
                         clicked => { root.select-room(room.id); }
                         context-menu(x, y) => { root.open-room-menu(room.id, x, y); }
@@ -1441,12 +1599,12 @@ export component RoomList inherits Rectangle {
                 if !room.hidden && !room.thread: ChannelRow {
                     voice-connected: room.voice && room.id == root.voice-channel;
                     text: room.name;
-                    label: room.name + (self.voice-connected ? ", connected" : "") + (room.discord ? ", Discord" : "")
-                        + (room.presence == "dnd" ? ", do not disturb" : room.presence == "mobile" ? ", online on mobile" : room.presence != "" ? ", " + room.presence : "")
-                        + (room.voice-room != "" ? ", in " + room.voice-channel + " in " + room.voice-server : "")
+                    label: room.name + (self.voice-connected ? I18n.t(", connected", ", подключено") : "") + (room.discord ? ", Discord" : "")
+                        + (room.presence == "dnd" ? I18n.t(", do not disturb", ", не беспокоить") : room.presence == "mobile" ? I18n.t(", online on mobile", ", в сети с телефона") : room.presence != "" ? ", " + room.presence : "")
+                        + (room.voice-room != "" ? I18n.t(", in ", ", в ") + room.voice-channel + I18n.t(" in ", " на сервере ") + room.voice-server : "")
                         + (room.detail != "" ? ", " + room.detail : "")
-                        + (room.pinned ? ", pinned" : "") + (room.muted ? ", muted" : "")
-                        + (room.locked ? ", locked" : "") + (room.call ? ", in a call" : "") + (room.badge != "" ? ", " + room.badge + " mentions" : room.unread ? ", unread" : "");
+                        + (room.pinned ? I18n.t(", pinned", ", закреплено") : "") + (room.muted ? I18n.t(", muted", ", без звука") : "")
+                        + (room.locked ? I18n.t(", locked", ", закрыто") : "") + (room.call ? I18n.t(", in a call", ", в звонке") : "") + (room.badge != "" ? ", " + room.badge + I18n.t(" mentions", " упомин.") : room.unread ? I18n.t(", unread", ", непрочитано") : "");
                     icon: room.icon; person: room.direct; initial: room.initial; tint: room.tint;
                     chat: room.chat;
                     open-chat => { root.open-chat(room.id); }
@@ -1497,21 +1655,27 @@ export component RoomList inherits Rectangle {
                 if room.voice && room.id != root.voice-channel && room.people.length > 0: VerticalLayout {
                     padding-left: 32px; padding-bottom: 4px; spacing: 0px;
                     for person in room.people: remote-participant-row := Rectangle {
-                        property <length> hover-shift: (Looks.better-animations && person-touch.has-hover) ? 6px : 0px;
+                        property <length> hover-shift: Popup.hover-shift(person-touch.has-hover);
                         animate hover-shift { duration: person-touch.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out; }
                         // A click opens their profile beside the row and a right
                         // click their menu, as in Discord; their LIVE tag watches
                         // their stream. This account in the call on another
                         // client is dimmed until hovered, without its icons.
-                        property <string> tip: person.elsewhere ? "Connected on another client" : "";
+                        property <string> tip: person.elsewhere ? I18n.t("Connected on another client", "Подключён с другого устройства") : "";
                         height: 30px; border-radius: 4px;
                         background: person-touch.has-hover ? Theme.hover : transparent;
                         animate background { duration: 90ms; }
+                        if Popup.hover-accent-sweep(true): Rectangle {
+                            x: 0px; y: (parent.height - self.height) / 2; width: 3px;
+                            height: Popup.hover-accent-sweep(person-touch.has-hover) ? parent.height - 8px : 0px;
+                            border-radius: 1.5px; background: Theme.accent;
+                            animate height { duration: person-touch.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+                        }
                         opacity: (root.dragging-voice && root.drag-voice-user == person.id && root.drag-voice-room == room.id) ? 0.35 : person.elsewhere && !person-touch.has-hover ? 0.5 : 1;
                         animate opacity { duration: (Looks.better-animations ? 120ms : 0ms); }
                         accessible-role: button;
-                        accessible-label: person.elsewhere ? person.name + ", connected on another client" : person.name;
-                        accessible-description: "Show their profile";
+                        accessible-label: person.elsewhere ? person.name + I18n.t(", connected on another client", ", подключён с другого устройства") : person.name;
+                        accessible-description: I18n.t("Show their profile", "Показать профиль");
                         accessible-action-default => {
                             root.open-voice-profile(person, self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                         }
@@ -1577,23 +1741,23 @@ export component RoomList inherits Rectangle {
                             }
                             if person.video && !person.elsewhere: Image {
                                 source: @image-url("icons/video.svg"); width: 16px; image-fit: contain;
-                                colorize: Theme.muted; accessible-role: image; accessible-label: person.name + "'s camera is on";
+                                colorize: Theme.muted; accessible-role: image; accessible-label: I18n.t(person.name + "'s camera is on", "Камера " + person.name + " включена");
                             }
                             if person.live && !person.elsewhere: Middle {
                                 LivePill {
-                                    clickable: !person.local; label: "Watch " + person.name + "'s stream";
+                                    clickable: !person.local; label: I18n.t("Watch " + person.name + "'s stream", "Смотреть стрим " + person.name);
                                     clicked => { root.show-voice-person(room.id, person.id); }
                                 }
                             }
                             if (person.muted || person.deafened) && !person.elsewhere: Image {
                                 source: @image-url("icons/mic-off.svg"); width: 16px; image-fit: contain;
                                 colorize: person.server-muted ? Theme.danger : Theme.muted; accessible-role: image;
-                                accessible-label: person.name + (person.server-muted ? " is server muted" : " is muted");
+                                accessible-label: person.name + (person.server-muted ? I18n.t(" is server muted", " заглушён сервером") : I18n.t(" is muted", " — микрофон выключен"));
                             }
                             if person.deafened && !person.elsewhere: Image {
                                 source: @image-url("icons/headphone-off.svg"); width: 16px; image-fit: contain;
                                 colorize: person.server-deafened ? Theme.danger : Theme.muted; accessible-role: image;
-                                accessible-label: person.name + (person.server-deafened ? " is server deafened" : " is deafened");
+                                accessible-label: person.name + (person.server-deafened ? I18n.t(" is server deafened", " — звук отключён сервером") : I18n.t(" is deafened", " — звук отключён"));
                             }
                         }
                     }
@@ -1601,17 +1765,23 @@ export component RoomList inherits Rectangle {
                 if room.voice && room.id == root.voice-channel: VerticalLayout {
                     padding-left: 32px; padding-bottom: 4px; spacing: 0px;
                     for person in root.participants: participant-row := Rectangle {
-                        property <length> hover-shift: (Looks.better-animations && participant-touch.has-hover) ? 6px : 0px;
+                        property <length> hover-shift: Popup.hover-shift(participant-touch.has-hover);
                         animate hover-shift { duration: participant-touch.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out; }
                         // A click opens their profile and a right click their
                         // menu, as above.
                         height: 30px; border-radius: 4px;
                         background: participant-touch.has-hover ? Theme.hover : transparent;
                         animate background { duration: 90ms; }
+                        if Popup.hover-accent-sweep(true): Rectangle {
+                            x: 0px; y: (parent.height - self.height) / 2; width: 3px;
+                            height: Popup.hover-accent-sweep(participant-touch.has-hover) ? parent.height - 8px : 0px;
+                            border-radius: 1.5px; background: Theme.accent;
+                            animate height { duration: participant-touch.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+                        }
                         opacity: (root.dragging-voice && root.drag-voice-user == person.id && root.drag-voice-room == root.voice-channel) ? 0.35 : 1;
                         animate opacity { duration: (Looks.better-animations ? 120ms : 0ms); }
                         accessible-role: button; accessible-label: person.name;
-                        accessible-description: "Show their profile";
+                        accessible-description: I18n.t("Show their profile", "Показать профиль");
                         accessible-action-default => {
                             root.open-voice-profile(person, self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                         }
@@ -1669,23 +1839,23 @@ export component RoomList inherits Rectangle {
                             }
                             if person.video: Image {
                                 source: @image-url("icons/video.svg"); width: 16px; image-fit: contain;
-                                colorize: Theme.muted; accessible-role: image; accessible-label: person.name + "'s camera is on";
+                                colorize: Theme.muted; accessible-role: image; accessible-label: I18n.t(person.name + "'s camera is on", "Камера " + person.name + " включена");
                             }
                             if person.live: Middle {
                                 LivePill {
-                                    clickable: !person.local; label: "Watch " + person.name + "'s stream";
+                                    clickable: !person.local; label: I18n.t("Watch " + person.name + "'s stream", "Смотреть стрим " + person.name);
                                     clicked => { root.show-voice-person(room.id, person.id); }
                                 }
                             }
                             if person.muted || person.deafened: Image {
                                 source: @image-url("icons/mic-off.svg"); width: 16px; image-fit: contain;
                                 colorize: person.server-muted ? Theme.danger : Theme.muted; accessible-role: image;
-                                accessible-label: person.name + (person.server-muted ? " is server muted" : " is muted");
+                                accessible-label: person.name + (person.server-muted ? I18n.t(" is server muted", " заглушён сервером") : I18n.t(" is muted", " — микрофон выключен"));
                             }
                             if person.deafened: Image {
                                 source: @image-url("icons/headphone-off.svg"); width: 16px; image-fit: contain;
                                 colorize: person.server-deafened ? Theme.danger : Theme.muted; accessible-role: image;
-                                accessible-label: person.name + (person.server-deafened ? " is server deafened" : " is deafened");
+                                accessible-label: person.name + (person.server-deafened ? I18n.t(" is server deafened", " — звук отключён сервером") : I18n.t(" is deafened", " — звук отключён"));
                             }
                         }
                     }

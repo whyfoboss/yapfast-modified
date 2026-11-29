@@ -69,7 +69,11 @@ fn logo_in_colours(
 ) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
     let accent = format!("#{:06x}", accent & 0xffffff);
     let foreground = format!("#{:06x}", foreground & 0xffffff);
-    let mask = if unread { r#" mask="url(#unread)""# } else { "" };
+    let mask = if unread {
+        r#" mask="url(#unread)""#
+    } else {
+        ""
+    };
     let body = format!(
         r#"<g{mask}><path fill="{accent}" stroke="{accent}" stroke-width="3" stroke-linejoin="round" d="M50,14 L58,27 L73,19 L72,35 L88,38 L77,50 L87,62 L71,64 L69,78 L56,71 L38,88 L40,71 L26,74 L30,60 L14,52 L27,43 L18,29 L35,31 L37,17 Z" /><circle cx="38" cy="51" r="5" fill="{foreground}" /><circle cx="51" cy="51" r="5" fill="{foreground}" /><circle cx="64" cy="51" r="5" fill="{foreground}" /></g>"#
     );
@@ -227,7 +231,7 @@ mod linux {
             ksni::ToolTip {
                 title: "Yapfast".into(),
                 description: if self.shown.unread {
-                    "Unread messages".into()
+                    yapfast_core::clock::tr("Unread messages", "Непрочитанные сообщения").into()
                 } else {
                     String::new()
                 },
@@ -248,12 +252,18 @@ mod linux {
                 }
                 .into()
             };
-            let mut menu = vec![item("Open Yapfast", Choice::Open)];
+            let mut menu = vec![item(
+                yapfast_core::clock::tr("Open Yapfast", "Открыть Yapfast"),
+                Choice::Open,
+            )];
             if self.shown.call {
-                menu.push(item("Disconnect", Choice::Disconnect));
+                menu.push(item(
+                    yapfast_core::clock::tr("Disconnect", "Отключиться"),
+                    Choice::Disconnect,
+                ));
             }
             menu.push(MenuItem::Separator);
-            menu.push(item("Quit", Choice::Quit));
+            menu.push(item(yapfast_core::clock::tr("Quit", "Выйти"), Choice::Quit));
             menu
         }
 
@@ -335,14 +345,15 @@ mod windows {
             }
             return;
         }
-        let (data, previous) = ICON.with_borrow_mut(|slot| {
+        let mut data = ICON.with_borrow_mut(|slot| {
             let current = slot.as_mut().expect("tray exists");
             let previous = std::mem::replace(&mut current.icons, icons);
             current.data.hIcon = current.icons[usize::from(current.shown.unread)];
             (current.data, previous)
         });
-        notify(NIM_MODIFY, &data);
-        for icon in previous {
+        data.0.uFlags = NIF_ICON;
+        notify(NIM_MODIFY, &data.0);
+        for icon in data.1 {
             unsafe { DestroyIcon(icon) };
         }
     }
@@ -536,12 +547,36 @@ mod windows {
         // this thread.
         let picked = unsafe {
             let menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, OPEN, w!("Open Yapfast"));
+            let ru = yapfast_core::clock::language() == yapfast_core::clock::Language::Russian;
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                OPEN,
+                if ru {
+                    w!("Открыть Yapfast")
+                } else {
+                    w!("Open Yapfast")
+                },
+            );
             if call {
-                AppendMenuW(menu, MF_STRING, DISCONNECT, w!("Disconnect"));
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    DISCONNECT,
+                    if ru {
+                        w!("Отключиться")
+                    } else {
+                        w!("Disconnect")
+                    },
+                );
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"));
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                QUIT,
+                if ru { w!("Выйти") } else { w!("Quit") },
+            );
             SetMenuDefaultItem(menu, OPEN as u32, 0);
             let mut at = POINT { x: 0, y: 0 };
             GetCursorPos(&mut at);

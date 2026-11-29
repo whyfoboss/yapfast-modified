@@ -23,6 +23,9 @@
 #endif
 #include <windows.h>
 #include <dwmapi.h>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include "modules/desktop_capture/desktop_and_cursor_composer.h"
 #include "modules/desktop_capture/mouse_cursor.h"
 #include "modules/desktop_capture/mouse_cursor_monitor.h"
@@ -65,6 +68,20 @@ bool cursor_bgra_has_visible_pixel(rust::Slice<const uint8_t> pixels,
 #ifdef _WIN64
 namespace {
 
+using CaptureClock = std::chrono::steady_clock;
+
+bool capture_profile() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("YAPFAST_CAPTURE_PROFILE");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled;
+}
+
+long long capture_us(CaptureClock::duration elapsed) {
+  return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+}
+
 // Wraps DesktopAndCursorComposer on Windows so hidden, suppressed, transparent,
 // or out-of-window cursors (such as during full-screen gameplay) are cleared
 // immediately instead of leaving the last cached cursor visible on stream frames.
@@ -104,12 +121,34 @@ class CursorAwareDesktopCapturer final
   }
 
   void CaptureFrame() override {
+    if (!capture_profile()) {
+      PrepareCursor();
+      composer_->CaptureFrame();
+      return;
+    }
+    const auto start = CaptureClock::now();
+    PrepareCursor();
+    const auto cursor = CaptureClock::now();
+    composer_->CaptureFrame();
+    const auto done = CaptureClock::now();
+    std::fprintf(stderr, "go-live profile stage=cursor us=%lld\n",
+                 capture_us(cursor - start));
+    std::fprintf(stderr, "go-live profile stage=composer us=%lld\n",
+                 capture_us(done - cursor));
+  }
+
+  void PrepareCursor() {
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
+    const auto window_check = capture_profile() ? CaptureClock::now() : CaptureClock::time_point{};
     const BOOL ok = GetCursorInfo(&ci);
     const bool visible =
         cursor_info_is_visible(ok != FALSE, ci.flags, ci.hCursor != nullptr) &&
         IsPointInSelectedWindow(ci.ptScreenPos);
+    if (capture_profile()) {
+      std::fprintf(stderr, "go-live profile stage=cursor_window us=%lld\n",
+                   capture_us(CaptureClock::now() - window_check));
+    }
     if (!visible) {
       allow_cursor_this_capture_ = false;
       if (!cursor_hidden_) {
@@ -122,7 +161,14 @@ class CursorAwareDesktopCapturer final
       allow_cursor_this_capture_ = true;
       cursor_updated_this_capture_ = false;
       if (monitor_) {
-        monitor_->Capture();
+        if (capture_profile()) {
+          const auto start = CaptureClock::now();
+          monitor_->Capture();
+          std::fprintf(stderr, "go-live profile stage=cursor_monitor us=%lld\n",
+                       capture_us(CaptureClock::now() - start));
+        } else {
+          monitor_->Capture();
+        }
       }
       if (was_hidden && !cursor_updated_this_capture_) {
         if (!cursor_transparent_ && cached_cursor_) {
@@ -132,7 +178,6 @@ class CursorAwareDesktopCapturer final
         }
       }
     }
-    composer_->CaptureFrame();
   }
 
   void SetExcludedWindow(webrtc::WindowId window) override {
@@ -233,10 +278,11 @@ std::unique_ptr<DesktopCapturer> new_desktop_capturer(
 #ifdef _WIN64
   switch (options.source_type) {
     case SourceType::Screen:
-      webrtc_options.set_allow_wgc_screen_capturer(true);
+      // With WGC enabled here libwebrtc bypasses DXGI Desktop Duplication.
       break;
     case SourceType::Window:
       webrtc_options.set_allow_wgc_window_capturer(true);
+      webrtc_options.set_allow_wgc_zero_hertz(true);
       // https://github.com/webrtc-sdk/webrtc/blob/m137_release/modules/desktop_capture/desktop_capture_options.h#L133-L142
       webrtc_options.set_enumerate_current_process_windows(false);
       break;
@@ -305,10 +351,25 @@ void DesktopCapturer::OnCaptureResult(
     default:
       break;
   }
-  if (callback) {
+  if (!callback) {
+    return;
+  }
+#ifdef _WIN64
+  if (capture_profile()) {
+    const auto start = CaptureClock::now();
+    const auto id = frame ? frame->capturer_id() : 0;
+    const auto backend_ms = frame ? frame->capture_time_ms() : 0;
     (*callback)->on_capture_result(
         ret_result, std::make_unique<DesktopFrame>(std::move(frame)));
+    std::fprintf(stderr,
+                 "go-live profile stage=callback us=%lld backend_id=%u backend_ms=%lld result=%d\n",
+                 capture_us(CaptureClock::now() - start), id,
+                 static_cast<long long>(backend_ms), static_cast<int>(ret_result));
+    return;
   }
+#endif
+  (*callback)->on_capture_result(
+      ret_result, std::make_unique<DesktopFrame>(std::move(frame)));
 }
 
 rust::Vec<Source> DesktopCapturer::get_source_list() const {

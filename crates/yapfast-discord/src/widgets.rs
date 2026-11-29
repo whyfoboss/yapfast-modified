@@ -119,7 +119,10 @@ fn game_picture(id: &str, media: &Value) -> Option<String> {
     let value = media["value"].as_str().filter(|value| !value.is_empty())?;
     match media["type"].as_str()? {
         "hash" => Some(ready::application_icon(id, value)),
-        "url" => Some(value.to_owned()),
+        "url" => {
+            crate::activity::allow_game_url(value);
+            Some(value.to_owned())
+        }
         _ => None,
     }
 }

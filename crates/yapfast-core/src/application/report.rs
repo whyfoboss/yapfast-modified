@@ -444,7 +444,11 @@ impl Application {
             !matches!(
                 report.phase,
                 ReportPhase::Submitted { .. } | ReportPhase::Blocked(_)
-            ) && !self.state.rooms.iter().any(|room| room.id == report.room_id)
+            ) && !self
+                .state
+                .rooms
+                .iter()
+                .any(|room| room.id == report.room_id)
         });
         if lost {
             let next = self.next_report_id();

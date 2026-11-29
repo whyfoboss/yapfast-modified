@@ -178,7 +178,9 @@ impl Playback {
                 | Report::Sending(_)
                 | Report::Streaming
                 | Report::ShareReconnecting
+                | Report::WatchReconnecting
                 | Report::ReconnectShare { .. }
+                | Report::ReconnectWatch { .. }
                 | Report::Preview { .. }
                 | Report::Screen { .. },
             )) => {}

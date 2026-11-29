@@ -3,7 +3,11 @@
 //! pictures and times. A custom status shows on its own line, as
 //! [`crate::member_list::activity`] writes it, so it isn't one of these.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use serde_json::Value;
 
@@ -63,7 +67,8 @@ impl Activity {
         if matches!(self.kind, Kind::Playing | Kind::Listening)
             && (video_service(&self.name)
                 || browser_media_source(&self.name)
-                || self.url.as_deref().is_some_and(video_url))
+                || self.url.as_deref().is_some_and(video_url)
+                || self.link.as_deref().is_some_and(video_url))
         {
             return false;
         }
@@ -176,6 +181,10 @@ pub fn music_integration(name: &str) -> bool {
         "foobar2000",
         "MusicBee",
         "Deezer",
+        "YouTube Music",
+        "Yandex Music",
+        "VK Music",
+        "AIMP",
     ]
     .iter()
     .any(|music| name.eq_ignore_ascii_case(music))
@@ -412,7 +421,13 @@ pub(crate) fn asset(application: Option<&str>, key: &str) -> Option<Box<str>> {
                 byte.is_ascii_alphanumeric() || b"-_".contains(&byte) || extra.contains(&byte)
             })
     };
-    let url = if let Some(path) = key.strip_prefix("mp:") {
+    let url = if key.starts_with("https://")
+        && (outside_picture(key)
+            || key.starts_with(ready::cdn())
+            || key.starts_with(ready::media()))
+    {
+        key.to_owned()
+    } else if let Some(path) = key.strip_prefix("mp:") {
         if !plain(path, b"./%=&?:+~") {
             return None;
         }
@@ -458,7 +473,15 @@ pub(crate) fn icon_application(url: &str) -> Option<&str> {
 
 /// The address of an application's icon, from its public object.
 pub(crate) fn icon_url(application: &Value) -> Option<String> {
-    let (id, icon) = (application["id"].as_str()?, application["icon"].as_str()?);
+    let id = application["id"].as_str()?;
+    let icon = application["icon"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            application["cover_image"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+        })?;
     let plain =
         |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric());
     (plain(id) && plain(icon))
@@ -486,16 +509,87 @@ pub fn small_picture(url: &str) -> Cow<'_, str> {
     url.into()
 }
 
-/// Whether `url` is a picture an activity may show from outside Discord:
-/// Spotify's covers, YouTube's thumbnails or Twitch's previews.
+static APPROVED_GAME_URLS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn valid_public_https_image_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || path.contains('\0')
+        || url.contains('\r')
+        || url.contains('\n')
+    {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".local")
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || host.starts_with('[')
+    {
+        return false;
+    }
+    host.contains('.')
+}
+
+/// Remembers a validated `https://` image URL returned by Discord's `/games` API
+/// so [`outside_picture`] permits fetching Board/game covers from that CDN.
+pub(crate) fn allow_game_url(url: &str) {
+    if !valid_public_https_image_url(url) {
+        return;
+    }
+    let cache = APPROVED_GAME_URLS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut set = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if set.len() < 1024 {
+        set.insert(url.to_owned());
+    }
+}
+
+/// Whether `url` is a picture an activity or game widget may show from outside Discord:
+/// Spotify, SoundCloud, YouTube, Twitch, known game media CDNs, or a `/games` URL.
 pub fn outside_picture(url: &str) -> bool {
-    [
+    const PREFIXES: &[&str] = &[
         "https://i.scdn.co/image/",
         "https://i.ytimg.com/vi/",
         "https://static-cdn.jtvnw.net/previews-ttv/",
-    ]
-    .iter()
-    .any(|prefix| url.starts_with(prefix))
+        "https://i1.sndcdn.com/",
+        "https://i2.sndcdn.com/",
+        "https://i3.sndcdn.com/",
+        "https://i4.sndcdn.com/",
+        "https://a1.sndcdn.com/",
+        "https://images.igdb.com/",
+        "https://shared.fastly.steamstatic.com/",
+        "https://shared.akamai.steamstatic.com/",
+        "https://cdn.cloudflare.steamstatic.com/",
+        "https://steamcdn-a.akamaihd.net/",
+        "https://cdn1.epicgames.com/",
+        "https://cdn2.unrealengine.com/",
+        "https://images.gog-statics.com/",
+        "https://assets.nintendo.com/",
+        "https://image.api.playstation.com/",
+        "https://store-images.s-microsoft.com/",
+        "https://images.rbxcdn.com/",
+        "https://tr.rbxcdn.com/",
+    ];
+    if PREFIXES.iter().any(|prefix| url.starts_with(prefix)) {
+        return true;
+    }
+    APPROVED_GAME_URLS.get().is_some_and(|cache| {
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(url)
+    })
 }
 
 #[cfg(test)]
@@ -650,6 +744,11 @@ mod tests {
             icon_url(&found).as_deref(),
             Some("https://cdn.discordapp.com/app-icons/42/abc.png?size=160")
         );
+        let fallback = json!({"id": "42", "icon": "", "cover_image": "cov99"});
+        assert_eq!(
+            icon_url(&fallback).as_deref(),
+            Some("https://cdn.discordapp.com/app-icons/42/cov99.png?size=160")
+        );
     }
 
     #[test]
@@ -667,5 +766,27 @@ mod tests {
         assert_eq!(image(None, "777"), None, "an asset needs its application");
         assert!(outside_picture("https://i.ytimg.com/vi/abc/hqdefault.jpg"));
         assert!(!outside_picture("https://i.ytimg.com.example.com/vi/abc"));
+        assert!(outside_picture(
+            "https://i1.sndcdn.com/artworks-000123-large.jpg"
+        ));
+        assert!(outside_picture(
+            "https://images.igdb.com/igdb/image/upload/t_cover_big/co1.jpg"
+        ));
+        assert_eq!(
+            image(
+                Some("42"),
+                "https://i1.sndcdn.com/artworks-abc-t500x500.jpg"
+            )
+            .as_deref(),
+            Some("https://i1.sndcdn.com/artworks-abc-t500x500.jpg")
+        );
+        allow_game_url("https://media.examplegamecdn.com/cover.png");
+        assert!(outside_picture(
+            "https://media.examplegamecdn.com/cover.png"
+        ));
+        allow_game_url("http://127.0.0.1/evil.png");
+        assert!(!outside_picture("http://127.0.0.1/evil.png"));
+        allow_game_url("https://localhost/evil.png");
+        assert!(!outside_picture("https://localhost/evil.png"));
     }
 }

@@ -21,6 +21,8 @@ pub(super) struct Shell {
     gpu: bool,
     /// The renderer setting changed and Yapfast restarts to use it.
     restart: Cell<bool>,
+    /// Downloaded update package waiting to run after the desktop event loop ends.
+    install_update: RefCell<Option<updater::PendingUpdate>>,
     /// Why a window made after the first failed on the GPU; Yapfast restarts
     /// with Skia Software.
     gpu_failure: RefCell<Option<String>>,
@@ -49,6 +51,7 @@ impl Shell {
             notice,
             gpu,
             restart: Cell::new(false),
+            install_update: RefCell::new(None),
             gpu_failure: RefCell::new(None),
             view: RefCell::new(None),
         });
@@ -73,6 +76,20 @@ impl Shell {
     /// Whether Yapfast ends to restart with another renderer.
     pub(super) fn restarting(&self) -> bool {
         self.restart.get()
+    }
+
+    pub(super) fn take_install_update(&self) -> Option<updater::PendingUpdate> {
+        self.install_update.borrow_mut().take()
+    }
+
+    #[cfg(feature = "discord")]
+    pub(super) fn request_install_update(package: updater::PendingUpdate) {
+        SHELL.with(|shell| {
+            if let Some(shell) = shell.borrow().upgrade() {
+                *shell.install_update.borrow_mut() = Some(package);
+            }
+        });
+        let _ = slint::quit_event_loop();
     }
 
     /// Why a window made late failed on the GPU, if one did.
@@ -201,8 +218,13 @@ impl Shell {
         });
         let mut adapter = self.adapter.borrow_mut();
         placement::moved(&mut adapter, &window);
+        adapter.visibility.stop_timers();
+        if let Some(sharing) = adapter.app.state.voice.sharing.as_ref() {
+            sharing.frames.set_preview_visible(false);
+        }
         adapter.detach();
         drop(adapter);
+        window.window().purge_caches();
         // A shown window keeps itself alive; hide it, then drop the last handle.
         let weak = window.as_weak();
         if let Err(error) = window.hide() {
@@ -210,6 +232,9 @@ impl Shell {
         }
         drop(window);
         FOCUSED.set(false);
+        super::SURFACE_PAUSED.set(false);
+        i_slint_renderer_skia::yapfast_let_go_of_caches();
+        slint::Timer::single_shot(Duration::from_millis(500), release_memory);
         tracing::info!(released = weak.upgrade().is_none(), "window closed");
     }
 
@@ -288,6 +313,7 @@ impl Shell {
         prepare(&window);
         window.set_graphics_notice(self.notice.clone());
         window.set_gpu_running(self.gpu);
+        window.global::<Popup>().set_fade(self.gpu);
         self.adapter.borrow_mut().attach(&window);
         bind_callbacks(&window, &self.adapter);
         watch_window(&window, &self.adapter);
@@ -416,6 +442,10 @@ impl Adapter {
         if let Some(dialog) = self.dialog.take() {
             dialog.abort();
         }
+        pictures::sweep_now(true);
+        if self.pictures.capacity() > self.pictures.len().saturating_mul(2) + 64 {
+            self.pictures.shrink_to_fit();
+        }
         self.window = slint::Weak::default();
     }
 
@@ -468,22 +498,22 @@ impl Adapter {
 }
 
 /// Gives back memory freed with the window. On Linux glibc keeps freed heap
-/// for reuse until trimmed. On Windows the heap is compacted, which releases
-/// its free blocks, and the working set emptied: Task Manager shows the
-/// private working set, which pages the window used would otherwise stay in.
+/// for reuse until trimmed. On Windows `trim()` runs `HeapOptimizeResources`
+/// and `SetProcessWorkingSetSize` trims pages the window used without blocking
+/// on a synchronous `HeapCompact`.
 pub(super) fn release_memory() {
     trim();
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::{
-            Memory::{GetProcessHeap, HeapCompact},
-            Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
-        };
-        // SAFETY: both act on this process's own heap and working set; -1 for
-        // both sizes asks Windows to take out every page it can.
-        unsafe {
-            HeapCompact(GetProcessHeap(), 0);
-            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        // SAFETY: acts on this process's own working set; -1 asks Windows to
+        // trim unneeded pages.
+        let ok = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+        if ok == 0 {
+            tracing::debug!(
+                error = %std::io::Error::last_os_error(),
+                "SetProcessWorkingSetSize trim failed"
+            );
         }
     }
     tracing::info!("memory released");

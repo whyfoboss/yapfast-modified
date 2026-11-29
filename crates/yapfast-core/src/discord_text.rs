@@ -44,8 +44,8 @@ mod channels;
 mod commands;
 mod expressions;
 mod gifs;
-pub mod logger;
 mod interactions;
+pub mod logger;
 mod open_channel;
 mod overwrites;
 mod own_profile;
@@ -339,7 +339,13 @@ impl Chat {
             });
         let Some((url, size, voice_ms)) = found else {
             video.loading = false;
-            video.error = Some("This video is no longer available.".into());
+            video.error = Some(
+                crate::clock::tr(
+                    "This video is no longer available.",
+                    "Это видео больше недоступно.",
+                )
+                .into(),
+            );
             let _ = events.send(Event::Video(Some(video)));
             return;
         };
@@ -377,7 +383,13 @@ impl Chat {
             Err(error) => {
                 tracing::warn!(error = format!("{error:#}"), "could not play a video");
                 video.loading = false;
-                video.error = Some("Yapfast couldn't play this video.".into());
+                video.error = Some(
+                    crate::clock::tr(
+                        "Yapfast couldn't play this video.",
+                        "Yapfast не удалось воспроизвести это видео.",
+                    )
+                    .into(),
+                );
                 let _ = events.send(Event::Video(Some(video)));
             }
         }
@@ -496,7 +508,12 @@ async fn next_live(
 }
 
 /// Why Discord commands fail when no account is linked.
-pub(crate) const NOT_LINKED: &str = "Discord isn't linked on this device.";
+pub(crate) fn not_linked() -> &'static str {
+    crate::clock::tr(
+        "Discord isn't linked on this device.",
+        "Discord не привязан на этом устройстве.",
+    )
+}
 
 /// Answers a command for Discord while Discord isn't running, which `why`
 /// explains: it fails, so nothing waits on it.

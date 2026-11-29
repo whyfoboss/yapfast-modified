@@ -11,7 +11,7 @@ pub(super) struct PreviewCache {
     bytes: usize,
 }
 
-pub(super) const PREVIEW_CACHE_BYTES: usize = 5 * 1024 * 1024;
+pub(super) const PREVIEW_CACHE_BYTES: usize = 4 * 1024 * 1024;
 pub(super) type SharedPreviews = Arc<Mutex<PreviewCache>>;
 
 /// Attachment metadata retained for currently displayed search results and pins
@@ -112,6 +112,9 @@ impl Channels {
             if self.recent.len() > KEPT_CHANNELS {
                 let mut gone = self.recent.remove(0);
                 save(gone.take_changes());
+                if self.recent.capacity() > KEPT_CHANNELS * 2 + 4 {
+                    self.recent.shrink_to_fit();
+                }
             }
         }
     }

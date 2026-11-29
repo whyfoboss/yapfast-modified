@@ -27,6 +27,188 @@ use crate::{
 /// How long the call's details show a shared screen's last report: the
 /// worker sends one each second while the stream is live.
 const SENDING_STALE: Duration = Duration::from_secs(3);
+/// How long an active voice call waits for a transiently disconnected Gateway
+/// to return `Online` before ending the call and its watched streams.
+const GATEWAY_OFFLINE_GRACE: Duration = Duration::from_secs(30);
+/// Brief grace window before concluding a broadcaster stopped streaming, so
+/// transient `voice_state` flickers during reconnects don't drop active watches.
+const STREAMER_ABSENT_GRACE: Duration = Duration::from_secs(5);
+/// Recheck delay while waiting inside [`STREAMER_ABSENT_GRACE`].
+const STREAMER_ABSENT_RECHECK: Duration = Duration::from_secs(2);
+const WATCH_LINK_BACKOFF_SECS: [u64; 6] = [1, 2, 4, 8, 15, 20];
+const WATCH_FREEZE_BACKOFF_SECS: [u64; 5] = [1, 4, 8, 15, 20];
+
+#[derive(Default)]
+struct ReconnectBudget {
+    attempts: u8,
+    last_attempt: Option<std::time::Instant>,
+    healthy_since: Option<std::time::Instant>,
+}
+
+impl ReconnectBudget {
+    fn mark_healthy(&mut self, now: std::time::Instant) {
+        self.healthy_since = Some(now);
+    }
+
+    fn clear_healthy(&mut self) {
+        self.healthy_since = None;
+    }
+
+    fn reset_if_stale(&mut self, now: std::time::Instant) {
+        if self
+            .healthy_since
+            .is_some_and(|since| now.duration_since(since) >= Duration::from_secs(60))
+            || self
+                .last_attempt
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
+        {
+            self.attempts = 0;
+        }
+    }
+
+    fn next_delay(&mut self, now: std::time::Instant, schedule_secs: &[u64]) -> Option<Duration> {
+        self.reset_if_stale(now);
+        let idx = usize::from(self.attempts);
+        let secs = *schedule_secs.get(idx)?;
+        self.attempts += 1;
+        self.last_attempt = Some(now);
+        self.healthy_since = None;
+        Some(Duration::from_secs(secs))
+    }
+
+    /// Bounded exponential backoff capped at the last entry of `schedule_secs`.
+    /// Keeps recovering a watched stream across 30–60 s network degradations
+    /// while the user is actively watching and the broadcaster remains live.
+    fn next_capped_delay(&mut self, now: std::time::Instant, schedule_secs: &[u64]) -> Duration {
+        self.reset_if_stale(now);
+        let idx = usize::from(self.attempts).min(schedule_secs.len().saturating_sub(1));
+        let secs = schedule_secs[idx];
+        self.attempts = self.attempts.saturating_add(1);
+        self.last_attempt = Some(now);
+        self.healthy_since = None;
+        Duration::from_secs(secs)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchRecovery {
+    /// Gateway is transiently offline or rejoining; keep the watch parked until Online.
+    ParkForGateway,
+    /// Retry opening the stream after this delay.
+    Reconnect(Duration),
+    /// Stop watching cleanly.
+    Stop,
+}
+
+fn decide_watch_recovery(
+    gateway_online: bool,
+    permanent_end: bool,
+    streamer_live: bool,
+    not_live_since: &mut Option<std::time::Instant>,
+    budget: &mut ReconnectBudget,
+    is_freeze: bool,
+    now: std::time::Instant,
+) -> WatchRecovery {
+    if permanent_end {
+        return WatchRecovery::Stop;
+    }
+    if !gateway_online {
+        return WatchRecovery::ParkForGateway;
+    }
+    if streamer_live {
+        *not_live_since = None;
+        let schedule = if is_freeze {
+            &WATCH_FREEZE_BACKOFF_SECS[..]
+        } else {
+            &WATCH_LINK_BACKOFF_SECS[..]
+        };
+        return WatchRecovery::Reconnect(budget.next_capped_delay(now, schedule));
+    }
+    let absent_since = *not_live_since.get_or_insert(now);
+    if now.saturating_duration_since(absent_since) < STREAMER_ABSENT_GRACE {
+        WatchRecovery::Reconnect(STREAMER_ABSENT_RECHECK)
+    } else {
+        WatchRecovery::Stop
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatewayTransition {
+    NoChange,
+    EnterGrace,
+    FatalOffline,
+    RecoveredSameSession,
+    RecoveredNewSession,
+}
+
+/// Tracks Gateway connectivity and session identity across transient drops so an
+/// active call and its watched streams survive short Gateway reconnects.
+struct GatewayGrace {
+    active_session: Option<String>,
+    offline_since: Option<tokio::time::Instant>,
+}
+
+impl GatewayGrace {
+    fn new(session: Option<String>) -> Self {
+        Self {
+            active_session: session,
+            offline_since: None,
+        }
+    }
+
+    fn is_offline(&self) -> bool {
+        self.offline_since.is_some()
+    }
+
+    fn on_snapshot(
+        &mut self,
+        status: &Status,
+        offline_fatal: bool,
+        next_session: Option<&str>,
+        now: tokio::time::Instant,
+    ) -> GatewayTransition {
+        if offline_fatal {
+            return GatewayTransition::FatalOffline;
+        }
+        match status {
+            Status::Offline(_) | Status::Connecting => {
+                if self.offline_since.is_none() {
+                    self.offline_since = Some(now);
+                    GatewayTransition::EnterGrace
+                } else {
+                    GatewayTransition::NoChange
+                }
+            }
+            Status::Online => {
+                let was_offline = self.offline_since.take().is_some();
+                if was_offline {
+                    let same = match (&self.active_session, next_session) {
+                        (Some(prev), Some(next)) => prev == next,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if same {
+                        GatewayTransition::RecoveredSameSession
+                    } else {
+                        self.active_session = next_session.map(str::to_owned);
+                        GatewayTransition::RecoveredNewSession
+                    }
+                } else if next_session.is_some()
+                    && self.active_session.is_some()
+                    && next_session != self.active_session.as_deref()
+                {
+                    self.active_session = next_session.map(str::to_owned);
+                    GatewayTransition::RecoveredNewSession
+                } else {
+                    if self.active_session.is_none() && next_session.is_some() {
+                        self.active_session = next_session.map(str::to_owned);
+                    }
+                    GatewayTransition::NoChange
+                }
+            }
+        }
+    }
+}
 
 /// Going live: the worker capturing the screen, then the stream Discord
 /// started for it.
@@ -36,8 +218,7 @@ struct Share {
     /// The stream's key once Discord was asked to start it, so stopping ends
     /// it even before Discord answers.
     key: Option<String>,
-    reconnect_attempts: u8,
-    last_reconnect: Option<std::time::Instant>,
+    reconnect: ReconnectBudget,
     /// Uploading the stream's latest preview.
     preview: Option<tokio::task::JoinHandle<()>>,
 }
@@ -66,23 +247,15 @@ impl Share {
             worker,
             reports,
             key: None,
-            reconnect_attempts: 0,
-            last_reconnect: None,
+            reconnect: ReconnectBudget::default(),
             preview: None,
         })
     }
 
-    fn allow_reconnect(&mut self) -> bool {
-        let now = std::time::Instant::now();
-        if self.last_reconnect.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60)) {
-            self.reconnect_attempts = 0;
-        }
-        if self.reconnect_attempts >= 2 {
-            return false;
-        }
-        self.reconnect_attempts += 1;
-        self.last_reconnect = Some(now);
-        true
+    fn allow_reconnect(&mut self) -> Option<Duration> {
+        const BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 10];
+        self.reconnect
+            .next_delay(std::time::Instant::now(), &BACKOFF_SECS)
     }
 
     /// Uploads a preview of the stream, in place of one still uploading.
@@ -239,8 +412,16 @@ struct Watch {
     key: String,
     /// Whose stream it is, by Discord user id.
     user: String,
+    generation: u64,
     opening: Starting,
     worker: Option<(Worker, mpsc::UnboundedReceiver<Report>)>,
+    reconnect: ReconnectBudget,
+    /// Whether Discord currently reports this stream as paused (`STREAM_UPDATE.paused`).
+    paused: bool,
+    /// Parked while Gateway is transiently offline or rejoining voice.
+    waiting_for_gateway: bool,
+    /// When `streamer_still_live` first turned false while online, for grace confirmation.
+    not_live_since: Option<std::time::Instant>,
 }
 
 const MAX_STREAMS: usize = 4;
@@ -262,6 +443,21 @@ impl Watch {
         }
     }
 
+    fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if let Some((worker, _)) = self.worker.as_mut()
+            && let Err(error) = worker.stream_paused(paused)
+        {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "could not tell the stream worker about pause state"
+            );
+        }
+    }
+
     fn start(discord: &Discord, guild: &str, channel: &str, user: &str, state: &mut State) -> Self {
         let key = stream::key(guild, channel, user);
         let name = state
@@ -278,23 +474,67 @@ impl Watch {
                 viewers: vec![],
             });
         }
+        state.reconnecting_watches.retain(|u| u != user);
         let (discord, asked) = (discord.clone(), key.clone());
         Self {
             key,
             user: user.to_owned(),
+            generation: 1,
             opening: Some(Box::pin(async move { discord.watch(&asked).await })),
             worker: None,
+            reconnect: ReconnectBudget::default(),
+            paused: false,
+            waiting_for_gateway: false,
+            not_live_since: None,
         }
+    }
+
+    fn park_for_gateway(&mut self, state: &mut State) {
+        self.generation = self.generation.wrapping_add(1);
+        self.opening = None;
+        self.worker = None;
+        self.waiting_for_gateway = true;
+        self.reconnect.clear_healthy();
+        if let Some(shown) = state.watching.iter_mut().find(|w| w.user == self.user) {
+            shown.opening = true;
+        }
+        if !state.reconnecting_watches.iter().any(|u| u == &self.user) {
+            state.reconnecting_watches.push(self.user.clone());
+        }
+    }
+
+    fn schedule_reconnect(&mut self, discord: &Discord, state: &mut State, delay: Duration) {
+        self.generation = self.generation.wrapping_add(1);
+        self.worker = None;
+        self.waiting_for_gateway = false;
+        self.reconnect.clear_healthy();
+        if let Some(shown) = state.watching.iter_mut().find(|w| w.user == self.user) {
+            shown.opening = true;
+        }
+        if !state.reconnecting_watches.iter().any(|u| u == &self.user) {
+            state.reconnecting_watches.push(self.user.clone());
+        }
+        let (discord, asked) = (discord.clone(), self.key.clone());
+        self.opening = Some(Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            discord.watch(&asked).await
+        }));
     }
 
     /// Shows the stream from `server`, in place of a worker showing it from
     /// the server it was on before.
     fn open(&mut self, server: &StreamServer, state: &mut State) -> Result<()> {
         self.opening = None;
+        self.waiting_for_gateway = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.reconnect.clear_healthy();
         let volume = crate::volume::heard(crate::volume::Kind::Stream, &self.user);
         let (worker, frames, reports) =
-            Worker::watch(server, state.speaker.clone(), false, volume)?;
+            Worker::watch(server, state.speaker.clone(), false, volume, self.paused)?;
         self.worker = Some((worker, reports));
+        state.reconnecting_watches.retain(|u| u != &self.user);
         if let Some(shown) = state.watching.iter_mut().find(|w| w.user == self.user) {
             shown.frames = Some(Arc::new(frames));
         }
@@ -306,20 +546,22 @@ impl Watch {
         discord.end_stream(&self.key);
         drop(self.worker);
         state.watching.retain(|w| w.user != self.user);
+        state.reconnecting_watches.retain(|u| u != &self.user);
     }
 }
 
 enum WatchEvent {
-    Opened(usize, Result<StreamServer>),
-    Report(usize, Option<Report>),
+    Opened(usize, u64, Result<StreamServer>),
+    Report(usize, u64, Option<Report>),
 }
 
 async fn watch_step(watch: &mut Watch, idx: usize) -> WatchEvent {
+    let generation = watch.generation;
     if let Some(opening) = watch.opening.as_mut() {
-        return WatchEvent::Opened(idx, opening.await);
+        return WatchEvent::Opened(idx, generation, opening.await);
     }
     match watch.worker.as_mut() {
-        Some((_, reports)) => WatchEvent::Report(idx, reports.recv().await),
+        Some((_, reports)) => WatchEvent::Report(idx, generation, reports.recv().await),
         None => std::future::pending().await,
     }
 }
@@ -377,6 +619,7 @@ async fn play_pid_changed(
 
 /// A Discord voice call, from asking Discord to join until leaving. Commands
 /// stay responsive throughout, as in a Matrix call.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn call(
     discord: &Discord,
     guild: &str,
@@ -404,8 +647,9 @@ pub(crate) async fn call(
 
     let (ended, mut endings) = mpsc::unbounded_channel();
     let hearing = Arc::new(Hearing::new(ended));
-    // From before joining, so that a move while connecting is heard.
-    let mut live = discord.live();
+    // Dedicated voice/stream control stream, isolated from high-volume Presence updates.
+    let mut live = discord.voice_live();
+    let mut live_closed = false;
     let mut joining: Joining = Box::pin(async {
         let server = discord
             .join(guild, channel)
@@ -438,25 +682,33 @@ pub(crate) async fn call(
                 bail!("Discord voice took too long to connect. Try again.");
             }
             result = &mut joining => break result,
-            Ok(event) = live.recv() => match event {
-                // Joined on another client meanwhile, which has the call now.
-                Live::VoiceElsewhere { .. } => {
-                    tracing::info!("joined voice on another client while the call connected");
-                    return Ok(());
+            event = live.recv(), if !live_closed => match event {
+                Ok(event) => match event {
+                    // Joined on another client meanwhile, which has the call now.
+                    Live::VoiceElsewhere { .. } => {
+                        tracing::info!("joined voice on another client while the call connected");
+                        return Ok(());
+                    }
+                    Live::VoiceChannel { guild: moved, channel: to } if moved == guild && to != channel => {
+                        channel = to;
+                        moved_to(state, &discord_states.borrow(), guild, &channel);
+                        snapshots.send_replace(state.clone());
+                    }
+                    // Someone moved this account while it connected, as a bot
+                    // does from a channel that makes rooms. The connection under
+                    // way would end in Discord's "session is no longer valid".
+                    Live::VoiceMoved { guild: moved, server } if moved == guild => {
+                        tracing::info!("Discord moved the call while it connected");
+                        joining = connect(server, guild, channel.clone(), hearing.clone());
+                    }
+                    _ => {}
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "Discord voice event stream lagged while joining");
                 }
-                Live::VoiceChannel { guild: moved, channel: to } if moved == guild && to != channel => {
-                    channel = to;
-                    moved_to(state, &discord_states.borrow(), guild, &channel);
-                    snapshots.send_replace(state.clone());
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    live_closed = true;
                 }
-                // Someone moved this account while it connected, as a bot
-                // does from a channel that makes rooms. The connection under
-                // way would end in Discord's "session is no longer valid".
-                Live::VoiceMoved { guild: moved, server } if moved == guild => {
-                    tracing::info!("Discord moved the call while it connected");
-                    joining = connect(server, guild, channel.clone(), hearing.clone());
-                }
-                _ => {}
             },
         }
     };
@@ -469,8 +721,8 @@ pub(crate) async fn call(
     };
     let (played, reverse) = std::sync::mpsc::sync_channel(8);
     let reverse = std::sync::Arc::new(std::sync::Mutex::new(reverse));
-    let (microphone, input) = live_microphone();
-    let track = call.play(input);
+    let (mut microphone, input) = live_microphone();
+    let mut track = call.play(input);
     let _ = track.pause();
     let mut capture: Option<Capture> = None;
     let microphone_thread = discord_audio::MicrophoneThread::default();
@@ -517,10 +769,14 @@ pub(crate) async fn call(
         Chosen::write(remembered, state);
         state.can_film = cfg!(any(target_os = "linux", windows));
         state.phase = Phase::Connected;
-        let link = call.stats();
+        let shared_stats = Arc::new(std::sync::RwLock::new(call.stats()));
         state.link = Some(Link::new({
-            let (link, sending) = (link.clone(), sending.clone());
+            let (stats_lock, sending) = (shared_stats.clone(), sending.clone());
             move || {
+                let link = stats_lock
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
                 let read = link.read();
                 let sending = sending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 LinkStats {
@@ -535,6 +791,7 @@ pub(crate) async fn call(
                 }
             }
         }));
+        let mut link = call.stats();
         if guild == PRIVATE && alone(&discord_states.borrow(), &channel, &me) {
             // Starting a DM call, rather than joining one, rings the others,
             // once Discord has the call: it rings only in one.
@@ -557,27 +814,60 @@ pub(crate) async fn call(
         // unless Discord says it moved the call meanwhile.
         let mut dropped = false;
         let mut connected_channel = channel.clone();
-        let mut moving: Option<(String, VoiceServer, Pin<Box<dyn Future<Output = Result<()>>>>)> = None;
+        type PendingMove = (String, VoiceServer, Pin<Box<dyn Future<Output = Result<()>>>>);
+        type RejoiningVoice = Option<Pin<Box<dyn Future<Output = Result<VoiceServer>>>>>;
+        type ReconnectingCall<'a> = Option<Pin<Box<dyn Future<Output = Result<(VoiceServer, DiscordCall), (Step, anyhow::Error)>> + 'a>>>;
+        let mut moving: Option<PendingMove> = None;
+        let mut rejoining_voice: RejoiningVoice = None;
+        let mut reconnecting_call: ReconnectingCall = None;
+        let mut reopen_watches_after_move = false;
+        let mut gateway_grace = GatewayGrace::new(discord_states.borrow().gateway_session.clone());
+        let gateway_deadline = tokio::time::sleep(GATEWAY_OFFLINE_GRACE);
+        tokio::pin!(gateway_deadline);
         let lost = tokio::time::sleep(MOVE_GRACE);
         tokio::pin!(lost);
         loop {
             let talking = capture.as_ref().is_some_and(Capture::talking);
-            let participants = discord_participants(
-                &discord_states.borrow(),
-                &channel,
-                &me,
-                state,
-                &hearing.speaking(),
-                talking,
-                filming.as_ref().map(|filming| &filming.feed),
-                &mut cameras,
-            );
-            cameras.ask(&mut call, participants.iter().filter(|person| !person.local).count());
-            if participants != state.participants {
-                state.participants = participants;
-                snapshots.send_replace(state.clone());
-            }
-            if let Some(groups) = soundboard.groups(&discord_states.borrow(), &me, guild, &channel) {
+            let snapshot_online = {
+                let snapshot = discord_states.borrow();
+                if snapshot.status == Status::Online {
+                    let participants = discord_participants(
+                        &snapshot,
+                        &channel,
+                        &me,
+                        state,
+                        &hearing.speaking(),
+                        talking,
+                        filming.as_ref().map(|filming| &filming.feed),
+                        &mut cameras,
+                    );
+                    cameras.ask(
+                        &mut call,
+                        participants.iter().filter(|person| !person.local).count(),
+                    );
+                    if participants != state.participants {
+                        state.participants = participants;
+                        snapshots.send_replace(state.clone());
+                    }
+                    if rejoining_voice.is_none() && moving.is_none() && reconnecting_call.is_none() {
+                        let now = std::time::Instant::now();
+                        for w in &mut watches {
+                            if streamer_still_live(state, &snapshot, &channel, &w.user) {
+                                w.not_live_since = None;
+                            } else {
+                                w.not_live_since.get_or_insert(now);
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if snapshot_online
+                && let Some(groups) =
+                    soundboard.groups(&discord_states.borrow(), &me, guild, &channel)
+            {
                 state.soundboard = groups;
                 snapshots.send_replace(state.clone());
             }
@@ -897,11 +1187,17 @@ pub(crate) async fn call(
                             }
                         }
                         Some(Report::Streaming) => {
+                            if let Some(going) = share.as_mut() {
+                                going.reconnect.mark_healthy(std::time::Instant::now());
+                            }
                             if let Some(sharing) = state.sharing.as_mut() {
                                 sharing.phase = SharePhase::Live;
                             }
                         }
                         Some(Report::ShareReconnecting) => {
+                            if let Some(going) = share.as_mut() {
+                                going.reconnect.clear_healthy();
+                            }
                             if let Some(sharing) = state.sharing.as_mut()
                                 && sharing.phase == SharePhase::Live
                             {
@@ -910,16 +1206,19 @@ pub(crate) async fn call(
                         }
                         Some(Report::ReconnectShare { reason }) => {
                             if starting.is_none() {
-                                if share.as_mut().is_some_and(Share::allow_reconnect) {
+                                if let Some(delay) = share.as_mut().and_then(Share::allow_reconnect) {
                                     if let Some(sharing) = state.sharing.as_mut()
                                         && sharing.phase == SharePhase::Live
                                     {
                                         sharing.phase = SharePhase::Reconnecting;
                                     }
-                                    tracing::warn!(target: "yapfast_stream", "reopening outgoing stream connection");
+                                    tracing::warn!(target: "yapfast_stream", delay_ms = delay.as_millis() as u64, "reopening outgoing stream connection");
                                     let (discord, guild, channel) =
                                         (discord.clone(), guild.to_owned(), channel.to_owned());
-                                    starting = Some(Box::pin(async move { discord.go_live(&guild, &channel).await }));
+                                    starting = Some(Box::pin(async move {
+                                        tokio::time::sleep(delay).await;
+                                        discord.go_live(&guild, &channel).await
+                                    }));
                                 } else if let Some(stopped) = share.take() {
                                     stopped.stop(discord, state);
                                     state.report_error(Some(format!("Lost the stream connection: {reason}")));
@@ -943,7 +1242,9 @@ pub(crate) async fn call(
                             Report::Opened { .. }
                             | Report::Needs { .. }
                             | Report::Finished
-                            | Report::Screen { .. },
+                            | Report::Screen { .. }
+                            | Report::WatchReconnecting
+                            | Report::ReconnectWatch { .. },
                         ) => {}
                         Some(Report::Ended { error }) => {
                             if let Some(stopped) = share.take() {
@@ -980,11 +1281,13 @@ pub(crate) async fn call(
                             let was_live = state.sharing.as_ref().is_some_and(|sharing| {
                                 matches!(sharing.phase, SharePhase::Live | SharePhase::Reconnecting)
                             });
-                            if was_live && share.as_mut().is_some_and(Share::allow_reconnect) {
+                            if was_live
+                                && let Some(delay) = share.as_mut().and_then(Share::allow_reconnect)
+                            {
                                 let (discord, guild, channel) =
                                     (discord.clone(), guild.to_owned(), channel.to_owned());
                                 starting = Some(Box::pin(async move {
-                                    tokio::time::sleep(Duration::from_secs(1)).await;
+                                    tokio::time::sleep(delay).await;
                                     discord.go_live(&guild, &channel).await
                                 }));
                             } else {
@@ -1047,21 +1350,89 @@ pub(crate) async fn call(
                 }
                 event = watch_event(&mut watches) => {
                     let mut stop_idx = None;
-                    match event {
-                        WatchEvent::Opened(idx, Ok(server)) => {
-                            if idx < watches.len() {
-                                if let Err(error) = watches[idx].open(&server, state) {
-                                    tracing::warn!(error = format!("{error:#}"), "could not watch the stream");
-                                    stop_idx = Some((idx, Some(format!("{error:#}"))));
-                                }
+                    let gateway_online = !gateway_grace.is_offline()
+                        && rejoining_voice.is_none()
+                        && discord_states.borrow().status == Status::Online;
+                    let reconnect_if_live = |watch: &mut Watch,
+                                             state: &mut State,
+                                             is_freeze: bool,
+                                             permanent_end: bool,
+                                             error: Option<String>,
+                                             stop_idx: &mut Option<(usize, Option<String>)>,
+                                             idx: usize| {
+                        let still_live = streamer_still_live(
+                            state,
+                            &discord_states.borrow(),
+                            &channel,
+                            &watch.user,
+                        );
+                        match decide_watch_recovery(
+                            gateway_online,
+                            permanent_end,
+                            still_live,
+                            &mut watch.not_live_since,
+                            &mut watch.reconnect,
+                            is_freeze,
+                            std::time::Instant::now(),
+                        ) {
+                            WatchRecovery::ParkForGateway => {
+                                tracing::info!(
+                                    target: "yapfast_stream",
+                                    "parking watched stream until Discord gateway recovers"
+                                );
+                                watch.park_for_gateway(state);
+                            }
+                            WatchRecovery::Reconnect(delay) => {
+                                tracing::warn!(
+                                    target: "yapfast_stream",
+                                    delay_ms = delay.as_millis() as u64,
+                                    is_freeze,
+                                    still_live,
+                                    "reconnecting watched stream"
+                                );
+                                watch.schedule_reconnect(discord, state, delay);
+                            }
+                            WatchRecovery::Stop => {
+                                *stop_idx = Some((idx, error));
                             }
                         }
-                        WatchEvent::Opened(idx, Err(error)) => {
-                            tracing::warn!(error = format!("{error:#}"), kind = kind(guild), "could not watch the stream");
-                            stop_idx = Some((idx, Some(error.to_string())));
+                    };
+                    match event {
+                        WatchEvent::Opened(idx, generation, Ok(server)) => {
+                            if idx < watches.len()
+                                && watches[idx].generation == generation
+                                && let Err(error) = watches[idx].open(&server, state)
+                            {
+                                tracing::warn!(error = format!("{error:#}"), "could not watch the stream");
+                                reconnect_if_live(
+                                    &mut watches[idx],
+                                    state,
+                                    false,
+                                    false,
+                                    Some(format!("{error:#}")),
+                                    &mut stop_idx,
+                                    idx,
+                                );
+                            }
                         }
-                        WatchEvent::Report(idx, Some(Report::Ready)) => {
-                            if idx < watches.len() {
+                        WatchEvent::Opened(idx, generation, Err(error)) => {
+                            if idx < watches.len() && watches[idx].generation == generation {
+                                let message = error.to_string();
+                                let permanent = is_permanent_watch_open_error(&message);
+                                tracing::warn!(error = format!("{error:#}"), kind = kind(guild), "could not watch the stream");
+                                reconnect_if_live(
+                                    &mut watches[idx],
+                                    state,
+                                    false,
+                                    permanent,
+                                    Some(message),
+                                    &mut stop_idx,
+                                    idx,
+                                );
+                            }
+                        }
+                        WatchEvent::Report(idx, generation, Some(Report::Ready)) => {
+                            if idx < watches.len() && watches[idx].generation == generation {
                                 let user = &watches[idx].user;
                                 if let Some(watching) = state.watching.iter().find(|w| &w.user == user)
                                     && let Some(frames) = watching.frames.as_ref()
@@ -1070,18 +1441,57 @@ pub(crate) async fn call(
                                 }
                             }
                         }
-                        WatchEvent::Report(idx, Some(Report::Streaming)) => {
-                            if idx < watches.len() {
-                                let user = &watches[idx].user;
-                                if let Some(watching) = state.watching.iter_mut().find(|w| &w.user == user) {
+                        WatchEvent::Report(idx, generation, Some(Report::Streaming)) => {
+                            if idx < watches.len() && watches[idx].generation == generation {
+                                watches[idx].reconnect.mark_healthy(std::time::Instant::now());
+                                watches[idx].not_live_since = None;
+                                let user = watches[idx].user.clone();
+                                state.reconnecting_watches.retain(|u| u != &user);
+                                if let Some(watching) = state.watching.iter_mut().find(|w| w.user == user) {
                                     watching.opening = false;
                                 }
                             }
                         }
-                        WatchEvent::Report(idx, Some(Report::Ended { error })) => {
-                            stop_idx = Some((idx, error));
+                        WatchEvent::Report(idx, generation, Some(Report::WatchReconnecting)) => {
+                            if idx < watches.len() && watches[idx].generation == generation {
+                                watches[idx].reconnect.clear_healthy();
+                                let user = watches[idx].user.clone();
+                                if !state.reconnecting_watches.iter().any(|u| u == &user) {
+                                    state.reconnecting_watches.push(user.clone());
+                                }
+                                if let Some(watching) = state.watching.iter_mut().find(|w| w.user == user) {
+                                    watching.opening = true;
+                                }
+                            }
                         }
-                        WatchEvent::Report(_, Some(
+                        WatchEvent::Report(idx, generation, Some(Report::ReconnectWatch { reason })) => {
+                            if idx < watches.len() && watches[idx].generation == generation {
+                                let is_freeze = reason.contains("stalled");
+                                reconnect_if_live(
+                                    &mut watches[idx],
+                                    state,
+                                    is_freeze,
+                                    false,
+                                    Some(format!("Lost the stream: {reason}")),
+                                    &mut stop_idx,
+                                    idx,
+                                );
+                            }
+                        }
+                        WatchEvent::Report(idx, generation, Some(Report::Ended { error })) => {
+                            if idx < watches.len() && watches[idx].generation == generation {
+                                reconnect_if_live(
+                                    &mut watches[idx],
+                                    state,
+                                    false,
+                                    false,
+                                    error,
+                                    &mut stop_idx,
+                                    idx,
+                                );
+                            }
+                        }
+                        WatchEvent::Report(_, _, Some(
                             Report::Sharing { .. }
                             | Report::Sending(_)
                             | Report::ShareReconnecting
@@ -1092,8 +1502,18 @@ pub(crate) async fn call(
                             | Report::Finished
                             | Report::Screen { .. },
                         )) => {}
-                        WatchEvent::Report(idx, None) => {
-                            stop_idx = Some((idx, None));
+                        WatchEvent::Report(idx, generation, None) => {
+                            if idx < watches.len() && watches[idx].generation == generation {
+                                reconnect_if_live(
+                                    &mut watches[idx],
+                                    state,
+                                    false,
+                                    false,
+                                    None,
+                                    &mut stop_idx,
+                                    idx,
+                                );
+                            }
                         }
                     }
                     if let Some((idx, error)) = stop_idx
@@ -1111,126 +1531,201 @@ pub(crate) async fn call(
                     }
                     snapshots.send_replace(state.clone());
                 }
-                Ok(event) = live.recv() => match event {
-                    Live::SoundboardSounds { guild, sounds } => soundboard.set_server(guild, sounds),
-                    Live::SoundboardSound(sound) => soundboard.changed(sound),
-                    Live::SoundboardSoundDeleted { guild, sound } => soundboard.deleted(&guild, &sound),
-                    Live::FavoriteSounds(favorites) => soundboard.set_favorites(favorites),
-                    // Someone else played a sound here, unless muted for
-                    // the soundboard; this account's own played as it was
-                    // sent.
-                    Live::SoundPlayed(played) => {
-                        if played.channel == channel
-                            && played.user != me
-                            && !state.deafened
-                            && !crate::volume::soundboard_muted(&played.user)
-                        {
-                            let gain = crate::soundboard::gain(&discord_states.borrow());
-                            soundboard.play(discord, &hearing, &played.sound, played.volume * gain);
-                        }
-                    }
-                    // Joined on another client, which takes the call over, as
-                    // in Discord. Leaving below sends nothing then.
-                    Live::VoiceElsewhere { .. } => {
-                        tracing::info!("joined voice on another client; ending the call here");
-                        break;
-                    }
-                    // Who watches this account's stream, or the one it watches.
-                    Live::StreamUpdated { stream_key, viewers, .. } => {
-                        let mut changed = false;
-                        if share.as_ref().is_some_and(|share| share.key.as_ref() == Some(&stream_key))
-                            && let Some(sharing) = state.sharing.as_mut()
-                            && sharing.viewers != viewers
-                        {
-                            sharing.viewers = viewers.clone();
-                            changed = true;
-                        }
-                        for w in &watches {
-                            if w.key == stream_key
-                                && let Some(shown) = state.watching.iter_mut().find(|s| s.user == w.user)
-                                && shown.viewers != viewers
+                event = live.recv(), if !live_closed => match event {
+                    Ok(event) => match event {
+                        Live::SoundboardSounds { guild, sounds } => soundboard.set_server(guild, sounds),
+                        Live::SoundboardSound(sound) => soundboard.changed(sound),
+                        Live::SoundboardSoundDeleted { guild, sound } => soundboard.deleted(&guild, &sound),
+                        Live::FavoriteSounds(favorites) => soundboard.set_favorites(favorites),
+                        // Someone else played a sound here, unless muted for
+                        // the soundboard; this account's own played as it was
+                        // sent.
+                        Live::SoundPlayed(played) => {
+                            if played.channel == channel
+                                && played.user != me
+                                && !state.deafened
+                                && !crate::volume::soundboard_muted(&played.user)
                             {
-                                shown.viewers = viewers.clone();
+                                let gain = crate::soundboard::gain(&discord_states.borrow());
+                                soundboard.play(discord, &hearing, &played.sound, played.volume * gain);
+                            }
+                        }
+                        // Joined on another client, which takes the call over, as
+                        // in Discord. Leaving below sends nothing then.
+                        Live::VoiceElsewhere { .. } => {
+                            tracing::info!("joined voice on another client; ending the call here");
+                            break;
+                        }
+                        Live::GatewayResumed => {
+                            tracing::info!("Discord gateway resumed during voice call");
+                            let mut resumed_any = false;
+                            for w in &mut watches {
+                                if w.waiting_for_gateway {
+                                    w.schedule_reconnect(discord, state, Duration::ZERO);
+                                    resumed_any = true;
+                                }
+                            }
+                            if (dropped || call.is_ended())
+                                && moving.is_none()
+                                && rejoining_voice.is_none()
+                                && reconnecting_call.is_none()
+                            {
+                                let (discord, guild, channel) =
+                                    (discord.clone(), guild.to_owned(), channel.clone());
+                                rejoining_voice = Some(Box::pin(async move {
+                                    discord.join(&guild, &channel).await
+                                }));
+                            }
+                            if resumed_any {
+                                snapshots.send_replace(state.clone());
+                            }
+                        }
+                        // Who watches this account's stream, or the one it watches.
+                        Live::StreamUpdated { stream_key, viewers, paused } => {
+                            let mut changed = false;
+                            if share.as_ref().is_some_and(|share| share.key.as_ref() == Some(&stream_key))
+                                && let Some(sharing) = state.sharing.as_mut()
+                                && sharing.viewers != viewers
+                            {
+                                sharing.viewers = viewers.clone();
                                 changed = true;
                             }
-                        }
-                        if changed {
-                            snapshots.send_replace(state.clone());
-                        }
-                    }
-                    Live::StreamEnded { stream_key, reason } => {
-                        // The streamer stopped, or Discord ended watching.
-                        if let Some(pos) = watches.iter().position(|w| w.key == stream_key) {
-                            let stopped = watches.remove(pos);
-                            let user = stopped.user.clone();
-                            stopped.stop(discord, state);
-                            if focused_stream.as_deref() == Some(&user) {
-                                focused_stream = watches.first().map(|w| w.user.clone());
+                            for w in &mut watches {
+                                if w.key == stream_key {
+                                    w.set_paused(paused);
+                                    if let Some(shown) = state.watching.iter_mut().find(|s| s.user == w.user)
+                                        && shown.viewers != viewers
+                                    {
+                                        shown.viewers = viewers.clone();
+                                        changed = true;
+                                    }
+                                }
                             }
-                            snapshots.send_replace(state.clone());
-                        }
-                        if share.as_ref().is_some_and(|share| share.key.as_ref() == Some(&stream_key))
-                            && let Some(mut stopped) = share.take()
-                        {
-                            starting = None;
-                            // Discord already removed this stream. A second delete
-                            // could reach a replacement with the same stream key.
-                            stopped.key = None;
-                            stopped.stop(discord, state);
-                            if reason.as_deref() != Some("user_requested") {
-                                state.report_error(Some("Discord ended your stream.".into()));
+                            if changed {
+                                snapshots.send_replace(state.clone());
                             }
-                            snapshots.send_replace(state.clone());
                         }
-                    }
-                    // Someone moved this account to another channel of the
-                    // server; Discord names its voice server next.
-                    Live::VoiceChannel { guild: moved, channel: to } if moved == guild && to != channel => {
-                        channel = to;
-                        moved_to(state, &discord_states.borrow(), guild, &channel);
-                        snapshots.send_replace(state.clone());
-                    }
-                    // Discord moved the call to another voice server: the
-                    // call carries on there.
-                    Live::VoiceMoved { guild: moved, server: next } if moved == guild => {
-                        if dropped || moving.is_some() || connected_channel != channel
-                            || next.endpoint != server.endpoint || next.token != server.token
-                            || next.session_id != server.session_id
-                        {
-                            if moving.as_ref().is_some_and(|(target, assigned, _)|
-                                target == &channel && assigned.endpoint == next.endpoint
-                                && assigned.token == next.token && assigned.session_id == next.session_id)
+                        Live::StreamEnded { stream_key, reason } => {
+                            // The streamer stopped, or Discord ended watching.
+                            if let Some(pos) = watches.iter().position(|w| w.key == stream_key) {
+                                let gateway_online = !gateway_grace.is_offline()
+                                    && rejoining_voice.is_none()
+                                    && discord_states.borrow().status == Status::Online;
+                                let still_live = streamer_still_live(
+                                    state,
+                                    &discord_states.borrow(),
+                                    &channel,
+                                    &watches[pos].user,
+                                );
+                                let recovery = {
+                                    let watch = &mut watches[pos];
+                                    decide_watch_recovery(
+                                        gateway_online,
+                                        is_permanent_watch_end(reason.as_deref()),
+                                        still_live,
+                                        &mut watch.not_live_since,
+                                        &mut watch.reconnect,
+                                        false,
+                                        std::time::Instant::now(),
+                                    )
+                                };
+                                match recovery {
+                                    WatchRecovery::ParkForGateway => {
+                                        watches[pos].park_for_gateway(state);
+                                    }
+                                    WatchRecovery::Reconnect(delay) => {
+                                        watches[pos].schedule_reconnect(discord, state, delay);
+                                    }
+                                    WatchRecovery::Stop => {
+                                        let stopped = watches.remove(pos);
+                                        let user = stopped.user.clone();
+                                        stopped.stop(discord, state);
+                                        if focused_stream.as_deref() == Some(&user) {
+                                            focused_stream = watches.first().map(|w| w.user.clone());
+                                        }
+                                    }
+                                }
+                                snapshots.send_replace(state.clone());
+                            }
+                            let share_reconnecting = starting.is_some()
+                                || state
+                                    .sharing
+                                    .as_ref()
+                                    .is_some_and(|s| s.phase == SharePhase::Reconnecting);
+                            if share.as_ref().is_some_and(|share| share.key.as_ref() == Some(&stream_key))
+                                && (!share_reconnecting || reason.as_deref() == Some("user_requested"))
+                                && let Some(mut stopped) = share.take()
                             {
-                                continue;
-                            }
-                            tracing::info!("Discord moved the call to another voice server");
-                            let request = call.move_to(&next, &channel);
-                            moving = Some((channel.clone(), next, Box::pin(request)));
-                        }
-                    }
-                    // Or a stream this account shares or watches.
-                    Live::StreamMoved(next) => {
-                        if starting.is_none()
-                            && let Some(going) = share.as_mut().filter(|going| going.key.as_ref() == Some(&next.stream_key))
-                            && let Err(error) = going.worker.send(&next)
-                            && let Some(stopped) = share.take()
-                        {
-                            stopped.stop(discord, state);
-                            state.report_error(Some(error.to_string()));
-                        }
-                        for w in &mut watches {
-                            if w.key == next.stream_key && w.opening.is_none() {
-                                if let Some(shown) = state.watching.iter_mut().find(|s| s.user == w.user) {
-                                    shown.opening = true;
+                                starting = None;
+                                // Discord already removed this stream. A second delete
+                                // could reach a replacement with the same stream key.
+                                stopped.key = None;
+                                stopped.stop(discord, state);
+                                if reason.as_deref() != Some("user_requested") {
+                                    state.report_error(Some("Discord ended your stream.".into()));
                                 }
-                                if let Err(error) = w.open(&next, state) {
-                                    tracing::warn!(error = format!("{error:#}"), "could not reopen moved stream");
-                                }
+                                snapshots.send_replace(state.clone());
                             }
                         }
-                        snapshots.send_replace(state.clone());
+                        // Someone moved this account to another channel of the
+                        // server; Discord names its voice server next.
+                        Live::VoiceChannel { guild: moved, channel: to } if moved == guild && to != channel => {
+                            channel = to;
+                            moved_to(state, &discord_states.borrow(), guild, &channel);
+                            snapshots.send_replace(state.clone());
+                        }
+                        // Discord moved the call to another voice server: the
+                        // call carries on there.
+                        Live::VoiceMoved { guild: moved, server: next } if moved == guild => {
+                            if dropped || moving.is_some() || connected_channel != channel
+                                || next.endpoint != server.endpoint || next.token != server.token
+                                || next.session_id != server.session_id
+                            {
+                                if moving.as_ref().is_some_and(|(target, assigned, _)|
+                                    target == &channel && assigned.endpoint == next.endpoint
+                                    && assigned.token == next.token && assigned.session_id == next.session_id)
+                                {
+                                    continue;
+                                }
+                                tracing::info!("Discord moved the call to another voice server");
+                                let request = call.move_to(&next, &channel);
+                                moving = Some((channel.clone(), next, Box::pin(request)));
+                            }
+                        }
+                        // Or a stream this account shares or watches.
+                        Live::StreamMoved(next) => {
+                            if starting.is_none()
+                                && let Some(going) = share.as_mut().filter(|going| going.key.as_ref() == Some(&next.stream_key))
+                                && let Err(error) = going.worker.send(&next)
+                                && let Some(stopped) = share.take()
+                            {
+                                stopped.stop(discord, state);
+                                state.report_error(Some(error.to_string()));
+                            }
+                            for w in &mut watches {
+                                if w.key == next.stream_key {
+                                    if let Some(shown) = state.watching.iter_mut().find(|s| s.user == w.user) {
+                                        shown.opening = true;
+                                    }
+                                    if !state.reconnecting_watches.iter().any(|u| u == &w.user) {
+                                        state.reconnecting_watches.push(w.user.clone());
+                                    }
+                                    if let Err(error) = w.open(&next, state) {
+                                        tracing::warn!(error = format!("{error:#}"), "could not reopen moved stream");
+                                    }
+                                }
+                            }
+                            snapshots.send_replace(state.clone());
+                        }
+                        _ => {}
+                    },
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "Discord voice event stream lagged; continuing with snapshot reconciliation");
                     }
-                    _ => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        live_closed = true;
+                        tracing::warn!("Discord voice event stream closed");
+                    }
                 },
                 Some(reason) = endings.recv() => {
                     // Discord ends the connection when it moves the call,
@@ -1251,23 +1746,196 @@ pub(crate) async fn call(
                             server = next;
                             connected_channel = target;
                             dropped = false;
+                            send_self_state(discord, guild, &channel, state);
+                            if std::mem::take(&mut reopen_watches_after_move) {
+                                reopen_watched_streams(
+                                    discord,
+                                    &discord_states.borrow(),
+                                    &channel,
+                                    state,
+                                    &mut watches,
+                                    &mut focused_stream,
+                                );
+                                snapshots.send_replace(state.clone());
+                            }
                         }
                         Err(error) => {
-                            tracing::warn!(error = format!("{error:#}"), "could not follow the call to its new voice server");
-                            dropped = true;
-                            lost.as_mut().reset(tokio::time::Instant::now() + MOVE_GRACE);
+                            if call.is_ended() && !gateway_grace.is_offline() {
+                                tracing::info!(error = format!("{error:#}"), "call thread ended while moving; opening a fresh voice call");
+                                reconnecting_call = Some(connect(next, guild, target, hearing.clone()));
+                            } else {
+                                tracing::warn!(error = format!("{error:#}"), "could not follow the call to its new voice server");
+                                dropped = true;
+                                lost.as_mut().reset(tokio::time::Instant::now() + MOVE_GRACE);
+                            }
                         }
                     }
                 }
-                () = &mut lost, if dropped && moving.is_none() => {
+                rejoined = async {
+                    match rejoining_voice.as_mut() {
+                        Some(request) => request.await,
+                        None => std::future::pending().await,
+                    }
+                }, if rejoining_voice.is_some() => {
+                    rejoining_voice = None;
+                    match rejoined {
+                        Ok(next) => {
+                            if call.is_ended() {
+                                tracing::info!("previous call ended during outage; connecting fresh voice call after gateway reconnect");
+                                reconnecting_call = Some(connect(next, guild, channel.clone(), hearing.clone()));
+                            } else {
+                                tracing::info!("rejoined Discord voice after gateway reconnect");
+                                let request = call.move_to(&next, &channel);
+                                moving = Some((channel.clone(), next, Box::pin(request)));
+                            }
+                        }
+                        Err(error) => {
+                            if gateway_grace.is_offline() {
+                                tracing::warn!(error = format!("{error:#}"), "voice rejoin interrupted by gateway disconnect");
+                            } else {
+                                bail!("Lost the connection to Discord: {error}");
+                            }
+                        }
+                    }
+                }
+                rebuilt = async {
+                    match reconnecting_call.as_mut() {
+                        Some(request) => request.await,
+                        None => std::future::pending().await,
+                    }
+                }, if reconnecting_call.is_some() => {
+                    reconnecting_call = None;
+                    match rebuilt {
+                        Ok((next, mut next_call)) => {
+                            let (next_mic, input) = live_microphone();
+                            let next_track = next_call.play(input);
+                            if state.muted || capture.is_none() {
+                                let _ = next_track.pause();
+                            }
+                            microphone = next_mic;
+                            track = next_track;
+                            if !state.muted && capture.is_some() {
+                                capture = None;
+                                match open_discord_microphone(state, &reverse, &microphone, &track, &microphone_thread) {
+                                    Ok(opened) => capture = Some(opened),
+                                    Err(error) => {
+                                        state.muted = true;
+                                        state.report_error(Some(error.to_string()));
+                                    }
+                                }
+                            }
+                            cameras = Cameras::start(next_call.video_frames());
+                            link = next_call.stats();
+                            *shared_stats
+                                .write()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = link.clone();
+                            call = next_call;
+                            if let Some(stopped) = filming.take() {
+                                stopped.stop(&mut call);
+                                let started = filming.insert(Filming::start(&mut call));
+                                opening = Some(Box::pin(started.open(state.camera.as_deref())));
+                                state.camera_phase = CameraPhase::Starting;
+                            }
+                            server = next;
+                            connected_channel = channel.clone();
+                            dropped = false;
+                            send_self_state(discord, guild, &channel, state);
+                            if std::mem::take(&mut reopen_watches_after_move) {
+                                reopen_watched_streams(
+                                    discord,
+                                    &discord_states.borrow(),
+                                    &channel,
+                                    state,
+                                    &mut watches,
+                                    &mut focused_stream,
+                                );
+                            }
+                            snapshots.send_replace(state.clone());
+                        }
+                        Err((_, error)) => {
+                            if gateway_grace.is_offline() {
+                                tracing::warn!(error = format!("{error:#}"), "fresh voice reconnect interrupted by gateway disconnect");
+                            } else {
+                                bail!("Lost the connection to Discord: {error}");
+                            }
+                        }
+                    }
+                }
+                () = &mut lost, if dropped && moving.is_none() && rejoining_voice.is_none() && reconnecting_call.is_none() && !gateway_grace.is_offline() => {
                     bail!("Discord voice disconnected. Join again to reconnect.");
                 }
+                () = &mut gateway_deadline, if gateway_grace.is_offline() => {
+                    bail!("Lost the connection to Discord. Join again when it's back.");
+                }
                 changed = discord_states.changed() => {
-                    if changed.is_err() || discord_states.borrow().status != Status::Online {
+                    if changed.is_err() {
                         bail!("Lost the connection to Discord. Join again when it's back.");
                     }
+                    let snapshot = discord_states.borrow().clone();
+                    let now = tokio::time::Instant::now();
+                    match gateway_grace.on_snapshot(
+                        &snapshot.status,
+                        snapshot.offline_fatal,
+                        snapshot.gateway_session.as_deref(),
+                        now,
+                    ) {
+                        GatewayTransition::FatalOffline => {
+                            bail!("Lost the connection to Discord. Join again when it's back.");
+                        }
+                        GatewayTransition::EnterGrace => {
+                            rejoining_voice = None;
+                            reconnecting_call = None;
+                            gateway_deadline.as_mut().reset(now + GATEWAY_OFFLINE_GRACE);
+                            tracing::warn!(
+                                status = ?snapshot.status,
+                                grace_secs = GATEWAY_OFFLINE_GRACE.as_secs(),
+                                watches = watches.len(),
+                                "Discord gateway disconnected during call; waiting for reconnect"
+                            );
+                        }
+                        GatewayTransition::RecoveredSameSession => {
+                            tracing::info!(
+                                watches = watches.len(),
+                                "Discord gateway recovered on the same session; keeping active call and streams"
+                            );
+                            let mut resumed_any = false;
+                            for w in &mut watches {
+                                if w.waiting_for_gateway {
+                                    w.schedule_reconnect(discord, state, Duration::ZERO);
+                                    resumed_any = true;
+                                }
+                            }
+                            if (dropped || call.is_ended())
+                                && moving.is_none()
+                                && rejoining_voice.is_none()
+                                && reconnecting_call.is_none()
+                            {
+                                let (discord, guild, channel) = (discord.clone(), guild.to_owned(), channel.clone());
+                                rejoining_voice = Some(Box::pin(async move {
+                                    discord.join(&guild, &channel).await
+                                }));
+                            }
+                            if resumed_any {
+                                snapshots.send_replace(state.clone());
+                            }
+                        }
+                        GatewayTransition::RecoveredNewSession => {
+                            tracing::info!(
+                                watches = watches.len(),
+                                "Discord gateway opened a new session; rejoining voice and reopening watched streams"
+                            );
+                            reopen_watches_after_move = !watches.is_empty();
+                            reconnecting_call = None;
+                            let (discord, guild, channel) = (discord.clone(), guild.to_owned(), channel.clone());
+                            rejoining_voice = Some(Box::pin(async move {
+                                discord.join(&guild, &channel).await
+                            }));
+                        }
+                        GatewayTransition::NoChange => {}
+                    }
                     // A channel made for the call may be named only now.
-                    if let Some(name) = call_name(&discord_states.borrow(), guild, &channel)
+                    if snapshot.status == Status::Online
+                        && let Some(name) = call_name(&snapshot, guild, &channel)
                         && name != state.name
                     {
                         state.name = name.to_owned();
@@ -1486,6 +2154,69 @@ fn alone(snapshot: &yapfast_discord::service::Snapshot, channel: &str, me: &str)
         .into_iter()
         .flatten()
         .all(|member| member.user_id == me)
+}
+
+fn streamer_still_live(state: &State, snapshot: &Snapshot, channel: &str, user: &str) -> bool {
+    state
+        .participants
+        .iter()
+        .any(|person| person.id == user && person.streaming)
+        || snapshot
+            .voice
+            .get(channel)
+            .into_iter()
+            .flatten()
+            .any(|member| member.user_id == user && member.streaming)
+}
+
+fn reopen_watched_streams(
+    discord: &Discord,
+    snapshot: &Snapshot,
+    channel: &str,
+    state: &mut State,
+    watches: &mut Vec<Watch>,
+    focused_stream: &mut Option<String>,
+) {
+    let mut keep = Vec::with_capacity(watches.len());
+    for mut w in watches.drain(..) {
+        let still_live = streamer_still_live(state, snapshot, channel, &w.user);
+        if still_live
+            || w.not_live_since
+                .is_none_or(|since| since.elapsed() < STREAMER_ABSENT_GRACE)
+        {
+            if still_live {
+                w.not_live_since = None;
+            }
+            w.schedule_reconnect(discord, state, Duration::ZERO);
+            keep.push(w);
+        } else {
+            let user = w.user.clone();
+            w.stop(discord, state);
+            if focused_stream.as_deref() == Some(&user) {
+                *focused_stream = None;
+            }
+        }
+    }
+    *watches = keep;
+    if focused_stream.is_none() {
+        *focused_stream = watches.first().map(|w| w.user.clone());
+    }
+}
+
+fn is_permanent_watch_end(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some("stream_ended" | "user_requested" | "call_ended" | "unauthorized" | "unavailable")
+    )
+}
+
+fn is_permanent_watch_open_error(message: &str) -> bool {
+    matches!(
+        message,
+        "You aren't allowed to stream or watch here."
+            | "The stream is full."
+            | "That isn't a stream Yapfast knows how to watch."
+    )
 }
 
 /// Computes `(self_mute, self_deaf, self_video)` sent to Discord Gateway.

@@ -352,11 +352,12 @@ mod tests {
         let mut raw = fixture("stream-h265.h265");
         let mut patched = 0usize;
         for at in 0..raw.len().saturating_sub(32) {
-            if raw[at..at + 3] == [0, 0, 1] && ((raw[at + 3] >> 1) & 0x3f) == 33 {
-                if raw[at + 28] == 0xa9 {
-                    raw[at + 28] = 0x79;
-                    patched += 1;
-                }
+            if raw[at..at + 3] == [0, 0, 1]
+                && ((raw[at + 3] >> 1) & 0x3f) == 33
+                && raw[at + 28] == 0xa9
+            {
+                raw[at + 28] = 0x79;
+                patched += 1;
             }
         }
         assert!(patched > 0, "patched SPS sps_max_num_reorder_pics to 2");

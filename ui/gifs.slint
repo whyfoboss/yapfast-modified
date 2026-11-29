@@ -1,4 +1,4 @@
-import { Theme, Tip } from "theme.slint";
+import { Theme, Tip, I18n } from "theme.slint";
 import { IconButton, TextField, Picture } from "controls.slint";
 
 /// A tile of the GIF picker's grid, placed by the adapter as Discord's
@@ -38,7 +38,7 @@ export component FavoriteStar inherits Rectangle {
     opacity: root.shown ? 1 : 0;
     animate opacity { duration: Theme.quick; }
     accessible-role: button;
-    accessible-label: root.on ? "Remove from Favorites" : "Add to Favorites";
+    accessible-label: root.on ? I18n.t("Remove from Favorites", "Убрать из избранного") : I18n.t("Add to Favorites", "Добавить в избранное");
     accessible-action-default => { root.clicked(); }
     Image {
         width: 20px; height: 20px;
@@ -125,18 +125,18 @@ export component GifPicker inherits VerticalLayout {
         HorizontalLayout {
             padding-left: 16px; padding-right: 16px; padding-bottom: 12px; spacing: 8px;
             if root.view != 0: IconButton {
-                icon: @image-url("icons/chevron-left.svg"); label: "Back"; size: 34px;
+                icon: @image-url("icons/chevron-left.svg"); label: I18n.t("Back", "Назад"); size: 34px;
                 clicked => { root.back(); }
             }
             if root.view == 1: Text {
-                text: "Trending GIFs"; color: Theme.text; font-size: 16px; font-weight: 700;
+                text: I18n.t("Trending GIFs", "Популярные GIF"); color: Theme.text; font-size: 16px; font-weight: 700;
                 vertical-alignment: center; horizontal-stretch: 1;
             }
             // Out of sight in Trending, where typing still searches.
             field := TextField {
                 max-width: root.view == 1 ? 0px : 100000px; visible: root.view != 1;
                 min-height: 34px; text-size: 15px; pad: 10px; fill: Theme.sunken;
-                placeholder: root.view == 2 ? "Search Favorites" : "Search Klipy";
+                placeholder: root.view == 2 ? I18n.t("Search Favorites", "Поиск в избранном") : I18n.t("Search Klipy", "Поиск Klipy");
                 label: self.placeholder;
                 text <=> root.query;
                 edited(text) => {
@@ -207,7 +207,7 @@ export component GifPicker inherits VerticalLayout {
             x: 12px; y: root.note != "" ? 96px : root.grid-height + 4px; width: parent.width - 24px; height: self.preferred-height;
             spacing: 10px;
             Text {
-                text: "Your perfect GIF is in another castle. Try the suggested keywords below!";
+                text: I18n.t("Your perfect GIF is in another castle. Try the suggested keywords below!", "Подходящая GIF не найдена. Попробуйте теги ниже!");
                 color: Theme.secondary; font-size: 14px; wrap: word-wrap; horizontal-alignment: center;
             }
             HorizontalLayout {

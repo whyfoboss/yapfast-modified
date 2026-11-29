@@ -48,6 +48,7 @@ mod emoji_animation;
 mod emoji_grid;
 mod games;
 mod gifs;
+mod i18n;
 mod keybinds;
 mod menus;
 mod messages;
@@ -66,7 +67,11 @@ mod stickers;
 mod theme;
 mod tiles;
 mod title_bar;
+mod updater;
+mod visibility;
 mod yapfast;
+
+pub use updater::launch_installer as launch_update_installer;
 
 use callbacks::bind_callbacks;
 use messages::*;
@@ -84,6 +89,8 @@ pub enum Exit {
     UseSoftware(String),
     /// The renderer setting changed; restart to use it.
     Restart,
+    /// Launch a verified downloaded update installer and restart.
+    InstallUpdate(updater::PendingUpdate),
 }
 
 /// Slint releases the first window after at most 500 ms of desktop appearance
@@ -122,8 +129,11 @@ pub fn run(
             layout.write(&root);
         }
         let default_theme = crate::ui::yapfast::enabled().then_some("bonfire");
-        let (_, chosen) =
-            theme::chosen(layout.theme.as_deref().or(default_theme), &layout.custom_themes);
+        let (palette_id, chosen) = theme::chosen(
+            layout.theme.as_deref().or(default_theme),
+            &layout.custom_themes,
+        );
+        let chosen = theme::adapt_for_ui(layout.ui_theme.as_deref(), palette_id, chosen);
         crate::icon::set_initial_theme(chosen.accent, chosen.on_accent);
         title_bar::choose(layout.system_title_bar);
         (plan, layout.window, layout.system_title_bar, instance)
@@ -187,9 +197,9 @@ pub fn run(
     if !preview {
         AUTOSTART.set(autostart::SUPPORTED);
         PROTOCOL.set(cfg!(feature = "discord") && crate::protocol::SUPPORTED);
-        // A native test window can use a disposable data directory without
-        // repointing the desktop's link handler or sign-in entry to it.
-        if !isolated_display() {
+        // A native test window or isolated `--data-dir` instance must not
+        // repoint the desktop's link handler or sign-in entry to it.
+        if !isolated_display() && autostart::should_refresh_system_integrations(std::env::args()) {
             if PROTOCOL.get() {
                 crate::protocol::refresh(&root);
             }
@@ -203,6 +213,13 @@ pub fn run(
     adapter.borrow_mut().watch_away();
     adapter.borrow_mut().watch_keybinds(&window);
     adapter.borrow().show_protocol(&window);
+    if !preview && adapter.borrow().layout.auto_update {
+        let weak_ctrl = adapter.clone();
+        let weak_win = window.as_weak();
+        slint::Timer::single_shot(Duration::from_secs(4), move || {
+            updater::start_check(&weak_ctrl, &weak_win, false);
+        });
+    }
     if !preview {
         adapter.borrow_mut().pending_link = open_link;
     }
@@ -250,6 +267,7 @@ pub fn run(
     // Until quit: closing the window to the tray doesn't end Yapfast.
     let result = slint::run_event_loop_until_quit();
     let restart = shell.restarting();
+    let install_update = shell.take_install_update();
     let late_gpu_failure = shell.gpu_failure();
     drop(shell);
     let mut adapter = adapter.borrow_mut();
@@ -270,6 +288,7 @@ pub fn run(
             "the window did not appear".into(),
             "Yapfast's window did not appear",
         ),
+        Ok(()) if install_update.is_some() => Ok(Exit::InstallUpdate(install_update.unwrap())),
         Ok(()) if restart => Ok(Exit::Restart),
         Ok(()) => Ok(Exit::Closed),
     }
@@ -286,6 +305,7 @@ fn prepare(window: &YapfastWindow) {
     let autostart = AUTOSTART.get();
     window.set_autostart_available(autostart);
     window.set_start_on_sign_in(autostart && autostart::enabled());
+    window.set_autostart_note(autostart_hint(autostart));
     // Without Matrix everything is Discord's, so its badge would say nothing.
     window
         .global::<Badges>()
@@ -309,6 +329,18 @@ fn prepare(window: &YapfastWindow) {
     copy_whole_messages(window);
     mark_autoscrolls(window);
     type_anywhere(window);
+}
+
+pub(super) fn autostart_hint(available: bool) -> SharedString {
+    if available && autostart::disabled_by_system() {
+        i18n::tr(
+            "Autostart is disabled in system Startup Apps (Task Manager). Turn it on here or there to re-enable.",
+            "Автозапуск отключён в системных настройках «Автозагрузка» (Диспетчер задач). Включите его здесь или там, чтобы снова активировать.",
+        )
+        .into()
+    } else {
+        SharedString::default()
+    }
 }
 
 /// The most backend events applied together before the window refreshes, so
@@ -395,6 +427,8 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
     let weak = window.as_weak();
     slint::Timer::single_shot(Duration::ZERO, move || {
         let Some(window) = weak.upgrade() else { return };
+        #[cfg(windows)]
+        crate::keybinds::register_focus_window(window.window());
         // A window that opens focused gets no event saying so, and animation
         // would wait for one; ask it instead.
         let focused = {
@@ -405,7 +439,16 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                 .unwrap_or(false)
         };
         FOCUSED.set(focused);
+        window.set_window_focused(focused);
+        window.set_limit_background_share_preview(cfg!(windows));
+        SURFACE_PAUSED.set(false);
+        visibility::set_occluded_hint(false);
         show_motion(&window);
+        if let Some(adapter) = adapter.upgrade()
+            && let Ok(mut adapter) = adapter.try_borrow_mut()
+        {
+            adapter.refresh_visibility(&window);
+        }
         // The display's own scale factor, which the zoom multiplies.
         let base = Rc::new(Cell::new(window.window().scale_factor()));
         let level = Rc::new(Cell::new(
@@ -438,6 +481,8 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                 // than 1 also comes as ScaleFactorChanged, below; 1 never does.
                 if !made {
                     made = true;
+                    #[cfg(windows)]
+                    crate::keybinds::register_focus_window(slint_window);
                     let (weak, base, level) = (weak.clone(), base.clone(), level.clone());
                     slint::Timer::single_shot(Duration::ZERO, move || {
                         let Some(window) = weak.upgrade() else { return };
@@ -530,18 +575,38 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                 }
                 if let WindowEvent::Focused(focused) = event {
                     FOCUSED.set(*focused);
+                    if *focused {
+                        visibility::set_occluded_hint(false);
+                    }
                     if let Some(window) = weak.upgrade() {
                         window.set_window_focused(*focused);
                         show_motion(&window);
                         if *focused {
                             attention(&window, false);
+                        } else {
+                            pictures::sweep_now(true);
                         }
-                        if let Some(adapter) = adapter.upgrade()
-                            && let Ok(mut adapter) = adapter.try_borrow_mut()
-                        {
-                            adapter.action(&window, Action::WindowFocused(*focused));
+                        if let Some(adapter) = adapter.upgrade() {
+                            if let Ok(mut adapter) = adapter.try_borrow_mut() {
+                                adapter.action(&window, Action::WindowFocused(*focused));
+                            }
+                            visibility::refresh_visibility_soon(&adapter, &window);
                         }
                     }
+                }
+                if let WindowEvent::Occluded(occluded) = event {
+                    visibility::set_occluded_hint(*occluded);
+                }
+                if matches!(
+                    event,
+                    WindowEvent::Resized(_)
+                        | WindowEvent::Occluded(_)
+                        | WindowEvent::Moved(_)
+                        | WindowEvent::CursorEntered { .. }
+                ) && let (Some(adapter), Some(window)) = (adapter.upgrade(), weak.upgrade())
+                {
+                    show_motion(&window);
+                    visibility::refresh_visibility_soon(&adapter, &window);
                 }
                 if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
                     #[cfg(windows)]
@@ -788,7 +853,15 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                     return EventResult::PreventDefault;
                 }
                 let step = match outcome {
-                    _ if keybind.matched => return EventResult::Propagate,
+                    _ if keybind.matched => {
+                        if let WindowEvent::KeyboardInput { event: key, .. } = event
+                            && (!matches!(key.logical_key, Key::Character(_))
+                                || keys.has_modifiers())
+                        {
+                            return EventResult::PreventDefault;
+                        }
+                        return EventResult::Propagate;
+                    }
                     zoom::Outcome::Pass => return EventResult::Propagate,
                     zoom::Outcome::Taken => return EventResult::PreventDefault,
                     zoom::Outcome::Step(step) => step,
@@ -863,6 +936,8 @@ thread_local! {
     static DRAGGED: RefCell<Option<TakeDrag>> = const { RefCell::new(None) };
     /// Whether Yapfast's window has the keyboard focus, so notifications can wait.
     static FOCUSED: Cell<bool> = const { Cell::new(false) };
+    /// True once the window enters low-memory hidden/occluded pause.
+    static SURFACE_PAUSED: Cell<bool> = const { Cell::new(false) };
     /// Settings offer starting at sign-in: the platform can, and this isn't the preview.
     static AUTOSTART: Cell<bool> = const { Cell::new(false) };
     /// Settings offer claiming Discord's protocol links: the platform
@@ -1176,12 +1251,15 @@ fn control(path: PathBuf, shell: Rc<shell::Shell>) -> slint::Timer {
                     #[cfg(feature = "discord")]
                     "share-test-pattern"
                         if yapfast_core::yapfast_discord::client::test_server().is_some()
-                            && std::env::var("YAPFAST_STREAM_TEST_PATTERN").as_deref() == Ok("1") =>
+                            && std::env::var("YAPFAST_STREAM_TEST_PATTERN").as_deref()
+                                == Ok("1") =>
                     {
                         if let Some(window) = window {
                             adapter.borrow_mut().action(
                                 &window,
-                                Action::Voice(voice::Command::GoLive(voice::StreamQuality::default())),
+                                Action::Voice(voice::Command::GoLive(
+                                    voice::StreamQuality::default(),
+                                )),
                             );
                         }
                         Ok(())
@@ -1297,12 +1375,18 @@ fn trim() {
         // SAFETY: the information is the one HeapOptimizeResources takes, a
         // null heap handle means every heap of the process, and optimizing
         // them moves nothing in use.
-        unsafe {
+        let ok = unsafe {
             HeapSetInformation(
                 std::ptr::null_mut(),
                 HeapOptimizeResources,
                 std::ptr::from_ref(&info).cast(),
                 std::mem::size_of::<OptimizeResources>(),
+            )
+        };
+        if ok == 0 {
+            tracing::debug!(
+                error = %std::io::Error::last_os_error(),
+                "HeapSetInformation(HeapOptimizeResources) failed"
             );
         }
     }
@@ -1423,6 +1507,15 @@ struct Layout {
     /// Preferred application ID (executable name lowercased) to prioritize when multiple games run.
     #[serde(default)]
     pub preferred_activity_id: Option<String>,
+    /// Opt-in Custom Activity plugin (off by default -> zero timers/overhead).
+    #[serde(default)]
+    pub custom_activity_plugin: bool,
+    /// User-configured Rich Presence payload when `custom_activity_plugin` is enabled.
+    #[serde(default)]
+    pub custom_activity: yapfast_core::activity::CustomActivity,
+    /// Unified drag-and-drop activity priority order (lowercased IDs, highest first).
+    #[serde(default)]
+    pub activity_priority_order: Vec<String>,
     /// Active simulated scenario index (1..=10) for testing / Fake Discord preview; None = live detection.
     #[serde(default)]
     pub active_simulated_scenario: Option<i32>,
@@ -1469,6 +1562,9 @@ struct Layout {
     /// BetterAnimations navigation transitions (chat, DM, and server switches).
     #[serde(default)]
     better_animations: bool,
+    /// Configurable Better Animations styles, speed, and opt-in high-FPS mode.
+    #[serde(default)]
+    anim: BetterAnimSettings,
     /// The profile switches, each as [`Cosmetics`] starts it unless changed.
     profile_effects: Option<bool>,
     decorations: Option<bool>,
@@ -1518,9 +1614,18 @@ struct Layout {
     /// Others do not see when this account is typing.
     #[serde(default)]
     dont_show_typing: Option<bool>,
+    /// Built-in Server Member Count plugin toggle.
+    #[serde(default)]
+    member_count_plugin: Option<bool>,
     /// Experimental Fake Deafen plugin toggle for Discord voice controls.
     #[serde(default)]
     fake_deafen_plugin: Option<bool>,
+    /// Automatic check for GitHub release updates on startup (`whyfoboss/yapfast-modified`).
+    #[serde(default)]
+    auto_update: bool,
+    /// Saved interface language (`"en"` or `"ru"`).
+    #[serde(default)]
+    language: Option<String>,
     /// Old typing setting; kept for migration when reading old layouts, not serialized.
     #[serde(default, skip_serializing)]
     share_typing: Option<bool>,
@@ -1546,7 +1651,10 @@ struct Layout {
     /// Screen sharing encodes on the GPU where it has an encoder; on unless
     /// turned off.
     gpu_encoding: Option<bool>,
-    /// The theme chosen, by its id; Yap unless chosen.
+    /// The custom visual UI theme chosen (`default`, `dark-plus`, etc.).
+    #[serde(default)]
+    ui_theme: Option<String>,
+    /// The colour palette chosen, by its id; Yap/Bonfire unless chosen.
     theme: Option<String>,
     /// The person's own themes, in the order Appearance shows them.
     custom_themes: Vec<theme::Custom>,
@@ -1563,6 +1671,95 @@ struct Layout {
     system_title_bar: Option<bool>,
     /// Where the window was when Yapfast last ran, and how big.
     window: Option<placement::Placement>,
+}
+
+/// Sub-settings for Better Animations and the opt-in High-FPS toggle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct BetterAnimSettings {
+    #[serde(default = "BetterAnimSettings::legacy_version")]
+    version: u8,
+    switch_style: i32,
+    workspace_style: i32,
+    #[serde(default = "BetterAnimSettings::missing_tooltip")]
+    tooltip_style: i32,
+    sidebar_style: i32,
+    message_style: i32,
+    easing_choice: i32,
+    modal_style: i32,
+    menu_style: i32,
+    hover_style: i32,
+    speed: i32,
+    high_fps: bool,
+    settings_expanded: bool,
+}
+
+impl Default for BetterAnimSettings {
+    fn default() -> Self {
+        Self {
+            version: 3,
+            switch_style: 1,
+            workspace_style: 1,
+            tooltip_style: 1,
+            sidebar_style: 0,
+            message_style: 0,
+            easing_choice: 0,
+            modal_style: 1,
+            menu_style: 1,
+            hover_style: 1,
+            speed: 1,
+            high_fps: false,
+            settings_expanded: false,
+        }
+    }
+}
+
+impl BetterAnimSettings {
+    const fn legacy_version() -> u8 {
+        0
+    }
+
+    const fn missing_tooltip() -> i32 {
+        -1
+    }
+
+    /// Migrates v0 navigation switch preset indices after removing Curtain and
+    /// horizontal Cube Turn so existing configs land on the closest equivalent.
+    fn migrate(&mut self) {
+        if self.version == 0 {
+            self.workspace_style = match self.workspace_style {
+                0 => 0,
+                3 => 2,
+                5 => 3,
+                1 | 2 | 4 => 1,
+                _ => 1,
+            };
+            self.switch_style = match self.switch_style {
+                0 => 0,
+                2 => 2,
+                3 => 3,
+                5 => 4,
+                1 | 4 => 1,
+                _ => 1,
+            };
+        }
+        if self.version < 2 {
+            self.tooltip_style = match self.tooltip_style {
+                1 => 3,
+                2..=5 => self.tooltip_style - 1,
+                -1 => 1,
+                _ => 0,
+            };
+            self.version = 2;
+        } else if self.tooltip_style == Self::missing_tooltip() {
+            self.tooltip_style = 1;
+        }
+        if self.version < 3 {
+            // Both former staged presets now use Layer Build.
+            self.menu_style = self.menu_style.clamp(0, 5);
+            self.version = 3;
+        }
+    }
 }
 
 /// Yapfast's sounds start as they're made: 12 dB under full scale at the loudest.
@@ -1618,13 +1815,23 @@ fn attention(window: &YapfastWindow, wanted: bool) {
 
 /// Plays animations or holds them still, as the setting and the focus say.
 fn show_motion(window: &YapfastWindow) {
-    let playing = match ANIMATE.get() {
-        Animate::Focused => FOCUSED.get(),
-        Animate::Always => true,
-        Animate::Never => false,
-    };
+    let paused = SURFACE_PAUSED.get();
+    let playing = !paused
+        && match ANIMATE.get() {
+            Animate::Focused => FOCUSED.get(),
+            Animate::Always => true,
+            Animate::Never => false,
+        };
+    let minimized = window
+        .window()
+        .with_winit_window(|native| native.is_minimized().unwrap_or(false))
+        .unwrap_or(false);
+    let playing = playing && !minimized;
+    window.global::<Motion>().set_surface_paused(paused);
     window.global::<Motion>().set_playing(playing);
-    window.global::<Motion>().set_never(ANIMATE.get() == Animate::Never);
+    window
+        .global::<Motion>()
+        .set_never(ANIMATE.get() == Animate::Never);
     // Animated emoji hold still with everything else, at once rather than at
     // the next refresh.
     i_slint_core::yapfast_emoji::set_playing(playing);
@@ -1637,6 +1844,9 @@ fn choice<T: PartialEq>(choices: &[T], value: T) -> i32 {
         .position(|choice| *choice == value)
         .unwrap_or(0) as i32
 }
+
+#[cfg(test)]
+static VOLUME_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// Calls send the microphone and play at the volume sliders' values.
 fn play_call_volumes(window: &YapfastWindow) {
@@ -1661,6 +1871,25 @@ impl Layout {
                 .get(usize::try_from(index).ok()?)
                 .copied()
         }));
+    }
+
+    fn language_choice(&self) -> clock::Language {
+        match self.language.as_deref() {
+            Some("ru") => clock::Language::Russian,
+            _ => clock::Language::English,
+        }
+    }
+
+    fn apply_language(&self, window: &YapfastWindow) -> clock::Language {
+        let lang = self.language_choice();
+        clock::set_language(lang);
+        let ru = lang == clock::Language::Russian;
+        window.global::<I18n>().set_ru(ru);
+        let index = i32::from(ru);
+        if window.get_language() != index {
+            window.set_language(index);
+        }
+        lang
     }
 
     /// The voice gate's sensitivity, in whole dBFS from -80 to 0.
@@ -1710,10 +1939,6 @@ impl Layout {
         self.dont_show_typing.unwrap_or(false)
     }
 
-    pub fn fake_deafen_plugin(&self) -> bool {
-        self.fake_deafen_plugin.unwrap_or(false)
-    }
-
     fn read(root: &std::path::Path) -> Self {
         let mut layout: Self = std::fs::read(root.join(LAYOUT))
             .ok()
@@ -1742,7 +1967,26 @@ impl Layout {
                 )
                 .collect();
         }
+        if layout.activity_priority_order.is_empty()
+            && let Some(preferred) = layout.preferred_activity_id.as_ref()
+        {
+            let key = preferred.trim().to_lowercase();
+            if !key.is_empty() {
+                layout.activity_priority_order.push(key);
+            }
+        }
         theme::tidy(&mut layout.custom_themes);
+        if theme::retired_theme(layout.ui_theme.as_deref()) {
+            layout.ui_theme = Some("default".to_owned());
+        }
+        if theme::retired_theme(layout.theme.as_deref()) {
+            layout.theme = Some("bonfire".to_owned());
+        }
+        if layout.ui_theme.is_none() {
+            layout.ui_theme =
+                theme::migrated_ui_theme(layout.theme.as_deref(), &layout.custom_themes);
+        }
+        layout.anim.migrate();
         layout
     }
 
@@ -1791,6 +2035,19 @@ impl Layout {
         looks.set_profile_frames(cosmetics.frames);
         let effective = self.better_animations && self.animate != Animate::Never;
         looks.set_better_animations(effective);
+        let anim = window.global::<AnimConfig>();
+        anim.set_switch_style(self.anim.switch_style.clamp(0, 4));
+        anim.set_workspace_style(self.anim.workspace_style.clamp(0, 3));
+        anim.set_tooltip_style(self.anim.tooltip_style.clamp(0, 4));
+        anim.set_sidebar_style(self.anim.sidebar_style.clamp(0, 3));
+        anim.set_message_style(self.anim.message_style.clamp(0, 3));
+        anim.set_easing_choice(self.anim.easing_choice.clamp(0, 3));
+        anim.set_modal_style(self.anim.modal_style.clamp(0, 5));
+        anim.set_menu_style(self.anim.menu_style.clamp(0, 5));
+        anim.set_hover_style(self.anim.hover_style.clamp(0, 5));
+        anim.set_speed(self.anim.speed.clamp(0, 4));
+        anim.set_high_fps(self.anim.high_fps);
+        anim.set_settings_expanded(self.anim.settings_expanded);
         pictures::set_moving_collectibles(cosmetics.moving);
     }
 
@@ -1806,37 +2063,88 @@ impl Layout {
         self.better_animations = looks.get_better_animations();
         let effective = self.better_animations && self.animate != Animate::Never;
         looks.set_better_animations(effective);
+        let anim = window.global::<AnimConfig>();
+        self.anim = BetterAnimSettings {
+            version: 3,
+            switch_style: anim.get_switch_style().clamp(0, 4),
+            workspace_style: anim.get_workspace_style().clamp(0, 3),
+            tooltip_style: anim.get_tooltip_style().clamp(0, 4),
+            sidebar_style: anim.get_sidebar_style().clamp(0, 3),
+            message_style: anim.get_message_style().clamp(0, 3),
+            easing_choice: anim.get_easing_choice().clamp(0, 3),
+            modal_style: anim.get_modal_style().clamp(0, 5),
+            menu_style: anim.get_menu_style().clamp(0, 5),
+            hover_style: anim.get_hover_style().clamp(0, 5),
+            speed: anim.get_speed().clamp(0, 4),
+            high_fps: anim.get_high_fps(),
+            settings_expanded: anim.get_settings_expanded(),
+        };
         pictures::set_moving_collectibles(self.cosmetics().moving);
     }
 
-    /// Shows the custom games, and has detection use them.
-    fn apply_custom_games(&self, window: &YapfastWindow) {
-        window.set_game_executables(ModelRc::new(VecModel::from(
-            self.game_executables
-                .iter()
-                .map(|(executable, text)| GameExecutable {
-                    executable: executable.as_str().into(),
-                    text: text.as_str().into(),
-                })
-                .collect::<Vec<_>>(),
-        )));
+    /// Applies internal legacy game rules and disabled-game exclusions.
+    fn apply_custom_games(&self, _window: &YapfastWindow) {
         discord::set_custom_games(&self.game_executables);
         #[cfg(feature = "discord")]
-        yapfast_core::yapfast_discord::game_detection::custom_games::set_disabled(
-            self.game_activity_rules
+        {
+            yapfast_core::yapfast_discord::game_detection::custom_games::set_disabled(
+                self.game_activity_rules
+                    .iter()
+                    .filter(|rule| !rule.enabled)
+                    .flat_map(|rule| {
+                        [
+                            Some(&rule.executable),
+                            Some(&rule.name),
+                            rule.custom_name.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                    }),
+            );
+            let priority_groups: Vec<Vec<String>> = self
+                .activity_priority_order
                 .iter()
-                .filter(|rule| !rule.enabled)
-                .flat_map(|rule| {
-                    [
-                        Some(&rule.executable),
-                        Some(&rule.name),
-                        rule.custom_name.as_ref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                }),
-        );
+                .map(|entry| {
+                    let mut aliases = vec![entry.clone()];
+                    for rule in &self.game_activity_rules {
+                        if rule.executable.eq_ignore_ascii_case(entry)
+                            || rule.name.eq_ignore_ascii_case(entry)
+                            || rule
+                                .custom_name
+                                .as_deref()
+                                .is_some_and(|custom| custom.eq_ignore_ascii_case(entry))
+                        {
+                            aliases.push(rule.executable.clone());
+                            aliases.push(rule.name.clone());
+                            if let Some(custom) = &rule.custom_name {
+                                aliases.push(custom.clone());
+                            }
+                        }
+                    }
+                    aliases
+                })
+                .collect();
+            yapfast_core::yapfast_discord::game_detection::custom_games::set_priority_order(
+                priority_groups,
+            );
+        }
+    }
+
+    /// Synchronizes the Custom Activity plugin switch and draft fields to the window.
+    fn apply_custom_activity(&self, window: &YapfastWindow) {
+        window.set_custom_activity_plugin(self.custom_activity_plugin);
+        window.set_custom_activity_enabled(self.custom_activity.enabled);
+        window.set_custom_activity_kind(self.custom_activity.kind.index());
+        window.set_custom_activity_name(self.custom_activity.name.as_str().into());
+        window.set_custom_activity_details(self.custom_activity.details.as_str().into());
+        window.set_custom_activity_state(self.custom_activity.state.as_str().into());
+        window.set_custom_activity_large_image(self.custom_activity.large_image.as_str().into());
+        window.set_custom_activity_large_text(self.custom_activity.large_text.as_str().into());
+        window.set_custom_activity_small_image(self.custom_activity.small_image.as_str().into());
+        window.set_custom_activity_small_text(self.custom_activity.small_text.as_str().into());
+        window.set_custom_activity_stream_url(self.custom_activity.stream_url.as_str().into());
+        window.set_custom_activity_elapsed(self.custom_activity.show_elapsed);
     }
 
     /// A sound's own volume as a percentage: 100% unless adjusted.
@@ -1858,14 +2166,19 @@ impl Layout {
     fn apply_appearance(&self, window: &YapfastWindow) {
         // Before the first frame, which the event loop draws. A window made
         // again, after closing to the tray, keeps the theme this way too.
+        let ui_theme = theme::chosen_ui_theme(self.ui_theme.as_deref());
         let default_theme = window
             .global::<ClientStyle>()
             .get_enabled()
             .then_some("bonfire");
         let (id, chosen) =
             theme::chosen(self.theme.as_deref().or(default_theme), &self.custom_themes);
+        let chosen = theme::adapt_for_ui(Some(ui_theme.id), id, chosen);
         chosen.apply(window);
+        ui_theme.style.apply(window);
         crate::icon::apply_theme(window, chosen.accent, chosen.on_accent);
+        window.set_ui_theme_id(ui_theme.id.into());
+        window.set_ui_themes(theme::ui_theme_cards());
         window.set_theme_id(id.into());
         window.set_themes(theme::cards(&self.custom_themes));
         if let Some(width) = self.sidebar_width {
@@ -1874,7 +2187,10 @@ impl Layout {
     }
 
     fn apply(&self, window: &YapfastWindow) {
+        self.apply_language(window);
+        self.apply_date_format();
         self.apply_custom_games(window);
+        self.apply_custom_activity(window);
         window.set_show_idle(self.show_idle.unwrap_or(true));
         window.set_hide_blocked(self.hide_blocked);
         window.set_role_colors_everywhere(self.role_colors_everywhere);
@@ -1894,7 +2210,6 @@ impl Layout {
         window.set_twelve_hour_clock(self.twelve_hour_clock);
         window.set_clock_seconds(self.clock_seconds);
         window.set_date_format(self.date_format.unwrap_or(-1));
-        self.apply_date_format();
         window.set_text_size(self.text_size.unwrap_or(1).clamp(0, 2));
         window.set_link_previews(self.link_previews.unwrap_or(true));
         window.set_boost_gems(self.boost_gems.unwrap_or(true));
@@ -1946,7 +2261,9 @@ impl Layout {
             yapfast_core::volume::mute_soundboard(person, true);
         }
         window.set_dont_show_typing(self.dont_show_typing());
-        window.set_fake_deafen_plugin(self.fake_deafen_plugin());
+        window.set_member_count_plugin(self.member_count_plugin.unwrap_or(false));
+        window.set_fake_deafen_plugin(self.fake_deafen_plugin.unwrap_or(false));
+        window.set_auto_update(self.auto_update);
         window.set_read_all_notifications_button(self.read_all_notifications_button);
         window.set_notifications(self.notifications.unwrap_or(true));
         window.set_notification_text(self.notification_text.unwrap_or(true));
@@ -2009,7 +2326,17 @@ impl Layout {
                 && let Some(embed) = message.embeds.first()
             {
                 row.hidden_card = if embed.title.is_empty() {
-                    "A card, hidden while link previews are off.".into()
+                    i18n::tr(
+                        "A card, hidden while link previews are off.",
+                        "Карточка скрыта, пока предпросмотр ссылок выключен.",
+                    )
+                    .into()
+                } else if i18n::is_ru() {
+                    format!(
+                        "Карточка «{}» скрыта, пока предпросмотр ссылок выключен.",
+                        embed.title
+                    )
+                    .into()
                 } else {
                     format!(
                         "A card, \"{}\", hidden while link previews are off.",
@@ -2337,8 +2664,17 @@ struct Adapter {
     root: PathBuf,
     layout: Layout,
     pub activity_manager: yapfast_core::activity::ActivityManager,
+    #[cfg(all(windows, not(test)))]
+    media_listener: Option<yapfast_core::activity::windows_smtc::winrt::WindowsSmtcListener>,
+    media_task: Option<slint::JoinHandle<()>>,
+    media_controller: Option<yapfast_core::activity::windows_smtc::SmtcController>,
+    media_cover_source: Option<std::sync::Weak<yapfast_core::chat::Picture>>,
+    pending_media_seek: Option<games::PendingMediaSeek>,
+    media_seek_due: slint::Timer,
     #[cfg(feature = "discord")]
     published_music: Option<yapfast_core::yapfast_discord::own_activity::MusicPlayback>,
+    #[cfg(feature = "discord")]
+    published_custom_activity: Option<yapfast_core::yapfast_discord::own_activity::CustomPresence>,
     /// The rows of the emoji picker's grid that may hold pictures it drew, first
     /// and last: see `fill_shown_glyphs`.
     emoji_rows_filled: (usize, usize),
@@ -2426,6 +2762,7 @@ struct Adapter {
     voice_heap_release: Option<yapfast_core::runtime::BackgroundTask<()>>,
     layout_dirty: bool,
     idle_trim_due: slint::Timer,
+    visibility: visibility::Tracker,
     search_bindings: Vec<yapfast_core::chat::SearchUserBinding>,
     search_shown_gen: u64,
     search_row_sigs: Vec<(String, u64)>,
@@ -2437,6 +2774,9 @@ struct Adapter {
     /// Stream ticks without a new picture of a video that isn't playing,
     /// after which they stop until the video changes.
     video_quiet: Cell<u32>,
+    /// Forces the next `stream_tick` after leaving low-memory visibility mode
+    /// to re-read the latest frame from every active stream's `Frames` buffer.
+    stream_refresh_needed: Cell<bool>,
     /// The size, in pixels, of the cell the video playing shows in when it
     /// isn't full screen.
     video_cell: Cell<(u32, u32)>,
@@ -2559,6 +2899,7 @@ struct Adapter {
     stickers: stickers::Shown,
     /// A Discord link handed to this start before Discord is online.
     pending_link: Option<String>,
+    updater: updater::UpdaterState,
 }
 
 impl Adapter {
@@ -2688,7 +3029,13 @@ impl Adapter {
         let models = Models::default();
         models.attach(window);
         let layout = Layout::read(&root);
-        layout.apply(window);
+        {
+            #[cfg(test)]
+            let _vol = VOLUME_TEST_LOCK
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            layout.apply(window);
+        }
         let mut app = Application::default();
         app.remember_reaction_uses(layout.reactions.clone());
         app.remember_sticker_favorites(
@@ -2734,6 +3081,9 @@ impl Adapter {
         app.dispatch(Action::StripTracking(layout.strip_tracking.unwrap_or(true)));
         app.dispatch(Action::HideNameplates(!layout.nameplates.unwrap_or(true)));
         app.dispatch(Action::SetPinned(layout.pinned.clone()));
+        app.dispatch(Action::SetFakeDeafenPlugin(
+            layout.fake_deafen_plugin.unwrap_or(false),
+        ));
         let notifier = crate::notify::Notifier::start(open_from_notification, &root);
         let mut activity_manager = yapfast_core::activity::ActivityManager::new();
         for rule in &layout.game_activity_rules {
@@ -2744,7 +3094,13 @@ impl Adapter {
                 rule.custom_name.clone(),
             );
         }
+        activity_manager.set_priority_order(layout.activity_priority_order.clone());
         activity_manager.set_preferred_app(layout.preferred_activity_id.clone());
+        activity_manager.set_custom_activity(
+            layout
+                .custom_activity_plugin
+                .then(|| layout.custom_activity.clone()),
+        );
         if let Some(idx) = layout.active_simulated_scenario {
             activity_manager
                 .set_simulated_scenario(yapfast_core::activity::SimulatedScenario::from_index(idx));
@@ -2782,6 +3138,8 @@ impl Adapter {
                 account_profile_shown: None,
                 #[cfg(feature = "discord")]
                 published_music: None,
+                #[cfg(feature = "discord")]
+                published_custom_activity: None,
                 switcher: None,
                 nav_transition: NavTransition::default(),
                 places: Vec::new(),
@@ -2794,6 +3152,13 @@ impl Adapter {
                 topic_shown: None,
                 guidelines_shown: None,
                 post_tags_shown: None,
+                #[cfg(all(windows, not(test)))]
+                media_listener: None,
+                media_task: None,
+                media_controller: None,
+                media_cover_source: None,
+                pending_media_seek: None,
+                media_seek_due: slint::Timer::default(),
                 pictures_due: slint::Timer::default(),
                 emoji_due: slint::Timer::default(),
                 layout_due: slint::Timer::default(),
@@ -2803,6 +3168,7 @@ impl Adapter {
                 voice_heap_release: None,
                 layout_dirty: false,
                 idle_trim_due: slint::Timer::default(),
+                visibility: visibility::Tracker::default(),
                 search_bindings: Vec::new(),
                 search_shown_gen: 0,
                 search_row_sigs: Vec::new(),
@@ -2811,6 +3177,7 @@ impl Adapter {
                 search_found_members_sig: 0,
                 placement_due: slint::Timer::default(),
                 video_quiet: Cell::new(0),
+                stream_refresh_needed: Cell::new(false),
                 video_cell: Cell::new((0, 0)),
                 pictures: HashMap::new(),
                 emoji_card: None,
@@ -2871,6 +3238,7 @@ impl Adapter {
                 gifs: gifs::Shown::default(),
                 stickers: stickers::Shown::default(),
                 pending_link: None,
+                updater: updater::UpdaterState::default(),
             })
         }))
     }
@@ -2967,7 +3335,14 @@ impl Adapter {
         window.set_talk_recording(false);
         window.set_keybind_recording(-1);
         self.models.attach(window);
-        self.layout.apply(window);
+        {
+            #[cfg(test)]
+            let _vol = VOLUME_TEST_LOCK
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            self.layout.apply(window);
+        }
+        self.updater.apply(window);
         self.watch_keybinds(window);
         self.show_protocol(window);
         // The theme being edited goes unsaved with the old window, and rows
@@ -3140,6 +3515,7 @@ impl Adapter {
         #[cfg(feature = "discord")]
         {
             self.published_music = None;
+            self.published_custom_activity = None;
         }
     }
 
@@ -3151,6 +3527,7 @@ impl Adapter {
                     self.app.remember_channels(self.layout.channels.clone());
                     let (backend, mut events) =
                         Backend::start(self.runtime.clone(), self.root.clone(), start);
+                    #[cfg(feature = "discord")]
                     let _ = backend.send(Command::Discord(
                         yapfast_core::chat::DiscordCommand::SetMessageLogger(
                             self.layout.message_logger,
@@ -3434,12 +3811,19 @@ impl Adapter {
         self.start_channel_transition(window, id, outgoing);
     }
 
+    fn clear_cube_transition(window: &YapfastWindow) {
+        window.set_cube_active(false);
+        window.set_cube_phase(0);
+        window.set_outgoing_cube_messages(ModelRc::default());
+    }
+
     fn start_channel_transition(&mut self, window: &YapfastWindow, id: String, outgoing: String) {
         let animated = self.layout.better_animations
             && self.layout.animate != Animate::Never
-            && window.global::<ClientStyle>().get_enabled();
+            && self.layout.anim.switch_style != 0;
 
         if !animated {
+            Self::clear_cube_transition(window);
             self.nav_transition.phase = NavPhase::Idle;
             self.nav_transition.target = None;
             self.nav_transition.timer.stop();
@@ -3447,6 +3831,48 @@ impl Adapter {
             self.refresh(window);
             return;
         }
+
+        if self.layout.anim.switch_style == 2 && !outgoing.is_empty() {
+            // Snapshot up to the last 10 outgoing messages (sharing existing Arc pixels/strings)
+            // before refresh replaces models.messages with the incoming channel.
+            let total = self.models.messages.row_count();
+            let snapshot: Vec<MessageRow> = (total.saturating_sub(10)..total)
+                .filter_map(|index| self.models.messages.row_data(index))
+                .collect();
+            self.nav_transition.timer.stop();
+            self.nav_transition.epoch += 1;
+            let epoch = self.nav_transition.epoch;
+            self.nav_transition.kind = NavKind::Channel;
+            self.nav_transition.target = Some(id.clone());
+            self.nav_transition.phase = NavPhase::Entering {
+                kind: NavKind::Channel,
+                target: id,
+            };
+            window.set_outgoing_cube_messages(ModelRc::new(VecModel::from(snapshot)));
+            window.set_cube_phase(1);
+            window.set_cube_active(true);
+            window.set_nav_motion_direction(0);
+            window.set_nav_motion_phase(0);
+            self.refresh(window);
+            let weak = self.weak.clone();
+            let window_weak = window.as_weak();
+            self.nav_transition.timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::ZERO,
+                move || {
+                    let Some(adapter) = weak.upgrade() else {
+                        return;
+                    };
+                    let Some(window) = window_weak.upgrade() else {
+                        return;
+                    };
+                    adapter.borrow_mut().on_cube_turn_start(&window, epoch);
+                },
+            );
+            return;
+        }
+
+        Self::clear_cube_transition(window);
 
         if outgoing.is_empty() {
             // No outgoing channel was visible; enter immediately with the rising animation
@@ -3504,13 +3930,14 @@ impl Adapter {
 
         window.set_nav_motion_direction(0); // 0 = Vertical
         window.set_nav_motion_phase(1); // 1 = Exiting
-        self.refresh(window);
+        // Defer full UI refresh until on_nav_exit_complete (hidden swap) so frame 0 stays smooth.
 
+        let exit_ms = window.get_nav_exit_ms().max(0) as u64;
         let weak = self.weak.clone();
         let window_weak = window.as_weak();
         self.nav_transition.timer.start(
             slint::TimerMode::SingleShot,
-            Duration::from_millis(75),
+            Duration::from_millis(exit_ms),
             move || {
                 let Some(adapter) = weak.upgrade() else {
                     return;
@@ -3549,9 +3976,10 @@ impl Adapter {
     fn start_workspace_transition(&mut self, window: &YapfastWindow, target_str: String) {
         let animated = self.layout.better_animations
             && self.layout.animate != Animate::Never
-            && window.global::<ClientStyle>().get_enabled();
+            && self.layout.anim.workspace_style != 0;
 
         if !animated {
+            Self::clear_cube_transition(window);
             self.nav_transition.phase = NavPhase::Idle;
             self.nav_transition.target = None;
             self.nav_transition.timer.stop();
@@ -3560,6 +3988,7 @@ impl Adapter {
             return;
         }
 
+        Self::clear_cube_transition(window);
         self.nav_transition.target = Some(target_str.clone());
 
         if matches!(
@@ -3584,13 +4013,14 @@ impl Adapter {
 
         window.set_nav_motion_direction(1); // 1 = Horizontal
         window.set_nav_motion_phase(1); // 1 = Exiting
-        self.refresh(window);
+        // Defer full UI refresh until on_nav_exit_complete (hidden swap) so frame 0 stays smooth.
 
+        let exit_ms = window.get_nav_exit_ms().max(0) as u64;
         let weak = self.weak.clone();
         let window_weak = window.as_weak();
         self.nav_transition.timer.start(
             slint::TimerMode::SingleShot,
-            Duration::from_millis(75),
+            Duration::from_millis(exit_ms),
             move || {
                 let Some(adapter) = weak.upgrade() else {
                     return;
@@ -3641,8 +4071,12 @@ impl Adapter {
 
             self.start_workspace_transition(window, target_str);
         } else {
+            let same_room = self.app.state.selected.as_deref() == Some(&id);
             if self.nav_transition.phase == NavPhase::Idle
-                && self.app.state.selected.as_deref() == Some(&id)
+                && same_room
+                && !self.app.state.voice_chat
+                && self.app.state.dm_screen.is_none()
+                && self.app.state.browse.is_none()
             {
                 return;
             }
@@ -3657,7 +4091,7 @@ impl Adapter {
             let effects = self.app.dispatch(Action::Open(id.clone()));
             self.execute(effects);
 
-            if self.app.state.selected.as_deref() != Some(&id) {
+            if self.app.state.selected.as_deref() != Some(&id) || outgoing == id {
                 self.refresh(window);
                 return;
             }
@@ -3712,12 +4146,12 @@ impl Adapter {
             window.invoke_focus_composer();
         }
 
-        // Schedule enter completion after 195ms
+        let enter_ms = window.get_nav_enter_ms().max(0) as u64;
         let weak = self.weak.clone();
         let window_weak = window.as_weak();
         self.nav_transition.timer.start(
             slint::TimerMode::SingleShot,
-            Duration::from_millis(195),
+            Duration::from_millis(enter_ms),
             move || {
                 let Some(adapter) = weak.upgrade() else {
                     return;
@@ -3738,6 +4172,51 @@ impl Adapter {
         self.nav_transition.phase = NavPhase::Idle;
         self.nav_transition.target = None;
         window.set_nav_motion_phase(0);
+        self.schedule_idle_trim(window);
+    }
+
+    fn on_cube_turn_start(&mut self, window: &YapfastWindow, epoch: u64) {
+        if self.nav_transition.epoch != epoch || !window.get_cube_active() {
+            return;
+        }
+        window.set_cube_phase(2);
+        if self.app.state.shows_text() {
+            window.invoke_focus_composer();
+        }
+        let duration_ms = window.get_cube_duration_ms().max(0) as u64;
+        let weak = self.weak.clone();
+        let window_weak = window.as_weak();
+        self.nav_transition.timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(duration_ms + 30),
+            move || {
+                let Some(adapter) = weak.upgrade() else {
+                    return;
+                };
+                let Some(window) = window_weak.upgrade() else {
+                    return;
+                };
+                adapter.borrow_mut().on_cube_turn_complete(&window, epoch);
+            },
+        );
+    }
+
+    fn on_cube_turn_complete(&mut self, window: &YapfastWindow, epoch: u64) {
+        if self.nav_transition.epoch != epoch {
+            return;
+        }
+        Self::clear_cube_transition(window);
+        self.nav_transition.phase = NavPhase::Idle;
+        self.nav_transition.target = None;
+        self.schedule_idle_trim(window);
+    }
+
+    pub(super) fn cancel_nav_transition(&mut self, window: &YapfastWindow) {
+        self.nav_transition.timer.stop();
+        self.nav_transition.phase = NavPhase::Idle;
+        self.nav_transition.target = None;
+        window.set_nav_motion_phase(0);
+        Self::clear_cube_transition(window);
     }
 
     fn action(&mut self, window: &YapfastWindow, action: Action) {
@@ -3838,6 +4317,7 @@ impl Adapter {
             video_open: state.video.is_some(),
             search_open: state.search.is_some(),
             profile_open: state.profile.is_some(),
+            settings_open: self.window.upgrade().is_some_and(|w| w.get_settings_open()),
             voice_phase: state.voice.phase,
         }
     }
@@ -3859,6 +4339,7 @@ impl Adapter {
             || (current.video_open && !previous.video_open)
             || (current.search_open && !previous.search_open)
             || (current.profile_open && !previous.profile_open)
+            || (current.settings_open && !previous.settings_open)
         {
             self.media_heap_due.stop();
             self.voice_heap_release = None;
@@ -3873,7 +4354,8 @@ impl Adapter {
             || (previous.sharing && !current.sharing)
             || (previous.video_open && !current.video_open)
             || (previous.search_open && !current.search_open)
-            || (previous.profile_open && !current.profile_open);
+            || (previous.profile_open && !current.profile_open)
+            || (previous.settings_open && !current.settings_open);
         if !voice_left && !media_stopped {
             return;
         }
@@ -3885,9 +4367,13 @@ impl Adapter {
         let weak_window = self.window.clone();
         self.media_heap_due
             .start(slint::TimerMode::SingleShot, delay, move || {
-                i_slint_renderer_skia::yapfast_let_go_of_caches();
                 if let Some(window) = weak_window.upgrade() {
-                    window.window().request_redraw();
+                    window.window().purge_caches();
+                    if !SURFACE_PAUSED.get() {
+                        window.window().request_redraw();
+                    }
+                } else {
+                    i_slint_renderer_skia::yapfast_let_go_of_caches();
                 }
                 if let Some(adapter) = weak_adapter.upgrade()
                     && let Ok(mut adapter) = adapter.try_borrow_mut()
@@ -3911,8 +4397,10 @@ impl Adapter {
     pub(super) fn schedule_idle_trim(&mut self, window: &YapfastWindow) {
         let weak_adapter = self.weak.clone();
         let weak_window = window.as_weak();
-        self.idle_trim_due
-            .start(slint::TimerMode::SingleShot, Duration::from_secs(4), move || {
+        self.idle_trim_due.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_secs(4),
+            move || {
                 if let Some(adapter) = weak_adapter.upgrade()
                     && let Ok(mut adapter) = adapter.try_borrow_mut()
                 {
@@ -3922,7 +4410,7 @@ impl Adapter {
                     if pictures.capacity() > pictures.len().saturating_mul(2) + 64 {
                         pictures.shrink_to_fit();
                     }
-                    pictures::prune_dead_previews();
+                    pictures::sweep_now(false);
                     #[cfg(windows)]
                     {
                         let runtime = adapter.runtime.clone();
@@ -3934,11 +4422,16 @@ impl Adapter {
                         }));
                     }
                 }
-                i_slint_renderer_skia::yapfast_let_go_of_caches();
                 if let Some(window) = weak_window.upgrade() {
-                    window.window().request_redraw();
+                    window.window().purge_caches();
+                    if !SURFACE_PAUSED.get() {
+                        window.window().request_redraw();
+                    }
+                } else {
+                    i_slint_renderer_skia::yapfast_let_go_of_caches();
                 }
-            });
+            },
+        );
     }
 }
 
@@ -3950,6 +4443,7 @@ struct MediaHeapState {
     video_open: bool,
     search_open: bool,
     profile_open: bool,
+    settings_open: bool,
     voice_phase: Phase,
 }
 
@@ -3984,6 +4478,15 @@ impl Adapter {
 impl Drop for Adapter {
     fn drop(&mut self) {
         self.flush_layout();
+        self.updater.cancel();
+        if let Some(task) = self.media_task.take() {
+            task.abort();
+        }
+        self.media_controller = None;
+        #[cfg(all(windows, not(test)))]
+        {
+            self.media_listener = None;
+        }
         self.stop_backend();
     }
 }
@@ -4015,7 +4518,13 @@ fn show_incoming(
         window.set_incoming_name(room.name.as_str().into());
         window.set_incoming_detail(
             if room.person.is_some() || room.people.is_empty() {
-                "Incoming call".into()
+                i18n::tr("Incoming call", "Входящий звонок").into()
+            } else if i18n::is_ru() {
+                if room.people.len() == 1 {
+                    format!("{} звонит", who_names(&room.people))
+                } else {
+                    format!("{} звонят", who_names(&room.people))
+                }
             } else {
                 format!("{} calling", who_is_here(&room.people))
             }
@@ -4027,14 +4536,35 @@ fn show_incoming(
     }
 }
 
-fn who_is_here(people: &[yapfast_core::chat::VoicePerson]) -> String {
+fn who_names(people: &[yapfast_core::chat::VoicePerson]) -> String {
     let names: Vec<&str> = people.iter().map(|person| person.name.as_str()).collect();
+    if i18n::is_ru() {
+        return match names.as_slice() {
+            [one] => (*one).to_owned(),
+            [first, second] => format!("{first} и {second}"),
+            [first, second, third] => format!("{first}, {second} и {third}"),
+            [first, second, rest @ ..] => format!("{first}, {second} и ещё {}", rest.len()),
+            [] => String::new(),
+        };
+    }
     match names.as_slice() {
-        [one] => format!("{one} is"),
-        [first, second] => format!("{first} and {second} are"),
-        [first, second, third] => format!("{first}, {second} and {third} are"),
-        [first, second, rest @ ..] => format!("{first}, {second} and {} others are", rest.len()),
+        [one] => (*one).to_owned(),
+        [first, second] => format!("{first} and {second}"),
+        [first, second, third] => format!("{first}, {second} and {third}"),
+        [first, second, rest @ ..] => format!("{first}, {second} and {} others", rest.len()),
         [] => String::new(),
+    }
+}
+
+fn who_is_here(people: &[yapfast_core::chat::VoicePerson]) -> String {
+    let names = who_names(people);
+    if i18n::is_ru() {
+        return names;
+    }
+    match people.len() {
+        0 => names,
+        1 => format!("{names} is"),
+        _ => format!("{names} are"),
     }
 }
 

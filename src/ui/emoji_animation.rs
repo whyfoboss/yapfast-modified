@@ -278,6 +278,18 @@ impl Cache {
     pub(super) fn is_still(&self, key: &str) -> bool {
         self.stills.contains(key)
     }
+    /// Drops all decoded emoji frames from both this cache and the renderer's
+    /// registry while leaving failure markers intact.
+    pub(super) fn clear_entries(&mut self) {
+        for key in self.entries.keys() {
+            i_slint_core::yapfast_emoji::remove(key);
+        }
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.pinned.clear();
+        self.pinned.shrink_to_fit();
+        self.bytes = 0;
+    }
 }
 
 impl Drop for Cache {
@@ -430,6 +442,15 @@ impl Animations {
         self.cache.evict_to(0);
     }
 
+    /// Stops playback timers and drops decoded animation frames during low-memory mode.
+    pub(super) fn purge_decoded(&mut self) {
+        self.queue.clear();
+        self.picker.clear();
+        self.cache.clear_entries();
+        self.timer.stop();
+        self.interval = 0;
+    }
+
     /// Starts decoding what is wanted, within the budget of work in flight.
     pub(super) fn start(&mut self, pictures: &HashMap<String, Arc<Picture>>) {
         while self.decoding.len() < DECODING_AT_ONCE {
@@ -493,7 +514,7 @@ impl Animations {
         self.drain();
         if self.decoding.is_empty()
             && self.queue.len() == 0
-            && i_slint_core::yapfast_emoji::is_empty()
+            && (!i_slint_core::yapfast_emoji::playing() || i_slint_core::yapfast_emoji::is_empty())
         {
             self.timer.stop();
             self.interval = 0;
@@ -510,8 +531,8 @@ impl Animations {
     }
 
     /// Sets whether the clock may move, and starts or stops the timer: it runs
-    /// while anything animates, or while frames are on their way, and it is
-    /// the clock itself that holds still when playback is off.
+    /// while frames are decoding/queued or while playback is active and emoji
+    /// are registered.
     pub(super) fn sync(
         &mut self,
         window: &YapfastWindow,
@@ -522,17 +543,16 @@ impl Animations {
         self.side = frame_side(window.window().scale_factor());
         let waiting = !self.decoding.is_empty()
             || self.queue.len() > 0
-            || !i_slint_core::yapfast_emoji::is_empty();
+            || (playing && !i_slint_core::yapfast_emoji::is_empty());
         if !waiting {
             self.timer.stop();
             self.interval = 0;
             return;
         }
-        // A frame no faster than 16ms and no slower than 50 keeps the clock off
-        // a busy loop while still following a slow animation's own pace; with
-        // nothing registered yet, it only looks for what arrives.
+        // Respect opt-in High-FPS cadence while keeping normal playback lightweight.
+        let high_fps = window.global::<AnimConfig>().get_high_fps();
         let delay = i_slint_core::yapfast_emoji::shortest_delay().unwrap_or(30);
-        let interval = u64::from(delay.clamp(16, 50));
+        let interval = u64::from(delay.clamp(if high_fps { 10 } else { 33 }, 50));
         if self.timer.running() && self.interval == interval {
             return;
         }
@@ -1028,5 +1048,48 @@ mod tests {
         assert_eq!(nothing.delays(), &[DEFAULT_DELAY]);
         let more = Frames::new(vec![frame(2)], &[40, 60]);
         assert_eq!(more.delays(), &[40], "a frame there is not, is not kept");
+    }
+
+    #[test]
+    fn sync_stops_timer_when_playback_paused_and_purge_clears_cache() {
+        i_slint_backend_testing::init_no_event_loop();
+        let directory = tempfile::tempdir().unwrap();
+        let window = YapfastWindow::new().unwrap();
+        let adapter = Adapter::new(
+            Arc::new(BackgroundRuntime::new().unwrap()),
+            directory.path().into(),
+            &window,
+        )
+        .unwrap();
+
+        let key = "idle-timer-pause:1";
+        let frames = small(2);
+        let animation = Rc::new(i_slint_core::yapfast_emoji::Animation::new(
+            frames.images().to_vec(),
+            frames.delays(),
+        ));
+        i_slint_core::yapfast_emoji::insert(key, None, animation);
+
+        let mut animations = Animations::new();
+        animations.cache.insert(key.to_owned(), None, frames);
+        animations.sync(&window, true, Rc::downgrade(&adapter));
+        assert!(
+            animations.timer.running(),
+            "active playback with registered animated emoji must run timer"
+        );
+
+        animations.sync(&window, false, Rc::downgrade(&adapter));
+        assert!(
+            !animations.timer.running(),
+            "paused playback with no active decoding must stop repeating timer"
+        );
+        assert!(!i_slint_core::yapfast_emoji::playing());
+
+        animations.sync(&window, true, Rc::downgrade(&adapter));
+        assert!(animations.timer.running());
+        animations.purge_decoded();
+        assert!(!animations.timer.running());
+        assert_eq!(animations.cache.bytes(), 0);
+        assert!(i_slint_core::yapfast_emoji::is_empty());
     }
 }

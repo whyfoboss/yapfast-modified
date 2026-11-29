@@ -1,4 +1,4 @@
-import { Theme, Label, Popup } from "theme.slint";
+import { Theme, Label, Popup, I18n } from "theme.slint";
 import { ActionButton, IconButton, MenuItem, TextField } from "controls.slint";
 
 /// A way to confirm that the prompt lists, by its id: 0 an authenticator
@@ -54,12 +54,18 @@ export component MfaDialog inherits Rectangle {
     Timer { interval: 1s; running: root.warning && root.wait > 0; triggered => { root.wait -= 1; } }
     TouchArea { }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(440px, root.width - 48px); height: content.preferred-height;
         background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
-        accessible-label: "Multi-Factor Authentication";
+        accessible-label: I18n.t("Multi-Factor Authentication", "Двухфакторная аутентификация");
         TouchArea { }
         keys := FocusScope {
             init => { if root.prompt.listing || root.prompt.warning || root.prompt.field == "" { self.focus(); } }
@@ -70,29 +76,29 @@ export component MfaDialog inherits Rectangle {
             content := VerticalLayout {
                 padding: 20px; spacing: 12px;
                 HorizontalLayout {
-                    Text { text: "Multi-Factor Authentication"; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                    IconButton { icon: @image-url("icons/x.svg"); label: "Cancel"; size: 28px; glyph: 18px; clicked => { root.cancel(); } }
+                    Text { text: I18n.t("Multi-Factor Authentication", "Двухфакторная аутентификация"); color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Cancel", "Отмена"); size: 28px; glyph: 18px; clicked => { root.cancel(); } }
                 }
                 if root.prompt.listing: VerticalLayout {
                     spacing: 2px;
-                    Label { text: "Choose how to confirm it's you."; }
+                    Label { text: I18n.t("Choose how to confirm it's you.", "Выберите способ подтверждения личности."); }
                     for choice in root.prompt.choices: MenuItem {
                         text: choice.text;
                         clicked => { root.choose(choice.id); }
                     }
                 }
                 // Discord's warning before a backup code.
-                if root.prompt.warning: Text { text: "Slow down! Are you sure?"; color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
-                if root.prompt.warning: Label { text: "Backup codes can only be used one time each and are for emergency access to your account!"; }
-                if root.prompt.warning && root.prompt.choices.length > 1: Label { text: "If you have access to any of your other methods, select ‘Verify with something else’ to go back."; }
+                if root.prompt.warning: Text { text: I18n.t("Slow down! Are you sure?", "Постойте! Вы уверены?"); color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
+                if root.prompt.warning: Label { text: I18n.t("Backup codes can only be used one time each and are for emergency access to your account!", "Резервные коды одноразовые и предназначены для экстренного доступа к аккаунту!"); }
+                if root.prompt.warning && root.prompt.choices.length > 1: Label { text: I18n.t("If you have access to any of your other methods, select ‘Verify with something else’ to go back.", "Если у вас есть другой способ подтверждения, нажмите «Выбрать другой способ»."); }
                 if root.prompt.warning: Label {
                     text: root.wait > 0
-                        ? "If you do not have access to any other methods, the button below will activate in \{root.wait} seconds."
-                        : "If you do not have access to any other methods, use the other button below to proceed.";
+                        ? I18n.t("If you do not have access to any other methods, the button below will activate in ", "Если других способов нет, кнопка ниже станет активна через ") + root.wait + I18n.t(" seconds.", " сек.")
+                        : I18n.t("If you do not have access to any other methods, use the other button below to proceed.", "Если других способов нет, используйте кнопку ниже.");
                 }
                 // Its button on a row of its own, as Discord's fills the width.
                 if root.prompt.warning: ActionButton {
-                    text: "I’m sure, use a backup code"; primary: true; enabled: root.wait == 0;
+                    text: I18n.t("I’m sure, use a backup code", "Использовать резервный код"); primary: true; enabled: root.wait == 0;
                     clicked => { root.confirm(); }
                 }
                 if !root.prompt.listing && !root.prompt.warning: Label { text: root.prompt.text; }
@@ -111,17 +117,17 @@ export component MfaDialog inherits Rectangle {
                 HorizontalLayout {
                     spacing: 8px;
                     if !root.prompt.listing && root.prompt.choices.length > 1: ActionButton {
-                        text: "Verify with something else"; ghost: true; small: true; enabled: !root.prompt.busy;
+                        text: I18n.t("Verify with something else", "Выбрать другой способ"); ghost: true; small: true; enabled: !root.prompt.busy;
                         clicked => { root.choose(-1); }
                     }
                     if !root.prompt.listing && root.prompt.resend: ActionButton {
-                        text: "Resend Code"; ghost: true; small: true; enabled: !root.prompt.busy;
+                        text: I18n.t("Resend Code", "Отправить код снова"); ghost: true; small: true; enabled: !root.prompt.busy;
                         clicked => { root.resend(); }
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    ActionButton { text: "Cancel"; ghost: true; clicked => { root.cancel(); } }
+                    ActionButton { text: I18n.t("Cancel", "Отмена"); ghost: true; clicked => { root.cancel(); } }
                     if !root.prompt.listing && !root.prompt.warning && root.prompt.field != "": ActionButton {
-                        text: root.prompt.busy ? "Confirming..." : "Confirm"; primary: true;
+                        text: root.prompt.busy ? I18n.t("Confirming...", "Проверка...") : I18n.t("Confirm", "Подтвердить"); primary: true;
                         enabled: root.prompt.ready;
                         clicked => { root.confirm(); }
                     }

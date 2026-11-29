@@ -560,7 +560,9 @@ impl Api {
             return crate::rpc::proto::ProxyProbe::Missing;
         };
         let small = crate::activity::small_picture(&url);
-        if crate::cache::kept_picture(&url).is_some() || crate::cache::kept_picture(&small).is_some() {
+        if crate::cache::kept_picture(&url).is_some()
+            || crate::cache::kept_picture(&small).is_some()
+        {
             return crate::rpc::proto::ProxyProbe::Available;
         }
         if allowed(&small).is_err() {
@@ -978,10 +980,11 @@ impl Api {
         match tokio::time::timeout(timeout, fut).await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => {
-                if error
-                    .chain()
-                    .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout))
-                {
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_timeout)
+                }) {
                     return Err(anyhow::Error::new(report::ReportTimeout));
                 }
                 Err(error)
@@ -2390,27 +2393,42 @@ impl Api {
             Some(to) => format!("bytes={from}-{}", to.saturating_sub(1)),
             None => format!("bytes={from}-"),
         };
-        let response = self.send_file(self.http.get(url).header(header::RANGE, range)).await;
+        let response = self
+            .send_file(self.http.get(url).header(header::RANGE, range))
+            .await;
         let (response, bounds) = match response {
             Ok(response) if response.status() == StatusCode::OK => (response, None),
             Ok(response) => {
-                let bounds = response.headers().get(header::CONTENT_RANGE)
+                let bounds = response
+                    .headers()
+                    .get(header::CONTENT_RANGE)
                     .and_then(|value| content_range(value.to_str().ok()?))
-                    .filter(|&(start, end, _)| response.status() == StatusCode::PARTIAL_CONTENT
-                        && start == from
-                        && to.is_none_or(|to| end <= to)
-                        && response.content_length().is_none_or(|length| end - start == length));
+                    .filter(|&(start, end, _)| {
+                        response.status() == StatusCode::PARTIAL_CONTENT
+                            && start == from
+                            && to.is_none_or(|to| end <= to)
+                            && response
+                                .content_length()
+                                .is_none_or(|length| end - start == length)
+                    });
                 match bounds {
                     Some(bounds) => (response, Some(bounds)),
                     None => (self.get_file(url).await?, None),
                 }
             }
-            Err(error) if error.downcast_ref::<Refused>().is_some_and(|error| error.0 == StatusCode::RANGE_NOT_SATISFIABLE) => {
+            Err(error)
+                if error
+                    .downcast_ref::<Refused>()
+                    .is_some_and(|error| error.0 == StatusCode::RANGE_NOT_SATISFIABLE) =>
+            {
                 (self.get_file(url).await?, None)
             }
             Err(error) => return Err(error),
         };
-        anyhow::ensure!(bounds.is_some() || response.status() == StatusCode::OK, "Discord didn't send the full file");
+        anyhow::ensure!(
+            bounds.is_some() || response.status() == StatusCode::OK,
+            "Discord didn't send the full file"
+        );
         let (start, expected, size) = match bounds {
             Some((start, end, size)) => (start, Some(end), size),
             None => (0, response.content_length(), response.content_length()),
@@ -2429,9 +2447,10 @@ impl Api {
                         Err(anyhow::Error::new(error).context("the download stopped")),
                         None,
                     )),
-                    Ok(Ok(None)) if expected.is_some_and(|end| at != end) => {
-                        Some((Err(anyhow::anyhow!("Discord sent an incomplete file part")), None))
-                    }
+                    Ok(Ok(None)) if expected.is_some_and(|end| at != end) => Some((
+                        Err(anyhow::anyhow!("Discord sent an incomplete file part")),
+                        None,
+                    )),
                     Ok(Ok(None)) => None,
                     Ok(Ok(Some(chunk))) => {
                         let at = at + chunk.len() as u64;
@@ -2439,7 +2458,12 @@ impl Api {
                             return Some((Err(TooLarge.into()), None));
                         }
                         if at > maximum {
-                            return Some((Err(anyhow::anyhow!("Discord sent bytes outside the promised range")), None));
+                            return Some((
+                                Err(anyhow::anyhow!(
+                                    "Discord sent bytes outside the promised range"
+                                )),
+                                None,
+                            ));
                         }
                         Some((Ok(chunk), Some((response, at))))
                     }
@@ -3194,11 +3218,19 @@ mod tests {
 
     #[test]
     fn redirects_only_to_allowed_hosts() {
-        assert!(super::allowed_redirect("https://cdn.discordapp.com/attachments/1/2/a.png"));
-        assert!(super::allowed_redirect("https://discord.com/api/v9/users/@me"));
-        assert!(super::allowed_redirect("https://media.tenor.com/xAAAP1/clip.mp4"));
+        assert!(super::allowed_redirect(
+            "https://cdn.discordapp.com/attachments/1/2/a.png"
+        ));
+        assert!(super::allowed_redirect(
+            "https://discord.com/api/v9/users/@me"
+        ));
+        assert!(super::allowed_redirect(
+            "https://media.tenor.com/xAAAP1/clip.mp4"
+        ));
         assert!(!super::allowed_redirect("http://127.0.0.1:8080/internal"));
-        assert!(!super::allowed_redirect("http://169.254.169.254/latest/meta-data/"));
+        assert!(!super::allowed_redirect(
+            "http://169.254.169.254/latest/meta-data/"
+        ));
         assert!(!super::allowed_redirect("https://evil.example/payload.bin"));
         assert!(!super::allowed_redirect("file:///C:/Windows/win.ini"));
     }

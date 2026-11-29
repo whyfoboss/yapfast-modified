@@ -596,7 +596,7 @@ pub fn rows(
 
 /// The fonts every Windows 10 and 11 has for what Segoe UI and Arial, its
 /// usual fallback, lack: text, symbols and arrows, the mathematical alphabets,
-/// and historic scripts. Not Segoe UI Emoji: emoji are Twemoji's.
+/// and historic scripts. Unicode emoji use the separate Emoji family.
 const WINDOWS_FALLBACK: [&str; 4] = [
     "Segoe UI",
     "Segoe UI Symbol",

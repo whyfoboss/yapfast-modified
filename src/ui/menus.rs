@@ -54,7 +54,7 @@ fn events(adapter: &Adapter, server: &str) -> Menu {
         .flat_map(|server| &server.events)
         .map(|event| {
             let when = match u64::try_from(event.start) {
-                Ok(_) if event.active => "Happening now".to_owned(),
+                Ok(_) if event.active => super::i18n::tr("Happening now", "Идёт сейчас").to_owned(),
                 Ok(start) => until(start, adapter.layout.twelve_hour_clock),
                 Err(_) => String::new(),
             };
@@ -131,9 +131,10 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
     let name = || {
         named
             .get_or_init(|| {
-                state
-                    .person(id)
-                    .map_or_else(|| "them".into(), |person| person.name)
+                state.person(id).map_or_else(
+                    || super::i18n::tr("them", "пользователя").into(),
+                    |person| person.name,
+                )
             })
             .as_str()
     };
@@ -157,16 +158,42 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
         .filter(|choice| developer_mode || *choice != MenuChoice::CopyId)
         .map(|choice| {
             let (text, mut icon) = match choice {
-                MenuChoice::Timeout => (format!("Time out {}", name()), &icons.timeout),
-                MenuChoice::Kick => (format!("Kick {}", name()), &icons.kick),
-                MenuChoice::Ban => (format!("Ban {}", name()), &icons.ban),
-                MenuChoice::Invite if server => ("Invite to server".into(), &icons.befriend),
-                MenuChoice::CreateChannel if server => ("Create channel".into(), &icons.create),
-                MenuChoice::CreateChannel if voice => {
-                    ("Create voice channel".into(), &icons.create)
-                }
-                MenuChoice::EditChannel if category => ("Edit category".into(), &icons.edit),
-                MenuChoice::DeleteChannel if category => ("Delete category".into(), &icons.delete),
+                MenuChoice::Timeout => (
+                    format!(
+                        "{} {}",
+                        super::i18n::tr("Time out", "Выдать таймаут"),
+                        name()
+                    ),
+                    &icons.timeout,
+                ),
+                MenuChoice::Kick => (
+                    format!("{} {}", super::i18n::tr("Kick", "Выгнать"), name()),
+                    &icons.kick,
+                ),
+                MenuChoice::Ban => (
+                    format!("{} {}", super::i18n::tr("Ban", "Забанить"), name()),
+                    &icons.ban,
+                ),
+                MenuChoice::Invite if server => (
+                    super::i18n::tr("Invite to server", "Пригласить на сервер").into(),
+                    &icons.befriend,
+                ),
+                MenuChoice::CreateChannel if server || category => (
+                    super::i18n::tr("Create channel", "Создать канал").into(),
+                    &icons.create,
+                ),
+                MenuChoice::CreateChannel if voice => (
+                    super::i18n::tr("Create voice channel", "Создать голосовой канал").into(),
+                    &icons.create,
+                ),
+                MenuChoice::EditChannel if category => (
+                    super::i18n::tr("Edit category", "Изменить категорию").into(),
+                    &icons.edit,
+                ),
+                MenuChoice::DeleteChannel if category => (
+                    super::i18n::tr("Delete category", "Удалить категорию").into(),
+                    &icons.delete,
+                ),
                 choice => {
                     let (text, icon) = label(icons, choice, in_call);
                     (text.to_owned(), icon)
@@ -241,7 +268,9 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
             let separated = group.replace(starts).is_some_and(|last| last != starts);
             let notifications = || app.server_notifications(id);
             let subtitle = match choice {
-                MenuChoice::AddNote => "Only visible to you".into(),
+                MenuChoice::AddNote => {
+                    super::i18n::tr("Only visible to you", "Видна только вам").into()
+                }
                 MenuChoice::UnmuteServer => notifications()
                     .and_then(|notifications| notifications.own.muted_until)
                     .map(|until| muted_until(until / 1000, adapter.layout.twelve_hour_clock))
@@ -331,7 +360,7 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
             0,
             MenuRow {
                 id: choice_id(MenuChoice::MarkRead).into(),
-                text: "Mark as read".into(),
+                text: super::i18n::tr("Mark as read", "Отметить прочитанным").into(),
                 disabled: true,
                 plain,
                 ..Default::default()
@@ -383,79 +412,148 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
 
 /// What a menu row says for a choice, and its icon.
 fn label(icons: &Icons, choice: MenuChoice, in_call: bool) -> (&'static str, &slint::Image) {
+    use super::i18n::tr;
     match choice {
-        MenuChoice::MarkRead => ("Mark as read", &icons.read),
-        MenuChoice::JoinVoice => ("Join voice", &icons.call),
-        MenuChoice::OpenChat => ("Open chat", &icons.chat),
-        MenuChoice::Profile => ("Profile", &icons.profile),
-        MenuChoice::Message => ("Message", &icons.dm),
-        MenuChoice::AddFriend => ("Add friend", &icons.befriend),
-        MenuChoice::AcceptFriend => ("Accept friend request", &icons.befriend),
-        MenuChoice::CancelFriendRequest => ("Cancel friend request", &icons.cancel),
-        MenuChoice::Pin => ("Pin", &icons.pin),
-        MenuChoice::Unpin => ("Unpin", &icons.unpin),
-        MenuChoice::Call if in_call => ("Join call", &icons.call),
-        MenuChoice::Call => ("Start call", &icons.call),
-        MenuChoice::AddNote => ("Add note", &icons.note),
-        MenuChoice::AddNickname => ("Add friend nickname", &icons.nickname),
-        MenuChoice::EditNickname => ("Change friend nickname", &icons.nickname),
-        MenuChoice::CloseDm => ("Close DM", &icons.cancel),
-        MenuChoice::LeaveGroup => ("Leave group", &icons.leave),
-        MenuChoice::InviteToServer => ("Invite to server", &icons.befriend),
-        MenuChoice::Apps => ("Apps", &icons.settings),
-        MenuChoice::Unfriend => ("Remove friend", &icons.unfriend),
-        MenuChoice::Ignore => ("Ignore", &icons.ignore),
-        MenuChoice::Unignore => ("Stop ignoring", &icons.ignore),
-        MenuChoice::Block => ("Block", &icons.block),
-        MenuChoice::Unblock => ("Unblock", &icons.block),
-        MenuChoice::Mute => ("Mute", &icons.mute),
-        MenuChoice::Unmute => ("Unmute", &icons.unmute),
-        MenuChoice::CopyLink => ("Copy link", &icons.copy),
-        MenuChoice::CopyUsername => ("Copy Username", &icons.copy),
-        MenuChoice::CopyDisplayName => ("Copy Display Name", &icons.copy),
-        MenuChoice::CopyId => ("Copy ID", &icons.id),
-        MenuChoice::Mention => ("Mention", &icons.mention),
-        MenuChoice::ServerNickname => ("Change nickname", &icons.rename),
-        MenuChoice::Roles => ("Roles", &icons.roles),
-        MenuChoice::RemoveTimeout => ("Remove timeout", &icons.timeout),
-        MenuChoice::Timeout => ("Time out", &icons.timeout),
-        MenuChoice::Kick => ("Kick", &icons.kick),
-        MenuChoice::Ban => ("Ban", &icons.ban),
-        MenuChoice::TransferOwnership => ("Transfer Ownership", &icons.crown),
-        MenuChoice::LocalMute | MenuChoice::SelfMute => ("Mute", &icons.mic_off),
-        MenuChoice::SoundboardMute => ("Mute Soundboard", &icons.soundboard),
-        MenuChoice::SelfDeafen => ("Deafen", &icons.deafen),
-        MenuChoice::MoveTo => ("Move to", &icons.move_to),
-        MenuChoice::ServerMute => ("Server mute", &icons.mic_off),
-        MenuChoice::ServerDeafen => ("Server deafen", &icons.deafen),
-        MenuChoice::Disconnect => ("Disconnect", &icons.disconnect),
+        MenuChoice::MarkRead => (tr("Mark as read", "Отметить прочитанным"), &icons.read),
+        MenuChoice::JoinVoice => (tr("Join voice", "Войти в голосовой"), &icons.call),
+        MenuChoice::OpenChat => (tr("Open chat", "Открыть чат"), &icons.chat),
+        MenuChoice::Profile => (tr("Profile", "Профиль"), &icons.profile),
+        MenuChoice::Message => (tr("Message", "Написать"), &icons.dm),
+        MenuChoice::AddFriend => (tr("Add friend", "Добавить в друзья"), &icons.befriend),
+        MenuChoice::AcceptFriend => (
+            tr("Accept friend request", "Принять запрос в друзья"),
+            &icons.befriend,
+        ),
+        MenuChoice::CancelFriendRequest => (
+            tr("Cancel friend request", "Отменить запрос в друзья"),
+            &icons.cancel,
+        ),
+        MenuChoice::Pin => (tr("Pin", "Закрепить"), &icons.pin),
+        MenuChoice::Unpin => (tr("Unpin", "Открепить"), &icons.unpin),
+        MenuChoice::Call if in_call => (tr("Join call", "Присоединиться к звонку"), &icons.call),
+        MenuChoice::Call => (tr("Start call", "Позвонить"), &icons.call),
+        MenuChoice::AddNote => (tr("Add note", "Добавить заметку"), &icons.note),
+        MenuChoice::AddNickname => (
+            tr("Add friend nickname", "Добавить псевдоним друга"),
+            &icons.nickname,
+        ),
+        MenuChoice::EditNickname => (
+            tr("Change friend nickname", "Изменить псевдоним друга"),
+            &icons.nickname,
+        ),
+        MenuChoice::CloseDm => (tr("Close DM", "Закрыть ЛС"), &icons.cancel),
+        MenuChoice::LeaveGroup => (tr("Leave group", "Покинуть группу"), &icons.leave),
+        MenuChoice::InviteToServer => (
+            tr("Invite to server", "Пригласить на сервер"),
+            &icons.befriend,
+        ),
+        MenuChoice::Apps => (tr("Apps", "Приложения"), &icons.settings),
+        MenuChoice::Unfriend => (tr("Remove friend", "Удалить из друзей"), &icons.unfriend),
+        MenuChoice::Ignore => (tr("Ignore", "Игнорировать"), &icons.ignore),
+        MenuChoice::Unignore => (tr("Stop ignoring", "Не игнорировать"), &icons.ignore),
+        MenuChoice::Block => (tr("Block", "Заблокировать"), &icons.block),
+        MenuChoice::Unblock => (tr("Unblock", "Разблокировать"), &icons.block),
+        MenuChoice::Mute => (tr("Mute", "Заглушить"), &icons.mute),
+        MenuChoice::Unmute => (tr("Unmute", "Включить звук"), &icons.unmute),
+        MenuChoice::CopyLink => (tr("Copy link", "Копировать ссылку"), &icons.copy),
+        MenuChoice::CopyUsername => (
+            tr("Copy Username", "Копировать имя пользователя"),
+            &icons.copy,
+        ),
+        MenuChoice::CopyDisplayName => (
+            tr("Copy Display Name", "Копировать отображаемое имя"),
+            &icons.copy,
+        ),
+        MenuChoice::CopyId => (tr("Copy ID", "Копировать ID"), &icons.id),
+        MenuChoice::Mention => (tr("Mention", "Упомянуть"), &icons.mention),
+        MenuChoice::ServerNickname => (tr("Change nickname", "Изменить никнейм"), &icons.rename),
+        MenuChoice::Roles => (tr("Roles", "Роли"), &icons.roles),
+        MenuChoice::RemoveTimeout => (tr("Remove timeout", "Снять таймаут"), &icons.timeout),
+        MenuChoice::Timeout => (tr("Time out", "Таймаут"), &icons.timeout),
+        MenuChoice::Kick => (tr("Kick", "Выгнать"), &icons.kick),
+        MenuChoice::Ban => (tr("Ban", "Забанить"), &icons.ban),
+        MenuChoice::TransferOwnership => {
+            (tr("Transfer Ownership", "Передать владение"), &icons.crown)
+        }
+        MenuChoice::LocalMute => (tr("Mute", "Заглушить для себя"), &icons.mic_off),
+        MenuChoice::SelfMute => (tr("Mute", "Выключить микрофон"), &icons.mic_off),
+        MenuChoice::SoundboardMute => (
+            tr("Mute Soundboard", "Заглушить звуковую панель"),
+            &icons.soundboard,
+        ),
+        MenuChoice::SelfDeafen => (tr("Deafen", "Отключить звук"), &icons.deafen),
+        MenuChoice::MoveTo => (tr("Move to", "Переместить в"), &icons.move_to),
+        MenuChoice::ServerMute => (tr("Server mute", "Заглушить на сервере"), &icons.mic_off),
+        MenuChoice::ServerDeafen => (
+            tr("Server deafen", "Отключить звук на сервере"),
+            &icons.deafen,
+        ),
+        MenuChoice::Disconnect => (tr("Disconnect", "Отключить"), &icons.disconnect),
         // Notify::dress names these.
-        MenuChoice::ChannelMute => ("Mute", &icons.mute),
-        MenuChoice::ChannelNotifications => ("Notification settings", &icons.unmute),
-        MenuChoice::MuteServer => ("Mute server", &icons.mute),
-        MenuChoice::UnmuteServer => ("Unmute server", &icons.unmute),
-        MenuChoice::ServerNotifications => ("Notification settings", &icons.unmute),
-        MenuChoice::ShowAllChannels => ("Show all channels", &icons.show),
-        MenuChoice::HideMuted => ("Hide muted channels", &icons.ignore),
+        MenuChoice::ChannelMute => (tr("Mute", "Заглушить"), &icons.mute),
+        MenuChoice::ChannelNotifications => (
+            tr("Notification settings", "Настройки уведомлений"),
+            &icons.unmute,
+        ),
+        MenuChoice::MuteServer => (tr("Mute server", "Заглушить сервер"), &icons.mute),
+        MenuChoice::UnmuteServer => (tr("Unmute server", "Включить уведомления"), &icons.unmute),
+        MenuChoice::ServerNotifications => (
+            tr("Notification settings", "Настройки уведомлений"),
+            &icons.unmute,
+        ),
+        MenuChoice::ShowAllChannels => {
+            (tr("Show all channels", "Показать все каналы"), &icons.show)
+        }
+        MenuChoice::HideMuted => (
+            tr("Hide muted channels", "Скрыть заглушённые каналы"),
+            &icons.ignore,
+        ),
         // A server's says so above.
-        MenuChoice::Invite => ("Invite to channel", &icons.befriend),
-        MenuChoice::PinChannel => ("Pin channel to top", &icons.pin),
-        MenuChoice::UnpinChannel => ("Unpin channel", &icons.unpin),
-        MenuChoice::AddToChannelList => ("Add to channel list", &icons.show),
-        MenuChoice::RemoveFromChannelList => ("Remove from channel list", &icons.ignore),
-        MenuChoice::UnfollowCategory => ("Unfollow channel category", &icons.ignore),
+        MenuChoice::Invite => (
+            tr("Invite to channel", "Пригласить в канал"),
+            &icons.befriend,
+        ),
+        MenuChoice::PinChannel => (
+            tr("Pin channel to top", "Закрепить канал наверху"),
+            &icons.pin,
+        ),
+        MenuChoice::UnpinChannel => (tr("Unpin channel", "Открепить канал"), &icons.unpin),
+        MenuChoice::AddToChannelList => (
+            tr("Add to channel list", "Добавить в список каналов"),
+            &icons.show,
+        ),
+        MenuChoice::RemoveFromChannelList => (
+            tr("Remove from channel list", "Убрать из списка каналов"),
+            &icons.ignore,
+        ),
+        MenuChoice::UnfollowCategory => (
+            tr("Unfollow channel category", "Отписаться от категории"),
+            &icons.ignore,
+        ),
         // A server's and a voice channel's say so above.
-        MenuChoice::CreateChannel => ("Create text channel", &icons.create),
-        MenuChoice::CreateCategory => ("Create category", &icons.create_category),
+        MenuChoice::CreateChannel => (
+            tr("Create text channel", "Создать текстовый канал"),
+            &icons.create,
+        ),
+        MenuChoice::CreateCategory => (
+            tr("Create category", "Создать категорию"),
+            &icons.create_category,
+        ),
         // A category's say so above.
-        MenuChoice::EditChannel => ("Edit channel", &icons.edit),
-        MenuChoice::DuplicateChannel => ("Duplicate channel", &icons.duplicate),
-        MenuChoice::DeleteChannel => ("Delete channel", &icons.delete),
-        MenuChoice::LeaveServer => ("Leave server", &icons.leave),
-        MenuChoice::JoinThread => ("Join thread", &icons.thread),
-        MenuChoice::LeaveThread => ("Leave thread", &icons.leave),
-        MenuChoice::EditServerProfile => ("Edit server profile", &icons.rename),
-        MenuChoice::ServerSettings => ("Server settings", &icons.settings),
+        MenuChoice::EditChannel => (tr("Edit channel", "Изменить канал"), &icons.edit),
+        MenuChoice::DuplicateChannel => (
+            tr("Duplicate channel", "Дублировать канал"),
+            &icons.duplicate,
+        ),
+        MenuChoice::DeleteChannel => (tr("Delete channel", "Удалить канал"), &icons.delete),
+        MenuChoice::LeaveServer => (tr("Leave server", "Покинуть сервер"), &icons.leave),
+        MenuChoice::JoinThread => (tr("Join thread", "Присоединиться к ветке"), &icons.thread),
+        MenuChoice::LeaveThread => (tr("Leave thread", "Покинуть ветку"), &icons.leave),
+        MenuChoice::EditServerProfile => (
+            tr("Edit server profile", "Профиль на сервере"),
+            &icons.rename,
+        ),
+        MenuChoice::ServerSettings => (tr("Server settings", "Настройки сервера"), &icons.settings),
     }
 }
 
@@ -625,7 +723,11 @@ impl Notify {
     }
 
     fn kind(&self) -> &'static str {
-        if self.category { "category" } else { "channel" }
+        if self.category {
+            super::i18n::tr("category", "категорию")
+        } else {
+            super::i18n::tr("channel", "канал")
+        }
     }
 
     /// The bell's menu: muting, then the levels.
@@ -654,7 +756,16 @@ impl Notify {
                 mute_id(Muting::Always)
             }
             .into(),
-            text: format!("{} {}", if muted { "Unmute" } else { "Mute" }, self.kind()).into(),
+            text: format!(
+                "{} {}",
+                if muted {
+                    super::i18n::tr("Unmute", "Включить звук")
+                } else {
+                    super::i18n::tr("Mute", "Заглушить")
+                },
+                self.kind()
+            )
+            .into(),
             subtitle: self
                 .settings
                 .muted_until
@@ -678,8 +789,10 @@ impl Notify {
             .map(|(id, level)| MenuRow {
                 id: id.into(),
                 text: match level {
-                    None if self.in_category => "Use category default",
-                    None => "Use server default",
+                    None if self.in_category => {
+                        super::i18n::tr("Use category default", "Как в категории")
+                    }
+                    None => super::i18n::tr("Use server default", "Как на сервере"),
                     Some(level) => level_name(level),
                 }
                 .into(),
@@ -735,9 +848,9 @@ impl Notify {
 
 fn level_name(level: NotifyLevel) -> &'static str {
     match level {
-        NotifyLevel::All => "All messages",
-        NotifyLevel::Mentions => "Only @mentions",
-        NotifyLevel::Nothing => "Nothing",
+        NotifyLevel::All => super::i18n::tr("All messages", "Все сообщения"),
+        NotifyLevel::Mentions => super::i18n::tr("Only @mentions", "Только @упоминания"),
+        NotifyLevel::Nothing => super::i18n::tr("Nothing", "Ничего"),
     }
 }
 
@@ -771,13 +884,16 @@ fn notification_rows(app: &Application, server: &str) -> Vec<MenuRow> {
         .chain([
             switch(
                 SUPPRESS_EVERYONE,
-                "Suppress @everyone and @here",
+                super::i18n::tr(
+                    "Suppress @everyone and @here",
+                    "Подавлять @everyone и @here",
+                ),
                 notifications.suppress_everyone,
                 true,
             ),
             switch(
                 SUPPRESS_ROLES,
-                "Suppress all role @mentions",
+                super::i18n::tr("Suppress all role @mentions", "Подавлять все @роли"),
                 notifications.suppress_roles,
                 false,
             ),
@@ -790,7 +906,11 @@ const SUPPRESS_ROLES: &str = "suppress-roles";
 
 /// When a mute ends, as its Unmute row says it.
 fn muted_until(seconds: u64, twelve_hour: bool) -> String {
-    format!("Muted until {}", until(seconds, twelve_hour))
+    format!(
+        "{} {}",
+        super::i18n::tr("Muted until", "Заглушено до"),
+        until(seconds, twelve_hour)
+    )
 }
 
 /// When something ends, a Unix time: the time today, or the day too.
@@ -811,14 +931,26 @@ fn mute_times() -> Vec<MenuRow> {
         .into_iter()
         .map(|muting| MenuRow {
             id: mute_id(muting).into(),
-            text: match muting {
-                Muting::Minutes(15) => "For 15 minutes".into(),
-                Muting::Minutes(60) => "For 1 hour".into(),
-                Muting::Minutes(minutes) if minutes % 60 == 0 => {
-                    format!("For {} hours", minutes / 60).into()
+            text: if super::i18n::is_ru() {
+                match muting {
+                    Muting::Minutes(15) => "На 15 минут".into(),
+                    Muting::Minutes(60) => "На 1 час".into(),
+                    Muting::Minutes(minutes) if minutes % 60 == 0 => {
+                        format!("На {} ч.", minutes / 60).into()
+                    }
+                    Muting::Minutes(minutes) => format!("На {minutes} мин.").into(),
+                    Muting::Always | Muting::Off => "Пока не включу обратно".into(),
                 }
-                Muting::Minutes(minutes) => format!("For {minutes} minutes").into(),
-                Muting::Always | Muting::Off => "Until I turn it back on".into(),
+            } else {
+                match muting {
+                    Muting::Minutes(15) => "For 15 minutes".into(),
+                    Muting::Minutes(60) => "For 1 hour".into(),
+                    Muting::Minutes(minutes) if minutes % 60 == 0 => {
+                        format!("For {} hours", minutes / 60).into()
+                    }
+                    Muting::Minutes(minutes) => format!("For {minutes} minutes").into(),
+                    Muting::Always | Muting::Off => "Until I turn it back on".into(),
+                }
             },
             ..Default::default()
         })
@@ -863,6 +995,8 @@ pub(super) fn toggle(window: &YapfastWindow, id: &str) -> Option<bool> {
 }
 
 fn user_handle_and_name(adapter: &Adapter, target: &str, place: Option<&str>) -> (String, String) {
+    #[cfg(not(feature = "discord"))]
+    let _ = place;
     let state = &adapter.app.state;
     if let Some(profile_view) = &state.profile
         && profile_view.profile.id == target

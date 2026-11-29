@@ -118,22 +118,31 @@ Windows mixes every other application into one stream and can leave out only
 Yapfast. Where Windows refuses process loopback, Yapfast shares without sound and
 logs why, as it does on Linux without a PulseAudio server.
 
-The stream's H264 goes to NVIDIA's NVENC, then AMD's AMF, through FFmpeg in
-`crates/yapfast-core/native/hwenc.c`, while "Encode streams with the GPU" is
-on, and to x264 when neither opens or the setting is off. Intel graphics
-encode with x264 on Windows. Where the card encodes AV1 or H265, the stream
-offers those first, in the same way. The camera always uses x264. AMF has
-run on AMD hardware only in a test of `native/hwenc.c` on its own, on an
-RX 7900 XTX. [Encoding on the GPU](discord/go-live.md#encoding-on-the-gpu) has
-the rest.
+On Windows, when "Encode streams with the GPU" is on, screen, display, and
+window shares initialize a multithreaded COM apartment (`COINIT_MULTITHREADED`)
+and per-monitor DPI awareness on the capture thread and keep frames on a shared
+`D3D11` device (`DXGI Desktop Duplication` for screens and displays, `Windows
+Graphics Capture` with zero-hertz support for windows) -> `ID3D11VideoProcessorBlt`
+(scaling and BGRA-to-BT.601 `NV12`) -> FFmpeg's `AV_PIX_FMT_D3D11` encoder
+(`av1_nvenc`, `hevc_nvenc`, `h264_nvenc` on NVIDIA; `*_amf` on AMD) with zero
+per-frame CPU readbacks. Local call previews read back a staged `NV12` copy
+only while visible, and an unfocused Yapfast window with no incoming video or
+camera preview active throttles outgoing share preview ticks to 150 ms to avoid
+extra desktop composition overhead during games. On fallback (hardware encoding
+off or unavailable), the CPU capture path passes frames to NVENC/AMF/CUDA or
+x264; Intel graphics encode with x264 on Windows, and the camera always uses
+x264. Synthetic `ID3D11VideoProcessorBlt` -> `NVENC` (`H264`, `H265`, `AV1`)
+color and encoding tests pass on an RTX 5070, while AMF has run on AMD hardware
+only in a standalone test of `native/hwenc.c` on an RX 7900 XTX.
+[Encoding on the GPU](discord/go-live.md#encoding-on-the-gpu) has the rest.
 
-Real Windows needs checking for: the window list's contents and titles,
+Real Windows needs checking for: the window list's contents and titles, live
+desktop/game `DXGI` vs `WGC` capture and frame pacing on active DWM displays,
 sharing a window that's minimized, moved to another screen or closed while
-shared, screens on mixed-DPI setups, Windows Graphics Capture's yellow
-border, process loopback hearing other applications and leaving out Yapfast's
-own voices, AMF on an AMD card in a whole Yapfast (AV1 on an RX 7000 or
-newer), and the worker's start-up time from a
-packaged build.
+shared, screens on mixed-DPI setups, Windows Graphics Capture's yellow border,
+process loopback hearing other applications and leaving out Yapfast's own
+voices, AMF on an AMD card in a whole Yapfast (AV1 on an RX 7000 or newer), and
+the worker's start-up time from a packaged build.
 
 ## Cameras on Windows
 

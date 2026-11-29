@@ -491,6 +491,7 @@ impl Adapter {
                 self.search_bindings.clear();
             }
             self.schedule_idle_trim(window);
+            pictures::sweep_now(true);
         }
         if !exiting {
             self.show_header(window);
@@ -621,7 +622,7 @@ impl Adapter {
     /// Drives the animated emoji: the frames the rows and the picker show are
     /// wanted, decoded ahead of the draw, and the clock moves only while
     /// something plays and the window is focused, used and not minimised.
-    fn show_emoji_animations(&mut self, window: &YapfastWindow) {
+    pub(super) fn show_emoji_animations(&mut self, window: &YapfastWindow) {
         let state = &self.app.state;
         let mut shown: Vec<(String, Option<char>, String)> = self
             .app
@@ -695,7 +696,9 @@ impl Adapter {
         // Idle holds the clock as an unfocused window does, whatever the Animate
         // setting says; a minimised window has lost focus, and `playing` is
         // already false for it.
-        let playing = window.global::<Motion>().get_playing() && !self.is_inactive();
+        let playing = window.global::<Motion>().get_playing()
+            && !self.is_inactive()
+            && !super::SURFACE_PAUSED.get();
         self.animations.run(window, &self.app.state.pictures);
         self.animations.sync(window, playing, self.weak.clone());
     }
@@ -1009,12 +1012,17 @@ impl Adapter {
         let cosmetics = state.cosmetics;
         let query = window.get_filter().to_lowercase();
         window.set_sidebar_title(match &state.navigation {
-            Navigation::DirectMessages => "Direct messages".into(),
+            Navigation::DirectMessages => {
+                super::i18n::tr("Direct messages", "Личные сообщения").into()
+            }
             Navigation::Server(id) => state
                 .servers
                 .iter()
                 .find(|server| &server.id == id)
-                .map_or("Server".into(), |server| server.name.clone().into()),
+                .map_or_else(
+                    || super::i18n::tr("Server", "Сервер").into(),
+                    |server| server.name.clone().into(),
+                ),
         });
         // A Discord server's name opens its menu, as Discord's does.
         window.set_header_server(match &state.navigation {
@@ -1056,9 +1064,9 @@ impl Adapter {
         );
         window.set_filter_placeholder(
             if state.navigation == Navigation::DirectMessages {
-                "Find a DM"
+                super::i18n::tr("Find a DM", "Найти переписку")
             } else {
-                "Find a channel"
+                super::i18n::tr("Find a channel", "Найти канал")
             }
             .into(),
         );
@@ -1223,7 +1231,12 @@ impl Adapter {
                 let heading = if direct {
                     String::new()
                 } else if index < in_pinned {
-                    if index == 0 { "PINNED CHANNELS" } else { "" }.into()
+                    if index == 0 {
+                        super::i18n::tr("Pinned Channels", "Закреплённые каналы")
+                    } else {
+                        ""
+                    }
+                    .into()
                 } else if room.capabilities.categories {
                     // Discord channels sit under their categories, as in
                     // Discord, which may share a name.
@@ -1236,10 +1249,10 @@ impl Adapter {
                     }
                 } else if room.voice && !listed_voice {
                     listed_voice = true;
-                    "VOICE CHANNELS".into()
+                    super::i18n::tr("Voice Channels", "Голосовые каналы").into()
                 } else if !room.voice && !listed_text {
                     listed_text = true;
-                    "TEXT CHANNELS".into()
+                    super::i18n::tr("Text Channels", "Текстовые каналы").into()
                 } else {
                     String::new()
                 };
@@ -1250,10 +1263,17 @@ impl Adapter {
                     .filter(|_| room.network == Network::Discord)
                     .and_then(|person| in_voice.get(person));
                 #[cfg(feature = "discord")]
-                if room.network == Network::Discord && !room.direct
+                if room.network == Network::Discord
+                    && !room.direct
                     && let Some((_, id)) = room.id.rsplit_once(':')
                 {
-                    yapfast_core::yapfast_discord::ready::trace_channel_label("sidebar", id, Some(&room.name), None, Some(true));
+                    yapfast_core::yapfast_discord::ready::trace_channel_label(
+                        "sidebar",
+                        id,
+                        Some(&room.name),
+                        None,
+                        Some(true),
+                    );
                 }
                 RoomRow {
                     id: room.id.clone().into(),
@@ -1395,10 +1415,27 @@ impl Adapter {
             _ => rows,
         };
         window.set_sidebar_empty(if !rows.is_empty() { "" }
-            else if state.scoped_rooms().next().is_some() { "No matching conversations." }
-            else if state.navigation == Navigation::DirectMessages { "No direct messages yet. Existing DMs appear here after syncing." }
-            else if state.servers.iter().any(|server| server.discord && state.navigation == Navigation::Server(server.id.clone())) { "No channels in this server that you can see." }
-            else { "No joined channels in this server. Join a channel in another Matrix client to see it here." }.into());
+            else if state.scoped_rooms().next().is_some() {
+                super::i18n::tr("No matching conversations.", "Подходящих чатов не найдено.")
+            }
+            else if state.navigation == Navigation::DirectMessages {
+                super::i18n::tr(
+                    "No direct messages yet. Existing DMs appear here after syncing.",
+                    "Личных сообщений пока нет. Они появятся здесь после синхронизации.",
+                )
+            }
+            else if state.servers.iter().any(|server| server.discord && state.navigation == Navigation::Server(server.id.clone())) {
+                super::i18n::tr(
+                    "No channels in this server that you can see.",
+                    "На этом сервере нет доступных вам каналов.",
+                )
+            }
+            else {
+                super::i18n::tr(
+                    "No joined channels in this server. Join a channel in another Matrix client to see it here.",
+                    "Вы не вошли ни в один канал на этом сервере. Присоединитесь в другом клиенте Matrix, чтобы увидеть канал здесь.",
+                )
+            }.into());
         // A Discord server's channels and categories drag to move, by their
         // places in the list: each category, and each channel that shows
         // outside a collapsed one, as Discord's client lists them to drop
@@ -1477,9 +1514,15 @@ impl Adapter {
         }
         games::sync_live_game(self);
         #[cfg(feature = "discord")]
-        games::publish_music_playback(self);
+        {
+            games::publish_music_playback(self);
+            games::publish_custom_activity(self);
+        }
         let state = &self.app.state;
-        let account = state.account.as_deref().unwrap_or("Preview");
+        let account = state
+            .account
+            .as_deref()
+            .unwrap_or(super::i18n::tr("Preview", "Предпросмотр"));
         let account_name = state
             .account_name
             .as_deref()
@@ -1543,11 +1586,7 @@ impl Adapter {
                 .as_ref()
                 .map_or(&empty, |profile| &profile.activities);
             let mut data = window.get_account_profile();
-            let rows = games::own_activity_rows(
-                state,
-                &self.activity_manager,
-                fallback,
-            );
+            let rows = games::own_activity_rows(state, &self.activity_manager, fallback);
             if !data.activities.iter().eq(rows.iter()) {
                 data.activities = rows;
                 window.set_account_profile(data);
@@ -1586,48 +1625,77 @@ impl Adapter {
         // The game Yapfast shows as playing, as the activity icon Discord puts
         // before the status: alone it names the game, before a status it adds a bullet.
         #[cfg(feature = "discord")]
-        let sent_name = state
-            .discord_linked
-            .then(|| {
-                state
-                    .discord_online
-                    .then_some(state.discord_presence_preview.sent.as_deref())
-                    .flatten()
-                    .filter(|sent| {
-                        !state.preview
-                            && state.discord_show_game
-                            && self.activity_manager.activity_enabled(&sent.name)
-                    })
-                    .map(|sent| sent.name.as_ref())
-            });
+        let sent_activity = state.discord_linked.then(|| {
+            state
+                .discord_online
+                .then_some(state.discord_presence_preview.sent.as_deref())
+                .flatten()
+                .filter(|sent| {
+                    !state.preview
+                        && state.discord_show_game
+                        && (self.activity_manager.activity_enabled(&sent.name)
+                            || self
+                                .published_custom_activity
+                                .as_ref()
+                                .is_some_and(|c| c.name == *sent.name))
+                })
+        });
         #[cfg(not(feature = "discord"))]
-        let sent_name: Option<Option<&str>> = None;
-        let playing_name: Option<&str> = match sent_name {
-            Some(sent) => sent,
-            None => state
-                .discord_playing
-                .as_ref()
-                .filter(|playing| {
+        let sent_activity: Option<Option<&()>> = None;
+        #[cfg(feature = "discord")]
+        let (playing_name, activity_icon) = match sent_activity {
+            Some(Some(sent)) => {
+                let icon = match sent.kind {
+                    yapfast_core::chat::ActivityKind::Playing => 1,
+                    yapfast_core::chat::ActivityKind::Listening => 2,
+                    yapfast_core::chat::ActivityKind::Watching => 3,
+                    yapfast_core::chat::ActivityKind::Streaming => 4,
+                    yapfast_core::chat::ActivityKind::Competing => 5,
+                    yapfast_core::chat::ActivityKind::Hang => 0,
+                };
+                (Some(sent.name.as_ref()), icon)
+            }
+            Some(None) => (None, 0),
+            None => {
+                let playing = state.discord_playing.as_ref().filter(|playing| {
                     state.online
                         && !state.preview
                         && state.discord_show_game
-                        && self.activity_manager.activity_enabled(&playing.name)
-                })
-                .map(|playing| playing.name.as_str()),
+                        && (self.activity_manager.activity_enabled(&playing.name)
+                            || self
+                                .published_custom_activity
+                                .as_ref()
+                                .is_some_and(|c| c.name == playing.name))
+                });
+                let icon = playing.map_or(0, |playing| {
+                    if let Some(act) = playing.activity.as_deref() {
+                        match act.kind {
+                            yapfast_core::chat::ActivityKind::Playing => 1,
+                            yapfast_core::chat::ActivityKind::Listening => 2,
+                            yapfast_core::chat::ActivityKind::Watching => 3,
+                            yapfast_core::chat::ActivityKind::Streaming => 4,
+                            yapfast_core::chat::ActivityKind::Competing => 5,
+                            yapfast_core::chat::ActivityKind::Hang => 0,
+                        }
+                    } else if yapfast_core::yapfast_discord::activity::music_integration(
+                        &playing.name,
+                    ) {
+                        2
+                    } else {
+                        1
+                    }
+                });
+                (playing.map(|playing| playing.name.as_str()), icon)
+            }
         };
-        #[cfg(feature = "discord")]
-        let music = playing_name.is_some_and(yapfast_core::yapfast_discord::activity::music_integration);
         #[cfg(not(feature = "discord"))]
-        let music = false;
-        window.set_account_activity_icon(if music {
-            2
-        } else {
-            i32::from(playing_name.is_some())
-        });
+        let (playing_name, activity_icon): (Option<&str>, i32) = (None, 0);
+        let _ = sent_activity;
+        window.set_account_activity_icon(activity_icon);
         window.set_account_activity_bullet(playing_name.is_some() && custom_status.is_some());
         window.set_account_status(
             if state.preview {
-                "Local only"
+                super::i18n::tr("Local only", "Локальный режим")
             } else if let Some(status) = &custom_status {
                 status
             } else if let Some(name) = playing_name {
@@ -1635,9 +1703,9 @@ impl Adapter {
             } else if let Some(status) = &state.account_status {
                 status
             } else if state.online {
-                "Online"
+                super::i18n::tr("Online", "В сети")
             } else {
-                "Offline, sync paused"
+                super::i18n::tr("Offline, sync paused", "Не в сети, синхронизация на паузе")
             }
             .into(),
         );
@@ -1649,19 +1717,24 @@ impl Adapter {
         }
         window.set_game_activity_name(
             playing_name
-                .filter(|_| !music)
+                .filter(|_| activity_icon != 2)
                 .unwrap_or("")
                 .into(),
         );
         window.set_discord_status(state.discord_presence.as_deref().unwrap_or("online").into());
         window.set_storage(state.storage.unwrap_or_default().into());
         let notice = state.notice.as_deref().unwrap_or_default();
-        let connecting = notice == "Connecting to Discord...";
-        if connecting != (window.get_notice() == "Connecting to Discord...") {
+        let connecting_label =
+            super::i18n::tr("Connecting to Discord...", "Подключение к Discord...");
+        let connecting = notice == connecting_label || notice == "Connecting to Discord...";
+        if connecting
+            != (window.get_notice() == connecting_label
+                || window.get_notice() == "Connecting to Discord...")
+        {
             tracing::debug!(target: "yapfast_startup", visible = connecting, "desktop Discord connection notice");
         }
         window.set_notice(notice.into());
-        games::refresh_game_activity(self, window);
+        games::refresh_game_activity_ui(self, window);
     }
 
     pub(super) fn refresh_own_activity(&mut self, window: &YapfastWindow) {
@@ -1758,6 +1831,8 @@ impl Adapter {
         window.set_new_thread_only_private(form.only_private);
         window.set_new_thread_private(form.private);
         window.set_new_thread_starting(form.starting);
+        window
+            .set_new_thread_has_draft(!form.name.trim().is_empty() || !form.body.trim().is_empty());
         window.set_new_thread_error(form.error.as_deref().unwrap_or_default().into());
         window.set_new_thread_leaving(form.leaving);
     }
@@ -1874,10 +1949,16 @@ impl Adapter {
         let found = list.search.as_ref().map(|search| &search.found);
         // While a search shows, its results stand in for the sections.
         let (note, empty) = match found {
-            Some(None) => ("Searching...".to_owned(), false),
+            Some(None) => (
+                super::i18n::tr("Searching...", "Поиск...").to_owned(),
+                false,
+            ),
             Some(Some(Err(error))) => (error.clone(), false),
             Some(Some(Ok(found))) => (String::new(), found.is_empty()),
-            None if sections.is_empty() && list.loading => ("Loading threads...".into(), false),
+            None if sections.is_empty() && list.loading => (
+                super::i18n::tr("Loading threads...", "Загрузка веток...").into(),
+                false,
+            ),
             None if sections.is_empty() => {
                 (list.error.clone().unwrap_or_default(), list.error.is_none())
             }
@@ -1908,11 +1989,15 @@ impl Adapter {
             }
             _ => {
                 let headed = [
-                    (&sections.joined, "joined thread", "joined threads"),
+                    (
+                        &sections.joined,
+                        super::i18n::tr("joined thread", "ваша ветка"),
+                        super::i18n::tr("joined threads", "ваших веток"),
+                    ),
                     (
                         &sections.other,
-                        "other active thread",
-                        "other active threads",
+                        super::i18n::tr("other active thread", "активная ветка"),
+                        super::i18n::tr("other active threads", "активных веток"),
                     ),
                 ];
                 for (threads, one, many) in headed {
@@ -1925,7 +2010,7 @@ impl Adapter {
                 push_section(
                     &mut rows,
                     &sections.older,
-                    "OLDER THREADS".into(),
+                    super::i18n::tr("OLDER THREADS", "АРХИВНЫЕ ВЕТКИ").into(),
                     now,
                     role_colors,
                 );
@@ -1960,10 +2045,16 @@ impl Adapter {
         window.set_posts_loading(forum.loading());
         window.set_posts_searching(posts.found.is_some());
         let (note, empty) = match &posts.found {
-            Some(None) => ("Searching...".to_owned(), false),
+            Some(None) => (
+                super::i18n::tr("Searching...", "Поиск...").to_owned(),
+                false,
+            ),
             Some(Some(Err(error))) => (error.clone(), false),
             Some(Some(Ok(found))) => (String::new(), found.is_empty()),
-            None if cards == 0 && forum.list.loading => ("Loading posts...".into(), false),
+            None if cards == 0 && forum.list.loading => (
+                super::i18n::tr("Loading posts...", "Загрузка публикаций...").into(),
+                false,
+            ),
             None if cards == 0 => (
                 forum.list.error.clone().unwrap_or_default(),
                 forum.list.error.is_none(),
@@ -2107,37 +2198,62 @@ impl Adapter {
                     Some(server) if first => (
                         "server",
                         server.name.clone(),
-                        "This is the beginning of this server.".to_owned(),
+                        super::i18n::tr(
+                            "This is the beginning of this server.",
+                            "Это начало истории этого сервера.",
+                        )
+                        .to_owned(),
                     ),
                     _ => (
                         "channel",
-                        format!("Welcome to #{name}!"),
-                        format!("This is the start of the #{name} channel."),
+                        if super::i18n::is_ru() {
+                            format!("Добро пожаловать в #{name}!")
+                        } else {
+                            format!("Welcome to #{name}!")
+                        },
+                        if super::i18n::is_ru() {
+                            format!("Это начало канала #{name}.")
+                        } else {
+                            format!("This is the start of the #{name} channel.")
+                        },
                     ),
                 }
             }
             _ => ("", String::new(), String::new()),
         };
         window.set_intro_kind(intro.into());
-        window.set_intro_welcome("Welcome to".into());
+        window.set_intro_welcome(super::i18n::tr("Welcome to", "Добро пожаловать на").into());
         window.set_intro_title(intro_title.into());
         window.set_intro_text(intro_text.into());
         // Discord's words: `Message @sam` in a DM, `Message #general` in a
         // channel, and a group's or thread's own name as it is.
         window.set_composer_placeholder(room.map_or(SharedString::default(), |room| {
+            let lead = super::i18n::tr("Message", "Написать в");
             match (room.direct, room.person.is_some(), room.parent.is_none()) {
-                (true, true, _) => format!("Message @{}", room.name),
-                (false, _, true) => format!("Message #{}", room.name),
-                _ => format!("Message {}", room.name),
+                (true, true, _) => {
+                    format!("{} @{}", super::i18n::tr("Message", "Написать"), room.name)
+                }
+                (false, _, true) => format!("{lead} #{}", room.name),
+                _ => format!("{lead} {}", room.name),
             }
             .into()
         }));
         window.set_request_title(
             match room {
                 Some(room) if room.category == discord::SPAM => {
-                    format!("Discord thinks {} may be spam", room.name)
+                    if super::i18n::is_ru() {
+                        format!("Discord считает, что {} может быть спамом", room.name)
+                    } else {
+                        format!("Discord thinks {} may be spam", room.name)
+                    }
                 }
-                Some(room) => format!("{} wants to message you", room.name),
+                Some(room) => {
+                    if super::i18n::is_ru() {
+                        format!("{} хочет написать вам", room.name)
+                    } else {
+                        format!("{} wants to message you", room.name)
+                    }
+                }
                 None => String::new(),
             }
             .into(),
@@ -2164,12 +2280,23 @@ impl Adapter {
             room.map_or(SharedString::default(), |room| match room.members {
                 // A forum has no member list.
                 _ if room.forum => SharedString::default(),
-                0 => "Members".into(),
-                1 => "1 member".into(),
-                count => format!("{count} members").into(),
+                0 => super::i18n::tr("Members", "Участники").into(),
+                1 => super::i18n::tr("1 member", "1 участник").into(),
+                count => {
+                    if super::i18n::is_ru() {
+                        format!(
+                            "{count} {}",
+                            super::i18n::ru_plural(count, "участник", "участника", "участников")
+                        )
+                        .into()
+                    } else {
+                        format!("{count} members").into()
+                    }
+                }
             }),
         );
         window.set_members_available(state.lists_members());
+        self.show_member_counts(window);
         window.set_room_id(state.selected.as_deref().unwrap_or_default().into());
         window.set_room_muted(room.is_some_and(|room| room.muted));
         window.set_can_notify(state.selected.as_deref().is_some_and(|id| {
@@ -2200,6 +2327,12 @@ impl Adapter {
         }
     }
 
+    pub(super) fn show_member_counts(&self, window: &YapfastWindow) {
+        let (total, online) = self.app.member_counts();
+        window.set_member_total(i32::try_from(total).unwrap_or(i32::MAX));
+        window.set_member_online(i32::try_from(online).unwrap_or(i32::MAX));
+    }
+
     /// What the open DM's header opens: its pinned messages, what its
     /// search found, and the friends picker.
     fn show_dm_tools(&mut self, window: &YapfastWindow) {
@@ -2223,13 +2356,22 @@ impl Adapter {
         window.set_pins_open(pins.is_some());
         window.set_pins_note(
             match pins.map(|pins| &pins.messages) {
-                Some(None) => "Loading pinned messages...",
+                Some(None) => super::i18n::tr(
+                    "Loading pinned messages...",
+                    "Загрузка закреплённых сообщений...",
+                ),
                 Some(Some(Err(error))) => error.as_str(),
                 Some(Some(Ok(pinned))) if pinned.is_empty() => {
                     if state.selected_room().is_some_and(|room| room.direct) {
-                        "This conversation doesn't have any pinned messages yet."
+                        super::i18n::tr(
+                            "This conversation doesn't have any pinned messages yet.",
+                            "В этой переписке пока нет закреплённых сообщений.",
+                        )
                     } else {
-                        "This channel doesn't have any pinned messages yet."
+                        super::i18n::tr(
+                            "This channel doesn't have any pinned messages yet.",
+                            "В этом канале пока нет закреплённых сообщений.",
+                        )
                     }
                 }
                 _ => "",
@@ -2256,7 +2398,12 @@ impl Adapter {
             history
                 .map(|hist| {
                     let count = hist.versions.len();
-                    if count == 1 {
+                    if super::i18n::is_ru() {
+                        format!(
+                            "История правок · {count} {}",
+                            super::i18n::ru_plural(count as u64, "версия", "версии", "версий")
+                        )
+                    } else if count == 1 {
                         "Edit History · 1 version".to_string()
                     } else {
                         format!("Edit History · {count} versions")
@@ -2350,9 +2497,12 @@ impl Adapter {
             .and_then(|room| self.app.server_owner(room));
         window.set_roster_note(
             match &state.members {
-                None => "Loading members...",
+                None => super::i18n::tr("Loading members...", "Загрузка участников..."),
                 Some(Err(error)) => *error,
-                Some(Ok(members)) if members.is_empty() => "No one else has joined yet.",
+                Some(Ok(members)) if members.is_empty() => super::i18n::tr(
+                    "No one else has joined yet.",
+                    "Пока больше никто не присоединился.",
+                ),
                 Some(Ok(_)) => "",
             }
             .into(),
@@ -2443,7 +2593,8 @@ impl Adapter {
                             .boosting_since
                             .map(|since| {
                                 format!(
-                                    "Server boosting since {}",
+                                    "{} {}",
+                                    super::i18n::tr("Server boosting since", "Бустит сервер с"),
                                     yapfast_core::clock::day(since / 1000)
                                 )
                             })
@@ -2462,7 +2613,7 @@ impl Adapter {
                         // Discord names its groups; Matrix members group by role.
                         heading: if let Some(group) = &member.group {
                             if index == 0 || members[index - 1].group.as_ref() != Some(group) {
-                                group.as_str().into()
+                                localize_member_group(group)
                             } else {
                                 SharedString::default()
                             }
@@ -2472,9 +2623,9 @@ impl Adapter {
                                 .filter(|other| other.role == member.role)
                                 .count();
                             let role = match member.role {
-                                Role::Admin => "ADMINS",
-                                Role::Moderator => "MODERATORS",
-                                Role::Member => "MEMBERS",
+                                Role::Admin => super::i18n::tr("Admins", "Администраторы"),
+                                Role::Moderator => super::i18n::tr("Moderators", "Модераторы"),
+                                Role::Member => super::i18n::tr("Members", "Участники"),
                             };
                             format!("{role} — {count}").into()
                         } else {
@@ -2485,6 +2636,7 @@ impl Adapter {
                 .collect(),
         );
         let scale = window.window().scale_factor();
+        self.show_member_counts(window);
         update_model(
             &self.models.bar_reactions,
             emoji::with_pictures(
@@ -2515,10 +2667,11 @@ impl Adapter {
             window.set_role_has_color(role.color.is_some());
             window.set_role_note(
                 match &role.members {
-                    None => "Loading...",
-                    Some(members) if members.is_empty() => {
-                        "Yapfast hasn't seen anyone with this role yet."
-                    }
+                    None => super::i18n::tr("Loading...", "Загрузка..."),
+                    Some(members) if members.is_empty() => super::i18n::tr(
+                        "Yapfast hasn't seen anyone with this role yet.",
+                        "Yapfast пока не видел участников с этой ролью.",
+                    ),
                     Some(_) => "",
                 }
                 .into(),
@@ -2566,18 +2719,53 @@ impl Adapter {
         let Some(invite) = invite else {
             return;
         };
-        let lasts = match invite.max_age {
-            0 => "never expires".to_owned(),
-            1800 => "expires in 30 minutes".to_owned(),
-            3600 => "expires in an hour".to_owned(),
-            86_400 => "expires in a day".to_owned(),
-            age if age % 86_400 == 0 => format!("expires in {} days", age / 86_400),
-            age => format!("expires in {} hours", age / 3600),
+        let ru = super::i18n::is_ru();
+        let lasts = if ru {
+            match invite.max_age {
+                0 => "бессрочна".to_owned(),
+                1800 => "истекает через 30 минут".to_owned(),
+                3600 => "истекает через 1 час".to_owned(),
+                86_400 => "истекает через 1 день".to_owned(),
+                age if age % 86_400 == 0 => {
+                    let days = age / 86_400;
+                    format!(
+                        "истекает через {days} {}",
+                        super::i18n::ru_plural(days.into(), "день", "дня", "дней")
+                    )
+                }
+                age => {
+                    let hours = age / 3600;
+                    format!(
+                        "истекает через {hours} {}",
+                        super::i18n::ru_plural(hours.into(), "час", "часа", "часов")
+                    )
+                }
+            }
+        } else {
+            match invite.max_age {
+                0 => "never expires".to_owned(),
+                1800 => "expires in 30 minutes".to_owned(),
+                3600 => "expires in an hour".to_owned(),
+                86_400 => "expires in a day".to_owned(),
+                age if age % 86_400 == 0 => format!("expires in {} days", age / 86_400),
+                age => format!("expires in {} hours", age / 3600),
+            }
         };
-        let works = match invite.max_uses {
-            0 => String::new(),
-            1 => " and works once".to_owned(),
-            uses => format!(" and works {uses} times"),
+        let works = if ru {
+            match invite.max_uses {
+                0 => String::new(),
+                1 => " и действует 1 раз".to_owned(),
+                uses => format!(
+                    " и действует {uses} {}",
+                    super::i18n::ru_plural(uses.into(), "раз", "раза", "раз")
+                ),
+            }
+        } else {
+            match invite.max_uses {
+                0 => String::new(),
+                1 => " and works once".to_owned(),
+                uses => format!(" and works {uses} times"),
+            }
         };
         let place = if invite.voice {
             invite.channel.clone()
@@ -2585,11 +2773,24 @@ impl Adapter {
             format!("#{}", invite.channel)
         };
         window.set_invite_prompt(InvitePrompt {
-            title: format!("Invite friends to {}", invite.server).into(),
-            detail: format!("They'll land in {place}.").into(),
+            title: format!(
+                "{} {}",
+                super::i18n::tr("Invite friends to", "Пригласить друзей на"),
+                invite.server
+            )
+            .into(),
+            detail: if ru {
+                format!("Переход откроет {place}.").into()
+            } else {
+                format!("They'll land in {place}.").into()
+            },
             link: invite.link.as_deref().unwrap_or_default().into(),
             note: if invite.link.is_some() {
-                format!("This link {lasts}{works}.").into()
+                if ru {
+                    format!("Ссылка {lasts}{works}.").into()
+                } else {
+                    format!("This link {lasts}{works}.").into()
+                }
             } else {
                 SharedString::default()
             },
@@ -2614,40 +2815,53 @@ impl Adapter {
         let preview = join.preview.as_ref();
         let detail = preview.map(|preview| match (preview.members, preview.online) {
             (Some(members), Some(online)) if members >= 5 || online > 0 => {
-                format!("{online} online, {members} members")
+                if super::i18n::is_ru() {
+                    format!("{online} в сети, {members} участн.")
+                } else {
+                    format!("{online} online, {members} members")
+                }
             }
             _ if preview.voice => preview.channel.clone(),
             _ => format!("#{}", preview.channel),
         });
         let confirm = if join.form.is_some() {
-            "Open in browser"
+            super::i18n::tr("Open in browser", "Открыть в браузере")
         } else if join.member {
-            "Open Server"
+            super::i18n::tr("Open Server", "Открыть сервер")
         } else if preview.is_some() {
-            "Join Server"
+            super::i18n::tr("Join Server", "Присоединиться")
         } else if join.from_link {
             ""
         } else {
-            "Find Invite"
+            super::i18n::tr("Find Invite", "Найти приглашение")
         };
         let status = if join.form.is_some() {
-            "You joined. This server asks new members to fill in a form before they can talk, which Yapfast can't show yet. Finish it in Discord's web app."
+            super::i18n::tr(
+                "You joined. This server asks new members to fill in a form before they can talk, which Yapfast can't show yet. Finish it in Discord's web app.",
+                "Вы вошли на сервер. Чтобы писать здесь, нужно заполнить анкету участника (пока не поддерживается в Yapfast). Завершите её в веб-версии Discord.",
+            )
         } else if join.captcha.is_some() {
-            "Discord asks for a captcha first. Solve it in your browser."
+            super::i18n::tr(
+                "Discord asks for a captcha first. Solve it in your browser.",
+                "Discord запрашивает капчу. Пройдите её в браузере.",
+            )
         } else if join.joining {
-            "Joining..."
+            super::i18n::tr("Joining...", "Вход...")
         } else if join.resolving {
-            "Looking up the invite..."
+            super::i18n::tr("Looking up the invite...", "Поиск приглашения...")
         } else if join.member {
-            "You're already in this server."
+            super::i18n::tr("You're already in this server.", "Вы уже на этом сервере.")
         } else {
             ""
         };
         window.set_join_prompt(JoinPrompt {
             title: if join.from_link {
-                "You've been invited to join a server"
+                super::i18n::tr(
+                    "You've been invited to join a server",
+                    "Вас пригласили на сервер",
+                )
             } else {
-                "Join a Server"
+                super::i18n::tr("Join a Server", "Присоединиться к серверу")
             }
             .into(),
             field: !join.from_link,
@@ -2702,33 +2916,44 @@ impl Adapter {
                 parts.push(format!("#{}", found.name));
             }
             if let Some(creator) = &preview.creator {
-                parts.push(format!("by {creator}"));
+                parts.push(format!("{} {creator}", super::i18n::tr("by", "от")));
             }
             if let Some(count) = preview.interested_count {
-                parts.push(format!("{count} interested"));
+                parts.push(format!(
+                    "{count} {}",
+                    super::i18n::tr("interested", "интересуются")
+                ));
             }
             parts.join(" · ")
         });
         let confirm = match preview {
-            Some(preview) if !preview.over && preview.interested => "Remove interest",
-            Some(preview) if !preview.over => "Interested",
+            Some(preview) if !preview.over && preview.interested => {
+                super::i18n::tr("Remove interest", "Не интересует")
+            }
+            Some(preview) if !preview.over => super::i18n::tr("Interested", "Интересуюсь"),
             _ => "",
         };
         let status = if dialog.resolving {
-            "Looking up the event..."
+            super::i18n::tr("Looking up the event...", "Поиск события...")
         } else if dialog.marking {
-            "Saving..."
+            super::i18n::tr("Saving...", "Сохранение...")
         } else if preview.is_some_and(|preview| preview.over) {
-            "This event has ended."
+            super::i18n::tr("This event has ended.", "Это событие завершилось.")
         } else if preview.is_some_and(|preview| preview.active) {
-            "This event is going on now."
+            super::i18n::tr(
+                "This event is going on now.",
+                "Это событие идёт прямо сейчас.",
+            )
         } else if preview.is_some_and(|preview| preview.interested) {
-            "You're interested in this event."
+            super::i18n::tr(
+                "You're interested in this event.",
+                "Вы отметили интерес к событию.",
+            )
         } else {
             ""
         };
         window.set_event_prompt(EventPrompt {
-            title: "Event".into(),
+            title: super::i18n::tr("Event", "Событие").into(),
             found: preview.is_some(),
             name: preview
                 .map(|preview| preview.name.as_str())
@@ -2761,7 +2986,7 @@ impl Adapter {
                 parts.push(plan.clone());
             }
             if let Some(gifter) = &preview.gifter {
-                parts.push(format!("from {gifter}"));
+                parts.push(format!("{} {gifter}", super::i18n::tr("from", "от")));
             }
             parts.join(" · ")
         });
@@ -2770,22 +2995,31 @@ impl Adapter {
             !gift.redeemed && preview.is_some_and(yapfast_core::chat::GiftPreview::redeemable);
         let in_discord = !gift.redeemed && preview.is_some_and(|preview| preview.in_discord);
         let status = if gift.redeemed {
-            "Redeemed. Enjoy!"
+            super::i18n::tr("Redeemed. Enjoy!", "Активировано. Пользуйтесь!")
         } else if redeeming {
-            "Redeeming..."
+            super::i18n::tr("Redeeming...", "Активация...")
         } else if gift.resolving {
-            "Looking up the gift..."
+            super::i18n::tr("Looking up the gift...", "Поиск подарка...")
         } else if preview.is_some_and(|preview| preview.redeemed) {
-            "You've already redeemed this gift."
+            super::i18n::tr(
+                "You've already redeemed this gift.",
+                "Вы уже активировали этот подарок.",
+            )
         } else if preview.is_some_and(|preview| preview.spent) {
-            "This gift has already been redeemed."
+            super::i18n::tr(
+                "This gift has already been redeemed.",
+                "Этот подарок уже был использован.",
+            )
         } else if in_discord {
-            "This gift can only be redeemed in Discord. Open it in the browser to redeem it there."
+            super::i18n::tr(
+                "This gift can only be redeemed in Discord. Open it in the browser to redeem it there.",
+                "Этот подарок можно активировать только в Discord. Откройте его в браузере.",
+            )
         } else {
             ""
         };
         window.set_gift_prompt(GiftPrompt {
-            title: "You've been sent a gift".into(),
+            title: super::i18n::tr("You've been sent a gift", "Вам отправили подарок").into(),
             found: preview.is_some(),
             name: preview
                 .map(|preview| preview.name.as_str())
@@ -2793,9 +3027,9 @@ impl Adapter {
                 .into(),
             detail: detail.unwrap_or_default().into(),
             confirm: if redeemable {
-                "Redeem Gift"
+                super::i18n::tr("Redeem Gift", "Принять подарок")
             } else if in_discord {
-                "Open in Browser"
+                super::i18n::tr("Open in Browser", "Открыть в браузере")
             } else {
                 ""
             }
@@ -2854,7 +3088,11 @@ impl Adapter {
                 .map(|wants| format!("- {wants}"))
                 .collect();
             if let Some(bits) = preview.permissions.filter(|bits| *bits != 0) {
-                lines.push(format!("- Bot permissions: {}", permission_names(bits)));
+                lines.push(format!(
+                    "- {}: {}",
+                    super::i18n::tr("Bot permissions", "Права бота"),
+                    permission_names(bits)
+                ));
             }
             match preview.redirect.as_deref() {
                 Some(url) if links::openable(url) => {
@@ -2863,30 +3101,40 @@ impl Adapter {
                         .map(|(_, rest)| rest)
                         .and_then(|rest| rest.split(['/', '?', '#']).next())
                         .unwrap_or_default();
-                    lines.push(format!("Afterward, Discord sends you to {host}."));
+                    lines.push(if super::i18n::is_ru() {
+                        format!("После этого Discord перенаправит вас на {host}.")
+                    } else {
+                        format!("Afterward, Discord sends you to {host}.")
+                    });
                 }
-                Some(url) => lines.push(format!(
-                    "Afterward, Discord hands its answer to {url}, which Yapfast won't open."
-                )),
+                Some(url) => lines.push(if super::i18n::is_ru() {
+                    format!("После этого Discord передаст ответ на {url}, но Yapfast не открывает этот адрес.")
+                } else {
+                    format!(
+                        "Afterward, Discord hands its answer to {url}, which Yapfast won't open."
+                    )
+                }),
                 None => {}
             }
             lines.join("\n")
         });
         let mut warnings = Vec::new();
         if preview.is_some_and(|preview| preview.controls_client) {
-            warnings.push(
+            warnings.push(super::i18n::tr(
                 "It asks to control your Discord client, which can do nearly anything \
                  your account can. Authorize it only if you trust it with your account.",
-            );
+                "Приложение запрашивает управление клиентом Discord, что даёт почти полный доступ к вашему аккаунту. Авторизуйте его только при полном доверии.",
+            ));
         }
         if preview
             .and_then(|preview| preview.permissions)
             .is_some_and(|bits| bits & ADMINISTRATOR != 0)
         {
-            warnings.push(
+            warnings.push(super::i18n::tr(
                 "Its bot asks for Administrator: every permission in the server, \
                  in every channel, whatever its roles allow.",
-            );
+                "Бот запрашивает права Администратора: все права на сервере и во всех каналах.",
+            ));
         }
         let locked = preview.is_some_and(|preview| preview.guild_install && preview.guild_locked);
         let picker =
@@ -2900,27 +3148,42 @@ impl Adapter {
         let blocked =
             preview.is_some_and(|preview| preview.guild_install && dialog.guild.is_none());
         let status = if dialog.resolving {
-            "Looking up the application..."
+            super::i18n::tr("Looking up the application...", "Поиск приложения...")
         } else if dialog.authorizing {
-            "Authorizing..."
+            super::i18n::tr("Authorizing...", "Авторизация...")
         } else if dialog.done && dialog.next.is_some() {
-            "Authorized. Discord sends you on to this address, which isn't a web page, \
-             so Yapfast doesn't open it. Copy it if the app asks for it."
+            super::i18n::tr(
+                "Authorized. Discord sends you on to this address, which isn't a web page, \
+                 so Yapfast doesn't open it. Copy it if the app asks for it.",
+                "Авторизовано. Discord перенаправляет по этому адресу (не веб-страница), поэтому Yapfast не открывает его. Скопируйте адрес, если приложение его запрашивает.",
+            )
         } else if dialog.done {
-            "Authorized."
+            super::i18n::tr("Authorized.", "Авторизовано.")
         } else if !locked
             && preview.is_some_and(|preview| preview.guild_install && addable.is_empty())
         {
-            "You don't manage any server it can be added to."
+            super::i18n::tr(
+                "You don't manage any server it can be added to.",
+                "У вас нет серверов с правами на добавление этого бота.",
+            )
         } else if preview.is_some_and(|preview| preview.authorized) {
-            "You've authorized this before. Authorizing again is fine."
+            super::i18n::tr(
+                "You've authorized this before. Authorizing again is fine.",
+                "Вы уже авторизовали это приложение ранее.",
+            )
         } else {
             ""
         };
         window.set_oauth_prompt(OAuthPrompt {
             title: match preview {
-                Some(preview) => format!("Authorize {}", preview.name),
-                None => "Authorize".to_owned(),
+                Some(preview) => {
+                    format!(
+                        "{} {}",
+                        super::i18n::tr("Authorize", "Авторизовать"),
+                        preview.name
+                    )
+                }
+                None => super::i18n::tr("Authorize", "Авторизация").to_owned(),
             }
             .into(),
             found: preview.is_some(),
@@ -2942,7 +3205,7 @@ impl Adapter {
             guild_name: locked_to.unwrap_or_default().into(),
             address: dialog.next.as_deref().unwrap_or_default().into(),
             confirm: if preview.is_some() && !dialog.done && !blocked {
-                "Authorize"
+                super::i18n::tr("Authorize", "Авторизовать")
             } else {
                 ""
             }
@@ -2970,7 +3233,12 @@ impl Adapter {
             return;
         };
         let category = dialog.kind == ChannelKind::Category;
-        let thing = if category { "category" } else { "channel" };
+        let thing_en = if category { "category" } else { "channel" };
+        let thing_ru = if category {
+            "категорию"
+        } else {
+            "канал"
+        };
         let named = |name: &str| {
             if dialog.kind == ChannelKind::Text {
                 format!("#{name}")
@@ -2978,31 +3246,62 @@ impl Adapter {
                 name.to_owned()
             }
         };
+        let ru = super::i18n::is_ru();
         let (title, detail, confirm) = match &dialog.ask {
             ChannelAsk::Create { .. } => (
-                format!("Create {thing}"),
+                format!(
+                    "{} {}",
+                    super::i18n::tr("Create", "Создать"),
+                    if ru { thing_ru } else { thing_en }
+                ),
                 if dialog.name.is_empty() {
-                    format!("In {}", dialog.server_name)
+                    format!("{} {}", super::i18n::tr("In", "В"), dialog.server_name)
                 } else {
-                    format!("In {}", dialog.name)
+                    format!("{} {}", super::i18n::tr("In", "В"), dialog.name)
                 },
-                format!("Create {thing}"),
+                format!(
+                    "{} {}",
+                    super::i18n::tr("Create", "Создать"),
+                    if ru { thing_ru } else { thing_en }
+                ),
             ),
             ChannelAsk::Duplicate(_) => (
-                "Duplicate channel".to_owned(),
-                format!(
-                    "A copy of {}, with its settings and permissions, in the same category.",
-                    named(&dialog.name)
-                ),
-                "Create channel".to_owned(),
+                super::i18n::tr("Duplicate channel", "Дублировать канал").to_owned(),
+                if ru {
+                    format!(
+                        "Копия {} с настройками и правами доступа в той же категории.",
+                        named(&dialog.name)
+                    )
+                } else {
+                    format!(
+                        "A copy of {}, with its settings and permissions, in the same category.",
+                        named(&dialog.name)
+                    )
+                },
+                super::i18n::tr("Create channel", "Создать канал").to_owned(),
             ),
             ChannelAsk::Delete(_) => (
-                format!("Delete {thing}"),
                 format!(
-                    "Are you sure you want to delete {}? This cannot be undone.",
-                    named(&dialog.name)
+                    "{} {}",
+                    super::i18n::tr("Delete", "Удалить"),
+                    if ru { thing_ru } else { thing_en }
                 ),
-                format!("Delete {thing}"),
+                if ru {
+                    format!(
+                        "Вы действительно хотите удалить {}? Это действие нельзя отменить.",
+                        named(&dialog.name)
+                    )
+                } else {
+                    format!(
+                        "Are you sure you want to delete {}? This cannot be undone.",
+                        named(&dialog.name)
+                    )
+                },
+                format!(
+                    "{} {}",
+                    super::i18n::tr("Delete", "Удалить"),
+                    if ru { thing_ru } else { thing_en }
+                ),
             ),
         };
         let deleting = matches!(dialog.ask, ChannelAsk::Delete(_));
@@ -3014,15 +3313,15 @@ impl Adapter {
             kinds: matches!(dialog.ask, ChannelAsk::Create { .. }) && !category,
             named: !deleting,
             field: if category {
-                "CATEGORY NAME"
+                super::i18n::tr("CATEGORY NAME", "НАЗВАНИЕ КАТЕГОРИИ")
             } else {
-                "CHANNEL NAME"
+                super::i18n::tr("CHANNEL NAME", "НАЗВАНИЕ КАНАЛА")
             }
             .into(),
             placeholder: if category {
-                "New Category"
+                super::i18n::tr("New Category", "Новая категория")
             } else {
-                "new-channel"
+                super::i18n::tr("new-channel", "новый-канал")
             }
             .into(),
             saving: dialog.saving,
@@ -3151,9 +3450,11 @@ impl Adapter {
         preview.wishlist = same_list(&shown.wishlist, preview.wishlist);
         let cosmetics = self.app.state.cosmetics;
         if editor.loading() {
-            preview.board_note = "Loading the board...".into();
+            preview.board_note =
+                super::i18n::tr("Loading the board...", "Загрузка панели...").into();
         } else if editor.profile.is_none() {
-            preview.board_note = "Couldn't load the board.".into();
+            preview.board_note =
+                super::i18n::tr("Couldn't load the board.", "Не удалось загрузить панель.").into();
         }
         if let Some(picture) = new_avatar {
             preview.picture = slint_image(picture);
@@ -3162,18 +3463,28 @@ impl Adapter {
             preview.banner = slint_image(picture);
         }
         let reading = match editor.reading.as_ref().map(|(kind, _)| *kind) {
-            Some(ProfilePicture::Avatar) => "avatar",
-            Some(ProfilePicture::Banner) => "banner",
+            Some(ProfilePicture::Avatar) => super::i18n::tr("avatar", "аватара"),
+            Some(ProfilePicture::Banner) => super::i18n::tr("banner", "баннера"),
             None => "",
         };
         let too_long = if editor.name.chars().count() > NAME_LIMIT {
             if main {
-                format!("A display name can be up to {NAME_LIMIT} characters.")
+                if super::i18n::is_ru() {
+                    format!("Отображаемое имя — до {NAME_LIMIT} символов.")
+                } else {
+                    format!("A display name can be up to {NAME_LIMIT} characters.")
+                }
+            } else if super::i18n::is_ru() {
+                format!("Никнейм — до {NAME_LIMIT} символов.")
             } else {
                 format!("A nickname can be up to {NAME_LIMIT} characters.")
             }
         } else if editor.pronouns.chars().count() > PRONOUNS_LIMIT {
-            format!("Pronouns can be up to {PRONOUNS_LIMIT} characters.")
+            if super::i18n::is_ru() {
+                format!("Местоимения — до {PRONOUNS_LIMIT} символов.")
+            } else {
+                format!("Pronouns can be up to {PRONOUNS_LIMIT} characters.")
+            }
         } else {
             String::new()
         };
@@ -3181,15 +3492,25 @@ impl Adapter {
         let handle = fallback_text(fallback.map(|fallback| &fallback.handle));
         let (title, detail, bio_placeholder) = if main {
             (
-                "Your profile",
-                "Your profile".to_owned(),
-                "Tell everyone a bit about yourself",
+                super::i18n::tr("Your profile", "Ваш профиль"),
+                super::i18n::tr("Your profile", "Ваш профиль").to_owned(),
+                super::i18n::tr(
+                    "Tell everyone a bit about yourself",
+                    "Расскажите немного о себе",
+                ),
             )
         } else {
             (
-                "Edit server profile",
-                format!("Your profile in {}", editor.server_name),
-                "Tell this server a bit about yourself",
+                super::i18n::tr("Edit server profile", "Профиль на сервере"),
+                format!(
+                    "{} {}",
+                    super::i18n::tr("Your profile in", "Ваш профиль на"),
+                    editor.server_name
+                ),
+                super::i18n::tr(
+                    "Tell this server a bit about yourself",
+                    "Расскажите о себе на этом сервере",
+                ),
             )
         };
         let own = fallback;
@@ -3295,7 +3616,12 @@ impl Adapter {
             colour_wrong: colour.is_err(),
             avatar_reset: editor.resettable(ProfilePicture::Avatar),
             banner_reset: editor.resettable(ProfilePicture::Banner),
-            reset_word: if main { "Remove" } else { "Reset" }.into(),
+            reset_word: if main {
+                super::i18n::tr("Remove", "Удалить")
+            } else {
+                super::i18n::tr("Reset", "Сбросить")
+            }
+            .into(),
             reading: reading.into(),
             bio_left: i32::try_from(left).unwrap_or(i32::MIN),
             too_long: too_long.into(),
@@ -3315,11 +3641,7 @@ impl Adapter {
             .as_ref()
             .map_or(&empty, |profile| &profile.fallback.activities);
         #[cfg(feature = "discord")]
-        let rows = games::own_activity_rows(
-            &self.app.state,
-            &self.activity_manager,
-            fallback,
-        );
+        let rows = games::own_activity_rows(&self.app.state, &self.activity_manager, fallback);
         #[cfg(not(feature = "discord"))]
         let rows = profile::activity_rows(fallback);
         let shown = window.get_profile_editor_activity();
@@ -3337,17 +3659,34 @@ impl Adapter {
         let Some(leave) = leave else {
             return;
         };
-        let what = if leave.group { "group" } else { "server" };
+        let ru = super::i18n::is_ru();
+        let what = if leave.group {
+            super::i18n::tr("group", "группу")
+        } else {
+            super::i18n::tr("server", "сервер")
+        };
         window.set_leave_prompt(ChannelPrompt {
-            title: format!("Leave '{}'", leave.name).into(),
-            detail: format!(
-                "Are you sure you want to leave {}? You won't be able to rejoin this {what} unless you are re-invited.",
-                leave.name
-            )
+            title: format!("{} '{}'", super::i18n::tr("Leave", "Покинуть"), leave.name).into(),
+            detail: if ru {
+                let what_gen = if leave.group { "эту группу" } else { "этот сервер" };
+                format!(
+                    "Вы действительно хотите покинуть {}? Вы не сможете вернуться в {what_gen} без нового приглашения.",
+                    leave.name
+                )
+            } else {
+                format!(
+                    "Are you sure you want to leave {}? You won't be able to rejoin this {what} unless you are re-invited.",
+                    leave.name
+                )
+            }
             .into(),
-            confirm: format!("Leave {what}").into(),
+            confirm: format!("{} {what}", super::i18n::tr("Leave", "Покинуть")).into(),
             option: if leave.group {
-                "Leave without notifying other members".into()
+                super::i18n::tr(
+                    "Leave without notifying other members",
+                    "Выйти без уведомления других участников",
+                )
+                .into()
             } else {
                 Default::default()
             },
@@ -3368,14 +3707,21 @@ impl Adapter {
             return;
         };
         window.set_move_sync_prompt(ChannelPrompt {
-            title: "Sync permissions?".into(),
-            detail: format!(
-                "Would you like to sync {} permissions with {}?",
-                asked.channel, asked.category
-            )
+            title: super::i18n::tr("Sync permissions?", "Синхронизировать права?").into(),
+            detail: if super::i18n::is_ru() {
+                format!(
+                    "Синхронизировать права канала {} с категорией {}?",
+                    asked.channel, asked.category
+                )
+            } else {
+                format!(
+                    "Would you like to sync {} permissions with {}?",
+                    asked.channel, asked.category
+                )
+            }
             .into(),
-            confirm: "Sync Permissions".into(),
-            alternative: "Keep Current Permissions".into(),
+            confirm: super::i18n::tr("Sync Permissions", "Синхронизировать права").into(),
+            alternative: super::i18n::tr("Keep Current Permissions", "Оставить текущие").into(),
             ..Default::default()
         });
     }
@@ -3394,97 +3740,180 @@ impl Adapter {
             return;
         };
         let name = &dialog.name;
+        let ru = super::i18n::is_ru();
+        let opt_reason = super::i18n::tr("Reason (optional)", "Причина (необязательно)");
+        let save_word = super::i18n::tr("Save", "Сохранить");
+        let nick_word = super::i18n::tr("Nickname", "Никнейм");
         let (title, text, field, confirm, danger) = match dialog.ask {
             PersonAsk::Note => (
-                format!("Note on {name}"),
-                "Only you see your note, in Discord too.".into(),
-                "Note",
-                "Save",
+                format!("{} {name}", super::i18n::tr("Note on", "Заметка о")),
+                super::i18n::tr(
+                    "Only you see your note, in Discord too.",
+                    "Вашу заметку видите только вы (и в Discord).",
+                )
+                .into(),
+                super::i18n::tr("Note", "Заметка"),
+                save_word,
                 false,
             ),
             PersonAsk::Call => (
-                "Ready to start a call?".into(),
-                "Enjoy this moment. Then jump in when you're ready.".into(),
+                super::i18n::tr("Ready to start a call?", "Начать звонок?").into(),
+                super::i18n::tr(
+                    "Enjoy this moment. Then jump in when you're ready.",
+                    "Подготовьтесь и начинайте, когда будете готовы.",
+                )
+                .into(),
                 "",
-                "Start Call",
+                super::i18n::tr("Start Call", "Позвонить"),
                 false,
             ),
             PersonAsk::Nickname => (
-                format!("Nickname for {name}"),
-                "Only you see the nickname you give a friend. Leave it empty to remove it.".into(),
-                "Nickname",
-                "Save",
+                format!("{} {name}", super::i18n::tr("Nickname for", "Псевдоним для")),
+                super::i18n::tr(
+                    "Only you see the nickname you give a friend. Leave it empty to remove it.",
+                    "Псевдоним друга видите только вы. Оставьте поле пустым, чтобы убрать его.",
+                )
+                .into(),
+                nick_word,
+                save_word,
                 false,
             ),
             PersonAsk::Unfriend => (
-                format!("Remove {name} as a friend?"),
-                format!("You'll need to send {name} a friend request to be friends again."),
+                if ru {
+                    format!("Удалить {name} из друзей?")
+                } else {
+                    format!("Remove {name} as a friend?")
+                },
+                if ru {
+                    format!("Чтобы снова стать друзьями с {name}, придётся отправить новый запрос.")
+                } else {
+                    format!("You'll need to send {name} a friend request to be friends again.")
+                },
                 "",
-                "Remove friend",
+                super::i18n::tr("Remove friend", "Удалить из друзей"),
                 true,
             ),
             PersonAsk::Block => (
-                format!("Block {name}?"),
-                format!(
-                    "Blocking {name} also removes them as a friend. Their messages show collapsed, and they can't message you."
-                ),
+                format!("{} {name}?", super::i18n::tr("Block", "Заблокировать")),
+                if ru {
+                    format!(
+                        "Блокировка {name} также удалит пользователя из друзей. Сообщения будут скрыты, а писать вам он не сможет."
+                    )
+                } else {
+                    format!(
+                        "Blocking {name} also removes them as a friend. Their messages show collapsed, and they can't message you."
+                    )
+                },
                 "",
-                "Block",
+                super::i18n::tr("Block", "Заблокировать"),
                 true,
             ),
             PersonAsk::ServerNickname if self.app.state.relation(&dialog.user) == Relation::Me => (
-                "Change your nickname".into(),
-                "Everyone in this server sees it. Leave it empty to go by your name.".into(),
-                "Nickname",
-                "Save",
+                super::i18n::tr("Change your nickname", "Изменить ваш никнейм").into(),
+                super::i18n::tr(
+                    "Everyone in this server sees it. Leave it empty to go by your name.",
+                    "Его видят все на этом сервере. Оставьте пустым, чтобы использовать основное имя.",
+                )
+                .into(),
+                nick_word,
+                save_word,
                 false,
             ),
             PersonAsk::ServerNickname => (
-                format!("Change {name}'s nickname"),
-                "Everyone in this server sees it. Leave it empty to reset it to their name.".into(),
-                "Nickname",
-                "Save",
+                if ru {
+                    format!("Изменить никнейм {name}")
+                } else {
+                    format!("Change {name}'s nickname")
+                },
+                super::i18n::tr(
+                    "Everyone in this server sees it. Leave it empty to reset it to their name.",
+                    "Его видят все на этом сервере. Оставьте пустым, чтобы вернуть исходное имя.",
+                )
+                .into(),
+                nick_word,
+                save_word,
                 false,
             ),
             PersonAsk::Timeout => (
-                format!("Time out {name}"),
-                format!(
-                    "Until it ends, {name} can read the server but can't send messages, react, or join voice. The reason goes in the server's audit log."
-                ),
-                "Reason (optional)",
-                "Time out",
+                format!("{} {name}", super::i18n::tr("Time out", "Выдать таймаут")),
+                if ru {
+                    format!(
+                        "До окончания таймаута {name} сможет читать каналы, но не писать, реагировать или входить в голосовые. Причина попадёт в журнал аудита."
+                    )
+                } else {
+                    format!(
+                        "Until it ends, {name} can read the server but can't send messages, react, or join voice. The reason goes in the server's audit log."
+                    )
+                },
+                opt_reason,
+                super::i18n::tr("Time out", "Выдать таймаут"),
                 true,
             ),
             PersonAsk::Kick => (
-                format!("Kick {name}?"),
-                format!(
-                    "{name} can join again with a new invite. The reason goes in the server's audit log."
-                ),
-                "Reason (optional)",
-                "Kick",
+                format!("{} {name}?", super::i18n::tr("Kick", "Выгнать")),
+                if ru {
+                    format!(
+                        "{name} сможет вернуться по новому приглашению. Причина попадёт в журнал аудита."
+                    )
+                } else {
+                    format!(
+                        "{name} can join again with a new invite. The reason goes in the server's audit log."
+                    )
+                },
+                opt_reason,
+                super::i18n::tr("Kick", "Выгнать"),
                 true,
             ),
             PersonAsk::Ban => (
-                format!("Ban {name}?"),
-                format!(
-                    "{name} can't join again until unbanned. The reason goes in the server's audit log."
-                ),
-                "Reason (optional)",
-                "Ban",
+                format!("{} {name}?", super::i18n::tr("Ban", "Забанить")),
+                if ru {
+                    format!(
+                        "{name} не сможет вернуться на сервер до разбана. Причина попадёт в журнал аудита."
+                    )
+                } else {
+                    format!(
+                        "{name} can't join again until unbanned. The reason goes in the server's audit log."
+                    )
+                },
+                opt_reason,
+                super::i18n::tr("Ban", "Забанить"),
                 true,
             ),
         };
         let (heading, options) = match dialog.ask {
-            PersonAsk::Timeout => ("DURATION", TIMEOUT_TIMES.map(span).to_vec()),
+            PersonAsk::Timeout => (
+                super::i18n::tr("DURATION", "ДЛИТЕЛЬНОСТЬ"),
+                TIMEOUT_TIMES.map(span).to_vec(),
+            ),
             PersonAsk::Ban => (
-                "DELETE THEIR MESSAGES FROM",
+                super::i18n::tr("DELETE THEIR MESSAGES FROM", "УДАЛИТЬ ИСТОРИЮ СООБЩЕНИЙ ЗА"),
                 // As Discord's: hours up to a day, then days.
                 BAN_HISTORY
-                    .map(|seconds| match seconds / 3600 {
-                        0 => "Don't delete any".to_owned(),
-                        1 => "The last hour".to_owned(),
-                        hours if hours <= 24 => format!("The last {hours} hours"),
-                        hours => format!("The last {} days", hours / 24),
+                    .map(|seconds| {
+                        if ru {
+                            match seconds / 3600 {
+                                0 => "Не удалять".to_owned(),
+                                1 => "Последний час".to_owned(),
+                                hours if hours <= 24 => format!(
+                                    "Последние {hours} {}",
+                                    super::i18n::ru_plural(hours.into(), "час", "часа", "часов")
+                                ),
+                                hours => {
+                                    let days = hours / 24;
+                                    format!(
+                                        "Последние {days} {}",
+                                        super::i18n::ru_plural(days.into(), "день", "дня", "дней")
+                                    )
+                                }
+                            }
+                        } else {
+                            match seconds / 3600 {
+                                0 => "Don't delete any".to_owned(),
+                                1 => "The last hour".to_owned(),
+                                hours if hours <= 24 => format!("The last {hours} hours"),
+                                hours => format!("The last {} days", hours / 24),
+                            }
+                        }
                     })
                     .to_vec(),
             ),
@@ -3536,11 +3965,19 @@ impl Adapter {
         }
         window.set_add_friend_sent(sent);
         window.set_add_friend_note(match add_friend {
-            Some(AddFriend { sending: true, .. }) => "Sending...".into(),
+            Some(AddFriend { sending: true, .. }) => {
+                super::i18n::tr("Sending...", "Отправка...").into()
+            }
             Some(AddFriend {
                 outcome: Some(Ok(name)),
                 ..
-            }) => format!("Sent {name} a friend request.").into(),
+            }) => {
+                if super::i18n::is_ru() {
+                    format!("Запрос в друзья отправлен: {name}.").into()
+                } else {
+                    format!("Sent {name} a friend request.").into()
+                }
+            }
             Some(AddFriend {
                 outcome: Some(Err(error)),
                 ..
@@ -3589,19 +4026,30 @@ impl Adapter {
             .collect();
         window.set_new_dm_note(match new_dm {
             Some(NewDm { error: Some(error), .. }) => error.as_str().into(),
-            Some(NewDm { starting: true, .. }) => "Starting the conversation...".into(),
+            Some(NewDm { starting: true, .. }) => {
+                super::i18n::tr("Starting the conversation...", "Открываем переписку...").into()
+            }
             Some(new_dm) if people.is_empty() && new_dm.query.trim().is_empty() => {
                 if cfg!(feature = "matrix") {
-                    "Type a name to find people you know on Discord, or a full Matrix id such as @name:example.org."
+                    super::i18n::tr(
+                        "Type a name to find people you know on Discord, or a full Matrix id such as @name:example.org.",
+                        "Введите имя для поиска знакомых в Discord или полный ID Matrix (например, @name:example.org).",
+                    )
                 } else {
-                    "Type a name to find people you know on Discord."
+                    super::i18n::tr(
+                        "Type a name to find people you know on Discord.",
+                        "Введите имя для поиска знакомых в Discord.",
+                    )
                 }
                 .into()
             }
             Some(_) if people.is_empty() => if cfg!(feature = "matrix") {
-                "No one found. For Matrix, type a full id such as @name:example.org."
+                super::i18n::tr(
+                    "No one found. For Matrix, type a full id such as @name:example.org.",
+                    "Никого не найдено. Для Matrix введите полный ID, например @name:example.org.",
+                )
             } else {
-                "No one found."
+                super::i18n::tr("No one found.", "Никого не найдено.")
             }
             .into(),
             _ => SharedString::default(),
@@ -3641,11 +4089,17 @@ impl Adapter {
             forwarding.is_some_and(|forwarding| Network::of(&forwarding.room) == Network::Discord);
         window.set_forward_empty(
             if discord {
-                "We searched far and wide. Unfortunately, no results were found."
+                super::i18n::tr(
+                    "We searched far and wide. Unfortunately, no results were found.",
+                    "Ничего не найдено.",
+                )
             } else if !query.is_empty() {
-                "No conversations match."
+                super::i18n::tr("No conversations match.", "Подходящих чатов не найдено.")
             } else {
-                "There's nowhere to forward to yet. Yapfast forwards Matrix messages only into encrypted conversations."
+                super::i18n::tr(
+                    "There's nowhere to forward to yet. Yapfast forwards Matrix messages only into encrypted conversations.",
+                    "Пока нет доступных чатов. Yapfast пересылает сообщения Matrix только в зашифрованные чаты.",
+                )
             }
             .into(),
         );
@@ -3662,12 +4116,29 @@ impl Adapter {
             match slowed.as_slice() {
                 [] => String::new(),
                 [one] => {
-                    format!("The message you added will not be sent to slowmode channel: {one}.")
+                    if super::i18n::is_ru() {
+                        format!(
+                            "Добавленное сообщение не будет отправлено в канал с медленным режимом: {one}."
+                        )
+                    } else {
+                        format!(
+                            "The message you added will not be sent to slowmode channel: {one}."
+                        )
+                    }
                 }
-                many => format!(
-                    "The message you added will not be sent to slowmode channels: {}.",
-                    many.join(", ")
-                ),
+                many => {
+                    if super::i18n::is_ru() {
+                        format!(
+                            "Добавленное сообщение не будет отправлено в каналы с медленным режимом: {}.",
+                            many.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "The message you added will not be sent to slowmode channels: {}.",
+                            many.join(", ")
+                        )
+                    }
+                }
             }
             .into(),
         );
@@ -3713,7 +4184,7 @@ impl Adapter {
                     Place::Server(server) => PlaceRow {
                         id: server.id.clone().into(),
                         name: server.name.clone().into(),
-                        place: "Server".into(),
+                        place: super::i18n::tr("Server", "Сервер").into(),
                         avatar: true,
                         initial: initial(&server.name),
                         tint: tint(&server.id),
@@ -3806,10 +4277,14 @@ impl Adapter {
             Some(Compose::Reply { ping: true, .. })
         ));
         window.set_aside_compose_label(match state.aside_compose() {
-            Some(Compose::Reply { author, body, .. }) => {
-                format!("Replying to {author}: {body}").into()
+            Some(Compose::Reply { author, body, .. }) => format!(
+                "{} {author}: {body}",
+                super::i18n::tr("Replying to", "Ответ для")
+            )
+            .into(),
+            Some(Compose::Edit { .. }) => {
+                super::i18n::tr("Editing your message", "Редактирование сообщения").into()
             }
-            Some(Compose::Edit { .. }) => "Editing your message".into(),
             None => SharedString::default(),
         });
         // Pictures and link previews fit the panel's width beside the avatar.
@@ -3824,6 +4299,7 @@ impl Adapter {
         let marks = Marks {
             first_new: yapfast_core::chat::first_new(&aside.messages, aside.seen.as_deref()),
             first_unread: None,
+            card_font_size: None,
             revealed: &self.revealed,
             restyle: std::mem::take(&mut self.aside_restyle),
             decorations: self.layout.cosmetics().decorations,
@@ -3974,10 +4450,14 @@ impl Adapter {
             Some(Compose::Reply { ping: true, .. })
         ));
         window.set_compose_label(match state.compose() {
-            Some(Compose::Reply { author, body, .. }) => {
-                format!("Replying to {author}: {body}").into()
+            Some(Compose::Reply { author, body, .. }) => format!(
+                "{} {author}: {body}",
+                super::i18n::tr("Replying to", "Ответ для")
+            )
+            .into(),
+            Some(Compose::Edit { .. }) => {
+                super::i18n::tr("Editing your message", "Редактирование сообщения").into()
             }
-            Some(Compose::Edit { .. }) => "Editing your message".into(),
             None => SharedString::default(),
         });
         window.set_sending(state.sending.is_some());
@@ -3994,9 +4474,9 @@ impl Adapter {
                 MentionRow {
                     heading: match (starts_section, candidate.group, candidate.channel) {
                         (false, ..) => "",
-                        (true, false, _) => "MEMBERS",
-                        (true, true, false) => "ROLES",
-                        (true, true, true) => "CHANNELS",
+                        (true, false, _) => super::i18n::tr("MEMBERS", "УЧАСТНИКИ"),
+                        (true, true, false) => super::i18n::tr("ROLES", "РОЛИ"),
+                        (true, true, true) => super::i18n::tr("CHANNELS", "КАНАЛЫ"),
                     }
                     .into(),
                     sigil: candidate.sigil().to_string().into(),
@@ -4012,8 +4492,15 @@ impl Adapter {
                     has_color: (role_colors || candidate.group) && candidate.color.is_some(),
                     group: candidate.group,
                     detail: match candidate.mention.as_str() {
-                        "@everyone" => "Everyone in this channel".into(),
-                        "@here" => "Everyone online here".into(),
+                        "@everyone" => super::i18n::tr(
+                            "Everyone in this channel",
+                            "Все участники этого канала",
+                        )
+                        .into(),
+                        "@here" => {
+                            super::i18n::tr("Everyone online here", "Все участники онлайн здесь")
+                                .into()
+                        }
                         _ => candidate.username.clone().unwrap_or_default().into(),
                     },
                     name: candidate.name.as_str().into(),
@@ -4038,7 +4525,11 @@ impl Adapter {
             .filter(|_| discord_room)
             .map(|until| {
                 format!(
-                    "You're timed out in this server until {}.",
+                    "{} {}.",
+                    super::i18n::tr(
+                        "You're timed out in this server until",
+                        "У вас таймаут на этом сервере до",
+                    ),
                     super::menus::until(until / 1000, self.layout.twelve_hour_clock)
                 )
             });
@@ -4051,37 +4542,65 @@ impl Adapter {
             && room.is_some_and(|room| !room.request && (room.read_only || room.locked));
         window.set_composer_locked(no_permission);
         window.set_composer_locked_text(
-            "You do not have permission to send messages in this channel.".into(),
+            super::i18n::tr(
+                "You do not have permission to send messages in this channel.",
+                "У вас нет прав на отправку сообщений в этом канале.",
+            )
+            .into(),
         );
         window.set_composer_hint(
             if room.is_none() {
-                "Choose a DM or server channel to write a message."
+                super::i18n::tr(
+                    "Choose a DM or server channel to write a message.",
+                    "Выберите личный чат или канал сервера, чтобы написать сообщение.",
+                )
             } else if state.preview {
                 ""
             } else if room.is_some_and(|room| room.request) {
                 if discord_only {
                     ""
                 } else {
-                    "Discord · not end-to-end encrypted."
+                    super::i18n::tr(
+                        "Discord · not end-to-end encrypted.",
+                        "Discord · без сквозного шифрования.",
+                    )
                 }
             } else if let Some(timed_out) = &timed_out {
                 timed_out
             } else if no_permission {
                 ""
             } else if discord_room && room.is_some_and(|room| room.read_only || room.locked) {
-                "You can't send messages in this Discord channel."
+                super::i18n::tr(
+                    "You can't send messages in this Discord channel.",
+                    "Вы не можете отправлять сообщения в этом канале Discord.",
+                )
             } else if discord_room && !state.discord_online {
-                "Discord is disconnected. Yapfast is reconnecting."
+                super::i18n::tr(
+                    "Discord is disconnected. Yapfast is reconnecting.",
+                    "Discord отключён. Yapfast переподключается...",
+                )
             } else if discord_only {
                 ""
             } else if discord_room {
-                "Discord · not end-to-end encrypted. Enter to send, Shift+Enter for a new line."
+                super::i18n::tr(
+                    "Discord · not end-to-end encrypted. Enter to send, Shift+Enter for a new line.",
+                    "Discord · без сквозного шифрования. Enter — отправить, Shift+Enter — новая строка.",
+                )
             } else if !state.trusted {
-                "Sending is locked until this device is verified."
+                super::i18n::tr(
+                    "Sending is locked until this device is verified.",
+                    "Отправка заблокирована до подтверждения устройства.",
+                )
             } else if room.is_some_and(|room| room.encrypted) {
-                "End-to-end encrypted. Enter to send, Shift+Enter for a new line."
+                super::i18n::tr(
+                    "End-to-end encrypted. Enter to send, Shift+Enter for a new line.",
+                    "Сквозное шифрование. Enter — отправить, Shift+Enter — новая строка.",
+                )
             } else {
-                "Unencrypted room. Reading only in this build."
+                super::i18n::tr(
+                    "Unencrypted room. Reading only in this build.",
+                    "Комната без шифрования. В этой сборке доступно только чтение.",
+                )
             }
             .into(),
         );
@@ -4199,10 +4718,31 @@ impl Adapter {
             let marks = Marks {
                 first_new: yapfast_core::chat::first_new(&state.messages, state.seen.as_deref()),
                 first_unread: state.first_unread.as_deref(),
+                card_font_size: (self.layout.ui_theme.as_deref() == Some("dark-plus"))
+                    .then(|| window.get_message_font_size()),
                 revealed: &self.revealed,
                 restyle,
                 decorations: self.layout.cosmetics().decorations,
             };
+            if selection_changed || reset {
+                window.set_message_entrance_item(SharedString::default());
+            } else if messages_changed
+                && at_end
+                && !state.detached
+                && self.layout.better_animations
+                && self.layout.anim.message_style != 0
+                && let Some(before) = self.messages.last()
+                && let Some(last) = state.messages.last()
+                && before.item != last.item
+                && state
+                    .messages
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .any(|message| message.item == before.item)
+            {
+                window.set_message_entrance_item(last.item.as_str().into());
+            }
             let role_colors = self.layout.role_colors_everywhere;
             let layout = &self.layout;
             let in_server = name_style::in_server(state.selected.as_deref());
@@ -4247,7 +4787,9 @@ impl Adapter {
             };
             if selection_changed || at_end {
                 slint::Timer::single_shot(Duration::ZERO, move || {
-                    if let Some(window) = jumped() {
+                    if let Some(window) = jumped()
+                        && (selection_changed || window.get_following_latest())
+                    {
                         window.invoke_scroll_to_latest();
                     }
                 });
@@ -4424,7 +4966,10 @@ impl Adapter {
         let voice = &state.voice;
         let voice_here =
             room.is_some_and(|room| voice.room.as_ref() == Some(&room.id)) && voice.active();
-        let account = state.account.as_deref().unwrap_or("Preview");
+        let account = state
+            .account
+            .as_deref()
+            .unwrap_or(super::i18n::tr("Preview", "Предпросмотр"));
         window.set_voice_active(voice.active());
         // The account panel's picture rings as the account's own row in the call does.
         window.set_account_speaking(
@@ -4470,10 +5015,17 @@ impl Adapter {
         );
         window.set_share_status(
             match voice.sharing.as_ref().map(|sharing| sharing.phase) {
-                Some(voice::SharePhase::Choosing) => "Choose what to share",
-                Some(voice::SharePhase::Starting) => "Starting your stream...",
-                Some(voice::SharePhase::Live) => "Live",
-                Some(voice::SharePhase::Reconnecting) => "Reconnecting your stream...",
+                Some(voice::SharePhase::Choosing) => {
+                    super::i18n::tr("Choose what to share", "Выберите, что показывать")
+                }
+                Some(voice::SharePhase::Starting) => {
+                    super::i18n::tr("Starting your stream...", "Запуск трансляции...")
+                }
+                Some(voice::SharePhase::Live) => super::i18n::tr("Live", "В эфире"),
+                Some(voice::SharePhase::Reconnecting) => super::i18n::tr(
+                    "Reconnecting your stream...",
+                    "Переподключение трансляции...",
+                ),
                 None => "",
             }
             .into(),
@@ -4491,9 +5043,27 @@ impl Adapter {
             .or_else(|| voice.watching.first());
         match focused_watching {
             Some(watching) => {
-                window.set_watch_title(format!("{}'s screen", watching.name).into());
+                window.set_watch_title(
+                    if super::i18n::is_ru() {
+                        format!("Экран {}", watching.name)
+                    } else {
+                        format!("{}'s screen", watching.name)
+                    }
+                    .into(),
+                );
+                let reconnecting = voice.reconnecting_watches.contains(&watching.user);
                 window.set_watch_status(
-                    if watching.frames.is_none() {
+                    if super::i18n::is_ru() {
+                        if reconnecting {
+                            format!("Переподключение к стриму {}...", watching.name)
+                        } else if watching.frames.is_none() {
+                            format!("Подключение к стриму {}...", watching.name)
+                        } else {
+                            format!("Ожидание видеопотока {}...", watching.name)
+                        }
+                    } else if reconnecting {
+                        format!("Reconnecting to {}'s stream...", watching.name)
+                    } else if watching.frames.is_none() {
                         format!("Connecting to {}'s stream...", watching.name)
                     } else {
                         format!("Waiting for {}'s picture...", watching.name)
@@ -4518,11 +5088,19 @@ impl Adapter {
         });
         window.set_voice_detail(
             if state.preview {
-                format!("{} · Sample", voice.name)
+                format!("{} · {}", voice.name, super::i18n::tr("Sample", "Пример"))
             } else if voice.end_to_end {
-                format!("{} · End-to-end encrypted", voice.name)
+                format!(
+                    "{} · {}",
+                    voice.name,
+                    super::i18n::tr("End-to-end encrypted", "Сквозное шифрование")
+                )
             } else {
-                format!("{} · Secure connection", voice.name)
+                format!(
+                    "{} · {}",
+                    voice.name,
+                    super::i18n::tr("Secure connection", "Защищённое соединение")
+                )
             }
             .into(),
         );
@@ -4538,30 +5116,38 @@ impl Adapter {
         window.set_can_join(room.is_some_and(|room| state.can_join_voice(&room.id)));
         window.set_muted(voice.muted);
         window.set_deafened(voice.deafened);
-        let discord_call = voice.room.as_deref().is_some_and(|room| {
-            yapfast_core::network::Network::of(room) == yapfast_core::network::Network::Discord
-        });
+        let discord_connected = !state.preview
+            && voice.phase == Phase::Connected
+            && voice
+                .room
+                .as_deref()
+                .is_some_and(|room| Network::of(room) == Network::Discord);
+        window.set_show_fake_deafen(window.get_fake_deafen_plugin() && discord_connected);
         window.set_fake_deafened(voice.fake_deafen);
-        window.set_show_fake_deafen(self.layout.fake_deafen_plugin() && discord_call);
+
         window.set_voice_status(
             match voice.phase {
-                Phase::Disconnected => "Voice disconnected",
-                Phase::Joining => "Joining voice...",
-                Phase::Connected if state.preview => "Preview voice",
-                Phase::Connected => "Voice connected",
-                Phase::Reconnecting => "Reconnecting voice...",
-                Phase::Leaving => "Leaving voice...",
+                Phase::Disconnected => super::i18n::tr("Voice disconnected", "Голос отключён"),
+                Phase::Joining => super::i18n::tr("Joining voice...", "Подключение к голосу..."),
+                Phase::Connected if state.preview => {
+                    super::i18n::tr("Preview voice", "Демонстрация голоса")
+                }
+                Phase::Connected => super::i18n::tr("Voice connected", "Голос подключён"),
+                Phase::Reconnecting => {
+                    super::i18n::tr("Reconnecting voice...", "Переподключение...")
+                }
+                Phase::Leaving => super::i18n::tr("Leaving voice...", "Отключение от голоса..."),
             }
             .into(),
         );
         window.set_voice_name(voice.name.clone().into());
         window.set_voice_microphone_status(
             if voice.deafened {
-                "Deafened and muted"
+                super::i18n::tr("Deafened and muted", "Звук и микрофон выключены")
             } else if voice.muted {
-                "Microphone muted"
+                super::i18n::tr("Microphone muted", "Микрофон выключен")
             } else {
-                "Microphone live"
+                super::i18n::tr("Microphone live", "Микрофон включён")
             }
             .into(),
         );
@@ -4585,9 +5171,25 @@ impl Adapter {
         window.set_call_incoming(incoming);
         window.set_call_note(
             match (incoming, present.is_empty()) {
-                (true, true) => "Incoming call.".into(),
-                (true, false) => format!("{} calling you.", who_is_here(present)),
-                (false, _) => format!("{} in the call.", who_is_here(present)),
+                (true, true) => super::i18n::tr("Incoming call.", "Входящий звонок.").into(),
+                (true, false) => {
+                    if super::i18n::is_ru() {
+                        if present.len() == 1 {
+                            format!("{} звонит вам.", who_names(present))
+                        } else {
+                            format!("{} звонят вам.", who_names(present))
+                        }
+                    } else {
+                        format!("{} calling you.", who_is_here(present))
+                    }
+                }
+                (false, _) => {
+                    if super::i18n::is_ru() {
+                        format!("В звонке: {}.", who_names(present))
+                    } else {
+                        format!("{} in the call.", who_is_here(present))
+                    }
+                }
             }
             .into(),
         );
@@ -4613,7 +5215,11 @@ impl Adapter {
         show_incoming(window, state, &mut self.pictures);
         window.set_voice_description(
             if room.is_some_and(|room| room.locked) {
-                "Your roles on this Discord server don't let you join this channel.".into()
+                super::i18n::tr(
+                    "Your roles on this Discord server don't let you join this channel.",
+                    "Ваши роли на этом сервере Discord не позволяют войти в этот канал.",
+                )
+                .into()
             } else if let Some(room) = dm_call.filter(|_| voice_here) {
                 let ringing: Vec<&str> = room
                     .ringing
@@ -4621,24 +5227,55 @@ impl Adapter {
                     .map(|person| person.name.as_str())
                     .collect();
                 if !ringing.is_empty() {
-                    format!("Calling {}...", ringing.join(", "))
+                    format!(
+                        "{} {}...",
+                        super::i18n::tr("Calling", "Вызов"),
+                        ringing.join(", ")
+                    )
                 } else if voice.participants.len() == 1 {
-                    "Nobody else is in the call yet.".into()
+                    super::i18n::tr(
+                        "Nobody else is in the call yet.",
+                        "В звонке пока никого нет.",
+                    )
+                    .into()
                 } else {
-                    "The call stays connected while you browse other conversations.".into()
+                    super::i18n::tr(
+                        "The call stays connected while you browse other conversations.",
+                        "Звонок остаётся активным, пока вы просматриваете другие чаты.",
+                    )
+                    .into()
                 }
             } else if voice_here && voice.participants.len() == 1 {
-                "You're here alone. Stay as long as you like; others can join later.".into()
+                super::i18n::tr(
+                    "You're here alone. Stay as long as you like; others can join later.",
+                    "Вы здесь одни. Оставайтесь сколько угодно; другие смогут присоединиться позже.",
+                )
+                .into()
             } else if voice_here {
-                "Voice stays connected while you browse other conversations.".into()
+                super::i18n::tr(
+                    "Voice stays connected while you browse other conversations.",
+                    "Голос остаётся подключённым, пока вы просматриваете другие чаты.",
+                )
+                .into()
             } else {
                 let join = if joins_muted(window) {
-                    "Join muted and hang out."
+                    super::i18n::tr(
+                        "Join muted and hang out.",
+                        "Войти с выключенным микрофоном.",
+                    )
                 } else {
-                    "Join and hang out."
+                    super::i18n::tr("Join and hang out.", "Присоединиться к общению.")
                 };
                 if present.is_empty() {
-                    format!("{join} The channel stays here when empty.")
+                    format!(
+                        "{join} {}",
+                        super::i18n::tr(
+                            "The channel stays here when empty.",
+                            "Канал остаётся открытым, даже когда пуст.",
+                        )
+                    )
+                } else if super::i18n::is_ru() {
+                    format!("Сейчас здесь: {}. {join}", who_names(present))
                 } else {
                     format!("{} here. {join}", who_is_here(present))
                 }
@@ -4705,7 +5342,17 @@ impl Adapter {
                         };
                         let stream_status =
                             if let Some(w) = watching_pos.and_then(|i| voice.watching.get(i)) {
-                                if w.frames.is_none() {
+                                if super::i18n::is_ru() {
+                                    if voice.reconnecting_watches.contains(&w.user) {
+                                        format!("Переподключение к стриму {}...", w.name).into()
+                                    } else if w.frames.is_none() {
+                                        format!("Подключение к стриму {}...", w.name).into()
+                                    } else {
+                                        format!("Ожидание видеопотока {}...", w.name).into()
+                                    }
+                                } else if voice.reconnecting_watches.contains(&w.user) {
+                                    format!("Reconnecting to {}'s stream...", w.name).into()
+                                } else if w.frames.is_none() {
                                     format!("Connecting to {}'s stream...", w.name).into()
                                 } else {
                                     format!("Waiting for {}'s picture...", w.name).into()
@@ -4752,15 +5399,15 @@ impl Adapter {
                             status: if let Some(problem) = &person.problem {
                                 problem.as_str()
                             } else if !person.connected {
-                                "Connection lost"
+                                super::i18n::tr("Connection lost", "Соединение потеряно")
                             } else if person.deafened {
-                                "Deafened"
+                                super::i18n::tr("Deafened", "Звук отключён")
                             } else if person.muted {
-                                "Muted"
+                                super::i18n::tr("Muted", "Микрофон отключён")
                             } else if person.speaking {
-                                "Speaking"
+                                super::i18n::tr("Speaking", "Говорит")
                             } else {
-                                "Listening"
+                                super::i18n::tr("Listening", "Слушает")
                             }
                             .into(),
                             muted: person.muted,
@@ -4819,7 +5466,12 @@ impl Adapter {
                 return SharedString::new();
             }
             let names: Vec<String> = model.iter().map(|row| row.name.to_string()).collect();
-            format!("Watching: {}", names.join(", ")).into()
+            format!(
+                "{}: {}",
+                super::i18n::tr("Watching", "Смотрят"),
+                names.join(", ")
+            )
+            .into()
         };
         window.set_share_viewer_names(names(&self.models.share_viewers));
         window.set_watch_viewer_names(names(&self.models.watch_viewers));
@@ -4887,7 +5539,10 @@ impl Adapter {
         );
         let prompt = state.switch_voice.as_ref().map(|id| {
             let room = state.rooms.iter().find(|room| &room.id == id);
-            let target = room.map_or("the other channel", |room| room.name.as_str());
+            let target = room.map_or(
+                super::i18n::tr("the other channel", "другой канал"),
+                |room| room.name.as_str(),
+            );
             // Whose stream it joins to watch, if it's for one.
             let watch = state
                 .pending_watch
@@ -4895,29 +5550,52 @@ impl Adapter {
                 .filter(|(watched, _)| watched == id)
                 .map(|(_, user)| {
                     room.and_then(|room| room.people.iter().find(|person| &person.id == user))
-                        .map_or("someone", |person| person.name.as_str())
+                        .map_or(
+                            super::i18n::tr("someone", "пользователя"),
+                            |person| person.name.as_str(),
+                        )
                 });
             match watch {
                 // Only the prompt shows how it joins; a fading one keeps it.
                 Some(name) if !voice.active() => {
                     window.set_switch_joins(true);
-                    format!("Join {target} to watch {name}'s stream?")
+                    if super::i18n::is_ru() {
+                        format!("Войти в {target}, чтобы смотреть стрим {name}?")
+                    } else {
+                        format!("Join {target} to watch {name}'s stream?")
+                    }
                 }
                 Some(name) => {
                     window.set_switch_joins(false);
-                    format!(
-                        "You're already in {}. Leave it and join {target} to watch {name}'s stream?{}",
-                        voice.name,
-                        joining_muted(window)
-                    )
+                    if super::i18n::is_ru() {
+                        format!(
+                            "Вы уже в {}. Покинуть этот канал и войти в {target}, чтобы смотреть стрим {name}?{}",
+                            voice.name,
+                            joining_muted(window)
+                        )
+                    } else {
+                        format!(
+                            "You're already in {}. Leave it and join {target} to watch {name}'s stream?{}",
+                            voice.name,
+                            joining_muted(window)
+                        )
+                    }
                 }
                 None => {
                     window.set_switch_joins(false);
-                    format!(
-                        "You're already in {}. Leave it and join {target}?{}",
-                        voice.name,
-                        joining_muted(window)
-                    )
+                    if super::i18n::is_ru() {
+                        format!(
+                            "Вы уже в {}. Покинуть этот канал и войти в {target}?{}",
+                            voice.name,
+                            joining_muted(window)
+                        )
+                    } else {
+                        format!(
+                            "You're already in {}. Leave it and join {target}?{}",
+                            voice.name,
+                            joining_muted(window)
+                        )
+                    }
                 }
             }
         });
@@ -4947,9 +5625,15 @@ impl Adapter {
             .any(|person| person.local && person.server_muted);
         window.set_soundboard_note(
             if voice.deafened {
-                "Soundboard disabled when deafened"
+                super::i18n::tr(
+                    "Soundboard disabled when deafened",
+                    "Звуковая панель отключена при выключенном звуке",
+                )
             } else if server_muted {
-                "Soundboard disabled when server muted"
+                super::i18n::tr(
+                    "Soundboard disabled when server muted",
+                    "Звуковая панель отключена из-за заглушения на сервере",
+                )
             } else {
                 ""
             }
@@ -4977,6 +5661,11 @@ impl Adapter {
     /// shows them.
     fn show_soundboard_settings(&mut self, window: &YapfastWindow) {
         if !window.get_settings_open() || window.get_settings_section() != 1 {
+            if !self.entrance_servers.is_empty() || self.models.entrance_rows.row_count() > 0 {
+                self.entrance_servers.clear();
+                self.models.entrance_rows.set_vec(Vec::new());
+                self.models.entrance_servers.set_vec(Vec::new());
+            }
             return;
         }
         let state = &self.app.state;
@@ -5001,9 +5690,10 @@ impl Adapter {
             let servers: Vec<Option<String>> = std::iter::once(None)
                 .chain(discord_servers().map(|(guild, _)| Some(guild.to_owned())))
                 .collect();
-            let names: Vec<SharedString> = std::iter::once("All servers".into())
-                .chain(discord_servers().map(|(_, server)| server.name.as_str().into()))
-                .collect();
+            let names: Vec<SharedString> =
+                std::iter::once(super::i18n::tr("All servers", "Все серверы").into())
+                    .chain(discord_servers().map(|(_, server)| server.name.as_str().into()))
+                    .collect();
             self.models.entrance_servers.set_vec(names);
             let chosen = usize::try_from(window.get_entrance_server())
                 .ok()
@@ -5057,6 +5747,7 @@ impl Adapter {
         window.set_profile_open(state.profile.is_some());
         window.set_panel_profile_shown(state.panel_profile.is_some());
         if let Some(view) = &state.panel_profile {
+            #[allow(unused_mut)]
             let mut data = profile_data_with_role_colors(
                 &mut self.pictures,
                 state,
@@ -5096,6 +5787,7 @@ impl Adapter {
         } else {
             view.profile.id.clone().into()
         });
+        #[allow(unused_mut)]
         let mut data = profile_data_with_role_colors(
             &mut self.pictures,
             state,
@@ -5109,11 +5801,8 @@ impl Adapter {
                 data.activity = text.into();
                 data.activity_emoji = emoji.unwrap_or_default().into();
             }
-            data.activities = games::own_activity_rows(
-                state,
-                &self.activity_manager,
-                &view.profile.activities,
-            );
+            data.activities =
+                games::own_activity_rows(state, &self.activity_manager, &view.profile.activities);
         }
         if let Some(data) = changed_profile(&window.get_profile(), data) {
             window.set_profile(data);
@@ -5216,7 +5905,10 @@ impl Adapter {
         window.set_viewer_note(
             match loaded {
                 Some(Some(Err(error))) => error,
-                Some(None) => "Loading the full image...",
+                Some(None) => super::i18n::tr(
+                    "Loading the full image...",
+                    "Загрузка изображения в полном качестве...",
+                ),
                 _ => "",
             }
             .into(),
@@ -5276,10 +5968,7 @@ impl Adapter {
     }
 
     fn refresh_report(&self, window: &YapfastWindow, state: &AppState) {
-        use yapfast_core::{
-            application::ReportPhase,
-            report::ReportErrorKind,
-        };
+        use yapfast_core::{application::ReportPhase, report::ReportErrorKind};
         let Some(report) = state.report.as_ref() else {
             window.set_report_open(false);
             window.set_report_author(SharedString::default());
@@ -5372,7 +6061,12 @@ impl Adapter {
                 .into(),
         );
         let options = node
-            .filter(|_| matches!(report.phase, ReportPhase::Selecting | ReportPhase::Submitting))
+            .filter(|_| {
+                matches!(
+                    report.phase,
+                    ReportPhase::Selecting | ReportPhase::Submitting
+                )
+            })
             .map_or_else(Vec::new, |node| {
                 node.children
                     .iter()
@@ -5388,7 +6082,12 @@ impl Adapter {
             });
         update_model(&self.models.report_options, options);
         let checks = node
-            .filter(|_| matches!(report.phase, ReportPhase::Selecting | ReportPhase::Submitting))
+            .filter(|_| {
+                matches!(
+                    report.phase,
+                    ReportPhase::Selecting | ReportPhase::Submitting
+                )
+            })
             .map_or_else(Vec::new, |node| {
                 node.elements
                     .iter()
@@ -5398,7 +6097,8 @@ impl Adapter {
                             element: element.name.as_str().into(),
                             value: opt.value.as_str().into(),
                             label: opt.label.as_str().into(),
-                            checked: picked.is_some_and(|vals| vals.iter().any(|v| v == &opt.value)),
+                            checked: picked
+                                .is_some_and(|vals| vals.iter().any(|v| v == &opt.value)),
                         })
                     })
                     .collect()
@@ -5675,6 +6375,7 @@ pub(super) fn rail_rows(
             folder: true,
             open,
             tint,
+            folder_default_color: folder.color.is_none(),
             preview: ModelRc::new(VecModel::from(
                 inside
                     .iter()
@@ -5695,6 +6396,7 @@ pub(super) fn rail_rows(
                     nested: true,
                     last: index == last,
                     tint,
+                    folder_default_color: folder.color.is_none(),
                     call: in_call(server),
                     ..server_row(server, selected(server), unread, mentions)
                 });
@@ -5866,7 +6568,10 @@ fn joins_muted(window: &YapfastWindow) -> bool {
 /// What a prompt to switch calls adds when the next one joins muted.
 fn joining_muted(window: &YapfastWindow) -> &'static str {
     if joins_muted(window) {
-        " You'll join muted."
+        super::i18n::tr(
+            " You'll join muted.",
+            " Вы войдёте с выключенным микрофоном.",
+        )
     } else {
         ""
     }
@@ -5922,6 +6627,28 @@ pub(super) fn arrived<'a>(
 /// Discord's Administrator permission, which grants every other.
 const ADMINISTRATOR: u64 = 1 << 3;
 
+/// Localizes built-in Discord member group headings (`Online`, `Offline`,
+/// `Members`) while keeping custom hoisted server role names verbatim.
+fn localize_member_group(group: &str) -> SharedString {
+    if !super::i18n::is_ru() {
+        return group.into();
+    }
+    let (label, count) = match group.split_once(" — ") {
+        Some((name, count)) => (name, Some(count)),
+        None => (group, None),
+    };
+    let localized = match label {
+        "Online" => "В сети",
+        "Offline" => "Не в сети",
+        "Members" => "Участники",
+        _ => return group.into(),
+    };
+    match count {
+        Some(count) => format!("{localized} — {count}").into(),
+        None => localized.into(),
+    }
+}
+
 /// A bot's asked-for permissions, by the titles of a role's switches,
 /// and how many more it asks for that no switch shows.
 fn permission_names(bits: u64) -> String {
@@ -5934,24 +6661,34 @@ fn permission_names(bits: u64) -> String {
         let bit = 1u64 << permission.bit;
         if bits & bit != 0 && named & bit == 0 {
             named |= bit;
-            names.push(permission.title);
+            names.push(super::server_settings::permission_title(permission));
         }
     }
     let more = (bits & !named).count_ones();
-    let more = match (more, names.is_empty()) {
-        (0, _) => None,
-        (1, true) => Some("1 permission Yapfast can't name".to_owned()),
-        (count, true) => Some(format!("{count} permissions Yapfast can't name")),
-        (1, false) => Some("1 more permission".to_owned()),
-        (count, false) => Some(format!("{count} more permissions")),
+    let ru = super::i18n::is_ru();
+    let more = match (more, names.is_empty(), ru) {
+        (0, _, _) => None,
+        (count, true, true) => Some(format!(
+            "{count} {}, которые Yapfast не распознаёт",
+            super::i18n::ru_plural(count.into(), "право", "права", "прав")
+        )),
+        (count, false, true) => Some(format!(
+            "ещё {count} {}",
+            super::i18n::ru_plural(count.into(), "право", "права", "прав")
+        )),
+        (1, true, false) => Some("1 permission Yapfast can't name".to_owned()),
+        (count, true, false) => Some(format!("{count} permissions Yapfast can't name")),
+        (1, false, false) => Some("1 more permission".to_owned()),
+        (count, false, false) => Some(format!("{count} more permissions")),
     };
+    let joiner = if ru { " и " } else { " and " };
     match (names.pop(), more) {
         (Some(last), Some(more)) => {
             names.push(last);
-            format!("{} and {more}", names.join(", "))
+            format!("{}{joiner}{more}", names.join(", "))
         }
         (Some(last), None) if names.is_empty() => last.to_owned(),
-        (Some(last), None) => format!("{} and {last}", names.join(", ")),
+        (Some(last), None) => format!("{}{joiner}{last}", names.join(", ")),
         (None, more) => more.unwrap_or_default(),
     }
 }
@@ -6006,11 +6743,14 @@ impl Adapter {
             .as_deref()
             .map(|place| state.search_place_label(place))
             .unwrap_or_default();
-        window.set_search_placeholder(format!("Search {looks_in}").into());
+        window.set_search_placeholder(
+            format!("{} {looks_in}", super::i18n::tr("Search", "Поиск в")).into(),
+        );
         window.set_search_open(search.is_some());
         window.set_search_loading(search.is_some_and(|search| search.loading));
         window.set_search_more(search.is_some_and(Search::more));
-        window.set_search_total(search.map_or(0, |search| search.total.min(i32::MAX as u32) as i32));
+        window
+            .set_search_total(search.map_or(0, |search| search.total.min(i32::MAX as u32) as i32));
         window.set_search_generation(search.map_or(0, |s| (s.generation & 0x7fff_ffff) as i32));
         window.set_search_scope_label(search.map_or("", |s| s.place_label.as_str()).into());
         window.set_search_scope_differs(search.is_some() && !in_current);
@@ -6018,13 +6758,28 @@ impl Adapter {
         window.set_search_heading(
             match search {
                 Some(search) if search.results.is_empty() && search.loading => {
-                    "Searching...".into()
+                    super::i18n::tr("Searching...", "Поиск...").into()
                 }
                 Some(search) if search.results.is_empty() && search.error.is_some() => {
-                    "Search".into()
+                    super::i18n::tr("Search", "Поиск").into()
                 }
-                Some(Search { total: 1, .. }) => "1 Result".into(),
-                Some(search) => format!("{} Results", search.total),
+                Some(Search { total: 1, .. }) => super::i18n::tr("1 Result", "1 результат").into(),
+                Some(search) => {
+                    if super::i18n::is_ru() {
+                        format!(
+                            "{} {}",
+                            search.total,
+                            super::i18n::ru_plural(
+                                search.total.into(),
+                                "результат",
+                                "результата",
+                                "результатов"
+                            )
+                        )
+                    } else {
+                        format!("{} Results", search.total)
+                    }
+                }
                 None => String::new(),
             }
             .into(),
@@ -6036,9 +6791,15 @@ impl Adapter {
                 }) => error.as_str(),
                 Some(search) if !search.loading && search.results.is_empty() => {
                     if server {
-                        "Nothing in this server matches. Try other words."
+                        super::i18n::tr(
+                            "Nothing in this server matches. Try other words.",
+                            "На этом сервере ничего не найдено. Попробуйте другой запрос.",
+                        )
                     } else {
-                        "Nothing in this conversation matches. Try other words."
+                        super::i18n::tr(
+                            "Nothing in this conversation matches. Try other words.",
+                            "В этом чате ничего не найдено. Попробуйте другой запрос.",
+                        )
                     }
                 }
                 _ => "",
@@ -6126,8 +6887,8 @@ fn found_row_signature(
             .map(|p| Arc::as_ptr(p) as usize)
             .hash(&mut h);
         att.preview_failed.hash(&mut h);
-        let spoiler_open = !revealed.is_empty()
-            && revealed.contains(&format!("{}/a{idx}", message.item));
+        let spoiler_open =
+            !revealed.is_empty() && revealed.contains(&format!("{}/a{idx}", message.item));
         spoiler_open.hash(&mut h);
     }
     h.finish()
@@ -6183,6 +6944,23 @@ fn show_found(
 /// A length of time in seconds as a moderation dialog offers it, such as
 /// "60 seconds", "6 hours" or "1 week".
 pub(super) fn span(seconds: u32) -> String {
+    if super::i18n::is_ru() {
+        let (count, one, few, many) = match seconds {
+            seconds if seconds % (7 * 86400) == 0 => {
+                (seconds / (7 * 86400), "неделя", "недели", "недель")
+            }
+            seconds if seconds % 86400 == 0 => (seconds / 86400, "день", "дня", "дней"),
+            seconds if seconds % 3600 == 0 => (seconds / 3600, "час", "часа", "часов"),
+            seconds if seconds % 60 == 0 && seconds > 60 => {
+                (seconds / 60, "минута", "минуты", "минут")
+            }
+            seconds => (seconds, "секунда", "секунды", "секунд"),
+        };
+        return format!(
+            "{count} {}",
+            super::i18n::ru_plural(count.into(), one, few, many)
+        );
+    }
     let (count, unit) = match seconds {
         seconds if seconds % (7 * 86400) == 0 => (seconds / (7 * 86400), "week"),
         seconds if seconds % 86400 == 0 => (seconds / 86400, "day"),
@@ -6260,13 +7038,7 @@ fn show_hits(
         let row = FoundRow {
             room: hit.room.as_str().into(),
             heading: heading.into(),
-            ..messages::found_row_styled(
-                &hit.message,
-                twelve_hour,
-                role_colors,
-                query,
-                revealed,
-            )
+            ..messages::found_row_styled(&hit.message, twelve_hour, role_colors, query, revealed)
         };
         if index < model.row_count() {
             model.set_row_data(index, row);
@@ -6305,17 +7077,26 @@ fn show_edit_history(
             } else {
                 let sent = yapfast_core::clock::sent(ts, now, twelve_hour, false);
                 if v.is_observed_time {
-                    format!("{sent} (local time)")
+                    format!(
+                        "{sent} ({})",
+                        super::i18n::tr("local time", "местное время")
+                    )
                 } else {
                     sent
                 }
             };
             let label_str = match v.label {
-                yapfast_core::chat::VersionLabel::Current => "Current",
-                yapfast_core::chat::VersionLabel::Deleted => "Deleted",
-                yapfast_core::chat::VersionLabel::Previous => "Previous",
-                yapfast_core::chat::VersionLabel::Original => "Original",
-                yapfast_core::chat::VersionLabel::EarliestRecorded => "Earliest recorded",
+                yapfast_core::chat::VersionLabel::Current => super::i18n::tr("Current", "Текущая"),
+                yapfast_core::chat::VersionLabel::Deleted => super::i18n::tr("Deleted", "Удалено"),
+                yapfast_core::chat::VersionLabel::Previous => {
+                    super::i18n::tr("Previous", "Предыдущая")
+                }
+                yapfast_core::chat::VersionLabel::Original => {
+                    super::i18n::tr("Original", "Исходная")
+                }
+                yapfast_core::chat::VersionLabel::EarliestRecorded => {
+                    super::i18n::tr("Earliest recorded", "Самая ранняя запись")
+                }
             };
             let styled = messages::plain_with_links(&v.content)
                 .unwrap_or_else(|| slint::StyledText::from_plain_text(&v.content));
@@ -6349,28 +7130,46 @@ fn show_edit_history(
 /// others sent from `unread` on, and since when, with the date unless it
 /// was today. `more` came after them, past a window of older messages.
 pub(super) fn unread_label(unread: &[Arc<ChatMessage>], more: bool) -> String {
-    let count = unread.iter().filter(|message| !message.own).count();
-    let messages = if count == 1 && !more {
-        "message"
-    } else {
-        "messages"
-    };
+    let raw_count = unread.iter().filter(|message| !message.own).count();
     let count = if more {
-        format!("{count}+")
+        format!("{raw_count}+")
     } else {
-        count.to_string()
+        raw_count.to_string()
+    };
+    let ru = super::i18n::is_ru();
+    let suffix = if ru {
+        if more {
+            "новых сообщений"
+        } else {
+            super::i18n::ru_plural(
+                raw_count as u64,
+                "новое сообщение",
+                "новых сообщения",
+                "новых сообщений",
+            )
+        }
+    } else if raw_count == 1 && !more {
+        "new message"
+    } else {
+        "new messages"
     };
     let Some(first) = unread.first().filter(|first| first.time.contains(':')) else {
-        return format!("{count} new {messages}");
+        return format!("{count} {suffix}");
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |now| now.as_secs());
     let on = day(first.timestamp);
     if on.is_empty() || on == day(now) {
-        format!("{count} new {messages} since {}", first.time)
+        if ru {
+            format!("{count} {suffix} с {}", first.time)
+        } else {
+            format!("{count} {suffix} since {}", first.time)
+        }
+    } else if ru {
+        format!("{count} {suffix} с {} ({on})", first.time)
     } else {
-        format!("{count} new {messages} since {} on {on}", first.time)
+        format!("{count} {suffix} since {} on {on}", first.time)
     }
 }
 
@@ -6410,11 +7209,22 @@ fn push_section(
 /// an archived one with who started it, as Discord's client does.
 fn thread_row(thread: &yapfast_core::chat::ListedThread, now: u64, role_colors: bool) -> ThreadRow {
     let ago = ago(thread.active_ms, now);
+    let last_active_word = super::i18n::tr("Last active", "Активность:");
     let (person, lead, text, time) = match (&thread.recent, &thread.owner, thread.archived) {
         (Some(recent), _, false) => (Some(&recent.author), "", recent.text.as_str(), ago),
-        (None, _, false) => (None, "", "No recent messages", ago),
-        (_, Some(owner), true) => (Some(owner), "Started by ", "", format!("Last active {ago}")),
-        (_, None, true) => (None, "", "", format!("Last active {ago}")),
+        (None, _, false) => (
+            None,
+            "",
+            super::i18n::tr("No recent messages", "Нет недавних сообщений"),
+            ago,
+        ),
+        (_, Some(owner), true) => (
+            Some(owner),
+            super::i18n::tr("Started by ", "Создал(а): "),
+            "",
+            format!("{last_active_word} {ago}"),
+        ),
+        (_, None, true) => (None, "", "", format!("{last_active_word} {ago}")),
     };
     ThreadRow {
         room: thread.room.as_str().into(),
@@ -6504,7 +7314,10 @@ fn post_row(
     let first = starter.and_then(Option::as_ref);
     let (person, text) = match starter {
         Some(Some(first)) => (Some(&first.author), first.text.as_str()),
-        Some(None) => (None, "Original message was deleted"),
+        Some(None) => (
+            None,
+            super::i18n::tr("Original message was deleted", "Исходное сообщение удалено"),
+        ),
         None => (None, ""),
     };
     let reaction = match first.and_then(|first| first.reaction.as_ref()) {

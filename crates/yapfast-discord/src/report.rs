@@ -283,7 +283,10 @@ fn parse_options(data: &Value) -> Vec<ReportOption> {
         .filter_map(|item| {
             if let Some(arr) = item.as_array() {
                 let value = non_empty_str(arr.first()?)?;
-                let label = arr.get(1).and_then(non_empty_str).unwrap_or_else(|| value.clone());
+                let label = arr
+                    .get(1)
+                    .and_then(non_empty_str)
+                    .unwrap_or_else(|| value.clone());
                 return Some(ReportOption { value, label });
             }
             let value = non_empty_str(&item["name"])

@@ -3,15 +3,56 @@
 use super::*;
 
 impl Adapter {
-    /// Shows the window in a theme, built in or the person's own, and keeps
-    /// it chosen. False for an id Yapfast doesn't know, which changes nothing.
+    /// Chooses a custom visual/layout UI theme (`Default`, `Dark+`, etc.),
+    /// applying its geometry tokens and signature default palette.
+    pub(super) fn choose_ui_theme(&mut self, window: &YapfastWindow, id: &str) -> bool {
+        let Some(ui) = theme::find_ui_theme(id) else {
+            return false;
+        };
+        self.cancel_nav_transition(window);
+        let compact_cards_changed =
+            (self.layout.ui_theme.as_deref() == Some("dark-plus")) != (ui.id == "dark-plus");
+        self.layout.ui_theme = Some(ui.id.to_owned());
+        self.restyle |= compact_cards_changed;
+        window.set_ui_theme_id(ui.id.into());
+        ui.style.apply(window);
+        let palette_id = if ui.id == theme::UI_THEMES[0].id {
+            if window.global::<yapfast_ui::ClientStyle>().get_enabled() {
+                "bonfire"
+            } else {
+                "yap"
+            }
+        } else {
+            ui.default_palette
+        };
+        let (chosen_id, chosen) = {
+            let (id, chosen) = theme::chosen(Some(palette_id), &self.layout.custom_themes);
+            (id.to_owned(), theme::adapt_for_ui(Some(ui.id), id, chosen))
+        };
+        window.set_theme_id(chosen_id.as_str().into());
+        self.set_theme(window, &chosen);
+        if compact_cards_changed && self.restyle {
+            self.refresh(window);
+        }
+        crate::icon::apply_theme(window, chosen.accent, chosen.on_accent);
+        self.layout.theme = Some(chosen_id);
+        self.layout.write(&self.root);
+        super::games::sync_media_player(self, window);
+        true
+    }
+
+    /// Shows the window in a colour palette, built in or the person's own,
+    /// keeping whichever custom UI theme is active. False for an unknown id.
     pub(super) fn choose_theme(&mut self, window: &YapfastWindow, id: &str) -> bool {
         let Some((id, chosen)) =
             theme::lookup(id, &self.layout.custom_themes).map(|(id, theme)| (id.to_owned(), theme))
         else {
             return false;
         };
+        let chosen = theme::adapt_for_ui(self.layout.ui_theme.as_deref(), &id, chosen);
+        self.cancel_nav_transition(window);
         window.set_theme_id(id.as_str().into());
+        theme::ui_style(self.layout.ui_theme.as_deref()).apply(window);
         self.set_theme(window, &chosen);
         crate::icon::apply_theme(window, chosen.accent, chosen.on_accent);
         self.layout.theme = Some(id);
@@ -99,11 +140,15 @@ impl Adapter {
         if !named {
             window.set_theme_name(name.into());
         }
+        let prev_icons = (editor.theme.accent, editor.theme.on_accent);
         editor.restart(base, theme);
         window.set_theme_start(index);
         window.set_theme_dark(theme.dark);
         window.set_theme_can_save(true);
         self.set_theme(window, &theme);
+        if (theme.accent, theme.on_accent) != prev_icons {
+            crate::icon::preview_theme(window, theme.accent, theme.on_accent);
+        }
     }
 
     /// A colour's field changed: the window shows it at once if it's a
@@ -112,11 +157,15 @@ impl Adapter {
         let Some(editor) = self.theme_editor.as_mut() else {
             return;
         };
+        let prev_icons = (editor.theme.accent, editor.theme.on_accent);
         let changed = usize::try_from(index).is_ok_and(|index| editor.edit(index, text));
         window.set_theme_can_save(editor.valid());
         if changed {
             let theme = editor.theme;
             self.set_theme(window, &theme);
+            if (theme.accent, theme.on_accent) != prev_icons {
+                crate::icon::preview_theme(window, theme.accent, theme.on_accent);
+            }
         }
     }
 
@@ -135,7 +184,7 @@ impl Adapter {
             return;
         };
         let name = match window.get_theme_name().trim() {
-            "" => "My theme".to_owned(),
+            "" => super::i18n::tr("My theme", "Моя тема").to_owned(),
             name => name.to_owned(),
         };
         let custom = &mut self.layout.custom_themes;
@@ -169,9 +218,12 @@ impl Adapter {
     pub(super) fn cancel_theme(&mut self, window: &YapfastWindow) {
         if self.theme_editor.take().is_some() {
             close_theme_editor(window);
-            let (_, before) =
+            let (id, before) =
                 theme::chosen(self.layout.theme.as_deref(), &self.layout.custom_themes);
+            let before = theme::adapt_for_ui(self.layout.ui_theme.as_deref(), id, before);
+            theme::ui_style(self.layout.ui_theme.as_deref()).apply(window);
             self.set_theme(window, &before);
+            crate::icon::preview_theme(window, before.accent, before.on_accent);
         }
     }
 
@@ -193,7 +245,7 @@ impl Adapter {
 
 /// What a new theme copied from another is called until the person names it.
 fn copy_name(name: &str) -> String {
-    format!("{name} copy")
+    format!("{name} {}", super::i18n::tr("copy", "копия"))
 }
 
 /// Drops the editor's models from the window, so they're held only while

@@ -4,7 +4,11 @@
 //! GUILD_MEMBER_LIST_UPDATE events, and keeps them current with operations
 //! on those rows.
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 use serde_json::Value;
 
@@ -16,7 +20,10 @@ use crate::{
 };
 
 /// The rows Yapfast asks for, group headings included.
+/// One slice of Discord's channel member list, as `GUILD_SUBSCRIPTIONS_BULK` requests it.
 pub const ROWS: usize = 100;
+/// Maximum member-list rows kept cached in memory for one channel list.
+pub const MAX_ROWS: usize = 2_000;
 
 /// One person in the list, ready to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,6 +204,77 @@ impl MemberList {
         self.synced
     }
 
+    pub fn rows_len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Expected number of member + heading rows reported by the synced groups.
+    pub fn expected_rows(&self) -> usize {
+        if self.counts.is_empty() {
+            self.count.unwrap_or(0) as usize
+        } else {
+            self.counts
+                .values()
+                .filter(|&&count| count > 0)
+                .map(|&count| (count as usize).saturating_add(1))
+                .sum()
+        }
+    }
+
+    /// Online members currently listed across all non-offline groups.
+    pub fn online_count(&self) -> Option<u64> {
+        if !self.synced {
+            return None;
+        }
+        Some(
+            self.counts
+                .iter()
+                .filter(|(id, _)| id.as_str() != "offline")
+                .map(|(_, &count)| count)
+                .sum(),
+        )
+    }
+
+    /// Whether every row in `[start..=end]` has arrived cleanly without placeholder gaps.
+    pub fn known_range(&self, start: usize, end: usize) -> bool {
+        if start > end || end >= self.rows.len() {
+            return false;
+        }
+        self.rows[start..=end]
+            .iter()
+            .all(|row| !matches!(row, Row::Unknown))
+    }
+
+    /// Returns the first missing or `Row::Unknown` server index below `limit`.
+    pub fn first_unknown(&self, limit: usize) -> Option<usize> {
+        let cap = limit.min(MAX_ROWS);
+        for index in 0..cap {
+            if index >= self.rows.len() || matches!(self.rows[index], Row::Unknown) {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// Maps a 0-based visible UI member index (which omits `Row::Group` and `Row::Unknown`)
+    /// back to the corresponding Discord server row index.
+    pub fn server_index_for_ui_row(&self, ui_row: usize) -> usize {
+        let mut seen = 0usize;
+        for (server_idx, row) in self.rows.iter().enumerate() {
+            if matches!(row, Row::Member(_)) {
+                if seen == ui_row {
+                    return server_idx;
+                }
+                seen += 1;
+            }
+        }
+        let remainder = ui_row.saturating_sub(seen);
+        self.rows
+            .len()
+            .saturating_add(remainder)
+            .min(MAX_ROWS.saturating_sub(1))
+    }
+
     /// Applies one GUILD_MEMBER_LIST_UPDATE, learning the members it carries.
     /// Returns whether this list changed. Updates to other lists, such as the
     /// one of a channel shown before, are left out.
@@ -231,14 +309,18 @@ impl MemberList {
             });
             match (op["op"].as_str(), index, range) {
                 (Some("SYNC"), _, Some((start, end))) => {
-                    let items: Vec<Row> = op["items"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
+                    if start >= MAX_ROWS || start > end {
+                        continue;
+                    }
+                    let max_items = MAX_ROWS - start;
+                    let raw_items = op["items"].as_array().map_or(&[][..], Vec::as_slice);
+                    let items: Vec<Row> = raw_items
+                        .iter()
+                        .take(max_items)
                         .map(|item| row(&self.guild, item, names, &mut self.people))
                         .collect();
                     // Fewer items than asked for: the list ends there.
-                    let ended = items.len() <= end.saturating_sub(start);
+                    let ended = raw_items.len() <= end.saturating_sub(start);
                     if self.rows.len() < start {
                         self.rows.resize(start, Row::Unknown);
                     }
@@ -252,11 +334,11 @@ impl MemberList {
                     self.rows.extend(items);
                     self.rows.extend(tail);
                 }
-                (Some("INSERT"), Some(index), _) => {
+                (Some("INSERT"), Some(index), _) if index < MAX_ROWS => {
                     let row = row(&self.guild, &op["item"], names, &mut self.people);
                     self.rows.insert(index.min(self.rows.len()), row);
                 }
-                (Some("UPDATE"), Some(index), _) => {
+                (Some("UPDATE"), Some(index), _) if index < self.rows.len() => {
                     let row = row(&self.guild, &op["item"], names, &mut self.people);
                     if let Some(slot) = self.rows.get_mut(index) {
                         *slot = row;
@@ -271,13 +353,17 @@ impl MemberList {
                 _ => {}
             }
         }
-        self.rows.truncate(ROWS);
+        self.rows.truncate(MAX_ROWS);
         self.heard = Some(Instant::now());
-        let rows = &self.rows;
-        self.people.retain(|user, _| {
-            rows.iter()
-                .any(|row| matches!(row, Row::Member(listed) if listed == user))
-        });
+        let listed: HashSet<&str> = self
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Member(listed) => Some(listed.as_str()),
+                _ => None,
+            })
+            .collect();
+        self.people.retain(|user, _| listed.contains(user.as_str()));
         true
     }
 
@@ -622,5 +708,106 @@ mod tests {
         let kept = list.members(Some(&server), &names);
         assert_eq!(kept.len(), 3);
         assert_eq!(kept[1].group, "Online — 2", "the groups' sizes stay");
+    }
+
+    #[test]
+    fn paginates_beyond_one_hundred_rows_and_tracks_online_count() {
+        let mut names = Names::default();
+        let mut list = MemberList::new("10".into(), "11".into(), "everyone".into());
+        let page0: Vec<Value> = (0..100)
+            .map(|i| member(&format!("{}", 1000 + i), &format!("user{i:03}")))
+            .collect();
+        let page1: Vec<Value> = (100..150)
+            .map(|i| member(&format!("{}", 1000 + i), &format!("user{i:03}")))
+            .collect();
+
+        assert!(list.apply(
+            &json!({
+                "guild_id": "10",
+                "id": "everyone",
+                "member_count": 149,
+                "groups": [
+                    {"id": "online", "count": 99},
+                    {"id": "offline", "count": 50}
+                ],
+                "ops": [{"op": "SYNC", "range": [0, 99], "items": page0}],
+            }),
+            &mut names,
+        ));
+        assert_eq!(list.rows_len(), 100);
+        assert_eq!(list.online_count(), Some(99));
+        assert!(list.expected_rows() > 100);
+
+        assert!(list.apply(
+            &json!({
+                "guild_id": "10",
+                "id": "everyone",
+                "member_count": 149,
+                "groups": [
+                    {"id": "online", "count": 99},
+                    {"id": "offline", "count": 50}
+                ],
+                "ops": [{"op": "SYNC", "range": [100, 199], "items": page1}],
+            }),
+            &mut names,
+        ));
+        assert_eq!(
+            list.rows_len(),
+            150,
+            "rows beyond 100 must not be truncated"
+        );
+        assert!(list.known_range(0, 149));
+        assert_eq!(list.members(None, &names).len(), 150);
+    }
+
+    #[test]
+    fn anomalous_sync_ranges_do_not_allocate_and_holes_are_detected() {
+        let mut names = Names::default();
+        let mut list = MemberList::new("10".into(), "11".into(), "everyone".into());
+        // Establish initial page 0..99 with 1 group + 99 members.
+        let mut page0 = vec![json!({"group": {"id": "online", "count": 299}})];
+        page0.extend((0..99).map(|i| member(&format!("{}", 1000 + i), &format!("u{i:03}"))));
+        assert!(list.apply(
+            &json!({
+                "guild_id": "10",
+                "id": "everyone",
+                "member_count": 299,
+                "groups": [{"id": "online", "count": 299}],
+                "ops": [{"op": "SYNC", "range": [0, 99], "items": page0}],
+            }),
+            &mut names,
+        ));
+        // Out-of-bounds SYNC range must be rejected without allocating huge Vecs.
+        assert!(list.apply(
+            &json!({
+                "guild_id": "10",
+                "id": "everyone",
+                "ops": [{"op": "SYNC", "range": [1_000_000, 1_000_099], "items": [member("9999", "bad")]}],
+            }),
+            &mut names,
+        ));
+        assert_eq!(list.rows_len(), 100);
+
+        // Late SYNC for [200, 299] creates a Row::Unknown hole at [100..200].
+        let page2: Vec<Value> = (200..300)
+            .map(|i| member(&format!("{}", 1000 + i), &format!("u{i:03}")))
+            .collect();
+        assert!(list.apply(
+            &json!({
+                "guild_id": "10",
+                "id": "everyone",
+                "member_count": 299,
+                "groups": [{"id": "online", "count": 299}],
+                "ops": [{"op": "SYNC", "range": [200, 299], "items": page2}],
+            }),
+            &mut names,
+        ));
+        assert_eq!(list.rows_len(), 300);
+        // Hole in the middle must be reported by `first_unknown`.
+        assert_eq!(list.first_unknown(300), Some(100));
+        // UI row 0 skips the group heading at server index 0 -> server index 1.
+        assert_eq!(list.server_index_for_ui_row(0), 1);
+        // UI row 99 skips the 100 Unknown rows -> server index 200.
+        assert_eq!(list.server_index_for_ui_row(99), 200);
     }
 }

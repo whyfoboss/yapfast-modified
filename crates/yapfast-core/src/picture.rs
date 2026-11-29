@@ -25,9 +25,22 @@ pub(crate) struct RawPicture {
 }
 
 unsafe extern "C" {
+    #[cfg_attr(not(feature = "discord"), allow(dead_code))]
     fn yapfast_i420_pack(
         picture: *const RawPicture,
         out: *mut c_uchar,
+        width: c_int,
+        height: c_int,
+    );
+    #[cfg_attr(not(feature = "discord"), allow(dead_code))]
+    fn yapfast_i420_scale(
+        picture: *const RawPicture,
+        dst_y: *mut c_uchar,
+        dst_y_stride: c_int,
+        dst_u: *mut c_uchar,
+        dst_u_stride: c_int,
+        dst_v: *mut c_uchar,
+        dst_v_stride: c_int,
         width: c_int,
         height: c_int,
     );
@@ -72,6 +85,7 @@ impl<'a> I420<'a> {
         }
     }
 
+    #[cfg_attr(not(feature = "discord"), allow(dead_code))]
     pub(crate) fn pack(&self, out: &mut [u8], width: u32, height: u32) {
         self.check_planes();
         assert_eq!(out.len(), Self::packed_len(width, height));
@@ -83,6 +97,35 @@ impl<'a> I420<'a> {
                 width as c_int,
                 height as c_int,
             )
+        }
+    }
+
+    /// Scales the picture into caller-owned I420 planes without allocating per frame.
+    #[cfg_attr(not(feature = "discord"), allow(dead_code))]
+    pub(crate) fn scale_into(
+        &self,
+        dst_y: &mut [u8],
+        dst_u: &mut [u8],
+        dst_v: &mut [u8],
+        strides: [u32; 3],
+        width: u32,
+        height: u32,
+    ) {
+        self.check_planes();
+        check_plane_slices([dst_y, dst_u, dst_v], strides, width, height);
+        // SAFETY: source and destination planes hold the checked dimensions and strides.
+        unsafe {
+            yapfast_i420_scale(
+                &self.raw(),
+                dst_y.as_mut_ptr(),
+                strides[0] as c_int,
+                dst_u.as_mut_ptr(),
+                strides[1] as c_int,
+                dst_v.as_mut_ptr(),
+                strides[2] as c_int,
+                width as c_int,
+                height as c_int,
+            );
         }
     }
 
@@ -159,14 +202,53 @@ impl<'a> I420<'a> {
         }
     }
 
-    fn check_planes(&self) {
-        let (w, h) = (self.width as usize, self.height as usize);
-        let rows = [h, h.div_ceil(2), h.div_ceil(2)];
-        let widths = [w, w.div_ceil(2), w.div_ceil(2)];
-        for (index, plane) in [self.y, self.u, self.v].into_iter().enumerate() {
-            let stride = self.strides[index] as usize;
-            assert!(stride >= widths[index] && plane.len() >= stride * rows[index]);
+    pub(crate) fn check_planes(&self) {
+        check_plane_slices(
+            [self.y, self.u, self.v],
+            self.strides,
+            self.width,
+            self.height,
+        );
+    }
+
+    #[cfg_attr(not(feature = "discord"), allow(dead_code))]
+    pub(crate) fn validate_planes(&self) -> Result<(), &'static str> {
+        validate_plane_slices(
+            [self.y, self.u, self.v],
+            self.strides,
+            self.width,
+            self.height,
+        )
+    }
+}
+
+fn validate_plane_slices(
+    planes: [&[u8]; 3],
+    strides: [u32; 3],
+    width: u32,
+    height: u32,
+) -> Result<(), &'static str> {
+    let (w, h) = (width as usize, height as usize);
+    let rows = [h, h.div_ceil(2), h.div_ceil(2)];
+    let widths = [w, w.div_ceil(2), w.div_ceil(2)];
+    for (index, plane) in planes.into_iter().enumerate() {
+        let stride = strides[index] as usize;
+        if stride < widths[index] {
+            return Err("I420 plane stride is smaller than plane width");
         }
+        let needed = stride
+            .checked_mul(rows[index])
+            .ok_or("I420 plane dimensions overflowed usize")?;
+        if plane.len() < needed {
+            return Err("I420 plane slice is shorter than stride * rows");
+        }
+    }
+    Ok(())
+}
+
+fn check_plane_slices(planes: [&[u8]; 3], strides: [u32; 3], width: u32, height: u32) {
+    if let Err(reason) = validate_plane_slices(planes, strides, width, height) {
+        panic!("{reason}");
     }
 }
 
@@ -516,5 +598,23 @@ mod tests {
             "{rgba:?}"
         );
         assert_eq!(fit(1920, 1080, (640, 640)), (640, 360));
+    }
+
+    #[test]
+    fn scales_i420_into_reused_planes() {
+        let (y, u, v) = ([180u8; 16], [128u8; 4], [128u8; 4]);
+        let picture = I420 {
+            width: 4,
+            height: 4,
+            y: &y,
+            u: &u,
+            v: &v,
+            strides: [4, 2, 2],
+        };
+        let (mut dst_y, mut dst_u, mut dst_v) = ([0u8; 4], [0u8; 1], [0u8; 1]);
+        picture.scale_into(&mut dst_y, &mut dst_u, &mut dst_v, [2, 1, 1], 2, 2);
+        assert!(dst_y.iter().all(|&sample| sample.abs_diff(180) <= 1));
+        assert_eq!(dst_u, [128]);
+        assert_eq!(dst_v, [128]);
     }
 }

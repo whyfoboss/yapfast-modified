@@ -46,6 +46,45 @@ use crate::{
     voice::{Resolution, StreamQuality, StreamStats},
 };
 
+#[cfg(all(windows, hwenc))]
+mod windows_capture;
+
+#[cfg(windows)]
+struct DesktopApartment {
+    uninitialize: bool,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(windows)]
+impl DesktopApartment {
+    fn open() -> Result<Self> {
+        use windows::Win32::{
+            Foundation::RPC_E_CHANGED_MODE,
+            System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
+        };
+        // SAFETY: the reserved parameter is null. This guard stays on this thread
+        // and balances each successful call, including S_FALSE.
+        let status = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if status != RPC_E_CHANGED_MODE {
+            status.ok()?;
+        }
+        Ok(Self {
+            uninitialize: status.is_ok(),
+            _thread_bound: std::marker::PhantomData,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DesktopApartment {
+    fn drop(&mut self) {
+        if self.uninitialize {
+            // SAFETY: this thread successfully initialized a COM apartment.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 /// The argument that starts Yapfast as a stream worker.
 pub const ARGUMENT: &str = "--stream-worker";
 
@@ -110,6 +149,9 @@ pub enum Job {
         /// How loud its sound plays; see [`crate::volume`].
         #[serde(default = "as_it_comes")]
         volume: f32,
+        /// Whether Discord currently reports this watched stream as paused.
+        #[serde(default)]
+        paused: bool,
     },
     /// Plays the video file at `file`, which may still be downloading,
     /// writing pictures that fit `width` by `height` to the frames file at
@@ -252,6 +294,8 @@ fn screens_and_windows() -> Vec<Shareable> {
 fn sources(
     kind: livekit::webrtc::desktop_capturer::DesktopCaptureSourceType,
 ) -> Vec<livekit::webrtc::desktop_capturer::CaptureSource> {
+    #[cfg(windows)]
+    let _com = DesktopApartment::open().ok();
     livekit::webrtc::desktop_capturer::DesktopCapturer::new(
         livekit::webrtc::desktop_capturer::DesktopCapturerOptions::new(kind),
     )
@@ -299,6 +343,8 @@ pub enum Control {
     Hear(bool),
     /// Play a watched stream's or a video's sound this loud.
     Volume(f32),
+    /// Tells a watching worker whether Discord marks the watched stream as paused.
+    StreamPaused(bool),
     /// Play the video, from the start once it has ended.
     Play,
     Pause,
@@ -341,6 +387,10 @@ pub enum Report {
     ShareReconnecting,
     /// Sharing: capture is still running and needs another stream server.
     ReconnectShare { reason: String },
+    /// Watching: the transport is recovering on the current stream server.
+    WatchReconnecting,
+    /// Watching: the connection or video decoder stalled and needs a fresh watch session.
+    ReconnectWatch { reason: String },
     /// Sharing: how the stream goes out, once a second while it's live.
     Sending(StreamStats),
     /// Sharing: a preview of the stream for Discord to show, a JPEG as a
@@ -374,6 +424,16 @@ pub enum Report {
 
 /// Runs this process as a stream worker until its job ends.
 pub fn run() -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        // SAFETY: this sets the worker's DPI policy before capture creates any
+        // windows. It may already be set by the executable manifest.
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    }
     // The stream connection uses TLS; nothing else here has started it.
     let _ = crate::init_tls();
     let mut output = std::io::stdout();
@@ -441,6 +501,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
                 started: Instant::now(),
                 streaming: false,
                 preview_due: None,
+                last_local_preview: None,
                 thumbnail: None,
                 lost: None,
                 rgba_scratch: Vec::new(),
@@ -459,6 +520,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
             speakers,
             deafened,
             volume,
+            paused,
         } => {
             let writer = Writer::open(&frames)?;
             report(Report::Ready);
@@ -469,7 +531,15 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
                 volume: Arc::new(stream_audio::Volume::new(volume)),
                 controls: received,
             };
-            watch(server, writer, (width, height), sound, &stop, report)
+            watch(
+                server,
+                writer,
+                (width, height),
+                sound,
+                paused,
+                &stop,
+                report,
+            )
         }
         Job::Play {
             file,
@@ -527,6 +597,7 @@ struct Sink {
     streaming: bool,
     /// When the stream's next preview is due: from when it starts.
     preview_due: Option<Instant>,
+    last_local_preview: Option<Instant>,
     /// A preview made but not reported yet.
     thumbnail: Option<String>,
     /// When the stream connection ended, while Discord may still name a
@@ -538,6 +609,8 @@ struct Sink {
 struct Video {
     sender: StreamSender,
     encoder: Encoder,
+    #[cfg(all(windows, hwenc))]
+    gpu: Option<Arc<windows_capture::Gpu>>,
     /// Other applications' and internal player's sound, while sharing a screen.
     sound: Option<stream_audio::Capture>,
     /// When the stream last reported how it goes out, and the bytes it had
@@ -583,35 +656,65 @@ fn log_encoder(encoder: &Encoder) {
     );
 }
 
+static CAPTURE_PROFILE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var_os("YAPFAST_CAPTURE_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1"))
+});
+
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    I420(&'a I420Buffer),
+    #[cfg(all(windows, hwenc))]
+    D3d11(
+        &'a windows_capture::Captured,
+        &'a windows_capture::Processor,
+        (u32, u32),
+    ),
+}
+
+impl<'a> Input<'a> {
+    fn size(self) -> (u32, u32) {
+        match self {
+            Self::I420(picture) => (picture.width(), picture.height()),
+            #[cfg(all(windows, hwenc))]
+            Self::D3d11(_, _, size) => size,
+        }
+    }
+
+    #[cfg(all(windows, hwenc))]
+    fn gpu(self) -> Option<&'a Arc<windows_capture::Gpu>> {
+        match self {
+            Self::I420(_) => None,
+            Self::D3d11(frame, ..) => Some(&frame.gpu),
+        }
+    }
+}
+
 impl Sink {
+    fn write_preview(&mut self, picture: &I420Buffer) {
+        if self.writer.preview_ready(self.last_local_preview) && self.writer.begin_preview_frame() {
+            self.last_local_preview = Some(Instant::now());
+            let (width, height) = fit(
+                picture.width(),
+                picture.height(),
+                PREVIEW_WIDTH,
+                PREVIEW_HEIGHT,
+            );
+            self.writer
+                .write_video(as_i420(picture), width, height, &mut self.rgba_scratch);
+        }
+    }
+
     /// Takes a frame at the size it's sent: the preview shows it, scaled
     /// down to fit, and Discord gets it once the stream has a server.
     fn frame(&mut self, picture: &mut I420Buffer) -> Result<()> {
-        let (width, height) = (picture.width(), picture.height());
-        let preview = fit(width, height, PREVIEW_WIDTH, PREVIEW_HEIGHT);
-        let mut smaller =
-            (preview != (width, height)).then(|| picture.scale(preview.0 as i32, preview.1 as i32));
-        let shown = match smaller.as_mut() {
-            Some(smaller) => smaller,
-            None => &mut *picture,
-        };
-        let strides = shown.strides();
-        let (y, u, v) = shown.data();
-        self.writer.write_video(
-            crate::picture::I420 {
-                width: preview.0,
-                height: preview.1,
-                y,
-                u,
-                v,
-                strides: [strides.0, strides.1, strides.2],
-            },
-            preview.0,
-            preview.1,
-            &mut self.rgba_scratch,
-        );
-        if self.preview_due.is_some_and(|due| due <= Instant::now()) && !is_black(shown) {
-            match thumbnail(shown) {
+        self.write_preview(picture);
+        self.write_thumbnail(picture);
+        self.submit(Input::I420(picture))
+    }
+
+    fn write_thumbnail(&mut self, picture: &I420Buffer) {
+        if self.preview_due.is_some_and(|due| due <= Instant::now()) && !is_black(picture) {
+            match thumbnail(picture, &mut self.rgba_scratch) {
                 Ok(thumbnail) => self.thumbnail = Some(thumbnail),
                 Err(error) => {
                     tracing::warn!(error = format!("{error:#}"), "could not make a preview")
@@ -619,11 +722,16 @@ impl Sink {
             }
             self.preview_due = Some(Instant::now() + THUMBNAIL_EVERY);
         }
-        if let Some(server) = self.server.take() {
+    }
+
+    fn submit(&mut self, input: Input<'_>) -> Result<()> {
+        let (width, height) = input.size();
+        if self.server.is_some() {
+            let (offers, encoder) = self.offers(input)?;
+            let server = self.server.take().expect("checked above");
             self.video = None;
             self.streaming = false;
             self.lost = None;
-            let (offers, encoder) = self.offers(width, height)?;
             let sender = StreamSender::start(server, width, height, self.fps, offers)?;
             let sound = if self.sound {
                 stream_audio::Capture::start(sender.sound(), self.include_audio_pid)
@@ -637,6 +745,8 @@ impl Sink {
             self.video = Some(Video {
                 sender,
                 encoder,
+                #[cfg(all(windows, hwenc))]
+                gpu: input.gpu().cloned(),
                 sound,
                 measured: (Instant::now(), 0),
             });
@@ -647,12 +757,24 @@ impl Sink {
         // Discord's choice of codec changes as viewers come and go.
         let codec = video.sender.codec().unwrap_or(video.encoder.codec());
         let resized = video.encoder.size() != (width, height);
-        if resized || codec != video.encoder.codec() {
-            let opened = self.encoder(codec, width, height);
+        #[cfg(all(windows, hwenc))]
+        let changed_input = match (video.gpu.as_ref(), input.gpu()) {
+            (Some(before), Some(now)) => !Arc::ptr_eq(before, now),
+            (None, None) => false,
+            _ => true,
+        };
+        #[cfg(not(all(windows, hwenc)))]
+        let changed_input = false;
+        if resized || changed_input || codec != video.encoder.codec() {
+            let opened = self.encoder(codec, input);
             let video = self.video.as_mut().expect("checked above");
             match opened {
                 Ok(encoder) => {
                     video.encoder = encoder;
+                    #[cfg(all(windows, hwenc))]
+                    {
+                        video.gpu = input.gpu().cloned();
+                    }
                     if resized {
                         video.sender.resize(width, height);
                     }
@@ -687,9 +809,34 @@ impl Sink {
             }
         }
         let pts = self.started.elapsed().as_micros() as u64 * encode::CLOCK / 1_000_000;
-        let keyframe = video.sender.take_keyframe_request();
+        let keyframe = video.sender.take_keyframe_request() || changed_input;
         let codec = video.encoder.codec();
-        match video.encoder.encode_i420(picture, pts, keyframe) {
+        let encode_started = (*CAPTURE_PROFILE).then(Instant::now);
+        let encoded = match input {
+            Input::I420(picture) => video.encoder.encode_i420(picture, pts, keyframe),
+            #[cfg(all(windows, hwenc))]
+            Input::D3d11(frame, processor, _) => {
+                video.encoder.encode_d3d11(keyframe, |target, slice| {
+                    let started = (*CAPTURE_PROFILE).then(Instant::now);
+                    let result = processor.render(&frame.surface, target, slice);
+                    if let Some(started) = started {
+                        eprintln!(
+                            "go-live profile stage=gpu_convert_scale us={}",
+                            started.elapsed().as_micros()
+                        );
+                    }
+                    result
+                })
+            }
+        };
+        if let Some(started) = encode_started {
+            eprintln!(
+                "go-live profile stage=encode us={} produced={}",
+                started.elapsed().as_micros(),
+                matches!(&encoded, Ok(Some(_)))
+            );
+        }
+        match encoded {
             Ok(Some(frame)) => video.sender.send(stream_connection::Frame {
                 data: frame.data.to_vec(),
                 codec,
@@ -716,11 +863,11 @@ impl Sink {
     /// the first: AV1, then H265, where the GPU's encoder for each opens,
     /// then H264. Discord streams the first every viewer decodes. Each is
     /// opened to see that it opens, and only the first kept.
-    fn offers(&self, width: u32, height: u32) -> Result<(Vec<Codec>, Encoder)> {
+    fn offers(&self, input: Input<'_>) -> Result<(Vec<Codec>, Encoder)> {
         let mut offers = vec![];
         let mut first = None;
         for codec in GPU_CODECS.iter().copied().filter(|_| self.hardware) {
-            if let Ok(encoder) = self.open(codec, width, height) {
+            if let Ok(encoder) = self.open(codec, input) {
                 offers.push(codec);
                 first.get_or_insert(encoder);
             }
@@ -728,26 +875,40 @@ impl Sink {
         offers.push(stream_connection::SEND_CODEC);
         let encoder = match first {
             Some(encoder) => encoder,
-            None => self.open(stream_connection::SEND_CODEC, width, height)?,
+            None => self.open(stream_connection::SEND_CODEC, input)?,
         };
         log_encoder(&encoder);
         Ok((offers, encoder))
     }
 
     /// An encoder for the stream in `codec`, as [`Self::open`] opens it.
-    fn encoder(&self, codec: Codec, width: u32, height: u32) -> Result<Encoder> {
-        let encoder = self.open(codec, width, height)?;
+    fn encoder(&self, codec: Codec, input: Input<'_>) -> Result<Encoder> {
+        let encoder = self.open(codec, input)?;
         log_encoder(&encoder);
         Ok(encoder)
     }
 
     /// An encoder in `codec`, at the stream's target, or what a stream of
     /// `height` lines starts at before it has one.
-    fn open(&self, codec: Codec, width: u32, height: u32) -> Result<Encoder> {
+    fn open(&self, codec: Codec, input: Input<'_>) -> Result<Encoder> {
+        let (width, height) = input.size();
         let target = self.video.as_ref().map_or_else(
             || congestion::start(stream_connection::max_bitrate(height).into()),
             |video| video.sender.target(),
         );
+        #[cfg(all(windows, hwenc))]
+        if let Some(gpu) = input.gpu() {
+            return Encoder::new_d3d11(
+                codec,
+                (width, height),
+                self.fps,
+                (target / 1000) as u32,
+                self.effort,
+                &gpu.device,
+                &gpu.context,
+                gpu.vendor,
+            );
+        }
         Encoder::new(
             codec,
             width,
@@ -760,8 +921,9 @@ impl Sink {
     }
 
     fn lost_link(&mut self, reason: String, report: &mut dyn FnMut(Report)) {
+        let expired = reason.contains("4006") || reason.contains("4009");
         let lost = *self.lost.get_or_insert_with(Instant::now);
-        if lost.elapsed() >= MOVE_GRACE {
+        if expired || lost.elapsed() >= MOVE_GRACE {
             self.video = None;
             self.streaming = false;
             self.preview_due = None;
@@ -777,14 +939,12 @@ impl Sink {
             match control {
                 Control::Send(server) => self.server = Some(server),
                 Control::Switch(source) => switch = Some(source),
-                Control::IncludeAudioPid(pid) => {
-                    if self.include_audio_pid != pid {
-                        self.include_audio_pid = pid;
-                        if let Some(video) = self.video.as_mut()
-                            && let Some(sound) = video.sound.as_mut()
-                        {
-                            sound.set_include_pid(pid);
-                        }
+                Control::IncludeAudioPid(pid) if self.include_audio_pid != pid => {
+                    self.include_audio_pid = pid;
+                    if let Some(video) = self.video.as_mut()
+                        && let Some(sound) = video.sound.as_mut()
+                    {
+                        sound.set_include_pid(pid);
                     }
                 }
                 _ => {}
@@ -836,7 +996,7 @@ fn is_black(picture: &I420Buffer) -> bool {
 
 /// A preview of a picture as Discord's client makes one: scaled down to fit
 /// 512 by 288, a JPEG as a data URI.
-fn thumbnail(picture: &mut I420Buffer) -> Result<String> {
+fn thumbnail(picture: &I420Buffer, scratch: &mut Vec<u8>) -> Result<String> {
     use base64::Engine;
     use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
     let (width, height) = fit(
@@ -845,16 +1005,19 @@ fn thumbnail(picture: &mut I420Buffer) -> Result<String> {
         THUMBNAIL_WIDTH,
         THUMBNAIL_HEIGHT,
     );
-    let small = picture.scale(width as i32, height as i32);
-    let mut rgba = vec![0; (width * height * 4) as usize];
-    to_rgba(&small, &mut rgba);
-    let rgb: Vec<u8> = rgba
-        .chunks_exact(4)
-        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-        .collect();
+    let pixel_count = width as usize * height as usize;
+    let mut rgba = vec![0; pixel_count * 4];
+    as_i420(picture).to_rgba(scratch, &mut rgba, width, height);
+    for i in 0..pixel_count {
+        let src = i * 4;
+        let dst = i * 3;
+        rgba[dst] = rgba[src];
+        rgba[dst + 1] = rgba[src + 1];
+        rgba[dst + 2] = rgba[src + 2];
+    }
     let mut jpeg = vec![];
     JpegEncoder::new_with_quality(&mut jpeg, 92).encode(
-        &rgb,
+        &rgba[..pixel_count * 3],
         width,
         height,
         ExtendedColorType::Rgb8,
@@ -873,6 +1036,99 @@ struct Sound {
     controls: channel::Receiver<Control>,
 }
 
+const WATCH_STAGE1_KEYFRAME: Duration = Duration::from_secs(3);
+const WATCH_STAGE2_PIPELINE_RESET: Duration = Duration::from_secs(6);
+const WATCH_STAGE3_RECONNECT: Duration = Duration::from_secs(12);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallAction {
+    RequestKeyframe,
+    ResetPipeline,
+    ReconnectWatch,
+}
+
+/// Three-stage recovery monitor for a watched stream whose video output stalls:
+/// 1. Request PLI + FIR at 3 s
+/// 2. Reset decoder, RTP reorder/assembler, and sink wants at 6 s
+/// 3. Escalate to transparent watch reconnect (`Report::ReconnectWatch`) at 12 s
+///    when video packets/errors or active stream audio indicate a real freeze
+///    rather than an idle paused stream.
+struct WatchStallMonitor {
+    stall_started_at: Option<Instant>,
+    baseline: (u64, u64, u64),
+    stage: u8,
+    paused: bool,
+}
+
+impl WatchStallMonitor {
+    fn new(_now: Instant, telemetry: (u64, u64, u64)) -> Self {
+        Self {
+            stall_started_at: None,
+            baseline: telemetry,
+            stage: 0,
+            paused: false,
+        }
+    }
+
+    fn note_picture(&mut self, _now: Instant, telemetry: (u64, u64, u64)) {
+        self.stall_started_at = None;
+        self.baseline = telemetry;
+        self.stage = 0;
+    }
+
+    fn set_paused(&mut self, paused: bool, telemetry: (u64, u64, u64)) {
+        if self.paused != paused || paused {
+            self.paused = paused;
+            self.stall_started_at = None;
+            self.baseline = telemetry;
+            self.stage = 0;
+        }
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        shown: bool,
+        frames_fed_since_picture: u32,
+        telemetry: (u64, u64, u64),
+    ) -> Option<StallAction> {
+        if self.paused {
+            self.stall_started_at = None;
+            self.baseline = telemetry;
+            self.stage = 0;
+            return None;
+        }
+        let video_delta = telemetry.0.saturating_sub(self.baseline.0);
+        let audio_delta = telemetry.1.saturating_sub(self.baseline.1);
+        let errors_delta = telemetry.2.saturating_sub(self.baseline.2);
+        // Treat the stream as stalled when video frames/packets, decoder/transport
+        // errors, or active stream audio (while not paused) arrive without decoded
+        // pictures. Truly idle static screens (no traffic) and paused streams stay quiet.
+        let suspected = frames_fed_since_picture > 0
+            || video_delta > 0
+            || errors_delta > 0
+            || (shown && audio_delta > 0);
+        if !suspected {
+            self.stall_started_at = None;
+            return None;
+        }
+        let started = *self.stall_started_at.get_or_insert(now);
+        let stalled_for = now.saturating_duration_since(started);
+        if self.stage < 1 && stalled_for >= WATCH_STAGE1_KEYFRAME {
+            self.stage = 1;
+            Some(StallAction::RequestKeyframe)
+        } else if self.stage < 2 && stalled_for >= WATCH_STAGE2_PIPELINE_RESET {
+            self.stage = 2;
+            Some(StallAction::ResetPipeline)
+        } else if self.stage < 3 && stalled_for >= WATCH_STAGE3_RECONNECT {
+            self.stage = 3;
+            Some(StallAction::ReconnectWatch)
+        } else {
+            None
+        }
+    }
+}
+
 /// Shows someone's stream: whole frames from the connection, decoded, then
 /// scaled down if they don't fit, and plays its sound.
 fn watch(
@@ -880,11 +1136,13 @@ fn watch(
     mut writer: Writer,
     (max_width, max_height): (u32, u32),
     sound: Sound,
+    paused: bool,
     stop: &AtomicBool,
     report: &mut dyn FnMut(Report),
 ) -> Result<()> {
     let mut receiver = StreamReceiver::start(server, crate::decode::DECODES.to_vec())?;
     receiver.track_decoded();
+    receiver.set_paused(paused);
     let _player = receiver.take_sounds().and_then(|sounds| {
         stream_audio::Player::start(
             sounds,
@@ -901,31 +1159,57 @@ fn watch(
     // shown; one that does goes straight into the shared frame.
     let mut scratch = vec![];
     let mut shown = false;
+    let mut reconnecting_reported = false;
     let mut failures = 0u64;
     let mut consecutive_failures = 0u32;
     let started = Instant::now();
     let mut measured = started;
     let mut last_picture = Instant::now();
-    let mut last_recovery = Instant::now();
+    let mut stall = WatchStallMonitor::new(last_picture, receiver.telemetry());
+    stall.set_paused(paused, receiver.telemetry());
     let (mut input, mut published) = (0u64, 0u64);
     let mut frames_fed_since_picture = 0u32;
     while !stop.load(Ordering::Relaxed) {
-        if last_picture.elapsed() >= Duration::from_secs(5)
-            && last_recovery.elapsed() >= Duration::from_secs(5)
-        {
-            if frames_fed_since_picture > 0 {
+        let now = Instant::now();
+        let telemetry = receiver.telemetry();
+        match stall.poll(now, shown, frames_fed_since_picture, telemetry) {
+            Some(StallAction::RequestKeyframe) => {
+                tracing::info!(
+                    target: "yapfast_stream",
+                    frames_fed = frames_fed_since_picture,
+                    video_pkts = telemetry.0,
+                    audio_pkts = telemetry.1,
+                    errors = telemetry.2,
+                    "watched stream video stalled (stage 1); requesting keyframe via PLI/FIR"
+                );
+                receiver.request_keyframe();
+            }
+            Some(StallAction::ResetPipeline) => {
                 tracing::warn!(
                     target: "yapfast_stream",
                     frames_fed = frames_fed_since_picture,
                     codec = ?decoder.as_ref().map(|d| d.codec()),
-                    "stream decoder stalled without output; resetting decoder and waiting for keyframe"
+                    "watched stream video stalled (stage 2); resetting decoder and RTP pipeline"
                 );
                 decoder = None;
                 waiting = true;
                 frames_fed_since_picture = 0;
+                receiver.reset_video_pipeline();
             }
-            receiver.request_keyframe();
-            last_recovery = Instant::now();
+            Some(StallAction::ReconnectWatch) => {
+                tracing::warn!(
+                    target: "yapfast_stream",
+                    video_pkts = telemetry.0,
+                    audio_pkts = telemetry.1,
+                    errors = telemetry.2,
+                    "watched stream video froze with active media (stage 3); requesting watch reconnect"
+                );
+                report(Report::ReconnectWatch {
+                    reason: "Video stream stalled while audio stayed active".into(),
+                });
+                return Ok(());
+            }
+            None => {}
         }
         if measured.elapsed() >= Duration::from_secs(5) {
             tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64,
@@ -936,11 +1220,29 @@ fn watch(
             match control {
                 Control::Hear(hearing) => sound.hearing.store(hearing, Ordering::Relaxed),
                 Control::Volume(volume) => sound.volume.set(volume),
+                Control::StreamPaused(paused) => {
+                    receiver.set_paused(paused);
+                    stall.set_paused(paused, receiver.telemetry());
+                }
                 _ => {}
             }
         }
-        if let Link::Ended(reason) = receiver.link() {
-            bail!("Lost the stream: {reason}");
+        match receiver.link() {
+            Link::Connecting if shown && !reconnecting_reported => {
+                reconnecting_reported = true;
+                report(Report::WatchReconnecting);
+            }
+            Link::Connected if reconnecting_reported => {
+                reconnecting_reported = false;
+                if shown {
+                    report(Report::Streaming);
+                }
+            }
+            Link::Ended(reason) => {
+                report(Report::ReconnectWatch { reason });
+                return Ok(());
+            }
+            _ => {}
         }
         let Some(frame) = receiver.next(Duration::from_millis(100)) else {
             continue;
@@ -993,8 +1295,10 @@ fn watch(
             }
         };
         let (width, height) = (picture.width, picture.height);
-        let gap = last_picture.elapsed();
-        last_picture = Instant::now();
+        let now_picture = Instant::now();
+        let gap = now_picture.saturating_duration_since(last_picture);
+        last_picture = now_picture;
+        stall.note_picture(now_picture, receiver.telemetry());
         if writer.fits(width, height) && width <= max_width && height <= max_height {
             writer.write_video(picture.i420(), width, height, &mut scratch);
         } else {
@@ -1003,6 +1307,7 @@ fn watch(
         }
         if !shown {
             shown = true;
+            reconnecting_reported = false;
             tracing::info!(width, height, codec = ?frame.codec, "showing the stream");
             report(Report::Streaming);
             tracing::info!(target: "yapfast_stream", elapsed_ms = started.elapsed().as_millis() as u64,
@@ -1025,6 +1330,15 @@ fn next_frame(started: Instant, frame: u64, fps: u32, stop: &AtomicBool) -> bool
         std::thread::sleep(wait);
     }
     !stop.load(Ordering::Relaxed)
+}
+
+/// A late capture can run now, then resumes the original cadence. An old
+/// deadline must not trigger a burst of extra requests to the capturer.
+fn next_capture_index(frame: u64, elapsed: Duration, fps: u32) -> u64 {
+    let elapsed_frames = elapsed.as_nanos() * u128::from(fps) / Duration::from_secs(1).as_nanos();
+    frame
+        .max(u64::try_from(elapsed_frames).unwrap_or(u64::MAX))
+        .saturating_add(1)
 }
 
 fn test_pattern(
@@ -1100,23 +1414,49 @@ pub fn fit(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u3
     )
 }
 
-/// Converts an I420 picture into RGBA pixels of its size.
-fn to_rgba(picture: &I420Buffer, pixels: &mut [u8]) {
+/// Borrows an `I420Buffer`'s planes for scaling and preview packing.
+fn as_i420(picture: &I420Buffer) -> crate::picture::I420<'_> {
     let (y, u, v) = picture.data();
     let (y_stride, u_stride, v_stride) = picture.strides();
-    let (width, height) = (picture.width(), picture.height());
-    yuv_helper::i420_to_abgr(
+    crate::picture::I420 {
+        width: picture.width(),
+        height: picture.height(),
         y,
-        y_stride,
         u,
-        u_stride,
         v,
-        v_stride,
-        pixels,
-        width * 4,
-        width as i32,
-        height as i32,
+        strides: [y_stride, u_stride, v_stride],
+    }
+}
+
+/// Scales `source` into `target`, reusing `target`'s allocation across frames of equal size.
+fn scale_i420_into<'a>(
+    source: &'a mut I420Buffer,
+    target: &'a mut Option<I420Buffer>,
+    width: u32,
+    height: u32,
+) -> &'a mut I420Buffer {
+    if (source.width(), source.height()) == (width, height) {
+        return source;
+    }
+    if target
+        .as_ref()
+        .is_none_or(|buffer| (buffer.width(), buffer.height()) != (width, height))
+    {
+        *target = Some(I420Buffer::new(width, height));
+    }
+    let src = as_i420(source);
+    let scaled = target.as_mut().expect("allocated above");
+    let (y_stride, u_stride, v_stride) = scaled.strides();
+    let (dst_y, dst_u, dst_v) = scaled.data_mut();
+    src.scale_into(
+        dst_y,
+        dst_u,
+        dst_v,
+        [y_stride, u_stride, v_stride],
+        width,
+        height,
     );
+    scaled
 }
 
 // libwebrtc asks the screen sharing portal over D-Bus through GIO, but
@@ -1144,11 +1484,64 @@ fn run_glib() {
 #[derive(Default)]
 struct Captured {
     size: Option<(u32, u32)>,
+    converted: Option<I420Buffer>,
+    scaled: Option<I420Buffer>,
     /// Capture stopped for good, or a frame couldn't be sent.
     failed: Option<String>,
 }
 
+impl Captured {
+    /// A static desktop may return no new frame when the preview is reopened.
+    /// Reuse the last converted or scaled picture without making another copy.
+    fn last_desktop_picture(&self) -> Option<&I420Buffer> {
+        let size = self.size?;
+        let converted = self.converted.as_ref()?;
+        if (converted.width(), converted.height()) == size {
+            Some(converted)
+        } else {
+            self.scaled.as_ref()
+        }
+    }
+}
+
 fn capture_screen(
+    source: Source,
+    sink: Sink,
+    max_width: u32,
+    max_height: u32,
+    stop: &AtomicBool,
+    report: &mut dyn FnMut(Report),
+) -> Result<()> {
+    #[cfg(windows)]
+    let _com = DesktopApartment::open()?;
+    #[cfg(all(windows, hwenc))]
+    let (source, sink) = {
+        let mut source = source;
+        let mut sink = sink;
+        if sink.hardware && windows_capture::supports(&source) {
+            match windows_capture::share(
+                &mut source,
+                &mut sink,
+                (max_width, max_height),
+                stop,
+                report,
+            ) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) if windows_capture::is_source_closed(&error) => {
+                    bail!("Screen sharing stopped.");
+                }
+                Err(error) => {
+                    tracing::warn!(error = format!("{error:#}"), "using CPU desktop capture")
+                }
+            }
+        }
+        (source, sink)
+    };
+    capture_screen_cpu(source, sink, max_width, max_height, stop, report)
+}
+
+fn capture_screen_cpu(
     source: Source,
     sink: Sink,
     max_width: u32,
@@ -1166,12 +1559,12 @@ fn capture_screen(
     let mut frame = 0u64;
     let mut reported = None;
     while next_frame(started, frame, fps, stop) {
+        frame = next_capture_index(frame, started.elapsed(), fps);
         run_glib();
         capture.capture_frame();
         if let Some(next) = &mut switching {
             next.capture_frame();
         }
-        frame += 1;
         let seen = capture.seen();
         if let Some(failure) = &seen.failed {
             bail!(if reported.is_none() && portal_picks() {
@@ -1204,10 +1597,17 @@ fn capture_screen(
                 }
             }
         }
-        let switch = sink
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .check(report)?;
+        let switch = {
+            let seen = capture.seen();
+            let mut sink = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if sink.writer.preview_refresh_requested()
+                && let Some(picture) = seen.last_desktop_picture()
+            {
+                sink.write_preview(picture);
+            }
+            drop(seen);
+            sink.check(report)?
+        };
         if let Some(source) = switch {
             // A switch asked for while another waits replaces it.
             switching = None;
@@ -1277,26 +1677,42 @@ impl Capture {
             };
             Some(found.context("That screen or window is gone.")?)
         };
-        let mut converted: Option<I420Buffer> = None;
         capturer.start_capture(source, move |result| {
             let mut seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             match result {
                 Ok(frame) => {
                     let (width, height) = desktop_size(&frame);
+                    let Captured {
+                        converted, scaled, ..
+                    } = &mut *seen;
                     if converted.as_ref().is_none_or(|picture| {
                         (picture.width(), picture.height()) != (width, height)
                     }) {
-                        converted = Some(I420Buffer::new(width, height));
+                        *converted = Some(I420Buffer::new(width, height));
                     }
                     let picture = converted.as_mut().expect("created above");
+                    let convert_started = (*CAPTURE_PROFILE).then(Instant::now);
                     convert_desktop(&frame, picture);
+                    let scale_started = convert_started.map(|started| {
+                        let done = Instant::now();
+                        eprintln!(
+                            "go-live profile stage=convert us={}",
+                            (done - started).as_micros()
+                        );
+                        Instant::now()
+                    });
                     let size = fit(width, height, max_width, max_height);
-                    let mut scaled = (size != (width, height))
-                        .then(|| picture.scale(size.0 as i32, size.1 as i32));
+                    let shown = scale_i420_into(picture, scaled, size.0, size.1);
+                    if let Some(started) = scale_started {
+                        eprintln!(
+                            "go-live profile stage=scale us={}",
+                            started.elapsed().as_micros()
+                        );
+                    }
                     let taken = into
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .frame(scaled.as_mut().unwrap_or(picture));
+                        .frame(shown);
                     match taken {
                         Ok(()) => seen.size = Some(size),
                         Err(error) => seen.failed = Some(format!("{error:#}")),
@@ -1327,6 +1743,7 @@ impl Capture {
         let captured = Arc::new(Mutex::new(Captured::default()));
         let (into, seen) = (sink.clone(), captured.clone());
         let mut kept: Option<I420Buffer> = None;
+        let mut scaled: Option<I420Buffer> = None;
         let camera = crate::camera::Camera::open_at(
             Some(id),
             (max_width, max_height, fps),
@@ -1343,16 +1760,11 @@ impl Capture {
                 // The camera fits the stream already; an odd size, which
                 // codecs can't take, loses a row or a column.
                 let fitted = fit(size.0, size.1, max_width, max_height);
-                let taken = if fitted == size {
-                    into.lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .frame(picture)
-                } else {
-                    let mut scaled = picture.scale(fitted.0 as i32, fitted.1 as i32);
-                    into.lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .frame(&mut scaled)
-                };
+                let shown = scale_i420_into(picture, &mut scaled, fitted.0, fitted.1);
+                let taken = into
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .frame(shown);
                 let mut seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 match taken {
                     Ok(()) => seen.size = Some(fitted),
@@ -1454,18 +1866,16 @@ fn glance(
     stop: &AtomicBool,
     report: &mut dyn FnMut(Report),
 ) {
+    let mut scratch = Vec::new();
     for &id in screens {
         if stop.load(Ordering::Relaxed) {
             return;
         }
         match glance_at(id, stop) {
-            Ok(Some(mut picture)) => {
+            Ok(Some(picture)) => {
                 let (width, height) = fit(picture.width(), picture.height(), max_width, max_height);
-                if (width, height) != (picture.width(), picture.height()) {
-                    picture = picture.scale(width as i32, height as i32);
-                }
                 let mut rgba = vec![0; (width * height * 4) as usize];
-                to_rgba(&picture, &mut rgba);
+                as_i420(&picture).to_rgba(&mut scratch, &mut rgba, width, height);
                 report(Report::Screen {
                     id,
                     width,
@@ -1481,6 +1891,8 @@ fn glance(
 
 /// A picture of the screen listed by `id`, at its own size.
 fn glance_at(id: u64, stop: &AtomicBool) -> Result<Option<I420Buffer>> {
+    #[cfg(windows)]
+    let _com = DesktopApartment::open()?;
     use livekit::webrtc::desktop_capturer::{
         CaptureError, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions,
     };
@@ -1636,6 +2048,7 @@ impl Worker {
     ) -> Result<(Self, Frames, mpsc::UnboundedReceiver<Report>)> {
         let source = picked(source);
         let frames = Frames::create_i420(PREVIEW_WIDTH, PREVIEW_HEIGHT)?;
+        frames.set_preview_visible(false);
         let (width, height) = bounds(quality.resolution);
         let job = Job::Share {
             source,
@@ -1677,6 +2090,7 @@ impl Worker {
         speakers: Option<String>,
         deafened: bool,
         volume: f32,
+        paused: bool,
     ) -> Result<(Self, Frames, mpsc::UnboundedReceiver<Report>)> {
         let frames = Frames::create_i420(WATCH_WIDTH, WATCH_HEIGHT)?;
         let job = Job::Watch {
@@ -1687,6 +2101,7 @@ impl Worker {
             speakers,
             deafened,
             volume,
+            paused,
         };
         let (worker, reports) = Self::start(&job)?;
         Ok((worker, frames, reports))
@@ -1733,6 +2148,11 @@ impl Worker {
     /// Tells a watching worker how loud to play the stream's sound.
     pub fn volume(&mut self, volume: f32) -> Result<()> {
         self.control(&Control::Volume(volume))
+    }
+
+    /// Tells a watching worker whether Discord reports the stream as paused.
+    pub fn stream_paused(&mut self, paused: bool) -> Result<()> {
+        self.control(&Control::StreamPaused(paused))
     }
 
     /// Hands the worker the server Discord started the stream on.
@@ -2111,6 +2531,15 @@ mod tests {
     }
 
     #[test]
+    fn late_desktop_capture_skips_expired_deadlines() {
+        let elapsed = Duration::from_millis;
+        assert_eq!(next_capture_index(0, elapsed(0), 60), 1);
+        assert_eq!(next_capture_index(1, elapsed(17), 60), 2);
+        assert_eq!(next_capture_index(2, elapsed(100), 60), 7);
+        assert_eq!(next_capture_index(7, elapsed(117), 60), 8);
+    }
+
+    #[test]
     fn fits_frames_with_even_sizes() {
         assert_eq!(fit(1920, 1080, 1280, 720), (1280, 720));
         assert_eq!(fit(3440, 1440, 1280, 720), (1280, 534));
@@ -2136,11 +2565,13 @@ mod tests {
             started: Instant::now(),
             streaming: false,
             preview_due: None,
+            last_local_preview: None,
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
         };
-        let (offers, encoder) = sink.offers(320, 180).unwrap();
+        let probe = I420Buffer::new(320, 180);
+        let (offers, encoder) = sink.offers(Input::I420(&probe)).unwrap();
         eprintln!("offering {offers:?}, encoding with {}", encoder.engine());
         assert_eq!(offers.last(), Some(&Codec::H264));
         let mut order = [Codec::Av1, Codec::H265, Codec::H264].iter();
@@ -2150,7 +2581,7 @@ mod tests {
         );
         assert_eq!(encoder.codec(), offers[0]);
         sink.hardware = false;
-        let (offers, encoder) = sink.offers(320, 180).unwrap();
+        let (offers, encoder) = sink.offers(Input::I420(&probe)).unwrap();
         assert_eq!((offers, encoder.engine()), (vec![Codec::H264], "x264"));
     }
 
@@ -2171,6 +2602,7 @@ mod tests {
             started: Instant::now(),
             streaming: true,
             preview_due: Some(Instant::now()),
+            last_local_preview: None,
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
@@ -2211,10 +2643,12 @@ mod tests {
             started: Instant::now(),
             streaming: false,
             preview_due: None,
+            last_local_preview: None,
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
         };
+        frames.set_preview_visible(false);
         // A 1080p picture, mid-grey: luma and chroma halfway.
         let mut picture = I420Buffer::new(SHARE_WIDTH, SHARE_HEIGHT);
         let (y, u, v) = picture.data_mut();
@@ -2222,6 +2656,19 @@ mod tests {
         u.fill(128);
         v.fill(128);
         sink.frame(&mut picture).unwrap();
+        assert!(frames.take(|_, _, _| ()).is_none());
+
+        // Reopening a preview republishes the last picture even if the
+        // capturer has nothing new to offer.
+        let capture = Captured {
+            size: Some((SHARE_WIDTH, SHARE_HEIGHT)),
+            converted: Some(picture),
+            ..Captured::default()
+        };
+        frames.set_preview_visible(true);
+        assert!(sink.writer.preview_refresh_requested());
+        sink.write_preview(capture.last_desktop_picture().unwrap());
+        assert!(!sink.writer.preview_refresh_requested());
         let (width, height, first) = frames
             .take(|width, height, pixels| (width, height, pixels[..4].to_vec()))
             .unwrap();
@@ -2250,6 +2697,7 @@ mod tests {
             started: Instant::now(),
             streaming: false,
             preview_due: None,
+            last_local_preview: None,
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
@@ -2284,6 +2732,7 @@ mod tests {
             started: Instant::now(),
             streaming: false,
             preview_due: None,
+            last_local_preview: None,
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
@@ -2300,6 +2749,7 @@ mod tests {
     #[test]
     fn previews_a_stream_once_its_picture_shows() {
         let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
+        frames.set_preview_visible(false);
         let (_controls, received) = channel::channel();
         let mut sink = Sink {
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
@@ -2314,6 +2764,7 @@ mod tests {
             started: Instant::now(),
             streaming: false,
             preview_due: Some(Instant::now()),
+            last_local_preview: None,
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
@@ -2325,8 +2776,10 @@ mod tests {
         v.fill(128);
         sink.frame(&mut picture).unwrap();
         assert_eq!(sink.thumbnail, None, "not while the screen is black");
+        assert!(frames.take(|_, _, _| ()).is_none());
         picture.data_mut().0.fill(126);
         sink.frame(&mut picture).unwrap();
+        assert!(frames.take(|_, _, _| ()).is_none());
         let thumbnail = sink.thumbnail.take().expect("a preview");
         let jpeg = thumbnail
             .strip_prefix("data:image/jpeg;base64,")
@@ -2651,9 +3104,7 @@ mod tests {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[test]
     fn desktop_cursor_visibility_filters_hidden_and_transparent_cursors() {
-        use webrtc_sys::desktop_capturer::{
-            cursor_bgra_has_visible_pixel, cursor_info_is_visible,
-        };
+        use webrtc_sys::desktop_capturer::{cursor_bgra_has_visible_pixel, cursor_info_is_visible};
         const CURSOR_SHOWING: u32 = 0x0000_0001;
         const CURSOR_SUPPRESSED: u32 = 0x0000_0002;
 
@@ -2691,7 +3142,10 @@ mod tests {
             .spawn()
             .unwrap();
         let process_job = ProcessJob::attach(&child);
-        assert!(process_job.is_some(), "expected Job Object attachment to succeed");
+        assert!(
+            process_job.is_some(),
+            "expected Job Object attachment to succeed"
+        );
         let stdin = child.stdin.take();
         let pid = child.id();
         let worker = Worker {
@@ -2715,5 +3169,121 @@ mod tests {
                 assert_eq!(waited, WAIT_OBJECT_0, "worker pid {pid} remained active");
             }
         }
+    }
+
+    #[test]
+    fn watch_stall_monitor_escalates_three_stages_and_ignores_idle_stream() {
+        let t0 = Instant::now();
+        let mut monitor = WatchStallMonitor::new(t0, (10, 20, 0));
+
+        // Idle static stream: no video packets, no audio, no errors, no decoder feeds -> no trigger.
+        assert_eq!(
+            monitor.poll(t0 + Duration::from_secs(60), true, 0, (10, 20, 0)),
+            None
+        );
+
+        // After a long static screen (60 s), packet loss / arriving video must start the
+        // stall clock at t_static and step cleanly through Stage 1 -> Stage 2 -> Stage 3
+        // instead of jumping straight to Stage 3.
+        let t_static = t0 + Duration::from_secs(60);
+        assert_eq!(
+            monitor.poll(t_static, true, 0, (15, 20, 0)),
+            None,
+            "first suspected tick only starts the stall clock"
+        );
+        assert_eq!(
+            monitor.poll(t_static + Duration::from_secs(2), true, 0, (18, 20, 0)),
+            None
+        );
+        assert_eq!(
+            monitor.poll(t_static + Duration::from_secs(3), true, 0, (20, 20, 0)),
+            Some(StallAction::RequestKeyframe)
+        );
+        assert_eq!(
+            monitor.poll(t_static + Duration::from_secs(4), true, 0, (25, 20, 0)),
+            None
+        );
+        assert_eq!(
+            monitor.poll(t_static + Duration::from_secs(6), true, 0, (30, 20, 0)),
+            Some(StallAction::ResetPipeline)
+        );
+        assert_eq!(
+            monitor.poll(t_static + Duration::from_secs(12), true, 0, (40, 20, 0)),
+            Some(StallAction::ReconnectWatch)
+        );
+
+        // Delivering a picture resets all recovery stages cleanly.
+        let t1 = t_static + Duration::from_secs(13);
+        monitor.note_picture(t1, (40, 20, 0));
+        assert_eq!(
+            monitor.poll(t1, true, 5, (40, 20, 0)),
+            None,
+            "decoder Ok(None) stall starts at t1"
+        );
+        assert_eq!(
+            monitor.poll(t1 + Duration::from_secs(3), true, 5, (40, 20, 0)),
+            Some(StallAction::RequestKeyframe)
+        );
+
+        // Active stream audio with completely silent video (and not paused) escalates cleanly.
+        let t2 = t1 + Duration::from_secs(10);
+        monitor.note_picture(t2, (50, 100, 0));
+        assert_eq!(monitor.poll(t2, true, 0, (50, 110, 0)), None);
+        assert_eq!(
+            monitor.poll(t2 + Duration::from_secs(3), true, 0, (50, 160, 0)),
+            Some(StallAction::RequestKeyframe)
+        );
+        assert_eq!(
+            monitor.poll(t2 + Duration::from_secs(6), true, 0, (50, 210, 0)),
+            Some(StallAction::ResetPipeline)
+        );
+        assert_eq!(
+            monitor.poll(t2 + Duration::from_secs(12), true, 0, (50, 310, 0)),
+            Some(StallAction::ReconnectWatch)
+        );
+
+        // When Discord marks the stream as paused, no false reconnect occurs even with traffic.
+        let t3 = t2 + Duration::from_secs(20);
+        monitor.set_paused(true, (50, 310, 0));
+        assert_eq!(
+            monitor.poll(t3 + Duration::from_secs(15), true, 3, (80, 500, 5)),
+            None
+        );
+        // Unpausing starts with a fresh baseline and requires a full 3 s stall before Stage 1.
+        monitor.set_paused(false, (80, 500, 5));
+        assert_eq!(
+            monitor.poll(t3 + Duration::from_secs(16), true, 0, (85, 510, 5)),
+            None
+        );
+        assert_eq!(
+            monitor.poll(t3 + Duration::from_secs(19), true, 0, (90, 520, 5)),
+            Some(StallAction::RequestKeyframe)
+        );
+    }
+
+    #[test]
+    fn scale_i420_into_reuses_buffer_across_same_size_frames() {
+        let mut src = I420Buffer::new(16, 16);
+        let mut scratch: Option<I420Buffer> = None;
+
+        // Equal size passes straight through without touching `scratch`.
+        let same = scale_i420_into(&mut src, &mut scratch, 16, 16);
+        assert_eq!((same.width(), same.height()), (16, 16));
+        assert!(scratch.is_none());
+
+        // Downscaling allocates `scratch` once and keeps the same backing buffer across frames.
+        src.data_mut().0.fill(190);
+        let first_ptr = scale_i420_into(&mut src, &mut scratch, 8, 8)
+            .data()
+            .0
+            .as_ptr();
+        src.data_mut().0.fill(90);
+        let second = scale_i420_into(&mut src, &mut scratch, 8, 8);
+        assert_eq!(second.data().0.as_ptr(), first_ptr);
+        assert!(second.data().0.iter().all(|&luma| luma.abs_diff(90) <= 1));
+
+        // Dimension changes replace `scratch` cleanly.
+        let resized = scale_i420_into(&mut src, &mut scratch, 4, 4);
+        assert_eq!((resized.width(), resized.height()), (4, 4));
     }
 }

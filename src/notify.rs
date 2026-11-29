@@ -15,6 +15,7 @@ pub struct Style {
 }
 
 /// Updates the cached toast notification icon to match the selected theme.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn set_icon_theme(accent: slint::Color, foreground: slint::Color) {
     #[cfg(windows)]
     windows::set_icon_theme(accent, foreground);
@@ -76,7 +77,7 @@ fn body(alert: &Alert, style: Style) -> String {
     if style.text || alert.call {
         alert.body.clone()
     } else {
-        "New message".into()
+        yapfast_core::clock::tr("New message", "Новое сообщение").into()
     }
 }
 
@@ -141,7 +142,7 @@ mod linux {
             {
                 hints.insert("image-data", image);
             }
-            let actions = ["default", "Open"];
+            let actions = ["default", yapfast_core::clock::tr("Open", "Открыть")];
             let request = (
                 "Yapfast",
                 0u32,

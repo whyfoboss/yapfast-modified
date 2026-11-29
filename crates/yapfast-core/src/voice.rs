@@ -247,6 +247,8 @@ pub struct State {
     pub warning: Option<String>,
     pub sharing: Option<Sharing>,
     pub watching: Vec<Watching>,
+    /// User ids of watched streams currently reconnecting.
+    pub reconnecting_watches: Vec<String>,
     /// How the next screen share is sent.
     pub quality: StreamQuality,
     /// This account's camera, turned on or starting.
@@ -319,6 +321,7 @@ impl Default for State {
             warning: None,
             sharing: None,
             watching: vec![],
+            reconnecting_watches: vec![],
             quality: StreamQuality::default(),
             camera_phase: CameraPhase::Off,
             can_film: false,
@@ -357,6 +360,7 @@ impl State {
         self.warning = None;
         self.sharing = None;
         self.watching.clear();
+        self.reconnecting_watches.clear();
         self.camera_phase = CameraPhase::Off;
         self.can_film = false;
         self.link = None;
@@ -479,8 +483,13 @@ impl Controller {
                     ),
                     Err(_) => {
                         states.send_modify(|state| {
-                            state.error =
-                                Some("Could not start voice. Restart Yapfast and try again.".into())
+                            state.error = Some(
+                                crate::clock::tr(
+                                    "Could not start voice. Restart Yapfast and try again.",
+                                    "Не удалось запустить голосовой движок. Перезапустите Yapfast и попробуйте снова.",
+                                )
+                                .into(),
+                            )
                         });
                     }
                 }
@@ -641,16 +650,20 @@ async fn join(
                 )
                 .await
             }
-            _ => Err(anyhow::anyhow!("Discord isn't linked on this device.")),
+            _ => Err(anyhow::anyhow!(crate::clock::tr(
+                "Discord isn't linked on this device.",
+                "Discord не привязан на этом устройстве.",
+            ))),
         };
     }
     #[cfg(feature = "matrix")]
     return crate::matrix_voice::call(&calls.session, id, state, commands, snapshots, remembered)
         .await;
     #[cfg(not(feature = "matrix"))]
-    Err(anyhow::anyhow!(
-        "This build of Yapfast has no Matrix voice."
-    ))
+    Err(anyhow::anyhow!(crate::clock::tr(
+        "This build of Yapfast has no Matrix voice.",
+        "В этой сборке Yapfast нет поддержки голоса Matrix.",
+    )))
 }
 
 /// The file in Yapfast's data folder that remembers the chosen devices.
@@ -722,9 +735,10 @@ pub(crate) fn devices(state: &mut State) -> Result<()> {
 pub(crate) fn audio() -> Result<PlatformAudio> {
     crate::leveling::install();
     PlatformAudio::new().map_err(|_| {
-        anyhow::anyhow!(
-            "Audio devices are unavailable. Check your system's audio service and permissions."
-        )
+        anyhow::anyhow!(crate::clock::tr(
+            "Audio devices are unavailable. Check your system's audio service and permissions.",
+            "Аудиоустройства недоступны. Проверьте аудиослужбу системы и разрешения.",
+        ))
     })
 }
 

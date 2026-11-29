@@ -836,6 +836,15 @@ impl Application {
             choices.push(MenuChoice::EditChannel);
         }
         if self.manages(id) {
+            choices.push(MenuChoice::CreateChannel);
+        }
+        if self
+            .server_of(id)
+            .is_some_and(|server| self.manages(&server))
+        {
+            choices.push(MenuChoice::CreateCategory);
+        }
+        if self.manages(id) {
             choices.push(MenuChoice::DeleteChannel);
         }
         choices.push(MenuChoice::CopyId);
@@ -911,7 +920,13 @@ impl Application {
         if !self.menu_choices(&place).contains(&choice) {
             return vec![];
         }
-        let parent = self.category_of(&place);
+        let parent = if kind == ChannelKind::Category {
+            None
+        } else if self.state.is_category(&place) {
+            Some(place.clone())
+        } else {
+            self.category_of(&place)
+        };
         let name = parent
             .as_deref()
             .and_then(|category| {
@@ -921,10 +936,14 @@ impl Application {
             })
             .map(|category| category.name)
             .unwrap_or_default();
-        let kind = match self.state.rooms.iter().find(|room| room.id == place) {
-            Some(room) if room.voice => ChannelKind::Voice,
-            Some(_) => ChannelKind::Text,
-            None => kind,
+        let kind = if kind == ChannelKind::Category {
+            ChannelKind::Category
+        } else {
+            match self.state.rooms.iter().find(|room| room.id == place) {
+                Some(room) if room.voice => ChannelKind::Voice,
+                Some(_) => ChannelKind::Text,
+                None => kind,
+            }
         };
         self.open_channel_dialog(
             &place,

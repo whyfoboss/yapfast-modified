@@ -264,7 +264,6 @@ impl Interaction {
             interacted_message_id: id(&used["interacted_message_id"]),
         })
     }
-
 }
 
 /// A message's poll, its votes as Discord counted them when the message
@@ -779,14 +778,18 @@ pub fn parse(value: &Value) -> Option<Message> {
             let video = kind.starts_with("video/");
             let url: Arc<str> = attachment["url"].as_str()?.into();
             let name = attachment["filename"].as_str()?;
-            let is_voice = shown["flags"].as_u64().unwrap_or(0) & (1 << 13) != 0
-                && kind.starts_with("audio/");
+            let is_voice =
+                shown["flags"].as_u64().unwrap_or(0) & (1 << 13) != 0 && kind.starts_with("audio/");
             let voice_waveform = {
                 use base64::Engine;
                 attachment["waveform"]
                     .as_str()
                     .filter(|encoded| is_voice && encoded.len() <= 344)
-                    .and_then(|encoded| base64::engine::general_purpose::STANDARD.decode(encoded).ok())
+                    .and_then(|encoded| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .ok()
+                    })
                     .filter(|points| !points.is_empty() && points.len() <= 256)
                     .map(Arc::from)
             };

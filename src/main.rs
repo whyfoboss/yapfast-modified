@@ -262,23 +262,36 @@ fn launch(
     )? {
         ui::Exit::Closed => Ok(()),
         // The GPU failed before anything opened the link: the next start does.
-        ui::Exit::UseSoftware(reason) => {
-            relaunch(start.arguments, Some(&reason), start.open_link.as_deref())
-        }
-        ui::Exit::Restart => relaunch(start.arguments, None, None),
+        ui::Exit::UseSoftware(reason) => relaunch(
+            start.arguments,
+            start.background,
+            Some(&reason),
+            start.open_link.as_deref(),
+        ),
+        ui::Exit::Restart => relaunch(start.arguments, false, None, None),
+        ui::Exit::InstallUpdate(package) => ui::launch_update_installer(package, start.arguments),
     }
 }
 
 /// The window system allows one renderer per process, so a failed GPU start,
 /// or a changed renderer setting, continues in a new process after this one
-/// released its session and runtime. `arguments` no longer hold `--renderer`,
-/// so a restart follows the setting, nor `--background`: the window shows.
+/// released its session and runtime. `arguments` no longer hold `--renderer`
+/// or `--background`; `background` preserves `--background` when falling back
+/// to software during autostart.
 #[cfg(feature = "desktop")]
-fn relaunch(arguments: &[String], gpu_failure: Option<&str>, link: Option<&str>) -> Result<()> {
+fn relaunch(
+    arguments: &[String],
+    background: bool,
+    gpu_failure: Option<&str>,
+    link: Option<&str>,
+) -> Result<()> {
     let mut command = std::process::Command::new(
         std::env::current_exe().context("could not find Yapfast to restart it")?,
     );
     command.args(arguments);
+    if background {
+        command.arg("--background");
+    }
     match gpu_failure {
         Some(reason) => command
             .args(["--renderer", "software"])

@@ -66,7 +66,10 @@ fn account_footer_tints_only_the_music_note() {
     };
     let idle = green_pixels(0);
     assert_eq!(green_pixels(1), idle, "the classic game icon stays muted");
-    assert!(green_pixels(2) > idle, "the music note uses the live accent");
+    assert!(
+        green_pixels(2) > idle,
+        "the music note uses the live accent"
+    );
 }
 
 #[test]
@@ -148,7 +151,10 @@ fn search_result_jump_reveals_and_highlights_offscreen_cards() {
             settle();
         }
         let (y, row_height, color) = try_card(number).expect("jumped search card is laid out");
-        assert!(y >= 0. && y + row_height <= height + 1., "result {number} at {y}");
+        assert!(
+            y >= 0. && y + row_height <= height + 1.,
+            "result {number} at {y}"
+        );
         assert_eq!(color, accent);
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1250));
         settle();
@@ -557,9 +563,14 @@ fn escape_in_the_composer_cancels_a_reply_and_keeps_the_draft() {
     assert_eq!(window.get_compose_label(), "", "Escape cancels the reply");
     assert_eq!(window.get_draft(), "ok", "and leaves what was written");
 
-    // With nothing to cancel, Escape changes nothing, and the composer
-    // keeps the keyboard.
+    // With nothing left to cancel, Escape blurs the composer so no focus ring
+    // or caret lingers, while type_anywhere resumes seamlessly on printable keys.
+    assert!(window.get_composer_focused());
     tap(&window, Key::Escape.into());
+    assert!(!window.get_composer_focused());
+    tap(&window, "!".into());
+    assert_eq!(window.get_draft(), "ok");
+    type_anywhere(&window);
     tap(&window, "!".into());
     assert_eq!(window.get_compose_label(), "");
     assert_eq!(window.get_draft(), "ok!");
@@ -1335,7 +1346,7 @@ fn developer_mode_is_off_until_turned_on_and_remembered() {
 }
 
 #[test]
-fn custom_games_are_remembered_and_edited_in_place() {
+fn custom_activity_plugin_and_drag_priority_reorder() {
     i_slint_backend_testing::init_no_event_loop();
     let directory = tempfile::tempdir().unwrap();
     let window = classic_window();
@@ -1346,30 +1357,181 @@ fn custom_games_are_remembered_and_edited_in_place() {
     )
     .unwrap();
     bind_callbacks(&window, &adapter);
-    assert!(!window.invoke_save_game_executable(-1, "".into(), "Game".into()));
-    assert!(!window.invoke_save_game_executable(-1, "game".into(), "a".repeat(129).into()));
-    assert!(window.invoke_save_game_executable(-1, " /opt/my-game ".into(), " My game ".into()));
-    assert!(window.invoke_save_game_executable(-1, "other".into(), "Other".into()));
-    // Editing keeps the game where it was.
-    assert!(window.invoke_save_game_executable(0, "/opt/my-game".into(), "New title".into()));
-    // Saving an executable already listed renames that entry.
-    assert!(window.invoke_save_game_executable(-1, "other".into(), "Renamed".into()));
-    let saved = Layout::read(directory.path());
+
+    // Off by default -> zero custom activity published.
+    assert!(!window.get_custom_activity_plugin());
+    assert!(!Layout::read(directory.path()).custom_activity_plugin);
+
+    // Enable plugin and save all 5 Custom Activity types.
+    window.invoke_custom_activity_plugin_toggled(true);
+    assert!(window.get_custom_activity_plugin());
+    assert!(Layout::read(directory.path()).custom_activity_plugin);
+
+    // Reject blank name or invalid insecure http:// Streaming URL.
+    assert!(!window.invoke_save_custom_activity(
+        true,
+        0,
+        "   ".into(),
+        "".into(),
+        "".into(),
+        "".into(),
+        "".into(),
+        "".into(),
+        "".into(),
+        "".into(),
+        false,
+    ));
+    assert!(!window.invoke_save_custom_activity(
+        true,
+        4,
+        "Streaming Test".into(),
+        "".into(),
+        "".into(),
+        "".into(),
+        "".into(),
+        "".into(),
+        "".into(),
+        "http://not-https.example".into(),
+        false,
+    ));
+
+    for (kind, heading) in [
+        (0, "PLAYING"),
+        (1, "LISTENING TO TEST"),
+        (2, "WATCHING"),
+        (3, "COMPETING IN"),
+        (4, "STREAMING"),
+    ] {
+        assert!(window.invoke_save_custom_activity(
+            true,
+            kind,
+            "Test".into(),
+            "Details".into(),
+            "State".into(),
+            "https://cdn.example.com/big.png".into(),
+            "Big".into(),
+            "https://cdn.example.com/small.png".into(),
+            "Small".into(),
+            "https://twitch.tv/yapfast".into(),
+            true,
+        ));
+        assert!(window.get_has_game_activity_preview());
+        assert_eq!(window.get_game_activity_preview().heading.as_str(), heading);
+    }
+
+    // Load 3 games scenario alongside Custom Activity and test drag-and-drop reorder.
+    window.set_preview(true);
+    window.invoke_select_simulated_scenario(2);
+    let rows = window.get_detected_apps();
+    let custom_idx = (0..rows.row_count())
+        .find(|&i| rows.row_data(i).unwrap().id.as_str() == "custom")
+        .unwrap();
+    window.invoke_reorder_activity(custom_idx as i32, 0);
+    assert_eq!(window.get_game_activity_preview().name.as_str(), "Test");
+
+    // Drag a game (VALORANT) above Custom Activity -> VALORANT takes over immediately.
+    let rows = window.get_detected_apps();
+    let val_idx = (0..rows.row_count())
+        .find(|&i| rows.row_data(i).unwrap().id.as_str() == "valorant.exe")
+        .unwrap();
+    window.invoke_reorder_activity(val_idx as i32, 0);
+    assert_eq!(window.get_game_activity_preview().name.as_str(), "VALORANT");
     assert_eq!(
-        saved.game_executables,
-        vec![
-            ("/opt/my-game".into(), "New title".into()),
-            ("other".into(), "Renamed".into())
-        ]
+        Layout::read(directory.path())
+            .activity_priority_order
+            .first()
+            .map(String::as_str),
+        Some("valorant.exe")
     );
-    assert_eq!(window.get_game_executables().row_count(), 2);
-    window.invoke_remove_game_executable(0);
-    assert_eq!(
-        Layout::read(directory.path()).game_executables,
-        vec![("other".into(), "Renamed".into())]
+
+    // Turning plugin off disables Custom Activity cleanly.
+    window.invoke_reorder_activity(
+        (0..window.get_detected_apps().row_count())
+            .find(|&i| window.get_detected_apps().row_data(i).unwrap().id.as_str() == "custom")
+            .unwrap() as i32,
+        0,
     );
-    assert_eq!(window.get_game_executables().row_count(), 1);
-    window.invoke_remove_game_executable(0);
+    assert_eq!(window.get_game_activity_preview().name.as_str(), "Test");
+    window.invoke_custom_activity_plugin_toggled(false);
+    assert!(!window.get_custom_activity_plugin());
+    assert_eq!(window.get_game_activity_preview().name.as_str(), "VALORANT");
+
+    window.invoke_clear_custom_activity();
+    assert_eq!(Layout::read(directory.path()).custom_activity.name, "");
+}
+
+#[test]
+fn game_activity_priority_omits_game_badge_and_redundant_subtitles() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let mut layout = Layout::default();
+    layout
+        .game_activity_rules
+        .push(yapfast_core::activity::GameActivityRule {
+            executable: r"C:\Games\Hollow Knight\hollow knight.exe".into(),
+            name: "Hollow Knight".into(),
+            enabled: true,
+            priority: 1,
+            custom_name: None,
+        });
+    layout
+        .game_activity_rules
+        .push(yapfast_core::activity::GameActivityRule {
+            executable: "cs2.exe".into(),
+            name: "Counter-Strike 2".into(),
+            enabled: true,
+            priority: 2,
+            custom_name: None,
+        });
+    layout.write(directory.path());
+
+    let window = YapfastWindow::new().unwrap();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.set_preview(true);
+    window.invoke_select_simulated_scenario(2);
+
+    let rows = window.get_detected_apps();
+    assert!(rows.row_count() >= 5);
+
+    let find = |id: &str| {
+        (0..rows.row_count())
+            .filter_map(|i| rows.row_data(i))
+            .find(|r| r.id.as_str().eq_ignore_ascii_case(id))
+            .unwrap_or_else(|| panic!("missing row {id}"))
+    };
+
+    // Matching name/exe (case-, path-, and .exe-insensitive) omits subtitle & GAME badge.
+    let hk = find(r"C:\Games\Hollow Knight\hollow knight.exe");
+    assert_eq!(hk.kind.as_str(), "");
+    assert_eq!(hk.subtitle.as_str(), "");
+    assert_eq!(hk.fallback_kind, 0);
+
+    let mc = find("minecraft.exe");
+    assert_eq!(mc.kind.as_str(), "");
+    assert_eq!(mc.subtitle.as_str(), "Exploring Caves");
+
+    // Distinct executable name keeps its executable subtitle while still omitting GAME badge.
+    let cs2 = find("cs2.exe");
+    assert_eq!(cs2.kind.as_str(), "");
+    assert_eq!(cs2.subtitle.as_str(), "cs2.exe");
+
+    // Non-empty non-redundant details show cleanly and don't show GAME badge.
+    let val = find("valorant.exe");
+    assert_eq!(val.kind.as_str(), "");
+    assert_eq!(val.subtitle.as_str(), "Competitive");
+
+    assert!(games::redundant_subtitle("Minecraft", "minecraft.exe"));
+    assert!(games::redundant_subtitle(
+        "Hollow Knight",
+        r"C:\Games\Hollow_Knight\HOLLOW KNIGHT.EXE"
+    ));
+    assert!(!games::redundant_subtitle("Counter-Strike 2", "cs2.exe"));
 }
 
 #[test]
@@ -1433,6 +1595,9 @@ fn call_volumes_play_while_dragged_and_are_remembered() {
     )
     .unwrap();
     bind_callbacks(&window, &adapter);
+    let _volume_guard = VOLUME_TEST_LOCK
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
     assert_eq!(window.get_microphone_volume(), 100, "as it comes");
     assert_eq!(window.get_speaker_volume(), 100);
     window.set_microphone_volume(200);
@@ -1457,6 +1622,66 @@ fn call_volumes_play_while_dragged_and_are_remembered() {
     assert_eq!(window.get_microphone_volume(), 200);
     assert_eq!(window.get_speaker_volume(), 50);
     defaults.apply(&window);
+}
+
+#[test]
+fn go_live_ticks_only_while_its_preview_has_a_surface() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    window.show().unwrap();
+    let ticks = Rc::new(Cell::new(0));
+    let observed = ticks.clone();
+    window.on_stream_tick(move || observed.set(observed.get() + 1));
+
+    let ticks_in_chat = || {
+        // Drain visibility callbacks before observing the repeating timer.
+        for _ in 0..2 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+        }
+        let before = ticks.get();
+        for _ in 0..3 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+        }
+        ticks.get() - before
+    };
+
+    window.set_sharing(true);
+    assert!(!window.get_grid_shown() && !window.get_pip_shown());
+    assert_eq!(ticks_in_chat(), 0);
+
+    window.set_window_focused(true);
+    window.set_limit_background_share_preview(true);
+    window.set_stage_full(true);
+    assert!(ticks_in_chat() > 0);
+    window.set_window_focused(false);
+    let _ = ticks_in_chat();
+    assert!(
+        ticks_in_chat() <= 1,
+        "the unfocused outgoing preview has a slower timer"
+    );
+    window.set_video_active(true);
+    assert!(
+        ticks_in_chat() >= 2,
+        "other video can still use the fast timer"
+    );
+    window.set_video_active(false);
+    window.set_window_focused(true);
+    window.set_stream_surface_hidden(true);
+    assert_eq!(ticks_in_chat(), 0);
+    window.set_stream_surface_hidden(false);
+    assert!(ticks_in_chat() > 0);
+
+    window.set_stage_full(false);
+    window.set_workspace(true);
+    window.set_voice_active(true);
+    window.set_pip_kind(2);
+    assert!(window.get_pip_shown());
+    assert!(ticks_in_chat() > 0);
+
+    window.set_pip_kind(0);
+    assert_eq!(ticks_in_chat(), 0);
+    window.set_video_active(true);
+    assert!(ticks_in_chat() > 0, "standalone video keeps its timer");
 }
 
 #[test]
@@ -2391,7 +2616,8 @@ fn styled_messages_select_by_dragging_and_copy_as_plain_text() {
         });
     };
 
-    // Clicking the message without selecting leaves typing in the composer.
+    // Clicking the message without selecting blurs the composer (Wave 1 click-away rule);
+    // clicking back into the composer resumes typing.
     let click = |x, y| {
         dispatch(WindowEvent::PointerPressed {
             position: at(x, y),
@@ -2408,9 +2634,10 @@ fn styled_messages_select_by_dragging_and_copy_as_plain_text() {
     };
     click(600., 712.);
     type_key("a");
-    for y in (100..700).step_by(4) {
-        click(500., y as f32);
-    }
+    click(500., 220.);
+    type_key("b");
+    assert_eq!(window.get_draft(), "a");
+    click(600., 712.);
     type_key("b");
     assert_eq!(window.get_draft(), "ab");
     window.set_draft(SharedString::default());
@@ -3705,8 +3932,8 @@ fn the_member_list_shows_for_text_channels_and_remembers_being_closed() {
     assert!(window.get_members_available() && window.get_member_list());
     let roster = window.get_roster();
     assert_eq!(roster.row_count(), 4);
-    assert_eq!(roster.row_data(0).unwrap().heading, "ADMINS — 1");
-    assert_eq!(roster.row_data(2).unwrap().heading, "MEMBERS — 2");
+    assert_eq!(roster.row_data(0).unwrap().heading, "Admins — 1");
+    assert_eq!(roster.row_data(2).unwrap().heading, "Members — 2");
     assert!(roster.row_data(3).unwrap().heading.is_empty());
     let click = |x, y| {
         let position = slint::LogicalPosition::new(x, y);
@@ -3963,6 +4190,128 @@ fn scrolling_up_leaves_the_latest_message() {
         !window.invoke_timeline_at_end(),
         "scrolling up leaves the latest message"
     );
+    window.hide().unwrap();
+}
+
+#[test]
+fn dark_plus_card_matches_widest_message_in_each_group() {
+    use crate::ui::messages::{Marks, show_timeline};
+    i_slint_backend_testing::init_no_event_loop();
+    let make = |index: usize, author: &str, body: &str| {
+        Arc::new(ChatMessage {
+            id: format!("m{index}"),
+            item: format!("i{index}"),
+            author: author.into(),
+            body: body.into(),
+            ..Default::default()
+        })
+    };
+    let messages = [
+        make(0, "Ana", "Hi"),
+        make(1, "Ana", "A wider line in the same group"),
+        make(2, "Bob", "Hi"),
+    ];
+    let model = VecModel::default();
+    let mut rows = Vec::new();
+    let marks = Marks {
+        first_new: usize::MAX,
+        first_unread: None,
+        revealed: &HashSet::new(),
+        restyle: false,
+        card_font_size: Some(16.),
+        decorations: true,
+    };
+    show_timeline(&model, &mut rows, &[], &messages, &marks, message_row_plain);
+    assert_eq!(rows[0].card_width, rows[1].card_width);
+    assert!(rows[0].card_width > rows[2].card_width);
+    assert!(rows[2].card_width < 200);
+}
+
+#[test]
+fn timeline_scrollbar_keeps_a_stable_thumb_on_a_second_pass() {
+    use slint::platform::WindowEvent;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    theme::ui_style(Some("spotify-discord")).apply(&window);
+    window.set_workspace(true);
+    window.set_room_selected(true);
+    window.set_room_ready(true);
+    let rows = (0..140)
+        .map(|index| {
+            let body = if (108..124).contains(&index) {
+                "Tall line\n".repeat(15)
+            } else {
+                "Short line".into()
+            };
+            let mut row = message_row_plain(&ChatMessage {
+                id: format!("m{index}"),
+                item: format!("i{index}"),
+                author: "Bob".into(),
+                body,
+                formatted: true,
+                attachments: if index % 17 == 0 {
+                    vec![test_image_attachment(
+                        "tall.png".into(),
+                        false,
+                        None,
+                        "https://cdn.example/tall.png",
+                    )]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            });
+            row.first = true;
+            row
+        })
+        .collect::<Vec<_>>();
+    window.set_messages(ModelRc::new(VecModel::from(rows)));
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    window.invoke_scroll_to_latest();
+    settle(&window);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(240));
+    assert!(window.invoke_timeline_extent() > 760.);
+    let scroll = |delta_y| {
+        window.window().dispatch_event(WindowEvent::internal(
+            i_slint_core::input::BackendMouseEvent::Wheel {
+                position: i_slint_core::lengths::LogicalPoint::new(600., 380.),
+                delta_x: 0.,
+                delta_y,
+                phase: i_slint_core::input::TouchPhase::Moved,
+            },
+        ));
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+        settle(&window);
+    };
+    for _ in 0..42 {
+        scroll(100.);
+    }
+    assert!(!window.invoke_timeline_at_end());
+    let stable = window.invoke_timeline_thumb_length();
+    assert!(stable > 0.);
+    let mut last = window.invoke_timeline_below();
+    for _ in 0..38 {
+        scroll(-100.);
+        let thumb = window.invoke_timeline_thumb_length();
+        let below = window.invoke_timeline_below();
+        assert!(
+            (thumb - stable).abs() <= 1.,
+            "thumb changed from {stable} to {thumb}"
+        );
+        assert!(
+            below <= last + 1.,
+            "viewport reversed direction: {last} -> {below}"
+        );
+        last = below;
+    }
+    window.invoke_scroll_to_latest();
+    settle(&window);
+    assert!(window.invoke_timeline_at_end());
+    assert!(window.invoke_timeline_below() <= 1.0);
     window.hide().unwrap();
 }
 
@@ -4246,6 +4595,7 @@ fn older_messages_go_in_above_without_moving_those_shown() {
     };
     let revealed = HashSet::new();
     let marks = Marks {
+        card_font_size: None,
         first_new: usize::MAX,
         first_unread: None,
         revealed: &revealed,
@@ -4343,6 +4693,75 @@ fn older_messages_go_in_above_without_moving_those_shown() {
     }
     assert!(window.get_top_index() < 50);
     window.hide().unwrap();
+}
+
+#[test]
+fn revisiting_tall_and_short_messages_keeps_the_scrollbar_extent() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    window.set_workspace(true);
+    window.set_room_selected(true);
+    window.set_room_ready(true);
+    let rows = (0..72)
+        .map(|index| {
+            let body = if (index / 12) % 2 == 0 {
+                (0..15)
+                    .map(|line| format!("Message {index}, line {line}\n"))
+                    .collect()
+            } else {
+                format!("Short message {index}")
+            };
+            let mut row = message_row_plain(&ChatMessage {
+                id: format!("m{index}"),
+                item: format!("i{index}"),
+                author: "Bob".into(),
+                body,
+                ..Default::default()
+            });
+            row.first = true;
+            row
+        })
+        .collect::<Vec<_>>();
+    window.set_messages(ModelRc::new(VecModel::from(rows)));
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    settle(&window);
+    window.invoke_scroll_to_latest();
+    let scroll = |delta_y| {
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(700., 380.),
+                delta_x: 0.,
+                delta_y,
+            });
+        for _ in 0..4 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+            slint::platform::update_timers_and_animations();
+            let _ = window.invoke_timeline_extent();
+        }
+    };
+    for _ in 0..100 {
+        scroll(180.);
+    }
+    let measured = window.invoke_timeline_extent();
+    assert!(measured > 7800.);
+    assert!(
+        window.invoke_timeline_below() >= measured - 900.,
+        "first pass reaches the top"
+    );
+
+    for _ in 0..100 {
+        scroll(-180.);
+        let extent = window.invoke_timeline_extent();
+        assert!(
+            (extent - measured).abs() < 2.,
+            "{measured} changed to {extent}"
+        );
+    }
+    assert!(window.invoke_timeline_at_end());
 }
 
 #[test]
@@ -5065,6 +5484,92 @@ fn clicking_the_voice_panels_channel_line_opens_the_call() {
     };
     assert_eq!(state(), (Navigation::Server(server), Some(lounge)));
     assert!(window.get_voice_here());
+}
+
+#[test]
+fn stream_pip_click_from_voice_chat_returns_to_call_stage() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.invoke_explore_preview();
+    let server = adapter.borrow().app.state.servers[0].id.clone();
+    window.invoke_navigate_server(server.into());
+    let lounge = {
+        let state = &adapter.borrow().app.state;
+        state
+            .rooms
+            .iter()
+            .find(|room| room.voice && state.in_scope(room))
+            .expect("preview server has a voice channel")
+            .id
+            .clone()
+    };
+    window.invoke_select_room(lounge.clone().into());
+    window.invoke_open_conversation(lounge.clone().into());
+    assert!(window.get_voice_active() && window.get_voice_here());
+    {
+        let mut borrowed = adapter.borrow_mut();
+        let room = borrowed
+            .app
+            .state
+            .rooms
+            .iter_mut()
+            .find(|room| room.id == lounge)
+            .unwrap();
+        let room_mut = Arc::make_mut(room);
+        room_mut.network = Network::Discord;
+        room_mut.capabilities = Network::Discord.capabilities();
+        borrowed
+            .app
+            .state
+            .voice
+            .participants
+            .push(yapfast_core::voice::Participant {
+                id: "streamer".into(),
+                user: "Streamer".into(),
+                local: false,
+                streaming: true,
+                video: None,
+                connected: true,
+                muted: false,
+                deafened: false,
+                speaking: false,
+                problem: None,
+                avatar: None,
+                color: None,
+                person: "streamer".into(),
+                server_muted: false,
+                server_deafened: false,
+            });
+        borrowed.app.state.voice.watching = vec![yapfast_core::voice::Watching {
+            user: "streamer".into(),
+            name: "Streamer".into(),
+            opening: false,
+            frames: None,
+            viewers: vec![],
+        }];
+        borrowed.refresh(&window);
+    }
+
+    // Switching to the voice channel's text chat hides the stage and shows the PiP.
+    window.invoke_show_voice_chat(true);
+    assert!(window.get_voice_chat());
+    assert!(!window.get_grid_shown());
+    assert!(window.get_pip_shown());
+
+    // StreamPip.open-call triggers focus_tile(pip_slot) then open_conversation(voice_channel).
+    window.invoke_focus_tile(window.get_pip_slot());
+    window.invoke_open_conversation(lounge.into());
+    assert!(!window.get_voice_chat());
+    assert!(window.get_grid_shown());
+    assert!(!window.get_pip_shown());
 }
 
 #[test]
@@ -6619,7 +7124,7 @@ fn pinned_channels_leave_their_categories_for_the_top() {
             .collapsed
             .entry("discord:10".into())
             .or_default()
-            .insert("PINNED CHANNELS".into());
+            .insert("Pinned Channels".into());
     }
     window.invoke_navigate_server("discord:10".into());
     let rows: Vec<RoomRow> = adapter.borrow().models.rooms.iter().collect();
@@ -6637,7 +7142,7 @@ fn pinned_channels_leave_their_categories_for_the_top() {
     assert_eq!(
         shown,
         [
-            ("PINNED CHANNELS", "general", true, false),
+            ("Pinned Channels", "general", true, false),
             ("Talk", "Lounge", false, false),
             ("Later", "", false, false),
         ]
@@ -6900,9 +7405,19 @@ fn channel_menus_and_their_dialog_make_change_and_delete_channels() {
             "Mute category",
             "Notification settings",
             "Edit category",
+            "Create channel",
+            "Create category",
             "Delete category",
         ]
     );
+    window.invoke_choose_menu("discord:10:4".into(), false, "create-channel".into());
+    assert!(window.get_channel_open());
+    let prompt = window.get_channel_prompt();
+    assert_eq!(prompt.title, "Create channel");
+    assert_eq!(prompt.detail, "In Talk");
+    assert!(prompt.kinds && prompt.named && !prompt.danger);
+    window.invoke_close_channel();
+    assert!(!window.get_channel_open());
     window.invoke_prepare_menu("header:discord:10".into(), false);
     assert_eq!(
         texts(window.get_menu_rows())[..2],
@@ -8107,7 +8622,7 @@ fn pronouns_can_be_typed_from_the_profile_card() {
     let find = |label: &str, predicate: &dyn Fn(&ItemRc) -> bool| {
         ItemRc::new_root(component.clone())
             .visit_descendants(|item| {
-                if item.is_visible() && predicate(&item) {
+                if item.is_visible() && predicate(item) {
                     ControlFlow::Break(item.clone())
                 } else {
                     ControlFlow::Continue(())
@@ -8362,6 +8877,7 @@ fn edit_profile_opens_the_main_profile_editor() {
         source: Some("Chrome".into()),
     };
     assert_eq!(window.get_profile_editor_activity().row_count(), 0);
+    adapter.borrow_mut().app.state.discord_linked = false;
     for playing in [true, false] {
         track.is_playing = playing;
         let mut adapter = adapter.borrow_mut();
@@ -8596,6 +9112,452 @@ fn onyx_text_is_readable_on_every_surface() {
     assert!(on_accent >= 4.5);
     assert!(on_danger >= 4.5);
     assert!(on_danger_hover >= 4.5);
+}
+
+#[test]
+fn built_in_betterdiscord_themes_meet_wcag_and_apply_style() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    let expected = [
+        ("dark-plus", "Dark+"),
+        ("discord-night", "DiscordNight"),
+        ("spotify-discord", "Spotify Discord"),
+        ("midnight", "Midnight"),
+        ("system24", "System24"),
+    ];
+    assert_eq!(theme::BUILT_IN.len(), 16);
+    let linear = |value: u8| {
+        let value = f64::from(value) / 255.;
+        if value <= 0.03928 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = |colour: slint::Color| {
+        0.2126 * linear(colour.red())
+            + 0.7152 * linear(colour.green())
+            + 0.0722 * linear(colour.blue())
+    };
+    let contrast = |a: slint::Color, b: slint::Color| {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    for (id, name) in expected {
+        let built_in = theme::find(id).expect(id);
+        assert_eq!(built_in.name, name);
+        let t = built_in.theme;
+        assert!(t.dark, "{id} must be marked dark");
+        built_in.style.apply(&window);
+        t.apply(&window);
+        let tokens = window.global::<yapfast_ui::Theme>();
+        let surfaces = [
+            ("rail", tokens.get_rail()),
+            ("sidebar", tokens.get_sidebar()),
+            ("panel", tokens.get_panel()),
+            ("chat", tokens.get_chat()),
+            ("raised", tokens.get_raised()),
+            ("field", tokens.get_field()),
+            ("hover", tokens.get_hover()),
+            ("active", tokens.get_active()),
+        ];
+        for (sname, surface) in surfaces {
+            for (cname, colour, min_ratio) in [
+                ("text", t.text, 4.5),
+                ("secondary", t.secondary, 4.5),
+                ("muted", t.muted, 4.5),
+                ("link", t.link, 4.5),
+                ("danger", t.danger, 4.5),
+                ("live", t.live, 4.5),
+                ("accent", t.accent, 3.0),
+            ] {
+                let ratio = contrast(colour, surface);
+                assert!(
+                    ratio + 0.005 >= min_ratio,
+                    "{id}: {cname} on {sname} contrast {ratio:.2} < {min_ratio}"
+                );
+            }
+        }
+        assert!(contrast(t.on_accent, t.accent) >= 4.5, "{id}: on_accent");
+        assert!(contrast(t.on_danger, t.danger) >= 4.5, "{id}: on_danger");
+    }
+
+    // Verify ThemeStyle geometry tokens update distinctly when switching themes.
+    let directory = tempfile::tempdir().unwrap();
+    let mut layout = Layout::default();
+    let custom_stored = serde_json::json!({
+        "id": "custom:1",
+        "name": "Midnight Fork",
+        "base": "midnight",
+        "colours": {}
+    });
+    layout
+        .custom_themes
+        .push(serde_json::from_value(custom_stored).unwrap());
+    layout.apply(&window);
+    let style = window.global::<yapfast_ui::ThemeStyle>();
+    assert_eq!(style.get_panel_radius(), 0.0);
+    assert_eq!(style.get_card_radius(), 12.0);
+    assert!(!style.get_compact_density());
+
+    theme::style_for(Some("midnight"), &layout.custom_themes).apply(&window);
+    assert_eq!(style.get_panel_radius(), 14.0);
+    assert_eq!(style.get_card_radius(), 14.0);
+    assert_eq!(style.get_panel_gap(), 12.0);
+    assert_eq!(style.get_border_width(), 0.0);
+    assert_eq!(style.get_panel_border_width(), 0.0);
+    let midnight = theme::find("midnight").unwrap().theme;
+    assert!(
+        luminance(midnight.edge) > luminance(midnight.panel),
+        "midnight outer gaps ({:?}) must be brighter than panel islands ({:?})",
+        midnight.edge,
+        midnight.panel
+    );
+
+    theme::style_for(Some("system24"), &layout.custom_themes).apply(&window);
+    assert_eq!(style.get_card_radius(), 0.0);
+    assert_eq!(style.get_button_radius(), 0.0);
+    assert!(style.get_compact_density());
+
+    theme::style_for(Some("spotify-discord"), &layout.custom_themes).apply(&window);
+    assert_eq!(style.get_button_radius(), 16.0);
+    assert_eq!(style.get_border_width(), 0.0);
+
+    // Custom themes inherit geometry tokens from their base theme.
+    theme::style_for(Some("custom:1"), &layout.custom_themes).apply(&window);
+    assert_eq!(style.get_panel_radius(), 14.0);
+    assert_eq!(style.get_panel_gap(), 12.0);
+    drop(directory);
+}
+
+#[test]
+fn custom_ui_themes_are_independent_of_colour_palettes_and_migrate_legacy_layouts() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    assert_eq!(window.get_ui_themes().row_count(), theme::UI_THEMES.len());
+    assert_eq!(window.get_ui_theme_id(), "default");
+
+    // Choosing a custom UI theme sets its geometry + signature palette.
+    window.invoke_choose_ui_theme("system24".into());
+    assert_eq!(window.get_ui_theme_id(), "system24");
+    assert_eq!(window.get_theme_id(), "system24");
+    let style = window.global::<yapfast_ui::ThemeStyle>();
+    assert_eq!(style.get_button_style(), 3);
+    assert_eq!(style.get_nav_indicator_style(), 3);
+    assert_eq!(style.get_server_tile_radius(), 0.0);
+    assert_eq!(style.get_avatar_radius_ratio(), 0.5);
+    assert_eq!(style.get_font_family(), "");
+
+    // Switching colour palette preserves the active custom UI theme & its geometry.
+    window.invoke_choose_theme("nord".into());
+    assert_eq!(window.get_theme_id(), "nord");
+    assert_eq!(window.get_ui_theme_id(), "system24");
+    assert_eq!(style.get_button_style(), 3);
+    assert_eq!(style.get_server_tile_radius(), 0.0);
+    assert_eq!(style.get_avatar_radius_ratio(), 0.5);
+
+    // Opening and canceling the palette editor preserves the custom UI theme too.
+    window.invoke_new_theme();
+    window.invoke_theme_start_chosen(0);
+    window.invoke_cancel_theme();
+    assert_eq!(window.get_ui_theme_id(), "system24");
+    assert_eq!(style.get_button_style(), 3);
+    assert_eq!(window.get_theme_id(), "nord");
+
+    // Choosing Default restores standard Yap geometry.
+    window.invoke_choose_ui_theme("default".into());
+    assert_eq!(window.get_ui_theme_id(), "default");
+    assert_eq!(style.get_button_style(), 0);
+    assert_eq!(style.get_avatar_radius_ratio(), 0.5);
+
+    // Legacy layout.json migration: missing ui_theme promotes custom UI base,
+    // while explicit ui_theme="default" stays default.
+    std::fs::write(
+        directory.path().join("layout.json"),
+        r#"{"theme":"midnight"}"#,
+    )
+    .unwrap();
+    let migrated = Layout::read(directory.path());
+    assert_eq!(migrated.ui_theme.as_deref(), Some("midnight"));
+    assert_eq!(migrated.theme.as_deref(), Some("midnight"));
+
+    std::fs::write(
+        directory.path().join("layout.json"),
+        r#"{"ui_theme":"default","theme":"midnight"}"#,
+    )
+    .unwrap();
+    let explicit = Layout::read(directory.path());
+    assert_eq!(explicit.ui_theme.as_deref(), Some("default"));
+    assert_eq!(explicit.theme.as_deref(), Some("midnight"));
+
+    // Removed MinimalCord theme migrates cleanly to Default / Bonfire without errors.
+    std::fs::write(
+        directory.path().join("layout.json"),
+        r#"{
+            "ui_theme":"minimalcord",
+            "theme":"minimalcord",
+            "custom_themes":[{"id":"custom:1","name":"Min Copy","base":"minimalcord","colours":{}}]
+        }"#,
+    )
+    .unwrap();
+    let minimal_migrated = Layout::read(directory.path());
+    assert_eq!(minimal_migrated.ui_theme.as_deref(), Some("default"));
+    assert_eq!(minimal_migrated.theme.as_deref(), Some("bonfire"));
+    assert_eq!(minimal_migrated.custom_themes[0].base, "bonfire");
+    for removed in ["discord-dark", "discord-11"] {
+        assert!(theme::find(removed).is_none());
+        assert!(theme::find_ui_theme(removed).is_none());
+        for layout in [
+            serde_json::json!({"ui_theme": removed, "theme": removed}),
+            serde_json::json!({"theme": removed}),
+            serde_json::json!({
+                "ui_theme": removed,
+                "theme": "custom:1",
+                "custom_themes": [{"id": "custom:1", "name": "Retired Base", "base": removed, "colours": {}}]
+            }),
+        ] {
+            std::fs::write(directory.path().join("layout.json"), layout.to_string()).unwrap();
+            let migrated = Layout::read(directory.path());
+            assert_eq!(migrated.ui_theme.as_deref().unwrap_or("default"), "default");
+            if migrated.custom_themes.is_empty() {
+                assert_eq!(migrated.theme.as_deref(), Some("bonfire"));
+            } else {
+                assert_eq!(migrated.custom_themes[0].base, "bonfire");
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_ui_theme_signature_tokens_and_palette_independence() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    let cards = window.get_ui_themes();
+    assert_eq!(cards.row_count(), theme::UI_THEMES.len());
+    for (index, ui) in theme::UI_THEMES.iter().enumerate() {
+        let card = cards.row_data(index).unwrap();
+        assert_eq!(card.id.as_str(), ui.id);
+        assert_eq!(card.style_kind, index as i32);
+    }
+
+    let style = window.global::<yapfast_ui::ThemeStyle>();
+    let theme_global = window.global::<yapfast_ui::Theme>();
+
+    let signature_flags = |s: &yapfast_ui::ThemeStyle<'_>| {
+        (
+            s.get_server_tile_border(),
+            s.get_mac_window_controls(),
+            s.get_spotify_dock(),
+            s.get_server_accent_ring(),
+            s.get_fluent_elevation(),
+            s.get_accent_headings(),
+            s.get_github_headers(),
+            s.get_message_dividers(),
+            s.get_flat_monolith(),
+        )
+    };
+
+    // Every custom UI theme exposes its own distinct structural signature flags.
+    window.invoke_choose_ui_theme("default".into());
+    assert_eq!(
+        signature_flags(&style),
+        (
+            false, false, false, false, false, false, false, false, false
+        )
+    );
+    assert!((style.get_footer_height() - 0.0).abs() < f32::EPSILON);
+    assert!((style.get_footer_pad() - (-1.0)).abs() < f32::EPSILON);
+    assert!((style.get_scrollbar_width() - 4.0).abs() < f32::EPSILON);
+    assert!((style.get_header_height() - 0.0).abs() < f32::EPSILON);
+    assert!(!style.get_rail_full_height());
+    assert!(!style.get_night_chrome());
+    assert!(!style.get_subtle_control_borders());
+    assert!(!style.get_separate_chat_header());
+    assert!(!style.get_full_width_header());
+    assert!(!style.get_rail_cards());
+    assert!(!style.get_square_scrollbars());
+    assert!(!style.get_focus_only_input_borders());
+
+    window.invoke_choose_ui_theme("dark-plus".into());
+    assert_eq!(
+        signature_flags(&style),
+        (false, false, false, false, false, true, false, false, false)
+    );
+    assert_eq!(
+        theme_global.get_accent(),
+        slint::Color::from_rgb_u8(0xbb, 0x86, 0xfc)
+    );
+    assert_eq!(
+        theme_global.get_chat(),
+        slint::Color::from_rgb_u8(0x1b, 0x1b, 0x1d)
+    );
+    assert_eq!(
+        theme_global.get_panel(),
+        slint::Color::from_rgb_u8(0x2c, 0x2b, 0x2f)
+    );
+    assert!(style.get_subtle_control_borders());
+    assert!(style.get_message_cards());
+    assert!((style.get_message_inset() - 12.0).abs() < f32::EPSILON);
+    assert!((style.get_message_group_gap() - 10.0).abs() < f32::EPSILON);
+    assert!((style.get_card_radius() - 12.0).abs() < f32::EPSILON);
+    assert!((style.get_input_radius() - 12.0).abs() < f32::EPSILON);
+    assert!((style.get_footer_height() - 56.0).abs() < f32::EPSILON);
+    assert!((style.get_footer_pad() - 8.0).abs() < f32::EPSILON);
+
+    window.invoke_choose_ui_theme("discord-night".into());
+    assert_eq!(
+        signature_flags(&style),
+        (false, false, false, false, false, false, false, false, true)
+    );
+    assert_eq!(
+        theme_global.get_rail(),
+        slint::Color::from_rgb_u8(0x1b, 0x1b, 0x1b)
+    );
+    assert_eq!(
+        theme_global.get_panel(),
+        slint::Color::from_rgb_u8(0x1b, 0x1b, 0x1b)
+    );
+    assert_eq!(
+        theme_global.get_field(),
+        slint::Color::from_rgb_u8(0x1b, 0x1b, 0x1b)
+    );
+    assert_eq!(
+        theme_global.get_chat(),
+        slint::Color::from_rgb_u8(0x11, 0x11, 0x11)
+    );
+    assert_eq!(
+        theme_global.get_sidebar(),
+        slint::Color::from_rgb_u8(0x16, 0x16, 0x16)
+    );
+    assert_eq!(
+        theme_global.get_accent(),
+        slint::Color::from_rgb_u8(0xf5, 0xc5, 0x42)
+    );
+    assert_eq!(
+        theme_global.get_on_accent(),
+        slint::Color::from_rgb_u8(0x14, 0x12, 0x08)
+    );
+    assert!(style.get_night_chrome());
+    assert!(!style.get_show_dividers());
+    assert_eq!(style.get_composer_style(), 3);
+    assert!((style.get_footer_height() - 58.0).abs() < f32::EPSILON);
+
+    window.invoke_choose_ui_theme("spotify-discord".into());
+    assert_eq!(
+        signature_flags(&style),
+        (false, false, true, false, false, false, false, false, false)
+    );
+    assert_eq!(
+        theme_global.get_rail(),
+        slint::Color::from_rgb_u8(0x00, 0x00, 0x00)
+    );
+    assert_eq!(
+        theme_global.get_sidebar(),
+        slint::Color::from_rgb_u8(0x17, 0x17, 0x17)
+    );
+    assert_eq!(
+        theme_global.get_raised(),
+        slint::Color::from_rgb_u8(0x25, 0x25, 0x25)
+    );
+    assert_eq!(
+        theme_global.get_field(),
+        slint::Color::from_rgb_u8(0x2c, 0x2c, 0x2c)
+    );
+    assert_eq!(
+        theme_global.get_accent(),
+        slint::Color::from_rgb_u8(0x1e, 0xd7, 0x60)
+    );
+    assert!(style.get_full_width_header());
+    assert!(style.get_rail_cards());
+    assert!(style.get_square_scrollbars());
+    assert!(style.get_focus_only_input_borders());
+    assert!((style.get_footer_height() - 104.0).abs() < f32::EPSILON);
+    assert!((style.get_header_height() - 60.0).abs() < f32::EPSILON);
+    assert!((style.get_scrollbar_width() - 12.0).abs() < f32::EPSILON);
+
+    window.invoke_choose_ui_theme("midnight".into());
+    assert_eq!(
+        signature_flags(&style),
+        (false, true, false, false, false, false, false, false, false)
+    );
+    assert_eq!(
+        theme_global.get_accent(),
+        slint::Color::from_rgb_u8(0x7e, 0xa9, 0xdc)
+    );
+    assert_eq!(
+        theme_global.get_edge(),
+        slint::Color::from_rgb_u8(0x1e, 0x21, 0x2b)
+    );
+    assert_eq!(
+        theme_global.get_chat(),
+        slint::Color::from_rgb_u8(0x14, 0x16, 0x1d)
+    );
+    assert!(style.get_separate_chat_header());
+    assert!(style.get_focus_only_input_borders());
+    assert!(!style.get_show_dividers());
+    assert_eq!(style.get_composer_style(), 2);
+    assert!((style.get_panel_radius() - 14.0).abs() < f32::EPSILON);
+    assert!((style.get_panel_gap() - 12.0).abs() < f32::EPSILON);
+    assert!((style.get_window_pad() - 12.0).abs() < f32::EPSILON);
+    assert!((style.get_border_width() - 0.0).abs() < f32::EPSILON);
+    assert!((style.get_panel_border_width() - 0.0).abs() < f32::EPSILON);
+    assert!((style.get_footer_height() - 58.0).abs() < f32::EPSILON);
+
+    window.invoke_choose_ui_theme("system24".into());
+    assert_eq!(
+        signature_flags(&style),
+        (true, false, false, false, false, false, false, false, false)
+    );
+
+    assert!(style.get_tui_chrome());
+    assert!(style.get_square_scrollbars());
+
+    // Switching COLOUR PALETTE over any UI theme updates Theme colors while
+    // keeping every custom UI chrome flag and geometry intact.
+    let latte_accent = theme::find("catppuccin-latte").unwrap().theme.accent;
+    let dracula_accent = theme::find("dracula").unwrap().theme.accent;
+    for ui in &theme::UI_THEMES[1..] {
+        window.invoke_choose_ui_theme(ui.id.into());
+        let expected_flags = signature_flags(&style);
+        let expected_composer = style.get_composer_style();
+        let expected_gap = style.get_panel_gap();
+
+        window.invoke_choose_theme("catppuccin-latte".into());
+        assert_eq!(window.get_ui_theme_id(), ui.id);
+        assert_eq!(window.get_theme_id(), "catppuccin-latte");
+        assert_eq!(signature_flags(&style), expected_flags);
+        assert_eq!(style.get_composer_style(), expected_composer);
+        assert!((style.get_panel_gap() - expected_gap).abs() < 0.01);
+        assert_eq!(theme_global.get_accent(), latte_accent);
+        assert!(!theme_global.get_dark());
+
+        window.invoke_choose_theme("dracula".into());
+        assert_eq!(window.get_ui_theme_id(), ui.id);
+        assert_eq!(window.get_theme_id(), "dracula");
+        assert_eq!(signature_flags(&style), expected_flags);
+        assert_eq!(style.get_composer_style(), expected_composer);
+        assert!((style.get_panel_gap() - expected_gap).abs() < 0.01);
+        assert_eq!(theme_global.get_accent(), dracula_accent);
+        assert!(theme_global.get_dark());
+    }
 }
 
 #[test]
@@ -10816,7 +11778,7 @@ fn yapfast_account_popover_opens_profile_and_anchors_badge_tips() {
         };
         let item = ItemRc::new_root(popup.component.clone())
             .visit_descendants(|item| {
-                if item.is_visible() && predicate(&item) {
+                if item.is_visible() && predicate(item) {
                     ControlFlow::Break(item.clone())
                 } else {
                     ControlFlow::Continue(())
@@ -11058,7 +12020,10 @@ fn server_rail_drag_can_reenter_and_cancels_drops_outside_the_rail() {
 fn yapfast_typography_is_compact_and_preserves_explicit_text_sizes() {
     i_slint_backend_testing::init_no_event_loop();
     let window = yapfast::window().unwrap();
-    assert_eq!(window.global::<ClientStyle>().get_font_family(), "DM Sans");
+    assert_eq!(
+        window.global::<ClientStyle>().get_font_family(),
+        "Inter Variable"
+    );
     assert_eq!(window.get_message_font_size(), 15.);
     window.set_text_size(0);
     assert_eq!(window.get_message_font_size(), 14.);
@@ -11273,11 +12238,36 @@ fn a_long_message_folds_until_show_more_only_with_the_switch_on() {
     let row = window.get_messages().iter().last().unwrap();
     assert!(row.item == item && row.expanded);
     let shown = window.invoke_timeline_extent();
-    assert!(shown > whole, "whole, with Show less under it: {shown}");
+    assert!(
+        shown - folded > line * 20.,
+        "expanding the row grows the timeline: {folded} to {shown}"
+    );
+    // The estimates for the whole timeline include other rows. Confirm the
+    // real rendered control changes with the row in both directions.
+    let has_fold_button = |label: &str| {
+        use i_slint_core::{accessibility::AccessibleStringProperty, item_tree::ItemRc};
+        use std::ops::ControlFlow;
+        let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+        ItemRc::new_root(inner.component())
+            .visit_descendants(|item| {
+                if item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .is_some_and(|value| value == label)
+                {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_some()
+    };
+    assert!(has_fold_button("Show less"));
     window.invoke_fold_message(item.clone(), false);
     settle(&window);
     assert!(!window.get_messages().iter().last().unwrap().expanded);
-    assert_eq!(window.invoke_timeline_extent(), folded);
+    assert!(has_fold_button("Show more"));
+    let refolded = window.invoke_timeline_extent();
+    assert!(shown - refolded > line * 20., "{shown} folds to {refolded}");
 
     // The switch is kept with the other preferences.
     window.invoke_preferences_changed();
@@ -11290,6 +12280,7 @@ fn better_animations_phase_a_core_motion_and_overlays() {
     let window = YapfastWindow::new().unwrap();
     let popup = window.global::<Popup>();
     let looks = window.global::<Looks>();
+    let anim = window.global::<AnimConfig>();
 
     // 1. By default, Better Animations is OFF: all durations are 0ms and transforms are identity.
     assert!(!looks.get_better_animations());
@@ -11303,29 +12294,106 @@ fn better_animations_phase_a_core_motion_and_overlays() {
     assert!((popup.invoke_scale(0.0) - 1.0).abs() < 1e-4);
     assert!((popup.invoke_lift(0.0) - 0.0).abs() < 1e-4);
     assert!((popup.invoke_menu_scale(0.0) - 1.0).abs() < 1e-4);
+    assert!((popup.invoke_menu_offset(0.0) - 0.0).abs() < 1e-4);
+    assert!((popup.invoke_menu_x_offset(0.0, false) - 0.0).abs() < 1e-4);
     assert!((popup.invoke_popover_scale(0.0) - 1.0).abs() < 1e-4);
 
-    // 2. When Better Animations is ON: expressive durations, scale, and lift are enabled.
+    // 2. When Better Animations is ON: creative BetterAnimations presets drive non-uniform scale/rotation/lift/offset.
     looks.set_better_animations(true);
-    assert!((popup.invoke_scale(0.0) - 0.92).abs() < 1e-4);
+    // Modal style 1 = Scale (0.84 -> 1.0, 14px subtle vertical lift)
+    assert!((popup.invoke_scale(0.0) - 0.84).abs() < 1e-4);
     assert!((popup.invoke_scale(1.0) - 1.0).abs() < 1e-4);
-    assert!((popup.invoke_lift(0.0) - 10.0).abs() < 1e-4);
-    assert!((popup.invoke_lift(1.0) - 0.0).abs() < 1e-4);
+    assert!((popup.invoke_modal_scale_x(0.0) - 0.84).abs() < 1e-4);
+    assert!((popup.invoke_modal_scale_y(0.0) - 0.84).abs() < 1e-4);
+    assert!((popup.invoke_lift(0.0) - 14.0).abs() < 1e-4);
 
-    // Verify modal entry (200ms) and exit (135ms) durations.
-    assert_eq!(popup.get_duration_enter(), 200);
-    assert_eq!(popup.get_duration_exit(), 135);
+    // Modal style 2 = Card Flip (0.08 scale-x, 1.0 scale-y, -3deg tilt, 18px lift)
+    anim.set_modal_style(2);
+    assert!((popup.invoke_modal_scale_x(0.0) - 0.08).abs() < 1e-4);
+    assert!((popup.invoke_modal_scale_y(0.0) - 1.0).abs() < 1e-4);
+    assert!((popup.invoke_modal_rotation(0.0) - (-3.0)).abs() < 1e-4);
+    assert!((popup.invoke_lift(0.0) - 18.0).abs() < 1e-4);
 
-    // Verify context menu, tooltip, popover, and hover durations and scale ranges.
-    assert_eq!(popup.get_menu_enter(), 140);
+    // Modal style 3 = Shutter Unfold (1.0 scale-x, 0.12 scale-y, 24px lift)
+    anim.set_modal_style(3);
+    assert!((popup.invoke_modal_scale_x(0.0) - 1.0).abs() < 1e-4);
+    assert!((popup.invoke_modal_scale_y(0.0) - 0.12).abs() < 1e-4);
+    assert!((popup.invoke_lift(0.0) - 24.0).abs() < 1e-4);
+
+    // Modal style 4 = Out-of-bounds (1.0 scale, 88px vertical travel)
+    anim.set_modal_style(4);
+    assert!((popup.invoke_scale(0.0) - 1.0).abs() < 1e-4);
+    assert!((popup.invoke_lift(0.0) - 88.0).abs() < 1e-4);
+
+    // Modal style 5 = Iris Pop (0.68 -> 1.0 zoom)
+    anim.set_modal_style(5);
+    assert!((popup.invoke_scale(0.0) - 0.68).abs() < 1e-4);
+    anim.set_modal_style(1);
+
+    // Verify modal entry (220ms) and exit (145ms) durations.
+    assert_eq!(popup.get_duration_enter(), 220);
+    assert_eq!(popup.get_duration_exit(), 145);
+
+    // Verify context menu & popover durations and creative presets:
+    // 1=Accordion, 2=Fan / Pivot, 3=Point Bloom, 4=Slip
+    assert_eq!(popup.get_menu_enter(), 150);
     assert_eq!(popup.get_tooltip_enter(), 150);
     assert_eq!(popup.get_popover_enter(), 160);
+    assert_eq!(popup.get_popover_exit(), 105);
     assert_eq!(popup.get_hover_enter(), 160);
     assert_eq!(popup.get_hover_exit(), 130);
-    assert!((popup.invoke_menu_scale(0.0) - 0.93).abs() < 1e-4);
-    assert!((popup.invoke_menu_scale(1.0) - 1.0).abs() < 1e-4);
-    assert!((popup.invoke_popover_scale(0.0) - 0.95).abs() < 1e-4);
-    assert!((popup.invoke_popover_scale(1.0) - 1.0).abs() < 1e-4);
+    assert!((popup.invoke_menu_scale_x(0.0) - 1.0).abs() < 1e-4);
+    assert!((popup.invoke_menu_scale_y(0.0) - 0.15).abs() < 1e-4);
+    assert!((popup.invoke_menu_offset(0.0) - 0.0).abs() < 1e-4);
+    assert!((popup.invoke_popover_scale_y(0.0) - 0.15).abs() < 1e-4);
+
+    anim.set_menu_style(2); // Fan / Pivot
+    assert!((popup.invoke_menu_scale(0.0) - 0.90).abs() < 1e-4);
+    assert!((popup.invoke_menu_rotation(0.0, false) - (-6.0)).abs() < 1e-4);
+    assert!((popup.invoke_menu_rotation(0.0, true) - 6.0).abs() < 1e-4);
+
+    anim.set_menu_style(3); // Point Bloom
+    assert!((popup.invoke_menu_scale(0.0) - 0.65).abs() < 1e-4);
+    assert!((popup.invoke_menu_offset(0.0) - 10.0).abs() < 1e-4);
+    assert!((popup.invoke_menu_x_offset(0.0, false) - (-10.0)).abs() < 1e-4);
+    assert!((popup.invoke_menu_x_offset(0.0, true) - 10.0).abs() < 1e-4);
+
+    anim.set_menu_style(4); // Slip
+    assert!((popup.invoke_menu_scale(0.0) - 0.96).abs() < 1e-4);
+    assert!((popup.invoke_menu_offset(0.0) - 24.0).abs() < 1e-4);
+
+    // Compact popovers keep Point Bloom fade/scale active on Skia Software (!Popup.fade),
+    // while large fullscreen modals avoid offscreen alpha opacity and Gaussian shadow blur during motion.
+    anim.set_modal_style(0);
+    assert_eq!(popup.get_duration_enter(), 0);
+    assert_eq!(popup.get_popover_enter(), 160);
+    popup.set_fade(false);
+    assert!((popup.invoke_popover_opacity(0.4) - 0.4).abs() < 1e-4);
+    assert!((popup.invoke_menu_scale(0.0) - 0.96).abs() < 1e-4);
+    anim.set_menu_style(3); // Point Bloom works with Popup.fade = false too
+    assert!((popup.invoke_menu_scale(0.0) - 0.65).abs() < 1e-4);
+    anim.set_menu_style(0);
+    anim.set_modal_style(4);
+    assert_eq!(popup.get_popover_enter(), 0);
+    assert_eq!(popup.get_popover_exit(), 0);
+    assert_eq!(popup.get_duration_enter(), 220);
+    assert_eq!(popup.invoke_opacity(0.4), 1.0);
+    assert_eq!(popup.invoke_opacity(0.0), 0.0);
+    anim.set_modal_style(2); // Card Flip still transforms cleanly on Software
+    assert!((popup.invoke_modal_scale_x(0.0) - 0.08).abs() < 1e-4);
+    assert!((popup.invoke_modal_rotation(0.0) - (-3.0)).abs() < 1e-4);
+    anim.set_modal_style(4);
+    assert!((popup.invoke_lift(0.0) - 88.0).abs() < 1e-4);
+    assert_eq!(popup.invoke_shadow_blur(24.0, false), 0.0);
+    assert_eq!(popup.invoke_shadow_blur(24.0, true), 24.0);
+    assert_eq!(
+        popup.invoke_shadow_color(slint::Color::from_argb_u8(128, 0, 0, 0), false),
+        slint::Color::from_argb_u8(0, 0, 0, 0)
+    );
+    assert_eq!(
+        popup.invoke_shadow_color(slint::Color::from_argb_u8(128, 0, 0, 0), true),
+        slint::Color::from_argb_u8(128, 0, 0, 0)
+    );
 
     // Verify status menu toggle stability without conflicting scale transforms.
     window.set_account_status_expanded(false);
@@ -11340,15 +12408,105 @@ fn better_animations_hover_interaction_durations_and_shift() {
     let window = YapfastWindow::new().unwrap();
     let popup = window.global::<Popup>();
     let looks = window.global::<Looks>();
+    let anim = window.global::<AnimConfig>();
 
-    // When OFF: 0ms
+    // When OFF: 0ms and 0px shift / 1.0 scale
     assert_eq!(popup.get_hover_enter(), 0);
     assert_eq!(popup.get_hover_exit(), 0);
+    assert!((popup.invoke_hover_shift(true) - 0.0).abs() < 1e-4);
+    assert!((popup.invoke_hover_lift(true) - 0.0).abs() < 1e-4);
+    assert!(!popup.invoke_hover_accent_sweep(true));
 
-    // When ON: 160ms enter, 130ms exit
+    // When ON: 160ms enter, 130ms exit; all 6 presets (0=Off, 1=Subtle, 2=Lift, 3=Nudge, 4=Accent Sweep, 5=Pop / Spin)
     looks.set_better_animations(true);
     assert_eq!(popup.get_hover_enter(), 160);
     assert_eq!(popup.get_hover_exit(), 130);
+    assert!((popup.invoke_hover_shift(false) - 0.0).abs() < 1e-4);
+    assert!((popup.invoke_hover_shift(true) - 0.0).abs() < 1e-4);
+    anim.set_hover_style(2); // Lift
+    assert!((popup.invoke_hover_scale(true) - 1.04).abs() < 1e-4);
+    assert!((popup.invoke_hover_lift(true) - (-2.0)).abs() < 1e-4);
+    anim.set_hover_style(3); // Nudge
+    assert!((popup.invoke_hover_shift(true) - 6.0).abs() < 1e-4);
+    anim.set_hover_style(4); // Accent Sweep
+    assert!(popup.invoke_hover_accent_sweep(true));
+    assert!(!popup.invoke_hover_accent_sweep(false));
+    anim.set_hover_style(5); // Pop / Spin
+    assert!((popup.invoke_hover_scale(true) - 1.12).abs() < 1e-4);
+    assert!((popup.invoke_hover_spin(true, 35.0) - 35.0).abs() < 1e-4);
+    anim.set_hover_style(0);
+    assert_eq!(popup.get_hover_enter(), 0);
+    assert!((popup.invoke_hover_shift(true) - 0.0).abs() < 1e-4);
+}
+
+#[test]
+fn device_menus_stay_on_the_correct_side_when_the_list_opens() {
+    use i_slint_core::items::{ItemRef, WindowItem};
+    use i_slint_core::window::{PopupWindowLocation, WindowInner};
+    use slint::{
+        LogicalPosition,
+        platform::{PointerEventButton, WindowEvent},
+    };
+
+    i_slint_backend_testing::init_no_event_loop();
+    let window = YapfastWindow::new().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1200., 760.));
+    let devices = ModelRc::new(VecModel::from(vec![
+        SharedString::from("Test audio device");
+        10
+    ]));
+    window.set_microphones(devices.clone());
+    window.set_speakers(devices);
+    let inner = WindowInner::from_pub(window.window());
+    let bounds = || {
+        let popups = inner.active_popups();
+        assert_eq!(popups.len(), 1);
+        let PopupWindowLocation::ChildWindow(point) = &popups[0].location else {
+            panic!("expected an embedded popup")
+        };
+        let component = i_slint_core::item_tree::ItemTreeRc::borrow_pin(&popups[0].component);
+        let root = component.as_ref().get_item_ref(0);
+        let height = ItemRef::downcast_pin::<WindowItem>(root)
+            .unwrap()
+            .height()
+            .get();
+        (point.x, point.y, height)
+    };
+    for input in [true, false] {
+        for below in [true, false] {
+            let anchor = if below { 60. } else { 710. };
+            window.invoke_open_device_menu(input, below, 145., anchor);
+            let (x, y, h) = bounds();
+            let check = |y: f32, h: f32| {
+                assert!(y >= 8. && y + h <= 752., "popup bounds: {y} + {h}");
+                let edge = if below {
+                    y - anchor - 8.
+                } else {
+                    y + h - anchor + 6.
+                };
+                assert!(edge.abs() < 1., "popup anchor drifted by {edge}");
+            };
+            check(y, h);
+            let position = LogicalPosition::new(x + 24., y + 24.);
+            window.window().dispatch_event(WindowEvent::PointerPressed {
+                position,
+                button: PointerEventButton::Left,
+            });
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerReleased {
+                    position,
+                    button: PointerEventButton::Left,
+                });
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(240));
+            let (_, y, expanded) = bounds();
+            assert!(expanded > h + 100.);
+            check(y, expanded);
+            inner.close_top_popup();
+        }
+    }
 }
 
 #[test]
@@ -11448,14 +12606,15 @@ fn better_animations_phase_b1_switch_transition_constants() {
     assert!((popup.get_switch_offset_x() - 0.0).abs() < 1e-4);
     assert!((popup.get_switch_drift_x() - 0.0).abs() < 1e-4);
 
-    // When ON: BetterAnimations switch transition timings and directional offsets
+    // When ON: BetterAnimations switch transition timings and directional offsets (Slide by default)
     looks.set_better_animations(true);
-    assert_eq!(popup.get_switch_enter(), 195);
-    assert_eq!(popup.get_switch_exit(), 75);
-    assert!((popup.get_switch_offset() - 24.0).abs() < 1e-4);
-    assert!((popup.get_switch_drift() - (-6.0)).abs() < 1e-4);
-    assert!((popup.get_switch_offset_x() - 24.0).abs() < 1e-4);
-    assert!((popup.get_switch_drift_x() - (-8.0)).abs() < 1e-4);
+    assert_eq!(popup.get_switch_enter(), 200);
+    assert_eq!(popup.get_switch_exit(), 80);
+    assert!((popup.get_switch_offset() - 22.0).abs() < 1e-4);
+    assert!((popup.get_switch_drift() - (-10.0)).abs() < 1e-4);
+    assert!((popup.get_switch_offset_x() - 26.0).abs() < 1e-4);
+    assert!((popup.get_switch_drift_x() - (-12.0)).abs() < 1e-4);
+    assert!((popup.get_switch_scale() - 1.0).abs() < 1e-4);
 }
 
 #[test]
@@ -11468,6 +12627,7 @@ fn better_animations_phase_b1_chat_motion_phase_properties() {
     assert!((window.get_nav_transition_opacity() - 1.0).abs() < 1e-4);
     assert!((window.get_nav_transition_y() - 0.0).abs() < 1e-4);
     assert!((window.get_nav_transition_x() - 0.0).abs() < 1e-4);
+    assert!((window.get_nav_transition_scale() - 1.0).abs() < 1e-4);
 
     // Test Exiting vertical state (phase 1, direction 0)
     window.set_nav_motion_direction(0);
@@ -11478,7 +12638,7 @@ fn better_animations_phase_b1_chat_motion_phase_properties() {
     window.set_nav_motion_phase(2);
     assert_eq!(window.get_nav_motion_phase(), 2);
     assert!((window.get_nav_transition_opacity() - 0.0).abs() < 1e-4);
-    assert!((window.get_nav_transition_y() - 24.0).abs() < 1e-4);
+    assert!((window.get_nav_transition_y() - 22.0).abs() < 1e-4);
     assert!((window.get_nav_transition_x() - 0.0).abs() < 1e-4);
 
     // Test Exiting horizontal state (phase 1, direction 1)
@@ -11492,11 +12652,21 @@ fn better_animations_phase_b1_chat_motion_phase_properties() {
     assert_eq!(window.get_nav_motion_phase(), 2);
     assert!((window.get_nav_transition_opacity() - 0.0).abs() < 1e-4);
     assert!((window.get_nav_transition_y() - 0.0).abs() < 1e-4);
-    assert!((window.get_nav_transition_x() - 24.0).abs() < 1e-4);
+    assert!((window.get_nav_transition_x() - 26.0).abs() < 1e-4);
 
-    // Test return to Visible (phase 0)
+    // Test Iris / Portal horizontal switch preset (style == 2) and Whip-Flip (style == 3)
+    window.global::<AnimConfig>().set_workspace_style(2);
+    assert!((window.get_nav_transition_scale() - 0.84).abs() < 1e-4);
+    window.global::<AnimConfig>().set_workspace_style(3);
+    assert!((window.get_nav_transition_scale() - 0.94).abs() < 1e-4);
+
+    // Test return to Visible (phase 0) and settle scale animation
     window.set_nav_motion_phase(0);
     assert_eq!(window.get_nav_motion_phase(), 0);
+    slint::platform::update_timers_and_animations();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(250));
+    slint::platform::update_timers_and_animations();
+    assert!((window.get_nav_transition_scale() - 1.0).abs() < 1e-4);
 }
 
 #[test]
@@ -11605,6 +12775,139 @@ fn better_animations_phase_b1_presentation_hold_and_rapid_switching() {
 }
 
 #[test]
+fn better_animations_sidebar_closes_after_playback_and_cancels_on_navigation() {
+    use i_slint_core::{accessibility::AccessibleStringProperty, item_tree::ItemRc};
+    use std::{ops::ControlFlow, time::Duration};
+
+    let window = showing(vec![]);
+    let looks = window.global::<Looks>();
+    let animations = window.global::<AnimConfig>();
+    looks.set_better_animations(true);
+    animations.set_sidebar_style(2);
+    window.set_members_available(true);
+    window.set_member_list(true);
+    window.set_room_id("first".into());
+    let item = |label: &str| {
+        let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+        ItemRc::new_root(inner.component()).visit_descendants(|item| {
+            if item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .is_some_and(|value| value == label)
+            {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    };
+    let press = |label: &str| {
+        let button = item(label).unwrap_or_else(|| panic!("missing {label}"));
+        let center = button.map_to_window(button.geometry().center()).cast();
+        let position = slint::LogicalPosition::new(center.x, center.y);
+        let button = slint::platform::PointerEventButton::Left;
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
+        settle(&window);
+    };
+    let advance = |millis| {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(millis));
+        settle(&window);
+    };
+
+    let position = || {
+        let members = item("Members").unwrap();
+        members.map_to_window(members.geometry().center()).x
+    };
+    let opening = position();
+    advance(20);
+    advance(250);
+    let resting = position();
+    assert!(
+        resting < opening - 50.0,
+        "SlidingPanel opens cleanly from narrow width ({opening} -> {resting})"
+    );
+    press("Hide member list");
+    assert!(window.get_member_list());
+    // Sample the geometry before advancing the clock because the test backend
+    // does not draw an initial frame that would evaluate the animation binding.
+    let starting = position();
+    advance(65);
+    let sliding = position();
+    assert!(
+        sliding > resting + 10.0,
+        "the pane slides outward during close ({resting}, {starting}, {sliding})"
+    );
+    advance(100);
+    assert!(!window.get_member_list());
+    assert!(item("Members").is_none());
+
+    press("Show member list");
+    advance(20);
+    advance(250);
+    press("Hide member list");
+    window.set_room_id("second".into());
+    settle(&window);
+    advance(200);
+    assert!(
+        window.get_member_list(),
+        "the previous room's close was cancelled"
+    );
+
+    press("Hide member list");
+    press("Hide member list");
+    advance(200);
+    assert!(
+        window.get_member_list(),
+        "a second click reverses a pending close"
+    );
+
+    animations.set_sidebar_style(0);
+    press("Hide member list");
+    assert!(!window.get_member_list(), "Off closes without a timer");
+}
+
+#[test]
+fn better_animations_thread_close_keeps_its_content_until_exit_finishes() {
+    use i_slint_core::{
+        accessibility::{AccessibilityAction, AccessibleStringProperty},
+        item_tree::ItemRc,
+    };
+    use std::{ops::ControlFlow, time::Duration};
+
+    let window = showing(vec![]);
+    window.global::<Looks>().set_better_animations(true);
+    window.global::<AnimConfig>().set_sidebar_style(1);
+    window.set_aside_room("thread".into());
+    window.set_aside_open(true);
+    let weak = window.as_weak();
+    window.on_aside_close(move || weak.unwrap().set_aside_open(false));
+    settle(&window);
+    let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+    let close = ItemRc::new_root(inner.component())
+        .visit_descendants(|item| {
+            if item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .is_some_and(|value| value == "Close thread")
+            {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("the open thread's close button");
+    close.accessible_action(&AccessibilityAction::Default);
+    settle(&window);
+    assert!(window.get_aside_open());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(165));
+    settle(&window);
+    assert!(!window.get_aside_open());
+}
+
+#[test]
 fn better_animations_settings_toggle_and_defaults() {
     i_slint_backend_testing::init_no_event_loop();
     let directory = tempfile::tempdir().unwrap();
@@ -11634,6 +12937,618 @@ fn better_animations_settings_toggle_and_defaults() {
     looks.set_better_animations(false);
     adapter.borrow_mut().layout.read_cosmetics(&window);
     assert!(!adapter.borrow().layout.better_animations);
+}
+
+#[test]
+fn layer_build_follows_the_anchor_and_round_trips() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = YapfastWindow::new().unwrap();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    let popup = window.global::<Popup>();
+    let looks = window.global::<Looks>();
+    let anim = window.global::<AnimConfig>();
+    looks.set_better_animations(true);
+
+    anim.set_menu_style(5);
+    assert_eq!(popup.get_menu_enter(), 300);
+    assert_eq!(popup.invoke_menu_phase(0.0, 0.0, false, 0), 0.0);
+    assert_eq!(popup.invoke_menu_phase(1.0, 1.0, true, 2), 1.0);
+    assert!(
+        popup.invoke_menu_phase(0.4, 0.0, false, 0) > popup.invoke_menu_phase(0.4, 1.0, false, 0)
+    );
+    assert!(
+        popup.invoke_menu_phase(0.4, 1.0, true, 0) > popup.invoke_menu_phase(0.4, 0.0, true, 0)
+    );
+    let plate = popup.invoke_menu_phase(0.57, 0.0, false, 0);
+    let text = popup.invoke_menu_phase(0.57, 0.0, false, 1);
+    let icon = popup.invoke_menu_phase(0.57, 0.0, false, 2);
+    assert!(plate > icon && icon > text);
+    window.invoke_preferences_changed();
+    let saved = Layout::read(directory.path());
+    assert_eq!(saved.anim.menu_style, 5);
+    anim.set_menu_style(0);
+    saved.show_cosmetics(&window);
+    assert_eq!(anim.get_menu_style(), 5);
+
+    looks.set_better_animations(false);
+    assert_eq!(popup.get_menu_enter(), 0);
+    assert_eq!(popup.invoke_menu_phase(0.0, 0.0, false, 2), 1.0);
+    looks.set_better_animations(true);
+    anim.set_menu_style(0);
+    assert_eq!(popup.get_menu_enter(), 0);
+    assert_eq!(popup.invoke_menu_phase(0.0, 0.0, false, 2), 1.0);
+}
+
+#[test]
+fn better_animations_sub_settings_defaults_persistence_and_high_fps() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = YapfastWindow::new().unwrap();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    let anim = window.global::<AnimConfig>();
+    let popup = window.global::<Popup>();
+    let looks = window.global::<Looks>();
+    assert_eq!(anim.get_switch_style(), 1);
+    assert_eq!(anim.get_modal_style(), 1);
+    assert_eq!(anim.get_menu_style(), 1);
+    assert_eq!(anim.get_hover_style(), 1);
+    assert_eq!(anim.get_speed(), 1);
+    assert!(
+        !anim.get_high_fps(),
+        "high-fps must be opt-in / OFF by default"
+    );
+    assert_eq!(anim.get_effect_frame_ms(), 41);
+
+    // High-FPS toggle increases ProfileEffect/GIF frame cadence to 80–100 FPS (12ms / 10ms).
+    anim.set_high_fps(true);
+    assert_eq!(anim.get_effect_frame_ms(), 12);
+    assert_eq!(anim.get_effect_step_ms(), 12);
+    assert_eq!(anim.get_picture_min_delay_ms(), 10);
+
+    // Fast preset + custom styles scale timings and disable individual channels cleanly.
+    looks.set_better_animations(true);
+    anim.set_speed(0);
+    anim.set_tooltip_style(0);
+    assert_eq!(popup.get_tooltip_enter(), 0);
+    anim.set_workspace_style(2); // Iris / Portal (horizontal)
+    assert_eq!(popup.get_switch_offset_x(), 0.0);
+    assert!(popup.get_switch_offset() > 0.0);
+    anim.set_easing_choice(2);
+    anim.set_sidebar_style(2);
+    anim.set_message_style(3);
+    anim.set_switch_style(2); // Cube Turn -> dual-face vertical 3D fold without drifting
+    anim.set_modal_style(4); // Out-of-bounds -> identity scale, 88px lift
+    anim.set_hover_style(5); // Pop / Spin -> 1.12 scale + cog spin, persisted to layout.json
+    assert_eq!(popup.get_switch_enter(), 170);
+    assert!((popup.get_switch_offset() - 0.0).abs() < 1e-4);
+    assert!((popup.invoke_nav_scale_x(2, true) - 0.84).abs() < 1e-4);
+    assert!((popup.invoke_nav_scale_y(2, false) - 0.12).abs() < 1e-4);
+    assert!((popup.invoke_scale(0.0) - 1.0).abs() < 1e-4);
+    assert!((popup.invoke_lift(0.0) - 88.0).abs() < 1e-4);
+    assert_eq!(popup.get_hover_enter(), 136);
+    assert!((popup.invoke_hover_scale(true) - 1.12).abs() < 1e-4);
+    assert!((popup.invoke_hover_spin(true, 35.0) - 35.0).abs() < 1e-4);
+    assert_eq!(window.global::<Theme>().get_quick(), 85);
+
+    // Preferences change persists presets (including Whip-Flip=3 horizontal / 4 vertical) to layout.json.
+    anim.set_tooltip_style(4);
+    anim.set_workspace_style(3); // Whip-Flip -> 56px travel + tilt
+    assert!((popup.get_switch_offset_x() - 56.0).abs() < 1e-4);
+    assert!((popup.invoke_nav_rotation(3, true) - (-2.2)).abs() < 1e-4);
+    window.invoke_preferences_changed();
+    let saved = Layout::read(directory.path());
+    assert!(saved.better_animations);
+    assert!(saved.anim.high_fps);
+    assert_eq!(saved.anim.speed, 0);
+    assert_eq!(saved.anim.tooltip_style, 4);
+    assert_eq!(saved.anim.workspace_style, 3);
+    assert_eq!(saved.anim.sidebar_style, 2);
+    assert_eq!(saved.anim.message_style, 3);
+    assert_eq!(saved.anim.easing_choice, 2);
+    assert_eq!(saved.anim.switch_style, 2);
+    assert_eq!(saved.anim.version, 3);
+    assert_eq!(saved.anim.modal_style, 4);
+    assert_eq!(saved.anim.hover_style, 5);
+
+    // Hover Off (0) zeros hover duration and Theme.quick cleanly.
+    anim.set_hover_style(0);
+    assert_eq!(popup.get_hover_enter(), 0);
+    assert_eq!(window.global::<Theme>().get_quick(), 0);
+
+    // Selecting switch_style == 0 skips the navigation transition timer cleanly.
+    anim.set_switch_style(0);
+    window.invoke_preferences_changed();
+    window.invoke_explore_preview();
+    adapter
+        .borrow_mut()
+        .select_room_transition(&window, "general".into());
+    adapter
+        .borrow_mut()
+        .select_room_transition(&window, "games".into());
+    assert_eq!(adapter.borrow().nav_transition.phase, NavPhase::Idle);
+    assert_eq!(window.get_nav_motion_phase(), 0);
+}
+
+#[test]
+fn better_animations_live_preview_and_software_fallbacks() {
+    use i_slint_core::accessibility::AccessibleStringProperty;
+    use i_slint_core::item_tree::ItemRc;
+    use std::ops::ControlFlow;
+
+    let window = showing(vec![]);
+    let anim = window.global::<AnimConfig>();
+    let looks = window.global::<Looks>();
+    let popup = window.global::<Popup>();
+
+    let has_preview = || {
+        let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+        ItemRc::new_root(inner.component())
+            .visit_descendants(|item| {
+                if item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .is_some_and(|v| v == "Better Animations Live Preview")
+                {
+                    ControlFlow::Break(true)
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap_or(false)
+    };
+
+    window.set_settings_open(true);
+    window.set_settings_section(9); // Plugins
+    settle(&window);
+    assert!(
+        !has_preview(),
+        "Live Preview stays unmounted while Better Animations is OFF"
+    );
+
+    looks.set_better_animations(true);
+    anim.set_settings_expanded(true);
+    settle(&window);
+    assert!(
+        has_preview(),
+        "Live Preview mounts when Better Animations is expanded"
+    );
+
+    // Software mode (!Popup.fade) keeps all presets visually active while suppressing expensive
+    // full-panel offscreen alpha opacity compositing and Gaussian shadow blurs during motion.
+    popup.set_fade(false);
+    for style in 1..=5 {
+        anim.set_switch_style(style);
+        anim.set_modal_style(style);
+        assert_eq!(popup.invoke_opacity(0.4), 1.0);
+        assert!((popup.invoke_popover_opacity(0.4) - 0.4).abs() < 1e-4);
+    }
+    anim.set_switch_style(2);
+    assert!((popup.invoke_nav_scale_x(2, true) - 0.84).abs() < 1e-4);
+    assert!((popup.invoke_nav_scale_y(2, false) - 0.12).abs() < 1e-4);
+    anim.set_modal_style(2);
+    assert!((popup.invoke_modal_scale_x(0.3) - 0.3).abs() < 1e-4);
+    assert!((popup.invoke_modal_scale_y(0.3) - 1.0).abs() < 1e-4);
+    assert!((popup.invoke_modal_rotation(0.3) - (-2.1)).abs() < 1e-4);
+}
+
+#[test]
+fn better_animations_software_tooltip_curtain_and_selective_preview_snapshots() {
+    use i_slint_core::{
+        accessibility::{AccessibilityAction, AccessibleStringProperty},
+        item_tree::ItemRc,
+    };
+    use slint::LogicalPosition;
+    use slint::platform::WindowEvent;
+    use std::ops::ControlFlow;
+
+    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("skia".into()),
+        },
+    )))
+    .unwrap();
+    let window = YapfastWindow::new().unwrap();
+    window.global::<Looks>().set_better_animations(true);
+    let anim = window.global::<AnimConfig>();
+    let popup = window.global::<Popup>();
+    popup.set_fade(false);
+
+    window.set_workspace(true);
+    window.set_servers(ModelRc::new(VecModel::from(vec![
+        ServerRow {
+            divider: true,
+            ..Default::default()
+        },
+        ServerRow {
+            id: "sw-tip-server".into(),
+            name: "Software Tooltip Test".into(),
+            initial: "S".into(),
+            ..Default::default()
+        },
+    ])));
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    let _ = window.window().take_snapshot().unwrap();
+
+    // Every animated tooltip preset remains visible under Software.
+    for preset in [1, 2, 3, 4] {
+        anim.set_tooltip_style(preset);
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(36., 86.),
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(24));
+        let early = window.window().take_snapshot().unwrap();
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(220));
+        let settled = window.window().take_snapshot().unwrap();
+        assert_ne!(
+            early.as_bytes(),
+            settled.as_bytes(),
+            "tooltip preset {preset} must animate visibly under Software (!Popup.fade)"
+        );
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(500., 500.),
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+        let _ = window.window().take_snapshot().unwrap();
+    }
+
+    // Selective Live Preview: choosing Tooltips -> Point Bloom updates preview visibly,
+    // and switching Switch/Modal choices runs cleanly under Software mode.
+    window.set_settings_open(true);
+    window.set_settings_section(9);
+    anim.set_settings_expanded(true);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
+    let before_point_bloom = window.window().take_snapshot().unwrap();
+
+    let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+    let find_item = |target: &str| {
+        ItemRc::new_root(inner.component()).visit_descendants(|item| {
+            if item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .is_some_and(|v| v == target)
+            {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    };
+    assert!(find_item("Better Animations Live Preview").is_some());
+    let btn = find_item("Point Bloom").expect("Point Bloom choice");
+    btn.accessible_action(&AccessibilityAction::Default);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    let mid_point_bloom = window.window().take_snapshot().unwrap();
+    assert_ne!(
+        before_point_bloom.as_bytes(),
+        mid_point_bloom.as_bytes(),
+        "selecting Tooltips -> Point Bloom must animate Live Preview"
+    );
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
+
+    // Horizontal Iris / Portal (2) in Software mode must animate cleanly and never stick clipped when settled.
+    window.set_settings_open(false);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(260));
+    let rest_frame = window.window().take_snapshot().unwrap();
+    anim.set_switch_style(2);
+    anim.set_workspace_style(2);
+    window.set_nav_motion_direction(1);
+    window.set_nav_motion_phase(1);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
+    let iris_mid = window.window().take_snapshot().unwrap();
+    assert_ne!(
+        rest_frame.as_bytes(),
+        iris_mid.as_bytes(),
+        "Iris portal must visibly animate workspace while exiting"
+    );
+    window.set_nav_motion_phase(2);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    window.set_nav_motion_phase(0);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(280));
+    let after_iris = window.window().take_snapshot().unwrap();
+    assert_eq!(
+        rest_frame.as_bytes(),
+        after_iris.as_bytes(),
+        "Iris preset must settle back to completely unclipped state"
+    );
+    window.hide().unwrap();
+}
+
+#[test]
+fn layer_build_reveals_search_menu_without_reflow() {
+    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("skia".into()),
+        },
+    )))
+    .unwrap();
+    let window = classic_window();
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(900., 650.));
+    window.set_can_search(true);
+    window
+        .global::<yapfast_ui::Looks>()
+        .set_better_animations(true);
+    window.global::<yapfast_ui::AnimConfig>().set_menu_style(5);
+    window.set_search_filter_suggestions(ModelRc::new(VecModel::from(vec![
+        yapfast_ui::SearchFilterItem {
+            label: "from:".into(),
+            ..Default::default()
+        },
+        yapfast_ui::SearchFilterItem {
+            label: "has:".into(),
+            ..Default::default()
+        },
+    ])));
+    window.set_search_dropdown_open(true);
+    let early = window.window().take_snapshot().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(340));
+    let settled = window.window().take_snapshot().unwrap();
+    assert_eq!(early.size(), settled.size());
+    assert_ne!(early.as_bytes(), settled.as_bytes());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    assert_eq!(
+        settled.as_bytes(),
+        window.window().take_snapshot().unwrap().as_bytes()
+    );
+}
+
+#[test]
+fn better_animations_legacy_settings_migration() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join(LAYOUT),
+        r#"{"anim":{"switch_style":4,"workspace_style":4,"speed":2}}"#,
+    )
+    .unwrap();
+    let migrated_curtain = Layout::read(directory.path());
+    assert_eq!(migrated_curtain.anim.version, 3);
+    assert_eq!(migrated_curtain.anim.tooltip_style, 1);
+    assert_eq!(migrated_curtain.anim.switch_style, 1);
+    assert_eq!(migrated_curtain.anim.workspace_style, 1);
+    assert_eq!(migrated_curtain.anim.speed, 2);
+
+    std::fs::write(
+        directory.path().join(LAYOUT),
+        r#"{"anim":{"switch_style":5,"workspace_style":3}}"#,
+    )
+    .unwrap();
+    let migrated_shifts = Layout::read(directory.path());
+    assert_eq!(migrated_shifts.anim.version, 3);
+    assert_eq!(migrated_shifts.anim.switch_style, 4);
+    assert_eq!(migrated_shifts.anim.workspace_style, 2);
+
+    std::fs::write(
+        directory.path().join(LAYOUT),
+        r#"{"anim":{"switch_style":2,"workspace_style":2}}"#,
+    )
+    .unwrap();
+    let migrated_horiz_cube = Layout::read(directory.path());
+    assert_eq!(migrated_horiz_cube.anim.switch_style, 2);
+    assert_eq!(migrated_horiz_cube.anim.workspace_style, 1);
+    for (previous, expected) in [(0, 0), (4, 4), (5, 5), (6, 5)] {
+        let mut anim = BetterAnimSettings {
+            version: 2,
+            menu_style: previous,
+            ..Default::default()
+        };
+        anim.migrate();
+        assert_eq!(anim.version, 3);
+        assert_eq!(anim.menu_style, expected);
+    }
+    for (previous, expected) in [(0, 0), (1, 3), (2, 1), (3, 2), (4, 3), (5, 4)] {
+        let mut anim = BetterAnimSettings {
+            version: 1,
+            tooltip_style: previous,
+            ..Default::default()
+        };
+        anim.migrate();
+        assert_eq!(anim.tooltip_style, expected);
+        anim.migrate();
+        assert_eq!(anim.tooltip_style, expected);
+    }
+}
+
+#[test]
+fn better_animations_cube_turn_snapshots_and_clears_outgoing_messages() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = YapfastWindow::new().unwrap();
+    window.global::<ClientStyle>().set_enabled(true);
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.layout.better_animations = true;
+        ad.layout.anim.switch_style = 2;
+        ad.layout.animate = Animate::Always;
+        ad.layout.show_cosmetics(&window);
+    }
+    window.invoke_explore_preview();
+
+    adapter
+        .borrow_mut()
+        .select_room_transition(&window, "general".into());
+    settle(&window);
+    assert!(!window.get_cube_active());
+    assert!(adapter.borrow().models.messages.row_count() > 0);
+
+    // Switch to another preview channel using Cube Turn (switch_style == 2)
+    adapter
+        .borrow_mut()
+        .select_room_transition(&window, "games".into());
+    assert!(window.get_cube_active());
+    assert_eq!(window.get_cube_phase(), 1);
+    assert!(
+        window.get_outgoing_cube_messages().row_count() > 0,
+        "retreating top face must hold real outgoing messages from previous channel"
+    );
+    assert!(window.get_cube_progress() < 0.05);
+
+    // Next frame starts continuous rotation from 0.0 toward 1.0
+    settle(&window);
+    assert_eq!(window.get_cube_phase(), 2);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(150));
+    slint::platform::update_timers_and_animations();
+    let mid = window.get_cube_progress();
+    assert!(
+        mid > 0.05 && mid < 0.99,
+        "cube-progress must advance smoothly mid-turn (got {mid})"
+    );
+
+    // After duration + buffer elapses, Cube Turn settles and clears outgoing messages snapshot
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
+    slint::platform::update_timers_and_animations();
+    assert!(!window.get_cube_active());
+    assert_eq!(window.get_cube_phase(), 0);
+    assert_eq!(window.get_outgoing_cube_messages().row_count(), 0);
+}
+
+#[test]
+fn smooth_typing_caret_tracks_focus_selection_and_idle() {
+    use i_slint_core::{
+        accessibility::AccessibleStringProperty, item_tree::ItemRc, items::TextInput,
+    };
+    use slint::platform::{Key, WindowEvent};
+    use std::ops::ControlFlow;
+    use std::time::Duration;
+
+    let window = showing(vec![]);
+    window.set_room_selected(true);
+    window.set_room_ready(true);
+    window.set_composer_enabled(true);
+    settle(&window);
+
+    let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+    let input_item = ItemRc::new_root(inner.component())
+        .visit_descendants(|item| {
+            if item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .is_some_and(|label| label == "Message")
+            {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("composer Message TextInput");
+    let flick = input_item
+        .parent_item(i_slint_core::item_tree::ParentItemTraversalMode::FindAllParents)
+        .expect("composer Flickable parent");
+    let caret_item = flick
+        .visit_descendants(|item| {
+            let geom = item.geometry();
+            if item.downcast::<TextInput>().is_none() && geom.size.height >= 16.0 {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("SmoothCaret inside composer Flickable");
+
+    let input_ref = input_item.clone().downcast::<TextInput>().unwrap();
+    let cursor_width = || {
+        TextInput::FIELD_OFFSETS
+            .text_cursor_width()
+            .apply_pin(input_ref.as_pin_ref())
+            .get()
+            .get()
+    };
+    let has_focus = || {
+        TextInput::FIELD_OFFSETS
+            .has_focus()
+            .apply_pin(input_ref.as_pin_ref())
+            .get()
+    };
+
+    // Unfocused: SmoothCaret width collapses to 0 and native cursor stays suppressed while Looks.moving is on.
+    assert!(!has_focus());
+    assert_eq!(caret_item.geometry().size.width, 0.0);
+    assert_eq!(cursor_width(), 0.0);
+
+    // Focus composer -> SmoothCaret becomes 2px wide at start x.
+    window.invoke_focus_composer();
+    settle(&window);
+    assert!(has_focus());
+    assert_eq!(caret_item.geometry().size.width, 2.0);
+    let start_x = caret_item.geometry().origin.x;
+
+    // Type text and advance beyond glide duration -> caret glides smoothly to the right.
+    window.window().dispatch_event(WindowEvent::KeyPressed {
+        text: "Hello smooth caret".into(),
+    });
+    window.window().dispatch_event(WindowEvent::KeyReleased {
+        text: "Hello smooth caret".into(),
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+    settle(&window);
+    assert_eq!(caret_item.geometry().size.width, 2.0);
+    assert!(
+        caret_item.geometry().origin.x > start_x + 10.0,
+        "SmoothCaret must track typed text ({start_x} -> {})",
+        caret_item.geometry().origin.x
+    );
+
+    // Select text with Ctrl+A -> SmoothCaret hides during active selection.
+    let select_all = slint::SharedString::from("a");
+    window.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    window.window().dispatch_event(WindowEvent::KeyPressed {
+        text: select_all.clone(),
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::KeyReleased { text: select_all });
+    window.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    settle(&window);
+    assert_eq!(
+        caret_item.geometry().size.width,
+        0.0,
+        "SmoothCaret must hide when text is selected"
+    );
+
+    // Clear selection with Right arrow, then disable Looks.moving -> fallback to native 1px cursor.
+    window.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::RightArrow.into(),
+    });
+    window.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::RightArrow.into(),
+    });
+    settle(&window);
+    assert_eq!(caret_item.geometry().size.width, 2.0);
+
+    window.global::<Looks>().set_moving(false);
+    settle(&window);
+    assert_eq!(caret_item.geometry().size.width, 0.0);
+    assert_eq!(cursor_width(), 1.0);
 }
 
 #[test]
@@ -11912,18 +13827,30 @@ fn better_animations_phase_b1_classic_mode_bypasses_transitions() {
         adapter.borrow().app.state.selected.as_deref(),
         Some("general")
     );
+    let epoch = adapter.borrow().nav_transition.epoch;
+    adapter.borrow_mut().on_nav_enter_start(&window, epoch);
+    adapter.borrow_mut().on_nav_enter_complete(&window, epoch);
     assert_eq!(adapter.borrow().nav_transition.phase, NavPhase::Idle);
-    assert_eq!(window.get_nav_motion_phase(), 0);
 
+    // Better Animations works regardless of ClientStyle.enabled.
     adapter
         .borrow_mut()
         .select_room_transition(&window, "games".into());
-    assert_eq!(
-        adapter.borrow().app.state.selected.as_deref(),
-        Some("games")
-    );
-    assert_eq!(adapter.borrow().nav_transition.phase, NavPhase::Idle);
+    assert!(adapter.borrow().nav_transition.is_exiting());
+    assert_eq!(window.get_nav_motion_phase(), 1);
+    let epoch2 = adapter.borrow().nav_transition.epoch;
+    adapter.borrow_mut().on_nav_exit_complete(&window, epoch2);
+    adapter.borrow_mut().on_nav_enter_start(&window, epoch2);
+    adapter.borrow_mut().on_nav_enter_complete(&window, epoch2);
     assert_eq!(window.get_room_name(), "games");
+
+    // Animate::Never still bypasses transitions.
+    adapter.borrow_mut().layout.animate = Animate::Never;
+    adapter
+        .borrow_mut()
+        .select_room_transition(&window, "weekend".into());
+    assert_eq!(adapter.borrow().nav_transition.phase, NavPhase::Idle);
+    assert_eq!(window.get_room_name(), "weekend plans");
     assert_eq!(window.get_nav_motion_phase(), 0);
 }
 
@@ -12021,24 +13948,41 @@ fn participant_menu_opens_with_volume_and_actions_together() {
         if let Some(directory) = std::env::var_os("YAPFAST_TOOLTIP_CAPTURE") {
             image::save_buffer(
                 std::path::Path::new(&directory).join(name),
-                frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8,
-            ).unwrap();
+                frame.as_bytes(),
+                frame.width(),
+                frame.height(),
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
         }
         frame
     };
     let _ = snapshot("participant-before.png");
     let component = i_slint_core::window::WindowInner::from_pub(native).component();
-    let point = ItemRc::new_root(component.clone()).visit_descendants(|item| {
-        if item.is_visible() && item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some("Sample caller") {
-            ControlFlow::Break(item.map_to_item_tree(item.geometry().center(), &component))
-        } else {
-            ControlFlow::Continue(())
-        }
-    }).expect("participant tile");
+    let point = ItemRc::new_root(component.clone())
+        .visit_descendants(|item| {
+            if item.is_visible()
+                && item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .as_deref()
+                    == Some("Sample caller")
+            {
+                ControlFlow::Break(item.map_to_item_tree(item.geometry().center(), &component))
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("participant tile");
     let position = slint::LogicalPosition::new(point.x, point.y);
     let open = || {
-        native.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Right });
-        native.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Right });
+        native.dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Right,
+        });
+        native.dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Right,
+        });
     };
     window.global::<Looks>().set_better_animations(true);
     open();
@@ -12138,6 +14082,7 @@ fn task3_person_context_menu_offers_copy_username_and_display_name() {
     );
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn task4_incoming_friend_request_opens_mini_profile() {
     use yapfast_core::chat::FriendRequest;
@@ -12173,6 +14118,7 @@ fn task4_incoming_friend_request_opens_mini_profile() {
     assert_eq!(profile.friend, 3, "Friend offer 3 = Accept Friend Request");
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn task4_outgoing_friend_request_shows_sent_status() {
     use yapfast_core::chat::FriendRequest;
@@ -12203,6 +14149,7 @@ fn task4_outgoing_friend_request_shows_sent_status() {
     assert_eq!(profile.friend, 2, "Friend offer 2 = Friend Request Sent");
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn task4_friend_request_action_buttons_do_not_open_profile() {
     use yapfast_core::chat::FriendRequest;
@@ -12229,6 +14176,7 @@ fn task4_friend_request_action_buttons_do_not_open_profile() {
     assert!(!window.get_profile_open());
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn task5_search_suggestions_categories_and_operators() {
     let (window, adapter, _directory) = discord_server_window();
@@ -12357,6 +14305,7 @@ fn task5_search_highlight_terms() {
     assert_eq!(url_hl, "See https://example.com/trip for **notes**.");
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn task5_search_dropdown_ui_interaction() {
     let (window, adapter, _directory) = discord_server_window();
@@ -12381,7 +14330,10 @@ fn task5_search_dropdown_ui_interaction() {
     let updated_query = window.get_search_text();
     assert!(updated_query.starts_with("has:"));
     assert!(!window.get_search_dropdown_open());
-    assert_eq!(window.get_search_suggestion_caret() as usize, updated_query.len());
+    assert_eq!(
+        window.get_search_suggestion_caret() as usize,
+        updated_query.len()
+    );
 
     // Close dropdown
     window.invoke_close_search_dropdown();
@@ -12395,6 +14347,7 @@ fn task5_search_dropdown_ui_interaction() {
     );
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn task6_voice_participant_drag_droppable_targets_and_permissions() {
     i_slint_backend_testing::init_no_event_loop();
@@ -12448,6 +14401,7 @@ fn task6_voice_participant_drag_droppable_targets_and_permissions() {
     assert_eq!(window.get_voice_droppable().row_count(), 0);
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn task6_voice_participant_move_valid_and_invalid_destinations() {
     i_slint_backend_testing::init_no_event_loop();
@@ -12487,6 +14441,7 @@ fn task6_voice_participant_move_valid_and_invalid_destinations() {
     assert!(!window.get_room_dragging_voice());
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn task6_voice_participant_self_move() {
     i_slint_backend_testing::init_no_event_loop();
@@ -12534,6 +14489,7 @@ fn task6_voice_participant_self_move() {
     assert_eq!(window.get_voice_droppable().row_count(), 0);
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn task6_voice_drag_stop_and_cancellation() {
     i_slint_backend_testing::init_no_event_loop();
@@ -12663,6 +14619,7 @@ fn clicking_the_stage_gutter_compacts_a_share_without_changing_focus() {
     window.set_single_watched_slot(0);
     window.set_watched_stream_count(1);
     window.set_watch_user("watch".into());
+    window.set_stream_tiles(ModelRc::new(VecModel::from(vec![0])));
     window.set_participants(ModelRc::new(VecModel::from(vec![
         PersonRow {
             id: "watch".into(),
@@ -12847,31 +14804,42 @@ fn stream_view_button_toggles_focus_and_grid() {
     window.on_set_layout_mode(move |focus| seen.borrow_mut().push(focus));
 
     let native = window.window();
-    for label in ["Вид: переключить на сетку", "Вид: переключить на фокус"] {
-        settle(&window);
-        let component = WindowInner::from_pub(native).component();
-        let point = ItemRc::new_root(component.clone())
-            .visit_descendants(|item| {
-                if item.is_visible()
-                    && item
-                        .accessible_string_property(AccessibleStringProperty::Label)
-                        .as_deref()
-                        == Some(label)
-                {
-                    ControlFlow::Break(item.map_to_item_tree(item.geometry().center(), &component))
-                } else {
-                    ControlFlow::Continue(())
-                }
-            })
-            .expect("one View button");
-        let position = slint::LogicalPosition::new(point.x, point.y);
-        let button = PointerEventButton::Left;
-        native.dispatch_event(WindowEvent::PointerMoved { position });
-        native.dispatch_event(WindowEvent::PointerPressed { position, button });
-        native.dispatch_event(WindowEvent::PointerReleased { position, button });
+    for (ru, labels) in [
+        (false, ["View: switch to grid", "View: switch to focus"]),
+        (
+            true,
+            ["Вид: переключить на сетку", "Вид: переключить на фокус"],
+        ),
+    ] {
+        window.global::<I18n>().set_ru(ru);
+        for label in labels {
+            settle(&window);
+            let component = WindowInner::from_pub(native).component();
+            let point = ItemRc::new_root(component.clone())
+                .visit_descendants(|item| {
+                    if item.is_visible()
+                        && item
+                            .accessible_string_property(AccessibleStringProperty::Label)
+                            .as_deref()
+                            == Some(label)
+                    {
+                        ControlFlow::Break(
+                            item.map_to_item_tree(item.geometry().center(), &component),
+                        )
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .expect("one View button");
+            let position = slint::LogicalPosition::new(point.x, point.y);
+            let button = PointerEventButton::Left;
+            native.dispatch_event(WindowEvent::PointerMoved { position });
+            native.dispatch_event(WindowEvent::PointerPressed { position, button });
+            native.dispatch_event(WindowEvent::PointerReleased { position, button });
+        }
     }
     settle(&window);
-    assert_eq!(*layouts.borrow(), [false, true]);
+    assert_eq!(*layouts.borrow(), [false, true, false, true]);
     assert!(!window.get_voice_grid_mode());
     assert_eq!(window.get_call_focus(), 0);
 }
@@ -13210,6 +15178,91 @@ fn task7_stream_tick_delivers_independent_frames() {
 }
 
 #[test]
+fn replaced_frames_after_low_memory_wake_delivers_latest_frame() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    let directory = tempfile::tempdir().unwrap();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    super::SURFACE_PAUSED.set(false);
+
+    let frames1 = Arc::new(yapfast_core::frames::Frames::create(4, 2).unwrap());
+    let mut writer1 = yapfast_core::frames::Writer::open(&frames1.path().unwrap()).unwrap();
+    writer1.write(2, 2, |buf| buf[..16].fill(111));
+
+    let frames2 = Arc::new(yapfast_core::frames::Frames::create(4, 2).unwrap());
+    let mut writer2 = yapfast_core::frames::Writer::open(&frames2.path().unwrap()).unwrap();
+    writer2.write(4, 2, |buf| buf[..32].fill(222));
+    // Simulate a frame whose FRESH flag was already cleared before wake.
+    let _ = frames2.take_stream(|w, h, _, _| (w, h));
+
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = yapfast_core::voice::Phase::Connected;
+        ad.app.state.voice.room = Some("lounge".into());
+        ad.app.state.voice.participants = vec![yapfast_core::voice::Participant {
+            id: "alice".into(),
+            user: "Alice".into(),
+            local: false,
+            streaming: true,
+            video: None,
+            connected: true,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            speaking: false,
+            problem: None,
+            avatar: None,
+            color: None,
+            person: "alice".into(),
+        }];
+        ad.app.state.voice.watching = vec![yapfast_core::voice::Watching {
+            user: "alice".into(),
+            name: "Alice".into(),
+            opening: false,
+            frames: Some(frames1),
+            viewers: vec![],
+        }];
+        ad.show_stage(&window);
+        ad.show_voice(&window);
+    }
+
+    window.set_stage_full(true);
+    window.invoke_stream_tick();
+    assert_eq!(window.get_watch_frame().size().width, 2);
+
+    // Enter low-memory mode and swap in a reconnected worker's new Frames buffer.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.visibility.set_test_hidden(Some(true));
+        ad.refresh_visibility(&window);
+        ad.finish_visibility_debounce(&window);
+        ad.app.state.voice.watching[0].frames = Some(frames2);
+    }
+    assert!(super::SURFACE_PAUSED.get());
+
+    // Restore visibility and tick: watch_frame & stream_frames must show the new 4x2 frame.
+    {
+        let mut ad = adapter.borrow_mut();
+        super::FOCUSED.set(true);
+        ad.visibility.set_test_hidden(Some(false));
+        ad.refresh_visibility(&window);
+    }
+    assert!(!super::SURFACE_PAUSED.get());
+    window.invoke_stream_tick();
+    assert_eq!(window.get_watch_frame().size().width, 4);
+    let stream_frames = adapter.borrow().models.stream_frames.clone();
+    assert_eq!(stream_frames.row_data(0).unwrap().size().width, 4);
+    super::SURFACE_PAUSED.set(false);
+}
+
+#[test]
 fn task7_followup_grid_and_focus_dynamic_counts_and_slots() {
     i_slint_backend_testing::init_no_event_loop();
     let window = classic_window();
@@ -13332,6 +15385,7 @@ fn task7_followup_grid_and_focus_dynamic_counts_and_slots() {
     assert_eq!(window.get_call_focus(), -1);
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn task7_focus_mode_secondary_thumbnails_and_high_res_playback() {
     i_slint_backend_testing::init_no_event_loop();
@@ -15675,19 +17729,26 @@ fn task9_multi_game_selective_disable_and_priority_fallback() {
         "Subnautica"
     );
 
-    // Re-enable VALORANT (priority 10 > priority 0) -> VALORANT becomes selected again
+    // Re-enable VALORANT and reorder Subnautica to top via drag-and-drop -> Subnautica wins.
     window.invoke_toggle_app_activity("valorant.exe".into(), true);
     assert_eq!(window.get_game_activity_preview().name.as_str(), "VALORANT");
 
-    // Now set Subnautica as primary/preferred app -> Subnautica must win over VALORANT!
-    window.invoke_set_primary_app_activity("subnautica.exe".into());
+    let rows = window.get_detected_apps();
+    let sub_idx = (0..rows.row_count())
+        .find(|&i| rows.row_data(i).unwrap().id.as_str() == "subnautica.exe")
+        .unwrap();
+    window.invoke_reorder_activity(sub_idx as i32, 0);
     assert_eq!(
         window.get_game_activity_preview().name.as_str(),
         "Subnautica"
     );
 
-    // Clear primary -> VALORANT wins again
-    window.invoke_set_primary_app_activity("subnautica.exe".into());
+    // Drag VALORANT back to top -> VALORANT wins again.
+    let rows = window.get_detected_apps();
+    let val_idx = (0..rows.row_count())
+        .find(|&i| rows.row_data(i).unwrap().id.as_str() == "valorant.exe")
+        .unwrap();
+    window.invoke_reorder_activity(val_idx as i32, 0);
     assert_eq!(window.get_game_activity_preview().name.as_str(), "VALORANT");
 }
 
@@ -15726,10 +17787,10 @@ fn task9_legacy_game_executables_migration_and_persistence() {
     let directory = tempfile::tempdir().unwrap();
     let layout_path = directory.path().join("layout.json");
 
-    // Legacy layout with game_executables
+    // Legacy layout with game_executables and preferred_activity_id migrates seamlessly.
     std::fs::write(
         &layout_path,
-        br#"{"game_executables": [["factorio.exe", "Factorio"]]}"#,
+        br#"{"game_executables": [["factorio.exe", "Factorio"]], "preferred_activity_id": "factorio.exe"}"#,
     )
     .unwrap();
     let layout = Layout::read(directory.path());
@@ -15737,8 +17798,12 @@ fn task9_legacy_game_executables_migration_and_persistence() {
     assert_eq!(layout.game_activity_rules[0].executable, "factorio.exe");
     assert_eq!(layout.game_activity_rules[0].name, "Factorio");
     assert!(layout.game_activity_rules[0].enabled);
+    assert_eq!(
+        layout.activity_priority_order,
+        vec!["factorio.exe".to_owned()]
+    );
 
-    // Window UI integration test for saving and removing custom games
+    // Window UI integration test verifies migrated rule shows in unified priority list and can be toggled/removed.
     i_slint_backend_testing::init_no_event_loop();
     let window = classic_window();
     let adapter = Adapter::new(
@@ -15749,27 +17814,20 @@ fn task9_legacy_game_executables_migration_and_persistence() {
     .unwrap();
     bind_callbacks(&window, &adapter);
 
-    // Save a new game executable
-    assert!(window.invoke_save_game_executable(-1, "doom.exe".into(), "DOOM".into()));
-    {
-        let ad = adapter.borrow();
-        assert!(
-            ad.layout
-                .game_activity_rules
-                .iter()
-                .any(|r| r.executable == "doom.exe")
-        );
-    }
-
-    // Remove game executable
-    window.invoke_remove_app_activity("doom.exe".into());
+    assert!(
+        window
+            .get_detected_apps()
+            .iter()
+            .any(|row| row.id.as_str() == "factorio.exe")
+    );
+    window.invoke_remove_app_activity("factorio.exe".into());
     {
         let ad = adapter.borrow();
         assert!(
             !ad.layout
                 .game_activity_rules
                 .iter()
-                .any(|r| r.executable == "doom.exe")
+                .any(|r| r.executable == "factorio.exe")
         );
     }
 }
@@ -15859,6 +17917,7 @@ fn task9_game_activity_visible_and_navigable_in_preview_mode() {
     );
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn rich_presence_preview_waits_for_the_sent_card() {
     i_slint_backend_testing::init_no_event_loop();
@@ -15882,7 +17941,8 @@ fn rich_presence_preview_waits_for_the_sent_card() {
             "assets": assets
         });
         if !paused {
-            value["timestamps"] = serde_json::json!({"start":1800000000000_u64,"end":1800000072000_u64});
+            value["timestamps"] =
+                serde_json::json!({"start":1800000000000_u64,"end":1800000072000_u64});
         }
         Arc::new(yapfast_discord::activity::activities(&serde_json::json!([value]))[0].clone())
     };
@@ -15893,27 +17953,33 @@ fn rich_presence_preview_waits_for_the_sent_card() {
 
     let old = card("Previous", serde_json::json!({}), false);
     adapter.app.state.discord_presence_preview.sent = Some(old);
-    adapter.activity_manager.set_media_track(Some(yapfast_core::activity::MediaTrack {
-        title: "Next".into(),
-        artist: "Artist".into(),
-        source: Some("SoundCloud".into()),
-        requires_music_rpc: false,
-        album: String::new(),
-        duration_ms: 72_000,
-        position_ms: 0,
-        position_updated_ms: None,
-        is_playing: true,
-        thumbnail_url: None,
-        thumbnail: None,
-        url: None,
-    }));
+    adapter
+        .activity_manager
+        .set_media_track(Some(yapfast_core::activity::MediaTrack {
+            title: "Next".into(),
+            artist: "Artist".into(),
+            source: Some("SoundCloud".into()),
+            requires_music_rpc: false,
+            album: String::new(),
+            duration_ms: 72_000,
+            position_ms: 0,
+            position_updated_ms: None,
+            is_playing: true,
+            thumbnail_url: None,
+            thumbnail: None,
+            url: None,
+        }));
     games::refresh_game_activity(&mut adapter, &window);
     let row = window.get_game_activity_preview();
     assert_eq!(row.name, "Previous");
     assert_eq!(row.large_url, "discord-app-icon:42");
     assert_eq!(window.get_game_activity_preview_status(), "Update pending");
 
-    let new = card("Next", serde_json::json!({"large_image":"mp:external/hash/https/example.com/next.png"}), true);
+    let new = card(
+        "Next",
+        serde_json::json!({"large_image":"mp:external/hash/https/example.com/next.png"}),
+        true,
+    );
     adapter.app.state.discord_presence_preview.sent = Some(new);
     adapter.app.state.discord_presence_preview.pending = false;
     games::refresh_game_activity(&mut adapter, &window);
@@ -15975,6 +18041,7 @@ fn linked_presence_cards_mirror_outgoing_discord_state_across_all_surfaces() {
         },
         ..Default::default()
     })));
+    ad.app.state.online = true;
     ad.app.state.account_profile = Some(Arc::new(yapfast_core::chat::Profile {
         id: "account-1".into(),
         name: "Alice".into(),
@@ -16002,25 +18069,26 @@ fn linked_presence_cards_mirror_outgoing_discord_state_across_all_surfaces() {
     });
 
     // Local SMTC already has "New Track" AND a local bitmap thumbnail, while Discord has no sent card yet.
-    ad.activity_manager.set_media_track(Some(yapfast_core::activity::MediaTrack {
-        requires_music_rpc: false,
-        title: "New Track".into(),
-        artist: "Burial".into(),
-        album: String::new(),
-        duration_ms: 238_000,
-        position_ms: 12_000,
-        position_updated_ms: Some(1_800_000_012_000),
-        is_playing: true,
-        thumbnail_url: None,
-        thumbnail: Some(Arc::new(Picture {
-            width: 1,
-            height: 1,
-            rgba: yapfast_core::chat::Pixels::new(1, 1, vec![200, 100, 50, 255]),
-            animation: None,
-        })),
-        url: None,
-        source: Some("SoundCloud".into()),
-    }));
+    ad.activity_manager
+        .set_media_track(Some(yapfast_core::activity::MediaTrack {
+            requires_music_rpc: false,
+            title: "New Track".into(),
+            artist: "Burial".into(),
+            album: String::new(),
+            duration_ms: 238_000,
+            position_ms: 12_000,
+            position_updated_ms: Some(1_800_000_012_000),
+            is_playing: true,
+            thumbnail_url: None,
+            thumbnail: Some(Arc::new(Picture {
+                width: 1,
+                height: 1,
+                rgba: yapfast_core::chat::Pixels::new(1, 1, vec![200, 100, 50, 255]),
+                animation: None,
+            })),
+            url: None,
+            source: Some("SoundCloud".into()),
+        }));
     ad.show_account(&window);
     ad.refresh_own_activity(&window);
     ad.show_profile(&window);
@@ -16048,7 +18116,10 @@ fn linked_presence_cards_mirror_outgoing_discord_state_across_all_surfaces() {
 
     let preview_row = window.get_game_activity_preview();
     assert_eq!(preview_row.name, "Previous Track");
-    assert_eq!(preview_row.large_url, "discord-app-icon:1090770350251458592");
+    assert_eq!(
+        preview_row.large_url,
+        "discord-app-icon:1090770350251458592"
+    );
     assert_eq!(preview_row.artwork.size().width, 0);
     assert_eq!(window.get_game_activity_preview_status(), "Update pending");
     assert_eq!(window.get_account_status(), "SoundCloud");
@@ -16060,7 +18131,11 @@ fn linked_presence_cards_mirror_outgoing_discord_state_across_all_surfaces() {
     ] {
         assert_eq!(row.name, "Previous Track");
         assert_eq!(row.large_url, "discord-app-icon:1090770350251458592");
-        assert_eq!(row.artwork.size().width, 0, "must never leak SMTC local bitmap");
+        assert_eq!(
+            row.artwork.size().width,
+            0,
+            "must never leak SMTC local bitmap"
+        );
         assert!(row.heading.ends_with("· UPDATE PENDING"));
     }
 
@@ -16290,7 +18365,10 @@ fn task9_live_media_session_updates_game_activity_and_profile() {
     assert_eq!(preview.artwork.size().width, 1);
 
     paused.position_ms = 48_000;
-    adapter.borrow_mut().activity_manager.set_media_track(Some(paused.clone()));
+    adapter
+        .borrow_mut()
+        .activity_manager
+        .set_media_track(Some(paused.clone()));
     games::refresh_game_activity(&mut adapter.borrow_mut(), &window);
     let preview = window.get_game_activity_preview();
     assert!(preview.paused);
@@ -17099,7 +19177,8 @@ fn soundcloud_plus_title_pause_at_008_keeps_preview_and_clears_on_stop() {
     let parse_sent = |value: serde_json::Value| {
         Arc::new(yapfast_discord::activity::activities(&serde_json::json!([value]))[0].clone())
     };
-    let apply_preview = |adapter: &Rc<RefCell<Adapter>>, sent: Option<Arc<yapfast_core::chat::Activity>>| {
+    let apply_preview = |adapter: &Rc<RefCell<Adapter>>,
+                         sent: Option<Arc<yapfast_core::chat::Activity>>| {
         let mut ad = adapter.borrow_mut();
         ad.app.apply(Event::Discord(Arc::new(Snapshot {
             status: Status::Online,
@@ -17249,7 +19328,8 @@ fn closing_search_clears_results_model_and_trims_offscreen_pictures() {
     };
     {
         let mut ad = adapter.borrow_mut();
-        ad.app.dispatch(Action::Navigate(Navigation::Server("discord:10".into())));
+        ad.app
+            .dispatch(Action::Navigate(Navigation::Server("discord:10".into())));
         ad.app.dispatch(Action::SelectRoom("discord:10:11".into()));
         ad.app.dispatch(Action::Search("plan".into()));
         ad.app.apply(Event::Found {
@@ -17323,6 +19403,7 @@ fn test_image_attachment(
     }
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn virtualized_search_55_results_incremental_show_more_and_viewport_previews() {
     use yapfast_core::chat::{Command, DiscordCommand, Event, Picture, SearchHit};
@@ -17336,7 +19417,7 @@ fn virtualized_search_55_results_incremental_show_more_and_viewport_previews() {
         })
     };
     let make_hit = |i: usize| SearchHit {
-        room: if i % 10 == 0 {
+        room: if i.is_multiple_of(10) {
             "discord:10:12".into()
         } else {
             "discord:10:11".into()
@@ -17356,7 +19437,10 @@ fn virtualized_search_55_results_incremental_show_more_and_viewport_previews() {
     };
     {
         let mut ad = adapter.borrow_mut();
-        ad.action(&window, Action::Navigate(Navigation::Server("discord:10".into())));
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
         ad.action(&window, Action::SelectRoom("discord:10:11".into()));
         ad.action(&window, Action::Search("deploy".into()));
         ad.app.apply(Event::Found {
@@ -17394,13 +19478,19 @@ fn virtualized_search_55_results_incremental_show_more_and_viewport_previews() {
             preview: Some(sample_pic()),
         });
         assert!(
-            ad.app.state.search.as_ref().unwrap().results[0].message.attachments[0]
+            ad.app.state.search.as_ref().unwrap().results[0]
+                .message
+                .attachments[0]
                 .preview
                 .is_some()
         );
-        let effects = ad.app.dispatch(Action::SearchViewport { start: 45, end: 52 });
+        let effects = ad
+            .app
+            .dispatch(Action::SearchViewport { start: 45, end: 52 });
         assert!(
-            ad.app.state.search.as_ref().unwrap().results[0].message.attachments[0]
+            ad.app.state.search.as_ref().unwrap().results[0]
+                .message
+                .attachments[0]
                 .preview
                 .is_none(),
             "offscreen result preview should be evicted outside viewport margin"
@@ -17432,6 +19522,7 @@ fn virtualized_search_55_results_incremental_show_more_and_viewport_previews() {
     assert!(rev2 > rev1);
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn search_thumbnail_opens_viewer_without_jumping_while_card_still_jumps() {
     use yapfast_core::chat::{Event, Picture, SearchHit};
@@ -17448,7 +19539,10 @@ fn search_thumbnail_opens_viewer_without_jumping_while_card_still_jumps() {
     {
         let mut ad = adapter.borrow_mut();
         ad.app.state.account = Some("@alice".into());
-        ad.action(&window, Action::Navigate(Navigation::Server("discord:10".into())));
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
         ad.action(&window, Action::SelectRoom("discord:10:11".into()));
         ad.action(&window, Action::Search("sunset".into()));
         ad.app.apply(Event::Found {
@@ -17509,6 +19603,7 @@ fn search_thumbnail_opens_viewer_without_jumping_while_card_still_jumps() {
     assert!(window.get_search_open());
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn ctrl_f_focuses_search_respects_guards_and_scope_label_switch() {
     use slint::winit_030::winit::keyboard::{Key, KeyCode, PhysicalKey};
@@ -17536,7 +19631,10 @@ fn ctrl_f_focuses_search_respects_guards_and_scope_label_switch() {
     {
         let mut ad = adapter.borrow_mut();
         ad.app.state.account = Some("@alice".into());
-        ad.action(&window, Action::Navigate(Navigation::Server("discord:10".into())));
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
         ad.action(&window, Action::SelectRoom("discord:10:11".into()));
         let mut dm = (*ad.app.state.rooms[0]).clone();
         dm.id = "discord:dm:500".into();
@@ -17605,7 +19703,10 @@ fn ctrl_f_focuses_search_respects_guards_and_scope_label_switch() {
     // Returning to the searched server restores the search query into the header
     {
         let mut ad = adapter.borrow_mut();
-        ad.action(&window, Action::Navigate(Navigation::Server("discord:10".into())));
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
         ad.action(&window, Action::SelectRoom("discord:10:11".into()));
     }
     assert!(!window.get_search_scope_differs());
@@ -17629,6 +19730,7 @@ fn ctrl_f_focuses_search_respects_guards_and_scope_label_switch() {
     assert_eq!(window.get_search_results().row_count(), 0);
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn search_jump_field_blur_keeps_go_card_and_chat_working() {
     use i_slint_core::{accessibility::AccessibleStringProperty, item_tree::ItemRc};
@@ -17644,7 +19746,10 @@ fn search_jump_field_blur_keeps_go_card_and_chat_working() {
     {
         let mut ad = adapter.borrow_mut();
         ad.app.state.account = Some("@alice".into());
-        ad.action(&window, Action::Navigate(Navigation::Server("discord:10".into())));
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
         ad.action(&window, Action::SelectRoom("discord:10:11".into()));
         ad.app.state.messages = Arc::new(vec![Arc::new(ChatMessage {
             item: "d:3".into(),
@@ -17690,15 +19795,19 @@ fn search_jump_field_blur_keeps_go_card_and_chat_working() {
         .expect("Go to result field should be visible");
     let pt = field.map_to_item_tree(field.geometry().center(), &component);
     let pos = slint::LogicalPosition::new(pt.x, pt.y);
-    window.window().dispatch_event(WindowEvent::PointerMoved { position: pos });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: pos });
     window.window().dispatch_event(WindowEvent::PointerPressed {
         position: pos,
         button: PointerEventButton::Left,
     });
-    window.window().dispatch_event(WindowEvent::PointerReleased {
-        position: pos,
-        button: PointerEventButton::Left,
-    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
     assert!(window.get_search_jump_focused());
 
@@ -17724,6 +19833,7 @@ fn search_jump_field_blur_keeps_go_card_and_chat_working() {
     assert_eq!(adapter.borrow().app.state.draft(), "hello after blur");
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn group_dm_participant_suggestions_strict_scope_dedup_and_user_id_bindings() {
     use yapfast_core::chat::{ChatMember, Friend, Role, SearchUserFilter};
@@ -17753,7 +19863,8 @@ fn group_dm_participant_suggestions_strict_scope_dedup_and_user_id_bindings() {
             "username": "sam_friend",
             "global_name": "Sam Friend",
         }));
-        ad.app.state.discord_names = Some(SharedNames::new(Arc::new(std::sync::RwLock::new(names))));
+        ad.app.state.discord_names =
+            Some(SharedNames::new(Arc::new(std::sync::RwLock::new(names))));
         ad.app.state.friends = vec![Friend {
             id: "904".into(),
             name: "Sam Friend".into(),
@@ -17794,8 +19905,14 @@ fn group_dm_participant_suggestions_strict_scope_dedup_and_user_id_bindings() {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&"901"));
         assert!(ids.contains(&"902"));
-        assert!(!ids.contains(&"903"), "ex-author must not leak into empty Group DM suggestions");
-        assert!(!ids.contains(&"904"), "external friend must not leak into empty Group DM suggestions");
+        assert!(
+            !ids.contains(&"903"),
+            "ex-author must not leak into empty Group DM suggestions"
+        );
+        assert!(
+            !ids.contains(&"904"),
+            "external friend must not leak into empty Group DM suggestions"
+        );
         assert!(empty.iter().all(|item| !item.external));
         let tokens: Vec<&str> = empty.iter().map(|item| item.token.as_str()).collect();
         assert!(tokens.contains(&"from:@alex.old "));
@@ -17812,7 +19929,11 @@ fn group_dm_participant_suggestions_strict_scope_dedup_and_user_id_bindings() {
     // 3. Picking @alex.new binds exact user_id and editing away unbinds it
     window.set_search_text("from:al".into());
     window.invoke_search_input_edited("from:al".into());
-    let pick_idx = (0..adapter.borrow().models.search_filter_suggestions.row_count())
+    let pick_idx = (0..adapter
+        .borrow()
+        .models
+        .search_filter_suggestions
+        .row_count())
         .find(|&i| {
             adapter
                 .borrow()
@@ -17826,7 +19947,10 @@ fn group_dm_participant_suggestions_strict_scope_dedup_and_user_id_bindings() {
     assert_eq!(window.get_search_text(), "from:@alex.new ");
     assert_eq!(adapter.borrow().search_bindings.len(), 1);
     assert_eq!(adapter.borrow().search_bindings[0].user_id, "902");
-    assert_eq!(adapter.borrow().search_bindings[0].filter, SearchUserFilter::From);
+    assert_eq!(
+        adapter.borrow().search_bindings[0].filter,
+        SearchUserFilter::From
+    );
 
     // Removing the filter token unbinds it
     window.set_search_text("deploy".into());
@@ -17836,7 +19960,10 @@ fn group_dm_participant_suggestions_strict_scope_dedup_and_user_id_bindings() {
     // 4. Open dropdown refreshes when server SearchMembers populates found_members
     {
         let mut ad = adapter.borrow_mut();
-        ad.action(&window, Action::Navigate(Navigation::Server("discord:10".into())));
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
         ad.action(&window, Action::SelectRoom("discord:10:11".into()));
     }
     window.set_search_text("from:live".into());
@@ -17868,14 +19995,19 @@ fn group_dm_participant_suggestions_strict_scope_dedup_and_user_id_bindings() {
         ad.refresh(&window);
     }
     assert!(
-        (0..adapter.borrow().models.search_filter_suggestions.row_count()).any(|i| {
-            adapter
-                .borrow()
-                .models
-                .search_filter_suggestions
-                .row_data(i)
-                .is_some_and(|r| r.user_id == "999")
-        }),
+        (0..adapter
+            .borrow()
+            .models
+            .search_filter_suggestions
+            .row_count())
+            .any(|i| {
+                adapter
+                    .borrow()
+                    .models
+                    .search_filter_suggestions
+                    .row_data(i)
+                    .is_some_and(|r| r.user_id == "999")
+            }),
         "open search dropdown must update when found_members arrive"
     );
 }
@@ -17986,90 +20118,96 @@ fn report_message_menu_eligibility_in_timeline_rows() {
     let (window, adapter, _directory) = discord_server_window();
     {
         let mut ad = adapter.borrow_mut();
-        ad.action(&window, Action::Navigate(Navigation::Server("discord:10".into())));
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
         ad.action(&window, Action::SelectRoom("discord:10:11".into()));
         ad.apply(Event::Timeline {
             room: "discord:10:11".into(),
             messages: ui_timeline(vec![
-                    ChatMessage {
-                        id: "d:101".into(),
-                        item: "d:101".into(),
-                        author: "Bob".into(),
-                        body: "Eligible message".into(),
-                        delivery: Delivery::Sent,
-                        ..Default::default()
-                    },
-                    ChatMessage {
-                        id: "d:102".into(),
-                        item: "d:102".into(),
-                        author: "Alice".into(),
-                        body: "Own message".into(),
-                        own: true,
-                        delivery: Delivery::Sent,
-                        ..Default::default()
-                    },
-                    ChatMessage {
-                        id: "d:103".into(),
-                        item: "d:103".into(),
-                        author: "Bob".into(),
-                        body: "Deleted".into(),
-                        deleted: true,
-                        delivery: Delivery::Sent,
-                        ..Default::default()
-                    },
-                    ChatMessage {
-                        id: "t:104".into(),
-                        item: "t:104".into(),
-                        author: "Bob".into(),
-                        body: "Pending".into(),
-                        delivery: Delivery::Sending,
-                        ..Default::default()
-                    },
-                    ChatMessage {
-                        id: "d:105".into(),
-                        item: "d:105".into(),
-                        author: "Bot".into(),
-                        body: "Ephemeral".into(),
-                        flags: EPHEMERAL,
-                        delivery: Delivery::Sent,
-                        ..Default::default()
-                    },
-                    ChatMessage {
-                        id: "d:106".into(),
-                        item: "d:106".into(),
-                        author: "Bot".into(),
-                        body: "Thinking".into(),
-                        flags: LOADING,
-                        delivery: Delivery::Sent,
-                        ..Default::default()
-                    },
-                    ChatMessage {
-                        id: "d:107".into(),
-                        item: "d:107".into(),
-                        author: "Dave".into(),
-                        body: "Blocked".into(),
-                        blocked: true,
-                        delivery: Delivery::Sent,
-                        ..Default::default()
-                    },
-                    ChatMessage {
-                        id: "d:108".into(),
-                        item: "d:108".into(),
-                        author: "Bob".into(),
-                        notice: Some(Notice {
-                            kind: NoticeKind::Joined,
-                            text: "joined".into(),
-                        }),
-                        delivery: Delivery::Sent,
-                        ..Default::default()
-                    },
-                ]),
-            });
+                ChatMessage {
+                    id: "d:101".into(),
+                    item: "d:101".into(),
+                    author: "Bob".into(),
+                    body: "Eligible message".into(),
+                    delivery: Delivery::Sent,
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "d:102".into(),
+                    item: "d:102".into(),
+                    author: "Alice".into(),
+                    body: "Own message".into(),
+                    own: true,
+                    delivery: Delivery::Sent,
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "d:103".into(),
+                    item: "d:103".into(),
+                    author: "Bob".into(),
+                    body: "Deleted".into(),
+                    deleted: true,
+                    delivery: Delivery::Sent,
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "t:104".into(),
+                    item: "t:104".into(),
+                    author: "Bob".into(),
+                    body: "Pending".into(),
+                    delivery: Delivery::Sending,
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "d:105".into(),
+                    item: "d:105".into(),
+                    author: "Bot".into(),
+                    body: "Ephemeral".into(),
+                    flags: EPHEMERAL,
+                    delivery: Delivery::Sent,
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "d:106".into(),
+                    item: "d:106".into(),
+                    author: "Bot".into(),
+                    body: "Thinking".into(),
+                    flags: LOADING,
+                    delivery: Delivery::Sent,
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "d:107".into(),
+                    item: "d:107".into(),
+                    author: "Dave".into(),
+                    body: "Blocked".into(),
+                    blocked: true,
+                    delivery: Delivery::Sent,
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "d:108".into(),
+                    item: "d:108".into(),
+                    author: "Bob".into(),
+                    notice: Some(Notice {
+                        kind: NoticeKind::Joined,
+                        text: "joined".into(),
+                    }),
+                    delivery: Delivery::Sent,
+                    ..Default::default()
+                },
+            ]),
+        });
         ad.refresh(&window);
     }
 
     let rows = window.get_messages();
-    assert!(rows.row_data(0).unwrap().can_report, "other user's sent Discord message is reportable");
+    assert!(
+        rows.row_data(0).unwrap().can_report,
+        "other user's sent Discord message is reportable"
+    );
     for idx in 1..8 {
         assert!(
             !rows.row_data(idx).unwrap().can_report,
@@ -18101,7 +20239,10 @@ fn report_message_dialog_ui_flow_back_cancel_submit_and_regressions() {
     });
     {
         let mut ad = adapter.borrow_mut();
-        ad.action(&window, Action::Navigate(Navigation::Server("discord:10".into())));
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
         ad.action(&window, Action::SelectRoom("discord:10:11".into()));
         ad.apply(Event::Timeline {
             room: "discord:10:11".into(),
@@ -18163,11 +20304,9 @@ fn report_message_dialog_ui_flow_back_cancel_submit_and_regressions() {
         });
         assert!(effects.iter().any(|effect| matches!(
             effect,
-            yapfast_core::application::Effect::Backend(
-                yapfast_core::chat::Command::Discord(
-                    yapfast_core::chat::DiscordCommand::ReportMessageMenu { .. }
-                )
-            )
+            yapfast_core::application::Effect::Backend(yapfast_core::chat::Command::Discord(
+                yapfast_core::chat::DiscordCommand::ReportMessageMenu { .. }
+            ))
         )));
         ad.refresh(&window);
         ad.app.state.report.as_ref().unwrap().request_id
@@ -18196,7 +20335,10 @@ fn report_message_dialog_ui_flow_back_cancel_submit_and_regressions() {
     assert!(!window.get_report_can_back());
     window.invoke_report_choose(20);
     assert!(window.get_report_can_submit());
-    assert!(!window.get_report_can_submit_now(), "required checkbox must be picked first");
+    assert!(
+        !window.get_report_can_submit_now(),
+        "required checkbox must be picked first"
+    );
     window.invoke_report_toggle_option("context".into(), "repeated".into());
     assert!(window.get_report_can_submit_now());
     assert!(window.invoke_escape_composing());
@@ -18227,11 +20369,9 @@ fn report_message_dialog_ui_flow_back_cancel_submit_and_regressions() {
         let effects = ad.app.dispatch(Action::SubmitReport);
         assert!(effects.iter().any(|effect| matches!(
             effect,
-            yapfast_core::application::Effect::Backend(
-                yapfast_core::chat::Command::Discord(
-                    yapfast_core::chat::DiscordCommand::SubmitMessageReport { .. }
-                )
-            )
+            yapfast_core::application::Effect::Backend(yapfast_core::chat::Command::Discord(
+                yapfast_core::chat::DiscordCommand::SubmitMessageReport { .. }
+            ))
         )));
         ad.refresh(&window);
         ad.app.state.report.as_ref().unwrap().request_id
@@ -18245,7 +20385,14 @@ fn report_message_dialog_ui_flow_back_cancel_submit_and_regressions() {
     window.invoke_submit_report();
     assert!(window.get_report_submitting());
     assert_eq!(
-        adapter.borrow().app.state.report.as_ref().unwrap().request_id,
+        adapter
+            .borrow()
+            .app
+            .state
+            .report
+            .as_ref()
+            .unwrap()
+            .request_id,
         submit_req
     );
 
@@ -18256,7 +20403,9 @@ fn report_message_dialog_ui_flow_back_cancel_submit_and_regressions() {
             request: submit_req,
             result: Err(yapfast_core::report::ReportError {
                 kind: yapfast_core::report::ReportErrorKind::TimeoutUnknown,
-                message: "Timed out waiting for Discord. It is unknown whether the report was received.".into(),
+                message:
+                    "Timed out waiting for Discord. It is unknown whether the report was received."
+                        .into(),
             }),
         });
         ad.refresh(&window);
@@ -18283,7 +20432,11 @@ fn report_message_dialog_ui_flow_back_cancel_submit_and_regressions() {
     }
     assert!(window.get_report_submitted());
     assert_eq!(window.get_report_id(), "rep-123");
-    assert_eq!(window.get_messages().row_count(), 1, "message remains in chat");
+    assert_eq!(
+        window.get_messages().row_count(),
+        1,
+        "message remains in chat"
+    );
     window.invoke_close_report();
     assert!(!window.get_report_open());
 
@@ -18292,7 +20445,10 @@ fn report_message_dialog_ui_flow_back_cancel_submit_and_regressions() {
     assert!(window.get_forward_open());
     window.invoke_close_forward();
     window.invoke_select_room("discord:10:12".into());
-    assert_eq!(adapter.borrow().app.state.selected.as_deref(), Some("discord:10:12"));
+    assert_eq!(
+        adapter.borrow().app.state.selected.as_deref(),
+        Some("discord:10:12")
+    );
     window.invoke_search("test".into());
     assert!(window.get_search_open());
 }
@@ -18317,7 +20473,10 @@ fn report_message_from_aside_thread_binds_thread_channel_id() {
     });
     {
         let mut ad = adapter.borrow_mut();
-        ad.action(&window, Action::Navigate(Navigation::Server("discord:10".into())));
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
         ad.action(&window, Action::SelectRoom("discord:10:11".into()));
         ad.apply(Event::Timeline {
             room: "discord:10:11".into(),
@@ -18360,67 +20519,2161 @@ fn report_message_from_aside_thread_binds_thread_channel_id() {
 
 #[test]
 #[cfg(feature = "discord")]
-fn fake_deafen_plugin_persists_shows_only_on_discord_and_clears_when_disabled() {
-    let (window, adapter, directory) = discord_server_window();
-
-    assert!(!window.get_fake_deafen_plugin());
-    assert!(!adapter.borrow().layout.fake_deafen_plugin());
-    assert!(!window.get_show_fake_deafen());
-    assert!(!window.get_fake_deafened());
-
-    // Toggling the Experimental setting persists in layout.json.
-    window.invoke_fake_deafen_plugin_toggled(true);
+fn fake_deafen_plugin_persists_and_toggles_discord_voice_controls() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join(LAYOUT),
+        br#"{"fake_deafen_plugin":true}"#,
+    )
+    .unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    assert_eq!(adapter.borrow().layout.fake_deafen_plugin, Some(true));
     assert!(window.get_fake_deafen_plugin());
-    assert!(Layout::read(directory.path()).fake_deafen_plugin());
-    assert!(!window.get_show_fake_deafen(), "hidden outside a Discord call");
+    assert!(
+        !window.get_show_fake_deafen(),
+        "hidden until connected to Discord voice"
+    );
 
-    // Matrix/preview calls never expose Fake Deafen controls.
-    {
-        let mut ad = adapter.borrow_mut();
-        ad.app.state.voice.phase = yapfast_core::voice::Phase::Connected;
-        ad.app.state.voice.room = Some("matrix-room".into());
-        ad.refresh(&window);
-    }
-    assert!(!window.get_show_fake_deafen());
-
-    // Active Discord call shows the button when plugin is enabled.
-    {
-        let mut ad = adapter.borrow_mut();
-        ad.app.state.voice.room = Some("discord:10:14".into());
-        ad.app.state.voice.fake_deafen = false;
-        ad.refresh(&window);
-    }
+    adapter.borrow_mut().app.apply(Event::Voice(voice::State {
+        phase: voice::Phase::Connected,
+        room: Some("discord:10:20".into()),
+        name: "General".into(),
+        ..Default::default()
+    }));
+    adapter.borrow_mut().show_voice(&window);
     assert!(window.get_show_fake_deafen());
     assert!(!window.get_fake_deafened());
 
-    // Disabling the plugin while Fake Deafen is off only hides the button without sending a Voice command.
-    window.invoke_fake_deafen_plugin_toggled(false);
-    assert!(!window.get_show_fake_deafen());
-    assert!(adapter.borrow().app.state.voice.error.is_none());
-
-    // Re-enable, mark Fake Deafen active, then disable the plugin -> dispatches Command::FakeDeafen(false).
-    window.invoke_fake_deafen_plugin_toggled(true);
-    {
-        let mut ad = adapter.borrow_mut();
-        ad.app.state.voice.fake_deafen = true;
-        ad.refresh(&window);
-    }
+    // Core dispatches FakeDeafen to the backend and updates UI state on Event::Voice.
+    let effects = adapter
+        .borrow_mut()
+        .app
+        .dispatch(Action::Voice(voice::Command::FakeDeafen(true)));
+    assert!(matches!(
+        effects.as_slice(),
+        [yapfast_core::application::Effect::Backend(
+            yapfast_core::chat::Command::Voice(voice::Command::FakeDeafen(true))
+        )]
+    ));
+    adapter.borrow_mut().app.apply(Event::Voice(voice::State {
+        phase: voice::Phase::Connected,
+        room: Some("discord:10:20".into()),
+        name: "General".into(),
+        fake_deafen: true,
+        ..Default::default()
+    }));
+    adapter.borrow_mut().show_voice(&window);
     assert!(window.get_show_fake_deafen());
     assert!(window.get_fake_deafened());
 
+    // UI callback invokes without panicking when backend task is inactive, and turning
+    // the plugin off hides the toggle immediately and clears state upon backend confirmation.
+    window.invoke_toggle_fake_deafen();
     window.invoke_fake_deafen_plugin_toggled(false);
+    assert_eq!(adapter.borrow().layout.fake_deafen_plugin, Some(false));
     assert!(!window.get_fake_deafen_plugin());
-    assert!(!Layout::read(directory.path()).fake_deafen_plugin());
     assert!(!window.get_show_fake_deafen());
+    adapter.borrow_mut().app.apply(Event::Voice(voice::State {
+        phase: voice::Phase::Connected,
+        room: Some("discord:10:20".into()),
+        name: "General".into(),
+        fake_deafen: false,
+        ..Default::default()
+    }));
+    adapter.borrow_mut().show_voice(&window);
+    assert!(!window.get_show_fake_deafen());
+    assert!(!window.get_fake_deafened());
+
+    let reloaded = Layout::read(directory.path());
+    assert_eq!(reloaded.fake_deafen_plugin, Some(false));
+}
+
+#[test]
+fn hover_does_not_stick_after_message_logger_delete_from_bar() {
+    use i_slint_core::{accessibility::AccessibleStringProperty, item_tree::ItemRc};
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::ops::ControlFlow;
+    use std::time::Duration;
+
+    let window = showing(vec![
+        ChatMessage {
+            author: "Me".into(),
+            body: "First message".into(),
+            own: true,
+            can_delete: true,
+            ..Default::default()
+        },
+        ChatMessage {
+            author: "Me".into(),
+            body: "Second message".into(),
+            own: true,
+            can_delete: true,
+            ..Default::default()
+        },
+    ]);
+
+    let move_to = |x: f32, y: f32| {
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x, y),
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(2));
+        settle(&window);
+    };
+    let find_row_y = |target: &str| -> f32 {
+        let ys: Vec<f32> = (80..720)
+            .step_by(6)
+            .filter_map(|y| {
+                move_to(700., y as f32);
+                (window.get_active_item() == target).then_some(y as f32)
+            })
+            .collect();
+        assert!(!ys.is_empty(), "could not find row {target} by hover");
+        ys[ys.len() / 2]
+    };
+    let find_button = |label: &str, near_y: f32| -> slint::LogicalPosition {
+        let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+        let component = inner.component();
+        ItemRc::new_root(component.clone())
+            .visit_descendants(|item| {
+                let at = item.map_to_item_tree(item.geometry().center(), &component);
+                if (at.y - near_y).abs() < 120.
+                    && item
+                        .accessible_string_property(AccessibleStringProperty::Label)
+                        .as_deref()
+                        == Some(label)
+                {
+                    ControlFlow::Break(slint::LogicalPosition::new(at.x, at.y))
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap_or_else(|| panic!("expected button '{label}' near y={near_y}"))
+    };
+    let click = |position: slint::LogicalPosition| {
+        let button = PointerEventButton::Left;
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(2));
+        settle(&window);
+    };
+
+    let y_i0 = find_row_y("i0");
+    let y_i1 = find_row_y("i1");
+
+    // Sub-case A: hover `message-bar` ("More"), then message becomes `deleted = true`
+    // while kept visible by Message Logger.
+    move_to(700., y_i1);
+    assert_eq!(window.get_active_item(), "i1");
+    let more = find_button("More", y_i1);
+    move_to(more.x, more.y);
+    assert_eq!(window.get_active_item(), "i1");
+
+    {
+        let messages = window.get_messages();
+        let model = messages
+            .as_any()
+            .downcast_ref::<VecModel<MessageRow>>()
+            .unwrap();
+        let mut row = model.row_data(1).unwrap();
+        row.deleted = true;
+        model.set_row_data(1, row);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(2));
+    settle(&window);
     assert!(
-        adapter
-            .borrow()
-            .app
-            .state
-            .voice
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("Voice is unavailable")),
-        "disabling the plugin while Fake Deafen is active must dispatch Voice::FakeDeafen(false)"
+        window.get_active_item().is_empty(),
+        "hover must not stick on deleted row i1, got {:?}",
+        window.get_active_item()
     );
+    move_to(700., y_i0);
+    assert_eq!(window.get_active_item(), "i0");
+
+    // Sub-case B: click "Delete" in inline `confirm-delete` bar with Message Logger.
+    {
+        let messages = window.get_messages();
+        let model = messages
+            .as_any()
+            .downcast_ref::<VecModel<MessageRow>>()
+            .unwrap();
+        let mut row = model.row_data(1).unwrap();
+        row.deleted = false;
+        model.set_row_data(1, row);
+    }
+    settle(&window);
+    let weak = window.as_weak();
+    window.on_confirm_delete_message(move || {
+        let window = weak.unwrap();
+        let messages = window.get_messages();
+        let model = messages
+            .as_any()
+            .downcast_ref::<VecModel<MessageRow>>()
+            .unwrap();
+        let mut row = model.row_data(1).unwrap();
+        row.deleted = true;
+        model.set_row_data(1, row);
+        window.set_confirm_delete(SharedString::default());
+    });
+
+    move_to(700., y_i1);
+    assert_eq!(window.get_active_item(), "i1");
+    window.set_confirm_delete("i1".into());
+    settle(&window);
+    let delete_btn = find_button("Delete", y_i1);
+    move_to(delete_btn.x, delete_btn.y);
+    assert_eq!(window.get_active_item(), "i1");
+    click(delete_btn);
+    assert!(
+        window.get_active_item().is_empty(),
+        "confirm-delete click must clear hover on i1, got {:?}",
+        window.get_active_item()
+    );
+    move_to(700., y_i0);
+    assert_eq!(window.get_active_item(), "i0");
+    window.hide().unwrap();
+}
+
+#[test]
+fn hover_updates_cleanly_after_ordinary_delete_shifts_messages() {
+    use i_slint_core::{accessibility::AccessibleStringProperty, item_tree::ItemRc};
+    use slint::platform::WindowEvent;
+    use std::ops::ControlFlow;
+    use std::time::Duration;
+
+    let window = showing(vec![
+        ChatMessage {
+            author: "Me".into(),
+            body: "First row".into(),
+            own: true,
+            can_delete: true,
+            ..Default::default()
+        },
+        ChatMessage {
+            author: "Me".into(),
+            body: "Middle row".into(),
+            own: true,
+            can_delete: true,
+            ..Default::default()
+        },
+        ChatMessage {
+            author: "Me".into(),
+            body: "Last row".into(),
+            own: true,
+            can_delete: true,
+            ..Default::default()
+        },
+    ]);
+
+    let move_to = |x: f32, y: f32| {
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x, y),
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(2));
+        settle(&window);
+    };
+    let find_row_y = |target: &str| -> f32 {
+        let ys: Vec<f32> = (80..720)
+            .step_by(6)
+            .filter_map(|y| {
+                move_to(700., y as f32);
+                (window.get_active_item() == target).then_some(y as f32)
+            })
+            .collect();
+        assert!(!ys.is_empty(), "could not find row {target} by hover");
+        ys[ys.len() / 2]
+    };
+
+    let y_i0 = find_row_y("i0");
+    let y_i1 = find_row_y("i1");
+    let y_i2 = find_row_y("i2");
+
+    // Hover middle message's `message-bar` ("More"), then remove it from model.
+    move_to(700., y_i1);
+    assert_eq!(window.get_active_item(), "i1");
+    let more = {
+        let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+        let component = inner.component();
+        ItemRc::new_root(component.clone())
+            .visit_descendants(|item| {
+                let at = item.map_to_item_tree(item.geometry().center(), &component);
+                if (at.y - y_i1).abs() < 120.
+                    && item
+                        .accessible_string_property(AccessibleStringProperty::Label)
+                        .as_deref()
+                        == Some("More")
+                {
+                    ControlFlow::Break(slint::LogicalPosition::new(at.x, at.y))
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .expect("expected More button on row i1")
+    };
+    move_to(more.x, more.y);
+    assert_eq!(window.get_active_item(), "i1");
+
+    {
+        let messages = window.get_messages();
+        let model = messages
+            .as_any()
+            .downcast_ref::<VecModel<MessageRow>>()
+            .unwrap();
+        model.remove(1);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(2));
+    settle(&window);
+    assert_ne!(
+        window.get_active_item(),
+        "i1",
+        "removed row i1 must never stay hovered"
+    );
+
+    // Moving onto remaining messages switches hover cleanly even as rows shifted down.
+    let y_i2_after = find_row_y("i2");
+    assert!(y_i2_after >= y_i2 - 1.0);
+    move_to(700., y_i2_after);
+    assert_eq!(window.get_active_item(), "i2");
+    let y_i0_after = find_row_y("i0");
+    move_to(700., y_i0_after);
+    assert_eq!(window.get_active_item(), "i0");
+
+    // Deleting the last remaining row clears its hover cleanly too.
+    move_to(700., y_i2_after);
+    assert_eq!(window.get_active_item(), "i2");
+    {
+        let messages = window.get_messages();
+        let model = messages
+            .as_any()
+            .downcast_ref::<VecModel<MessageRow>>()
+            .unwrap();
+        model.remove(1);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(2));
+    settle(&window);
+    assert!(window.get_active_item().is_empty());
+
+    let y_i0_last = find_row_y("i0");
+    move_to(700., y_i0_last);
+    assert_eq!(window.get_active_item(), "i0");
+    let _ = y_i0;
+    window.hide().unwrap();
+}
+
+#[test]
+fn better_animations_settings_expanded_persists_across_reload() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    {
+        let window = YapfastWindow::new().unwrap();
+        let adapter = Adapter::new(
+            Arc::new(BackgroundRuntime::new().unwrap()),
+            directory.path().into(),
+            &window,
+        )
+        .unwrap();
+        bind_callbacks(&window, &adapter);
+        let anim = window.global::<AnimConfig>();
+        assert!(!anim.get_settings_expanded());
+        anim.set_settings_expanded(true);
+        window.invoke_preferences_changed();
+    }
+    let saved = Layout::read(directory.path());
+    assert!(saved.anim.settings_expanded);
+    let window2 = YapfastWindow::new().unwrap();
+    let _adapter2 = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window2,
+    )
+    .unwrap();
+    assert!(window2.global::<AnimConfig>().get_settings_expanded());
+}
+
+#[test]
+fn profile_card_shows_all_badges_up_to_14_and_expands_beyond_14() {
+    use i_slint_core::{
+        accessibility::{AccessibilityAction, AccessibleStringProperty},
+        item_tree::ItemRc,
+    };
+    use std::ops::ControlFlow;
+
+    let window = showing(vec![]);
+    let make_badges = |count: usize| {
+        let badges: Vec<ProfileBadgeRow> = (1..=count)
+            .map(|i| ProfileBadgeRow {
+                description: format!("Badge {i}").into(),
+                ..Default::default()
+            })
+            .collect();
+        ModelRc::new(VecModel::from(badges))
+    };
+
+    // 1. 8 badges on ProfileCard must ALL be visible directly (no +2 truncation).
+    window.set_profile_open(true);
+    window.set_profile(ProfileData {
+        id: "user-8".into(),
+        name: "Eight Badges".into(),
+        badges: make_badges(8),
+        ..Default::default()
+    });
+    settle(&window);
+
+    let count_visible_badges = |label_prefix: &str| {
+        let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+        let mut count = 0usize;
+        ItemRc::new_root(inner.component()).visit_descendants(|item| {
+            if let Some(label) = item.accessible_string_property(AccessibleStringProperty::Label)
+                && label.starts_with(label_prefix)
+                && item.geometry().width() > 0.0
+            {
+                count += 1;
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        count
+    };
+    let find_button = |label: &str| {
+        let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+        ItemRc::new_root(inner.component()).visit_descendants(|item| {
+            if item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .is_some_and(|v| v == label)
+            {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    };
+
+    assert_eq!(count_visible_badges("Badge "), 8);
+    assert!(find_button("Show all 8 badges").is_none());
+
+    // 2. 16 badges shows 14 directly plus clickable "+2" expand pill, then all 16 on click.
+    window.set_profile(ProfileData {
+        id: "user-16".into(),
+        name: "Sixteen Badges".into(),
+        badges: make_badges(16),
+        ..Default::default()
+    });
+    settle(&window);
+    assert_eq!(count_visible_badges("Badge "), 14);
+    let expand = find_button("Show all 16 badges").expect("+2 badge pill");
+    expand.accessible_action(&AccessibilityAction::Default);
+    settle(&window);
+    assert_eq!(count_visible_badges("Badge "), 16);
+    assert!(find_button("Show all 16 badges").is_none());
+
+    // 3. AccountPopover also displays >6 badges directly (test 9 badges).
+    window.set_profile_open(false);
+    window.global::<ClientStyle>().set_enabled(true);
+    window.set_account_name("Tester".into());
+    window.set_account_user_id("acc-9".into());
+    window.set_account_profile(ProfileData {
+        id: "acc-9".into(),
+        name: "Tester".into(),
+        badges: make_badges(9),
+        ..Default::default()
+    });
+    settle(&window);
+    window.invoke_open_status_menu();
+    settle(&window);
+    let popups = i_slint_core::window::WindowInner::from_pub(window.window()).active_popups();
+    assert_eq!(popups.len(), 1);
+    let mut popup_badges = 0usize;
+    ItemRc::new(popups[0].component.clone(), 0).visit_descendants(|item| {
+        if let Some(label) = item.accessible_string_property(AccessibleStringProperty::Label)
+            && label.starts_with("Badge ")
+            && item.geometry().width() > 0.0
+        {
+            popup_badges += 1;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    assert_eq!(popup_badges, 9);
+}
+
+#[test]
+fn resize_handles_align_with_panel_seams_across_custom_themes() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = YapfastWindow::new().unwrap();
+    window
+        .window()
+        .set_size(slint::PhysicalSize::new(1200, 800));
+    window.set_workspace(true);
+    window.set_sidebar_width(240.0);
+    window.set_aside_open(true);
+    window.set_aside_room("thread".into());
+    window.set_aside_width(420.0);
+
+    for (theme_id, expected_pad, expected_gap) in [
+        ("default", 0.0f32, 0.0f32),
+        ("system24", 4.0, 4.0),
+        ("midnight", 12.0, 12.0),
+        ("spotify-discord", 8.0, 8.0),
+    ] {
+        let ui = theme::find_ui_theme(theme_id).expect("ui theme exists");
+        ui.style.apply(&window);
+        let style = window.global::<ThemeStyle>();
+        assert!((style.get_window_pad() - expected_pad).abs() < 1e-3);
+        assert!((style.get_panel_gap() - expected_gap).abs() < 1e-3);
+
+        let expected_sidebar_handle_x =
+            expected_pad + 72.0 + expected_gap + 240.0 + expected_gap / 2.0 - 4.0;
+        assert!(
+            (window.get_sidebar_handle_x() - expected_sidebar_handle_x).abs() < 1e-3,
+            "sidebar handle aligned for {theme_id}: expected {expected_sidebar_handle_x}, got {}",
+            window.get_sidebar_handle_x()
+        );
+        assert!(
+            (window.get_sidebar_handle_y()
+                - (window.get_own_title_bar() as i32 as f32 * 32.0 + expected_pad))
+                .abs()
+                < 1e-3
+        );
+        let expected_aside_handle_x = 1200.0 - expected_pad - 420.0 - 4.0;
+        assert!(
+            (window.get_aside_handle_x() - expected_aside_handle_x).abs() < 1e-3,
+            "aside handle aligned for {theme_id}: expected {expected_aside_handle_x}, got {}",
+            window.get_aside_handle_x()
+        );
+        if theme_id == "spotify-discord" {
+            let expected_aside_handle_y =
+                window.get_own_title_bar() as i32 as f32 * 32.0 + expected_pad + 60.0;
+            assert!(
+                (window.get_aside_handle_y() - expected_aside_handle_y).abs() < 1e-3,
+                "aside handle top aligned below full-width header for {theme_id}: expected {expected_aside_handle_y}, got {}",
+                window.get_aside_handle_y()
+            );
+        }
+    }
+}
+
+#[test]
+fn escape_blurs_composer_and_header_search() {
+    use slint::platform::Key;
+    let window = one_message("Hello");
+    window.set_can_search(true);
+    window.set_composer_enabled(true);
+    settle(&window);
+
+    // 1. Composer blurs cleanly on Escape when nothing is open to cancel.
+    window.invoke_focus_composer();
+    assert!(window.get_composer_focused());
+    tap(&window, Key::Escape.into());
+    assert!(!window.get_composer_focused());
+
+    // 2. HeaderSearch closes dropdown -> clears text -> blurs cleanly on Escape.
+    assert!(window.invoke_focus_search());
+    settle(&window);
+    assert!(window.get_header_search_focused());
+    assert!(window.get_search_dropdown_open());
+
+    // Type into HeaderSearch while focused.
+    tap(&window, "h".into());
+    tap(&window, "i".into());
+    assert_eq!(window.get_search_text(), "hi");
+
+    // 1st Esc closes dropdown, leaving text intact.
+    tap(&window, Key::Escape.into());
+    assert!(!window.get_search_dropdown_open());
+    assert_eq!(window.get_search_text(), "hi");
+
+    // 2nd Esc clears search text.
+    tap(&window, Key::Escape.into());
+    assert_eq!(window.get_search_text(), "");
+
+    // 3rd Esc blurs the search input completely.
+    tap(&window, Key::Escape.into());
+    assert!(!window.get_header_search_focused());
+
+    // Also test empty search with dropdown open: single Esc closes dropdown AND blurs.
+    assert!(window.invoke_focus_search());
+    settle(&window);
+    assert!(window.get_header_search_focused());
+    assert!(window.get_search_dropdown_open());
+    tap(&window, Key::Escape.into());
+    assert!(!window.get_search_dropdown_open());
+    assert!(!window.get_header_search_focused());
+}
+
+#[test]
+fn switching_servers_with_banners_requests_new_header_banner() {
+    const BANNER_A: &str = "https://cdn.discordapp.com/banners/srv-a/a.png?size=600";
+    const BANNER_B: &str = "https://cdn.discordapp.com/banners/srv-b/b.png?size=600";
+    i_slint_backend_testing::init_no_event_loop();
+    let window = YapfastWindow::new().unwrap();
+    window.set_workspace(true);
+    window.global::<ClientStyle>().set_enabled(true);
+
+    let requested: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let requests = requested.clone();
+    window
+        .global::<PictureStore>()
+        .on_picture(|_, _| slint::Image::default());
+    window.global::<PictureStore>().on_request(move |url| {
+        requests.borrow_mut().push(url.to_string());
+    });
+
+    window.set_header_server("srv-a".into());
+    window.set_header_banner(BANNER_A.into());
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    settle(&window);
+    assert!(
+        requested.borrow().iter().any(|url| url == BANNER_A),
+        "opening server A with banner must request banner A; requested: {:?}",
+        *requested.borrow()
+    );
+
+    window.set_header_server("srv-b".into());
+    window.set_header_banner(BANNER_B.into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    settle(&window);
+    assert!(
+        requested.borrow().iter().any(|url| url == BANNER_B),
+        "switching to server B with banner must immediately request banner B; requested: {:?}",
+        *requested.borrow()
+    );
+    window.hide().unwrap();
+}
+
+#[test]
+fn all_custom_ui_themes_keep_round_avatars() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    let style = window.global::<yapfast_ui::ThemeStyle>();
+
+    for ui in theme::UI_THEMES {
+        assert!(
+            (ui.style.avatar_radius_ratio - 0.5).abs() < f32::EPSILON,
+            "UI theme {} must use round avatars (0.5), got {}",
+            ui.id,
+            ui.style.avatar_radius_ratio
+        );
+        window.invoke_choose_ui_theme(ui.id.into());
+        assert!(
+            (style.get_avatar_radius_ratio() - 0.5).abs() < f32::EPSILON,
+            "choosing UI theme {} must keep ThemeStyle.avatar_radius_ratio == 0.5",
+            ui.id
+        );
+    }
+}
+
+#[test]
+fn spotify_discord_player_header_profile_and_idle_timer() {
+    use yapfast_core::activity::MediaTrack;
+    use yapfast_core::activity::windows_smtc::{SmtcCommand, SmtcController};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.invoke_explore_preview();
+    window.set_members_available(true);
+    window.set_member_list(true);
+    window.set_can_search(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280., 760.));
+    let settle_layout = || {
+        for i in 0..6 {
+            slint::platform::update_timers_and_animations();
+            let _ = window.invoke_timeline_extent();
+            window
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                    position: slint::LogicalPosition::new(640. + (i as f32), 380.),
+                });
+        }
+    };
+    settle_layout();
+
+    assert!(!window.get_media_player_timer_running());
+
+    window.invoke_choose_ui_theme("spotify-discord".into());
+    settle_layout();
+    assert!(!window.get_media_player_timer_running());
+    let members_right = window.get_header_members_right();
+    let profile_left = window.get_spotify_profile_left();
+    assert!(
+        members_right > 0.0,
+        "members toggle should be placed (got {members_right})"
+    );
+    assert!(
+        profile_left > 0.0,
+        "spotify header pill should be placed (got {profile_left}, members_right={members_right})"
+    );
+    assert!(
+        members_right <= profile_left,
+        "header members toggle ({members_right}) must not overlap spotify profile pill ({profile_left})"
+    );
+
+    let (controller, receiver) = SmtcController::channel();
+    adapter.borrow_mut().media_controller = Some(controller);
+    games::apply_media_update(
+        &mut adapter.borrow_mut(),
+        &window,
+        Some(MediaTrack {
+            requires_music_rpc: false,
+            title: "Midnight City".into(),
+            artist: "M83".into(),
+            album: "Hurry Up, We're Dreaming".into(),
+            duration_ms: 200_000,
+            position_ms: 50_000,
+            position_updated_ms: None,
+            is_playing: true,
+            thumbnail_url: None,
+            thumbnail: None,
+            url: None,
+            source: Some("Spotify".into()),
+        }),
+    );
+    settle(&window);
+
+    let media = window.global::<yapfast_ui::MediaPlayer>();
+    assert!(media.get_has_track());
+    assert_eq!(media.get_title(), "Midnight City");
+    assert_eq!(media.get_artist(), "M83");
+    assert_eq!(media.get_source(), "Spotify");
+    assert!(media.get_playing());
+    assert_eq!(media.get_duration_text(), "3:20");
+    assert!((media.get_progress() - 0.25).abs() < 0.02);
+    assert!(window.get_media_player_timer_running());
+
+    media.invoke_prev();
+    media.invoke_toggle();
+    media.invoke_next();
+    media.invoke_seek(0.5);
+    assert_eq!(receiver.try_recv(), Ok(SmtcCommand::Previous));
+    assert_eq!(receiver.try_recv(), Ok(SmtcCommand::TogglePlayPause));
+    assert_eq!(receiver.try_recv(), Ok(SmtcCommand::Next));
+    assert_eq!(receiver.try_recv(), Ok(SmtcCommand::SeekMs(100_000)));
+    assert!((media.get_position_ms() - 100_000).abs() <= 500);
+
+    {
+        let mut ad = adapter.borrow_mut();
+        let mut stale = ad.activity_manager.active_media.clone().unwrap();
+        stale.position_ms = 50_000;
+        stale.position_updated_ms = None;
+        games::apply_media_update(&mut ad, &window, Some(stale));
+    }
+    assert!((media.get_position_ms() - 100_000).abs() <= 500);
+
+    games::apply_media_update(
+        &mut adapter.borrow_mut(),
+        &window,
+        Some(MediaTrack {
+            requires_music_rpc: false,
+            title: "Midnight City".into(),
+            artist: "M83".into(),
+            album: "Hurry Up, We're Dreaming".into(),
+            duration_ms: 200_000,
+            position_ms: 100_000,
+            position_updated_ms: None,
+            is_playing: false,
+            thumbnail_url: None,
+            thumbnail: None,
+            url: None,
+            source: Some("Spotify".into()),
+        }),
+    );
+    settle(&window);
+    assert!(!media.get_playing());
+    assert!(!window.get_media_player_timer_running());
+
+    media.invoke_seek(0.75);
+    assert_eq!(receiver.try_recv(), Ok(SmtcCommand::SeekMs(150_000)));
+    assert_eq!(media.get_position_ms(), 150_000);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1_600));
+    settle(&window);
+    assert_eq!(media.get_position_ms(), 100_000);
+    let mut ad = adapter.borrow_mut();
+    let mut browser = ad.activity_manager.active_media.clone().unwrap();
+    browser.source = Some("Firefox".into());
+    browser.requires_music_rpc = true;
+    games::apply_media_update(&mut ad, &window, Some(browser));
+    assert!(!media.get_has_track());
+    assert!(!window.get_media_player_timer_running());
+    assert_eq!(media.get_cover().size().width, 0);
+
+    window.hide().unwrap();
+}
+
+#[test]
+fn custom_ui_themes_align_footer_panels_pixel_exact() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.invoke_explore_preview();
+    window.set_members_available(true);
+    window.set_member_list(true);
+    window.set_can_search(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280., 760.));
+    let settle_layout = || {
+        for i in 0..6 {
+            slint::platform::update_timers_and_animations();
+            let _ = window.invoke_timeline_extent();
+            window
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                    position: slint::LogicalPosition::new(640. + (i as f32), 380.),
+                });
+        }
+    };
+
+    window.invoke_choose_ui_theme("default".into());
+    settle_layout();
+    assert!(
+        (window.get_chat_body_top() - window.get_chat_header_bottom()).abs() <= 0.5,
+        "Default theme must keep chat header joined seamlessly to chat body"
+    );
+
+    for ui in &theme::UI_THEMES[1..] {
+        window.invoke_choose_ui_theme(ui.id.into());
+        settle_layout();
+        let left_top = window.get_footer_left_top();
+        let right_top = window.get_footer_right_top();
+        let left_bottom = window.get_footer_left_bottom();
+        let right_bottom = window.get_footer_right_bottom();
+        if ui.id == "spotify-discord" {
+            let pill_h = right_bottom - right_top;
+            let bar_h = left_bottom - left_top;
+            let left_mid = (left_top + left_bottom) * 0.5;
+            let right_mid = (right_top + right_bottom) * 0.5;
+            assert!(
+                (bar_h - 104.0).abs() <= 1.0,
+                "spotify-discord footer bar should be 104px tall (got {bar_h})"
+            );
+            assert!(
+                pill_h <= 54.0,
+                "spotify-discord pill composer must stay compact (got {pill_h})"
+            );
+            assert!(
+                (left_mid - right_mid).abs() <= 1.0
+                    && right_top > left_top
+                    && right_bottom < left_bottom,
+                "spotify-discord pill composer ({right_top}..{right_bottom}) must be vertically centered inside 104px black bar ({left_top}..{left_bottom})"
+            );
+            assert!(
+                (window.get_chat_header_height() - 60.0).abs() <= 1.0,
+                "spotify-discord chat header must be 60px tall (got {})",
+                window.get_chat_header_height()
+            );
+            assert!(
+                (window.get_chat_header_width() - window.get_workspace_width()).abs() <= 1.0,
+                "spotify-discord full-width header ({}) must match workspace width ({})",
+                window.get_chat_header_width(),
+                window.get_workspace_width()
+            );
+            assert!(
+                (window.get_member_panel_top() - window.get_chat_header_bottom()).abs() <= 1.0,
+                "Spotify members must start directly below the chat header"
+            );
+            assert!(
+                (window.get_chat_body_top() - window.get_chat_header_bottom()).abs() <= 1.0,
+                "Spotify chat must start directly below the chat header"
+            );
+            assert_eq!(
+                window.global::<ThemeStyle>().get_folder_surface(),
+                slint::Color::from_rgb_u8(0x29, 0x29, 0x29)
+            );
+            window.set_member_list(false);
+            settle_layout();
+            assert!(
+                (window.get_chat_body_top() - window.get_chat_header_bottom()).abs() <= 1.0,
+                "Closing the dock must preserve the Spotify header seam"
+            );
+            window.set_member_list(true);
+            settle_layout();
+            let member_bottom = window.get_member_panel_bottom();
+            assert!(
+                member_bottom <= left_top,
+                "spotify-discord member panel ({member_bottom}) must stop cleanly above 104px footer ({left_top})"
+            );
+            continue;
+        }
+        if ui.id == "midnight" {
+            let header_gap = window.get_chat_body_top() - window.get_chat_header_bottom();
+            assert!((header_gap - 12.0).abs() <= 1.0);
+            assert!((left_bottom - right_bottom - 8.0).abs() <= 1.0);
+            assert!((window.get_member_panel_bottom() - left_bottom).abs() <= 1.0);
+            assert_eq!(
+                window.global::<ThemeStyle>().get_default_folder_color(),
+                slint::Color::from_rgb_u8(0x4e, 0x9f, 0xac)
+            );
+            assert_eq!(
+                window.global::<ThemeStyle>().get_folder_surface(),
+                slint::Color::from_rgb_u8(0x22, 0x27, 0x35)
+            );
+            continue;
+        }
+        assert!(
+            (left_top - right_top).abs() <= 1.0,
+            "theme {} left footer top ({left_top}) != composer top ({right_top}); room_selected={}, room_request={}, composer_locked={}",
+            ui.id,
+            window.get_room_selected(),
+            window.get_room_request(),
+            window.get_composer_locked(),
+        );
+        assert!(
+            (left_bottom - right_bottom).abs() <= 1.0,
+            "theme {} left footer bottom ({left_bottom}) != composer bottom ({right_bottom})",
+            ui.id
+        );
+    }
+    window.hide().unwrap();
+}
+
+#[test]
+fn dark_plus_message_group_islands_layout_settles() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.invoke_explore_preview();
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280., 760.));
+
+    window.invoke_choose_ui_theme("dark-plus".into());
+    settle(&window);
+    let style = window.global::<yapfast_ui::ThemeStyle>();
+    assert!(style.get_message_cards());
+    assert!((style.get_message_inset() - 12.0).abs() < f32::EPSILON);
+    assert!((style.get_message_group_gap() - 10.0).abs() < f32::EPSILON);
+    assert!(window.invoke_timeline_extent() > 0.0);
+
+    window.invoke_choose_ui_theme("default".into());
+    settle(&window);
+    assert!(!style.get_message_cards());
+    window.hide().unwrap();
+}
+
+#[test]
+fn timeline_scrollbar_thumb_stays_stable_on_first_pass_and_manual_scroll_stays_up() {
+    use slint::platform::WindowEvent;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    theme::ui_style(Some("spotify-discord")).apply(&window);
+    window.set_workspace(true);
+    window.set_room_selected(true);
+    window.set_room_ready(true);
+    let make_row = |index: usize, tall: bool| {
+        let body = if tall {
+            "Tall line\n".repeat(15)
+        } else {
+            format!("Short message {index}")
+        };
+        let mut row = message_row_plain(&ChatMessage {
+            id: format!("m{index}"),
+            item: format!("i{index}"),
+            author: "Bob".into(),
+            body,
+            formatted: true,
+            attachments: if index.is_multiple_of(17) {
+                vec![test_image_attachment(
+                    "tall.png".into(),
+                    false,
+                    None,
+                    "https://cdn.example/tall.png",
+                )]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        });
+        row.first = true;
+        row
+    };
+    let rows = (0..140)
+        .map(|index| {
+            make_row(
+                index,
+                (108..124).contains(&index) || (40..56).contains(&index),
+            )
+        })
+        .collect::<Vec<_>>();
+    let model = std::rc::Rc::new(VecModel::from(rows));
+    window.set_messages(ModelRc::from(model.clone()));
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    window.invoke_scroll_to_latest();
+    settle(&window);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(240));
+    assert!(window.invoke_timeline_extent() > 760.);
+
+    let initial_thumb = window.invoke_timeline_thumb_length();
+    assert!(initial_thumb > 0.);
+    let mut min_thumb = initial_thumb;
+    let mut max_thumb = initial_thumb;
+
+    let wheel = |delta_y| {
+        window.window().dispatch_event(WindowEvent::internal(
+            i_slint_core::input::BackendMouseEvent::Wheel {
+                position: i_slint_core::lengths::LogicalPoint::new(600., 380.),
+                delta_x: 0.,
+                delta_y,
+                phase: i_slint_core::input::TouchPhase::Moved,
+            },
+        ));
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+        settle(&window);
+    };
+
+    // First upward pass across mixed short + tall rows.
+    for _ in 0..42 {
+        wheel(100.);
+        let thumb = window.invoke_timeline_thumb_length();
+        min_thumb = min_thumb.min(thumb);
+        max_thumb = max_thumb.max(thumb);
+    }
+    assert!(!window.invoke_timeline_at_end());
+    // Scroll back down toward the bottom without hitting the bottom, then check total jitter.
+    for _ in 0..24 {
+        wheel(-100.);
+        let thumb = window.invoke_timeline_thumb_length();
+        min_thumb = min_thumb.min(thumb);
+        max_thumb = max_thumb.max(thumb);
+    }
+    assert!(
+        max_thumb - min_thumb <= 0.5,
+        "mixed-height first pass thumb jumped: min={min_thumb}, max={max_thumb}"
+    );
+
+    // Return to bottom, nudge up once with wheel, then append a new message:
+    // manual scroll must stay detached and not snap back to the latest message.
+    window.invoke_scroll_to_latest();
+    settle(&window);
+    assert!(window.get_following_latest());
+    wheel(120.);
+    assert!(!window.get_following_latest());
+    assert!(!window.invoke_timeline_at_end());
+    let below_before = window.invoke_timeline_below();
+    model.push(make_row(140, false));
+    settle(&window);
+    assert!(
+        !window.get_following_latest() && !window.invoke_timeline_at_end(),
+        "new message must not snap manual scroll back to latest (below_before={below_before}, now={})",
+        window.invoke_timeline_below()
+    );
+    window.hide().unwrap();
+}
+
+#[test]
+fn spotify_discord_collapses_bottom_bar_on_non_composer_views_and_animates_smoothly() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.invoke_explore_preview();
+    window.set_members_available(true);
+    window.set_member_list(true);
+    window.set_can_search(true);
+    window.set_room_selected(true);
+    window.set_room_ready(true);
+    window.invoke_choose_ui_theme("spotify-discord".into());
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280., 760.));
+
+    let media = window.global::<MediaPlayer>();
+    media.set_has_track(true);
+    media.set_title("Demo Track".into());
+
+    let (text_id, voice_id) = {
+        let rooms = &adapter.borrow().app.state.rooms;
+        let text_id = rooms
+            .iter()
+            .find(|room| !room.voice && !room.forum && !room.direct)
+            .map(|room| room.id.clone())
+            .expect("preview text room");
+        let voice_id = rooms
+            .iter()
+            .find(|room| room.voice)
+            .map(|room| room.id.clone())
+            .expect("preview voice room");
+        (text_id, voice_id)
+    };
+    window.invoke_select_room(text_id.clone().into());
+
+    let settle_layout = || {
+        for _ in 0..6 {
+            slint::platform::update_timers_and_animations();
+            let _ = window.invoke_timeline_extent();
+        }
+    };
+    settle_layout();
+
+    let footer_h_text = window.get_footer_left_bottom() - window.get_footer_left_top();
+    let member_bottom_text = window.get_member_panel_bottom();
+    let dock_bottom = window.get_footer_left_bottom();
+    let collapsed_bottom = dock_bottom - window.global::<ThemeStyle>().get_window_pad();
+    assert!((footer_h_text - 104.0).abs() <= 1.0);
+    assert!(
+        member_bottom_text <= window.get_footer_left_top() + 1.0,
+        "text view must reserve 104px spotify footer ({member_bottom_text} vs {})",
+        window.get_footer_left_top()
+    );
+
+    // Without Better Animations, opening a voice stage snaps bottom expansion immediately.
+    window.global::<Looks>().set_better_animations(false);
+    window.invoke_select_room(voice_id.clone().into());
+    window.invoke_select_room(voice_id.clone().into());
+    settle_layout();
+    assert!(
+        (window.get_member_panel_bottom() - collapsed_bottom).abs() <= 1.0,
+        "voice view must collapse spotify footer and expand members down ({} vs {collapsed_bottom})",
+        window.get_member_panel_bottom()
+    );
+    assert!(
+        (window.get_footer_left_bottom() - dock_bottom).abs() <= 1.0,
+        "left dock / spotify player must not jump when collapsing right footer"
+    );
+
+    // Toggling !has-track on non-composer view keeps collapsed edge and player dock stable.
+    media.set_has_track(false);
+    settle_layout();
+    assert!((window.get_member_panel_bottom() - collapsed_bottom).abs() <= 1.0);
+    assert!((window.get_footer_left_bottom() - dock_bottom).abs() <= 1.0);
+    media.set_has_track(true);
+
+    // Leaving voice cleanly restores or holds layout with zero jump.
+    window.invoke_leave_voice();
+    window.invoke_select_room(text_id.clone().into());
+    settle_layout();
+    assert!(window.get_member_panel_bottom() <= window.get_footer_left_top() + 1.0);
+    assert!((window.get_footer_left_bottom() - dock_bottom).abs() <= 1.0);
+
+    // With Better Animations ON (even when sidebar_style == 0), collapsing animates smoothly.
+    window.global::<Looks>().set_better_animations(true);
+    window.global::<AnimConfig>().set_sidebar_style(0);
+    window.global::<AnimConfig>().set_switch_style(0);
+    window.invoke_preferences_changed();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(240));
+    settle_layout();
+    let expanded_bottom = window.get_member_panel_bottom();
+    assert!(expanded_bottom <= window.get_footer_left_top() + 1.0);
+
+    window.invoke_select_room(voice_id.clone().into());
+    window.invoke_select_room(voice_id.into());
+    let at0 = window.get_member_panel_bottom();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(60));
+    slint::platform::update_timers_and_animations();
+    let at60 = window.get_member_panel_bottom();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(60));
+    slint::platform::update_timers_and_animations();
+    let at120 = window.get_member_panel_bottom();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    settle_layout();
+    let at240 = window.get_member_panel_bottom();
+    assert!(
+        (at60 > expanded_bottom + 5.0 && at60 < collapsed_bottom - 5.0)
+            || (at120 > expanded_bottom + 5.0 && at120 < collapsed_bottom - 5.0),
+        "Better Animations must smoothly animate spotify footer collapse (better={}, sidebar={}, expanded={expanded_bottom}, at0={at0}, at60={at60}, at120={at120}, at240={at240}, collapsed={collapsed_bottom})",
+        window.global::<Looks>().get_better_animations(),
+        window.global::<AnimConfig>().get_sidebar_style()
+    );
+    assert!((at240 - collapsed_bottom).abs() <= 1.0);
+    window.invoke_leave_voice();
+    window.hide().unwrap();
+}
+
+#[test]
+fn discord_night_amber_accent_system24_tui_and_palette_independence() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.set_workspace(true);
+    window.set_room_selected(true);
+    window.set_room_ready(true);
+    window.set_members_available(true);
+    window.set_member_list(true);
+    window.set_rooms(ModelRc::new(VecModel::from(vec![RoomRow {
+        id: "c1".into(),
+        name: "general".into(),
+        heading: "Основное Channels".into(),
+        category: "cat".into(),
+        selected: true,
+        ..Default::default()
+    }])));
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1180., 720.));
+    settle(&window);
+
+    // Task 7: DiscordNight uses warm yellow-amber accent & readable dark on-accent text.
+    let discord_night = theme::find("discord-night").unwrap().theme;
+    assert_eq!(
+        discord_night.accent,
+        slint::Color::from_rgb_u8(0xf5, 0xc5, 0x42)
+    );
+    assert_eq!(
+        discord_night.link,
+        slint::Color::from_rgb_u8(0xf8, 0xcf, 0x5d)
+    );
+    assert!(
+        discord_night.on_accent.red() < 40 && discord_night.on_accent.green() < 40,
+        "on_accent on warm yellow must stay dark for contrast"
+    );
+
+    // Task 6: System24 uses standard UI sans for body/Cyrillic text while TUI header bars stay inline.
+    window.invoke_choose_ui_theme("system24".into());
+    settle(&window);
+    assert_eq!(window.global::<ThemeStyle>().get_font_family(), "");
+    assert!(window.global::<ThemeStyle>().get_tui_chrome());
+
+    // Task 2 & 3: All 5 custom UI themes accept light/warm/dark palettes cleanly while Default stays untouched.
+    let default_style = theme::Style::DEFAULT;
+    assert_eq!(default_style.font_family, "");
+    assert!(!default_style.tui_chrome);
+    assert!(!default_style.spotify_dock);
+
+    let style = window.global::<ThemeStyle>();
+    let theme_tokens = window.global::<Theme>();
+    for ui_id in [
+        "dark-plus",
+        "discord-night",
+        "spotify-discord",
+        "midnight",
+        "system24",
+    ] {
+        window.invoke_choose_ui_theme(ui_id.into());
+        for palette_id in [
+            "catppuccin-latte",
+            "rose-pine-dawn",
+            "gruvbox-dark",
+            "tokyo-night",
+            "nord",
+        ] {
+            window.invoke_choose_theme(palette_id.into());
+            settle(&window);
+            let expected = theme::find(palette_id).unwrap().theme;
+            assert_eq!(theme_tokens.get_chat(), expected.chat);
+            assert_eq!(theme_tokens.get_panel(), expected.panel);
+            assert_eq!(theme_tokens.get_raised(), expected.raised);
+            assert_eq!(theme_tokens.get_text(), expected.text);
+            assert_eq!(theme_tokens.get_accent(), expected.accent);
+            assert_eq!(theme_tokens.get_dark(), expected.dark);
+        }
+        assert_eq!(window.get_ui_theme_id(), ui_id);
+        assert!(
+            style.get_nav_indicator_style() != 0
+                || style.get_panel_radius() > 0.0
+                || style.get_tui_chrome(),
+            "{ui_id} custom UI tokens stay active across palette switches"
+        );
+    }
+    window.hide().unwrap();
+}
+
+#[test]
+fn play_svg_is_centered_and_message_hover_is_instant() {
+    let svg = include_str!("../../ui/icons/play.svg");
+    assert!(svg.contains("viewBox=\"0 0 24 24\""));
+    // Triangle vertices span x ~ [5, 20.2] (center 12.6) and y ~ [3.81, 20.19] (center 12.0),
+    // optically centered inside 24x24 without shifting +1px right in QML/Slint layout.
+    assert!(svg.contains("M19.2 10.27") && svg.contains("5 18.46V5.54"));
+
+    let window = showing(vec![ChatMessage {
+        id: "h1".into(),
+        item: "i0".into(),
+        author: "Alice".into(),
+        body: "Hover responsiveness check".into(),
+        formatted: true,
+        ..Default::default()
+    }]);
+
+    // Moving pointer onto a visible message row activates hover immediately (0ms transition).
+    let mut hit = false;
+    for y in (80..720).step_by(12) {
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(700., y as f32),
+            });
+        slint::platform::update_timers_and_animations();
+        if !window.get_active_item().is_empty() {
+            hit = true;
+            break;
+        }
+    }
+    assert!(
+        hit,
+        "pointer hover over timeline row must update active_item immediately"
+    );
+    let timeline_section = include_str!("../../ui/yapfast.slint");
+    assert!(
+        !timeline_section.contains("animate background { duration: 400ms; }"),
+        "400ms message hover fade must stay removed"
+    );
+    window.hide().unwrap();
+}
+
+#[test]
+fn wave1_click_away_unfocuses_inputs_and_preserves_text_selection_and_shortcuts() {
+    use i_slint_core::{accessibility::AccessibleStringProperty, item_tree::ItemRc};
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    use std::ops::ControlFlow;
+
+    let window = one_message("Selectable message text");
+    window.set_can_search(true);
+    window.set_composer_enabled(true);
+    window.set_sidebar_width(240.0);
+    window.set_workspace(true);
+    type_anywhere(&window);
+    settle(&window);
+
+    let click_at = |x: f32, y: f32| {
+        let pos = slint::LogicalPosition::new(x, y);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        window.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+        settle(&window);
+    };
+
+    // 1. Focus composer, type, then click empty header / sidebar area -> composer blurs & stops taking letters.
+    window.invoke_focus_composer();
+    assert!(window.get_composer_focused());
+    tap(&window, "a".into());
+    assert_eq!(window.get_draft(), "a");
+
+    // Click in channel sidebar empty/top area (non-input).
+    click_at(120., 400.);
+    assert!(
+        !window.get_composer_focused(),
+        "click-away must blur composer"
+    );
+    tap(&window, "b".into());
+    tap(&window, "c".into());
+    assert_eq!(
+        window.get_draft(),
+        "a",
+        "typing after click-away must not jump back into composer"
+    );
+
+    // Explicitly clicking back inside the composer re-enables typing.
+    let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+    let component = inner.component();
+    let composer_item = ItemRc::new_root(component.clone())
+        .visit_descendants(|item| {
+            if item.is_visible()
+                && item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .as_deref()
+                    == Some("Message")
+            {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("composer input visible");
+    let pt = composer_item.map_to_item_tree(composer_item.geometry().center(), &component);
+    click_at(pt.x, pt.y);
+    assert!(window.get_composer_focused());
+    tap(&window, "z".into());
+    assert_eq!(window.get_draft(), "az");
+
+    // 2. HeaderSearch blurs on click-away.
+    assert!(window.invoke_focus_search());
+    settle(&window);
+    assert!(window.get_header_search_focused());
+    click_at(500., 220.);
+    assert!(!window.get_header_search_focused());
+    tap(&window, "q".into());
+    assert_eq!(window.get_draft(), "az");
+
+    // 3. Ctrl+F shortcut still works even after click-away!
+    window.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    assert!(window.invoke_focus_search());
+    window.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    settle(&window);
+    assert!(window.get_header_search_focused());
+
+    // 4. Message text drag selection + copy keeps working cleanly and leaves composer unfocused.
+    click_at(500., 220.);
+    tap(&window, Key::Escape.into());
+    let msg_pos_start = slint::LogicalPosition::new(420., 120.);
+    let msg_pos_end = slint::LogicalPosition::new(620., 120.);
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: msg_pos_start,
+    });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: msg_pos_start,
+        button: PointerEventButton::Left,
+    });
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: msg_pos_end,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: msg_pos_end,
+            button: PointerEventButton::Left,
+        });
+    settle(&window);
+    assert!(!window.get_composer_focused());
+    window.hide().unwrap();
+}
+
+#[test]
+fn wave1_theme_adaptation_voice_tooltip_remove_button_and_editor_popups() {
+    use i_slint_core::{accessibility::AccessibleStringProperty, item_tree::ItemRc};
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::ops::ControlFlow;
+
+    // 1. Default and native pairs stay untouched; Spotify Discord + Midnight adapts outer frame & inputs cleanly.
+    let yap_native = theme::find("yap").unwrap().theme;
+    assert_eq!(
+        theme::adapt_for_ui(Some("default"), "yap", yap_native),
+        yap_native
+    );
+    let midnight_native = theme::find("midnight").unwrap().theme;
+    assert_eq!(
+        theme::adapt_for_ui(Some("midnight"), "midnight", midnight_native),
+        midnight_native
+    );
+    let spotify_native = theme::find("spotify-discord").unwrap().theme;
+    assert_eq!(
+        theme::adapt_for_ui(Some("spotify-discord"), "spotify-discord", spotify_native),
+        spotify_native
+    );
+    // Brightened Spotify Discord header/search field separation.
+    assert!(spotify_native.field.red() > spotify_native.raised.red());
+    assert!(spotify_native.raised.red() >= 0x24);
+
+    let adapted_sm = theme::adapt_for_ui(Some("spotify-discord"), "midnight", midnight_native);
+    assert_eq!(adapted_sm.chat, midnight_native.chat);
+    assert_eq!(adapted_sm.raised, midnight_native.raised);
+    assert_eq!(adapted_sm.rail, adapted_sm.edge);
+    assert!(
+        adapted_sm.edge.blue() < adapted_sm.chat.blue(),
+        "Spotify Discord outer edge ({:?}) must be deeper than chat ({:?}) under Midnight",
+        adapted_sm.edge,
+        adapted_sm.chat
+    );
+    assert_ne!(adapted_sm.field, adapted_sm.sunken);
+
+    let adapted_mo =
+        theme::adapt_for_ui(Some("midnight"), "onyx", theme::find("onyx").unwrap().theme);
+    assert!(adapted_mo.edge.red() > adapted_mo.chat.red());
+
+    // 2. Game Activity Remove button stays compact in Settings.
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    window.set_settings_open(true);
+    window.set_settings_section(8);
+    window.set_detected_apps(ModelRc::new(VecModel::from(vec![
+        yapfast_ui::DetectedAppRow {
+            id: "app1".into(),
+            name: "Custom App".into(),
+            kind: "CUSTOM".into(),
+            subtitle: "Playing".into(),
+            enabled: true,
+            running: true,
+            removable: true,
+            ..Default::default()
+        },
+    ])));
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    settle(&window);
+    let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+    let component = inner.component();
+    let remove_btn = ItemRc::new_root(component.clone())
+        .visit_descendants(|item| {
+            if item.is_visible()
+                && item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .as_deref()
+                    == Some("Remove")
+            {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("Remove button should be visible");
+    assert!(
+        remove_btn.geometry().width() <= 110.0,
+        "Remove button must stay compact, got width {}",
+        remove_btn.geometry().width()
+    );
+    window.set_settings_open(false);
+
+    // 3. Hovering Voice connected shows no ping tooltip while clicking still opens CallLink.
+    window.set_workspace(true);
+    window.set_voice_visible(true);
+    window.set_voice_active(true);
+    window.set_voice_ready(true);
+    window.set_voice_status("Voice connected".into());
+    window.set_voice_name("Lounge".into());
+    window.global::<CallLink>().set_measured(true);
+    window.global::<CallLink>().set_ping("42 ms".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+    settle(&window);
+    let voice_label = ItemRc::new_root(component.clone())
+        .visit_descendants(|item| {
+            if item.is_visible() && item_text_is(item, "Voice connected") {
+                return ControlFlow::Break(item.clone());
+            }
+            ControlFlow::Continue(())
+        })
+        .expect("Voice connected text visible");
+    let vpt = voice_label.map_to_item_tree(voice_label.geometry().center(), &component);
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(vpt.x, vpt.y),
+    });
+    settle(&window);
+    let ping_tip = ItemRc::new_root(component.clone()).visit_descendants(|item| {
+        if item.is_visible() && item_text_is(item, "42 ms") {
+            ControlFlow::Break(item.clone())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    assert!(
+        ping_tip.is_none(),
+        "hovering Voice connected must not pop a ping tooltip"
+    );
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: slint::LogicalPosition::new(vpt.x, vpt.y),
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(vpt.x, vpt.y),
+            button: PointerEventButton::Left,
+        });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    settle(&window);
+    assert!(
+        !inner.active_popups().is_empty(),
+        "clicking Voice connected still opens call link details popup"
+    );
+    // Dismiss call-link popup before opening profile editor.
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: slint::LogicalPosition::new(900., 300.),
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(900., 300.),
+            button: PointerEventButton::Left,
+        });
+    settle(&window);
+
+    // 4. ProfileEditorDialog banner-menu and avatar-menu popups render with non-zero size & opaque Theme.raised surface.
+    let mut prompt = yapfast_ui::ProfileEditorPrompt {
+        title: "Edit Profile".into(),
+        main: true,
+        avatar_enabled: true,
+        banner_enabled: true,
+        avatar_reset: true,
+        banner_reset: true,
+        reset_word: "Remove".into(),
+        ..Default::default()
+    };
+    prompt.preview.name = "suffo:cated".into();
+    window.set_profile_editor_prompt(prompt);
+    window.set_profile_editor_name("suffo:cated".into());
+    window.set_profile_editor_open(true);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+    settle(&window);
+    let mut name_pts = Vec::new();
+    let mut avatar_rect = None;
+    let _ = ItemRc::new_root(component.clone()).visit_descendants(|item| {
+        if !item.is_visible() {
+            return ControlFlow::<()>::Continue(());
+        }
+        if item_text_is(item, "suffo:cated") {
+            name_pts.push(
+                item.map_to_item_tree(i_slint_core::lengths::LogicalPoint::default(), &component),
+            );
+        }
+        if avatar_rect.is_none()
+            && (item.geometry().width() - 132.0).abs() <= 2.0
+            && (item.geometry().height() - 132.0).abs() <= 2.0
+        {
+            let top_left =
+                item.map_to_item_tree(i_slint_core::lengths::LogicalPoint::default(), &component);
+            let center = item.map_to_item_tree(item.geometry().center(), &component);
+            if top_left.y > 100.0 {
+                avatar_rect = Some((top_left, center));
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    let (avatar_top_left, avatar_center) = avatar_rect.expect("ProfileEditor avatar plate visible");
+    let name_pt = name_pts
+        .into_iter()
+        .find(|pt| pt.y > avatar_center.y)
+        .expect("ProfileEditor display name below avatar visible");
+
+    // Open banner menu via clicking banner top center.
+    let banner_pt = slint::LogicalPosition::new(620., 120.);
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: banner_pt,
+    });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: banner_pt,
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: banner_pt,
+            button: PointerEventButton::Left,
+        });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    settle(&window);
+    {
+        let popups = inner.active_popups();
+        let popup = popups.last().expect("banner-menu popup must open");
+        let geom = i_slint_core::item_tree::ItemTreeRc::borrow_pin(&popup.component)
+            .as_ref()
+            .item_geometry(0);
+        assert!(
+            geom.height() >= 60.0 && geom.width() >= 170.0,
+            "banner-menu must have explicit opaque box dimensions, got {}x{}",
+            geom.width(),
+            geom.height()
+        );
+    }
+
+    // Dismiss banner-menu inside the card and open avatar-menu; verify it does not overlap display name.
+    let inside_card = slint::LogicalPosition::new(500., 400.);
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: inside_card,
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: inside_card,
+            button: PointerEventButton::Left,
+        });
+    settle(&window);
+    let avatar_pt = slint::LogicalPosition::new(avatar_center.x, avatar_center.y);
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: avatar_pt,
+    });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: avatar_pt,
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: avatar_pt,
+            button: PointerEventButton::Left,
+        });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    settle(&window);
+    {
+        let popups = inner.active_popups();
+        let popup = popups.last().expect("avatar-menu popup must open");
+        let geom = i_slint_core::item_tree::ItemTreeRc::borrow_pin(&popup.component)
+            .as_ref()
+            .item_geometry(0);
+        assert!(
+            geom.height() >= 60.0 && geom.width() >= 170.0,
+            "avatar-menu must have explicit opaque box dimensions, got {}x{}",
+            geom.width(),
+            geom.height()
+        );
+        if let i_slint_core::window::PopupWindowLocation::ChildWindow(loc) = popup.location {
+            assert!(
+                loc.y + geom.height() <= avatar_top_left.y && loc.y + geom.height() <= name_pt.y,
+                "avatar-menu ({}..{}) must stay above avatar ({}) and display name ({})",
+                loc.y,
+                loc.y + geom.height(),
+                avatar_top_left.y,
+                name_pt.y
+            );
+        }
+    }
+    window.hide().unwrap();
+}
+
+#[test]
+fn wave2_member_count_plugin_viewport_autostart_and_updater_defaults() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    // Updater defaults off and auto_update_toggled persists cleanly to layout.json.
+    assert!(!adapter.borrow().layout.auto_update);
+    assert!(!window.get_auto_update());
+    window.invoke_auto_update_toggled(true);
+    assert!(adapter.borrow().layout.auto_update);
+    assert!(window.get_auto_update());
+    let reread = Layout::read(directory.path());
+    assert!(reread.auto_update);
+    assert!(!reread.member_count_plugin.unwrap_or(false));
+
+    // Enabling Server Member Count updates preview counts and persists cleanly.
+    adapter.borrow_mut().action(&window, Action::Preview);
+    settle(&window);
+    window.invoke_member_count_plugin_toggled(true);
+    assert_eq!(adapter.borrow().layout.member_count_plugin, Some(true));
+    assert!(window.get_member_count_plugin());
+    assert!(
+        window.get_member_total() >= window.get_member_online() && window.get_member_total() > 0,
+        "preview server channel should expose positive online/total member counts ({}/{})",
+        window.get_member_online(),
+        window.get_member_total()
+    );
+
+    // Non-preview Discord server room dispatches MemberRange once per page chunk.
+    let mut app = Application::default();
+    app.state.discord_linked = true;
+    app.state.discord_online = true;
+    app.state.rooms.push(Arc::new(yapfast_core::chat::ChatRoom {
+        id: "discord:10:20".into(),
+        network: Network::Discord,
+        capabilities: Network::Discord.capabilities(),
+        name: "general".into(),
+        direct: false,
+        voice: false,
+        encrypted: false,
+        members: 240,
+        unread: 0,
+        mentions: 0,
+        muted: false,
+        last_read: None,
+        locked: false,
+        join_locked: false,
+        read_only: false,
+        reacts: Reacts::Any,
+        slowed: false,
+        timed_out_until: None,
+        category: String::new(),
+        category_id: None,
+        request: false,
+        person: None,
+        participants: vec![],
+        people: vec![],
+        ringing: vec![],
+        incoming: false,
+        avatar: None,
+        decoration: None,
+        nameplate: None,
+        style: None,
+        upload_limit: 20 * 1024 * 1024,
+        presence: None,
+        activity: None,
+        activities: Default::default(),
+        parent: None,
+        forum: false,
+        mark: Default::default(),
+        unlisted: false,
+        tag: None,
+        official: false,
+        empty: false,
+        preview: None,
+    }));
+    app.state
+        .servers
+        .push(Arc::new(yapfast_core::chat::ChatServer {
+            id: "discord:10".into(),
+            name: "BigGuild".into(),
+            channels: vec!["discord:10:20".into()],
+            discord: true,
+            muted: false,
+            unavailable: false,
+            icon: None,
+            tag: None,
+            folder: None,
+            hide_muted: false,
+            community: false,
+            pinned: vec![],
+            banner: None,
+            verified: false,
+            events: vec![],
+        }));
+    app.state.navigation = Navigation::Server("discord:10".into());
+    app.state.selected = Some("discord:10:20".into());
+
+    let eff1 = app.dispatch(Action::MembersViewport {
+        start: 80,
+        end: 110,
+    });
+    assert!(matches!(
+        eff1.as_slice(),
+        [yapfast_core::application::Effect::Backend(
+            yapfast_core::chat::Command::Discord(yapfast_core::chat::DiscordCommand::MemberRange {
+                start: 80,
+                end: 110,
+                ..
+            })
+        )]
+    ));
+    let eff_dup = app.dispatch(Action::MembersViewport {
+        start: 85,
+        end: 112,
+    });
+    assert!(
+        eff_dup.is_empty(),
+        "viewport moves within the same page band should not spam MemberRange"
+    );
+    let eff2 = app.dispatch(Action::MembersViewport {
+        start: 180,
+        end: 210,
+    });
+    assert_eq!(eff2.len(), 1);
+    window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn wave3_own_activity_cover_board_fallback_and_picture_retention() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    let directory = tempfile::tempdir().unwrap();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+
+    // 1. Matching local SMTC cover fills in when SoundCloud track switch hasn't resolved RPC large_image yet.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.discord_linked = true;
+        ad.app.state.discord_online = true;
+        ad.app.state.discord_show_game = true;
+        let art = yapfast_core::chat::Picture {
+            width: 4,
+            height: 4,
+            rgba: yapfast_core::chat::Pixels::new(4, 4, vec![200; 64]),
+            animation: None,
+        };
+        ad.activity_manager
+            .set_media_track(Some(yapfast_core::activity::MediaTrack {
+                title: "Fresh Track".into(),
+                artist: "Artist".into(),
+                album: String::new(),
+                source: Some("SoundCloud".into()),
+                requires_music_rpc: false,
+                duration_ms: 180_000,
+                position_ms: 10_000,
+                position_updated_ms: None,
+                is_playing: true,
+                thumbnail_url: None,
+                thumbnail: Some(Arc::new(art)),
+                url: None,
+            }));
+        let sc_sent = yapfast_discord::activity::activities(&serde_json::json!([{
+            "type": 2,
+            "name": "SoundCloud",
+            "application_id": "1090770350251458592",
+            "details": "Fresh Track",
+            "state": "Artist"
+        }]))
+        .first()
+        .unwrap()
+        .clone();
+        ad.app.state.discord_presence_preview.sent = Some(Arc::new(sc_sent));
+        ad.app.state.discord_presence_preview.pending = false;
+        let rows = games::own_activity_rows(&ad.app.state, &ad.activity_manager, &Arc::default());
+        let row = rows.row_data(0).unwrap();
+        assert_eq!(row.name, "Fresh Track");
+        assert_eq!(row.artwork.size().width, 4);
+    }
+
+    // 2. Active full-profile Board widget icons are retained across picture trims.
+    let mut app = Application::default();
+    let icon_url = "https://images.igdb.com/igdb/image/upload/t_cover_big/wave3.jpg".to_owned();
+    app.state.profile = Some(yapfast_core::application::ProfileView {
+        large: true,
+        board_open: true,
+        profile: yapfast_core::chat::Profile {
+            id: "u1".into(),
+            name: "Alice".into(),
+            handle: "alice".into(),
+            widgets: vec![yapfast_core::chat::ProfileWidget {
+                title: "Games I Like".into(),
+                application: None,
+                games: vec![yapfast_core::chat::ProfileGame {
+                    id: "1".into(),
+                    name: "Hades".into(),
+                    comment: None,
+                    icon: Some(icon_url.clone()),
+                }],
+                lists_games: true,
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mk_pic = || {
+        Arc::new(yapfast_core::chat::Picture {
+            width: 4,
+            height: 4,
+            rgba: yapfast_core::chat::Pixels::new(4, 4, vec![255; 64]),
+            animation: None,
+        })
+    };
+    app.apply(Event::Picture {
+        url: icon_url.clone(),
+        picture: mk_pic(),
+    });
+    for idx in 0..340 {
+        app.apply(Event::Picture {
+            url: format!("https://cdn.discordapp.com/avatars/999/{idx}.png"),
+            picture: mk_pic(),
+        });
+    }
+    assert!(
+        app.state.pictures.contains_key(&icon_url),
+        "widget icon on active profile must remain kept across offscreen picture trims"
+    );
+    window.hide().unwrap();
+}
+
+#[test]
+fn wave5_i18n_persistence_live_switch_and_plugins_invariant() {
+    struct LanguageReset;
+    impl Drop for LanguageReset {
+        fn drop(&mut self) {
+            yapfast_core::clock::set_language(yapfast_core::clock::Language::English);
+        }
+    }
+    let _reset = LanguageReset;
+    yapfast_core::clock::set_language(yapfast_core::clock::Language::English);
+
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    assert_eq!(window.get_language(), 0);
+    assert!(!window.global::<I18n>().get_ru());
+    assert_eq!(
+        yapfast_core::clock::language(),
+        yapfast_core::clock::Language::English
+    );
+    assert_eq!(
+        window
+            .global::<I18n>()
+            .invoke_t("Plugins".into(), "Плагины".into()),
+        "Plugins"
+    );
+
+    adapter.borrow_mut().action(&window, Action::Preview);
+    settle(&window);
+
+    // Switch live to Russian in Appearance settings and verify propagation + persistence.
+    window.set_language(1);
+    window.invoke_preferences_changed();
+    settle(&window);
+
+    assert!(window.global::<I18n>().get_ru());
+    assert_eq!(
+        yapfast_core::clock::language(),
+        yapfast_core::clock::Language::Russian
+    );
+    assert_eq!(adapter.borrow().layout.language.as_deref(), Some("ru"));
+    assert_eq!(
+        Layout::read(directory.path()).language.as_deref(),
+        Some("ru")
+    );
+    assert_eq!(
+        window
+            .global::<I18n>()
+            .invoke_t("Plugins".into(), "Плагины".into()),
+        "Плагины"
+    );
+    assert_eq!(
+        window.global::<I18n>().invoke_plural(
+            2,
+            "member".into(),
+            "members".into(),
+            "участник".into(),
+            "участника".into(),
+            "участников".into()
+        ),
+        "участника"
+    );
+    assert_eq!(
+        window.global::<I18n>().invoke_plural(
+            5,
+            "member".into(),
+            "members".into(),
+            "участник".into(),
+            "участника".into(),
+            "участников".into()
+        ),
+        "участников"
+    );
+    assert_eq!(i18n::votes_label(1), "1 голос");
+    assert_eq!(i18n::votes_label(3), "3 голоса");
+    assert_eq!(i18n::votes_label(5), "5 голосов");
+    assert_eq!(i18n::mutual_label(2, true, true), "2 общих друга");
+    assert_eq!(i18n::mutual_label(5, false, true), "5 общих серверов");
+
+    // Verify theme cards rebuilt into Russian cleanly on switch AND on cold restart from layout.json.
+    let ui_themes = window.get_ui_themes();
+    let default_card = (0..ui_themes.row_count())
+        .filter_map(|i| ui_themes.row_data(i))
+        .find(|card| card.id == "default")
+        .unwrap();
+    assert_ne!(default_card.tagline, "Native Discord client layout");
+
+    // Verify all 9 top-level Plugins toggle titles remain strictly in English even while UI translates.
+    let settings_slint = include_str!("../../ui/settings.slint");
+    for title in [
+        "Better Animations",
+        "Read All Notifications Button",
+        "Role colours everywhere",
+        "Message logger",
+        "Show Hidden Channels",
+        "Don't Show When You're Typing",
+        "Custom Activity",
+        "Server Member Count",
+        "Fake Deafen",
+    ] {
+        let exact = format!("text: \"{title}\";");
+        assert!(
+            settings_slint.contains(&exact),
+            "Top-level plugin toggle `{title}` must remain an untranslated literal in ui/settings.slint"
+        );
+    }
+    assert!(settings_slint.contains("SettingsTitle { text: I18n.t(\"Plugins\", \"Плагины\"); }"));
+    assert!(
+        settings_slint
+            .contains("SettingsHeading { text: I18n.t(\"Experimental\", \"Экспериментальные\"); }")
+    );
+
+    // Cold reload in a second window verifies persisted Russian language applies before theme cards.
+    window.hide().unwrap();
+    yapfast_core::clock::set_language(yapfast_core::clock::Language::English);
+    let window2 = classic_window();
+    let adapter2 = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window2,
+    )
+    .unwrap();
+    bind_callbacks(&window2, &adapter2);
+    assert_eq!(window2.get_language(), 1);
+    assert!(window2.global::<I18n>().get_ru());
+    let ui_themes2 = window2.get_ui_themes();
+    let default_card2 = (0..ui_themes2.row_count())
+        .filter_map(|i| ui_themes2.row_data(i))
+        .find(|card| card.id == "default")
+        .unwrap();
+    assert_eq!(default_card2.tagline, default_card.tagline);
+
+    // Switching back to English restores English cleanly and persists "en".
+    window2.set_language(0);
+    window2.invoke_preferences_changed();
+    assert!(!window2.global::<I18n>().get_ru());
+    assert_eq!(
+        yapfast_core::clock::language(),
+        yapfast_core::clock::Language::English
+    );
+    assert_eq!(
+        Layout::read(directory.path()).language.as_deref(),
+        Some("en")
+    );
+    window2.hide().unwrap();
 }

@@ -2,6 +2,7 @@
 
 pub mod windows_smtc;
 
+#[cfg(feature = "discord")]
 use crate::chat::Activity;
 use std::collections::BTreeMap;
 
@@ -150,6 +151,81 @@ impl MediaDetector for MockMediaDetector {
     }
 }
 
+/// Reserved priority identifier for the user-configured Custom Activity entry.
+pub const CUSTOM_ACTIVITY_ID: &str = "custom";
+
+/// Activity kind supported by the Custom Activity builder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[repr(i32)]
+pub enum CustomActivityKind {
+    #[default]
+    Playing = 0,
+    Listening = 1,
+    Watching = 2,
+    Competing = 3,
+    Streaming = 4,
+}
+
+impl CustomActivityKind {
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Listening,
+            2 => Self::Watching,
+            3 => Self::Competing,
+            4 => Self::Streaming,
+            _ => Self::Playing,
+        }
+    }
+
+    pub fn index(self) -> i32 {
+        self as i32
+    }
+
+    /// Numeric Discord Gateway activity type (`Playing=0`, `Streaming=1`,
+    /// `Listening=2`, `Watching=3`, `Competing=5`).
+    pub fn discord_type(self) -> u8 {
+        match self {
+            Self::Playing => 0,
+            Self::Streaming => 1,
+            Self::Listening => 2,
+            Self::Watching => 3,
+            Self::Competing => 5,
+        }
+    }
+}
+
+/// User-defined Rich Presence entry configured when the Custom Activity plugin is enabled.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CustomActivity {
+    pub enabled: bool,
+    pub kind: CustomActivityKind,
+    pub name: String,
+    pub details: String,
+    pub state: String,
+    pub large_image: String,
+    pub large_text: String,
+    pub small_image: String,
+    pub small_text: String,
+    pub stream_url: String,
+    pub show_elapsed: bool,
+    pub started_ms: Option<u64>,
+}
+
+impl CustomActivity {
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.name.trim().is_empty()
+    }
+
+    pub fn valid_stream_url(&self) -> Option<&str> {
+        if self.kind != CustomActivityKind::Streaming {
+            return None;
+        }
+        let url = self.stream_url.trim();
+        (url.starts_with("https://") && !url.chars().any(char::is_control)).then_some(url)
+    }
+}
+
 /// The outcome of the activity selection policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SelectedActivity {
@@ -161,6 +237,8 @@ pub enum SelectedActivity {
     Game(AppIdentity),
     /// A media track.
     Media(MediaTrack),
+    /// User-defined custom Rich Presence activity.
+    Custom(CustomActivity),
 }
 
 /// Coordinates registered applications, media tracks, user preferences, and activity selection.
@@ -170,6 +248,8 @@ pub struct ActivityManager {
     pub rules: BTreeMap<String, GameActivityRule>,
     pub active_media: Option<MediaTrack>,
     simulated_media: Option<MediaTrack>,
+    pub custom_activity: Option<CustomActivity>,
+    pub priority_order: Vec<String>,
     pub preferred_app_id: Option<String>,
     pub global_sharing_enabled: bool,
     pub active_scenario: Option<SimulatedScenario>,
@@ -183,6 +263,8 @@ impl Default for ActivityManager {
             rules: BTreeMap::new(),
             active_media: None,
             simulated_media: None,
+            custom_activity: None,
+            priority_order: Vec::new(),
             preferred_app_id: None,
             global_sharing_enabled: true,
             active_scenario: None,
@@ -267,6 +349,7 @@ impl ActivityManager {
         let key = id.to_lowercase();
         self.rules.remove(&key);
         self.registered_apps.remove(&key);
+        self.priority_order.retain(|entry| entry != &key);
         if self.preferred_app_id.as_deref() == Some(&key) {
             self.preferred_app_id = None;
         }
@@ -277,6 +360,168 @@ impl ActivityManager {
         self.preferred_app_id = id.map(|s| s.to_lowercase());
     }
 
+    /// Sets the active Custom Activity configuration (or `None` when the plugin is off).
+    pub fn set_custom_activity(&mut self, custom: Option<CustomActivity>) {
+        self.custom_activity = custom;
+    }
+
+    /// Replaces the unified activity priority order (lowercased, deduplicated).
+    pub fn set_priority_order(&mut self, order: Vec<String>) {
+        let mut clean = Vec::with_capacity(order.len());
+        for entry in order {
+            let key = entry.trim().to_lowercase();
+            if !key.is_empty() && !clean.contains(&key) {
+                clean.push(key);
+            }
+        }
+        self.priority_order = clean;
+    }
+
+    /// Current raw media track (simulated when a preview scenario is active).
+    pub fn raw_media(&self) -> Option<&MediaTrack> {
+        if self.active_scenario.is_some() {
+            self.simulated_media.as_ref()
+        } else {
+            self.active_media.as_ref()
+        }
+    }
+
+    /// Lowercase identifier for the active media source in the priority list.
+    pub fn media_priority_id(&self) -> Option<String> {
+        let track = self.raw_media()?;
+        Some(
+            track
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|source| !source.is_empty())
+                .map_or_else(|| "media".to_owned(), str::to_lowercase),
+        )
+    }
+
+    /// Unified visible IDs ordered by saved priority, followed by new entries.
+    pub fn ordered_priority_ids(&self, include_custom: bool) -> Vec<String> {
+        let mut known = Vec::new();
+        let mut games: Vec<&AppIdentity> = self.registered_apps.values().collect();
+        games.sort_by(|a, b| {
+            b.running
+                .cmp(&a.running)
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| a.started_ms.cmp(&b.started_ms))
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+
+        let media_id = self
+            .raw_media()
+            .filter(|track| !track.requires_music_rpc)
+            .and_then(|_| self.media_priority_id())
+            .filter(|id| !self.registered_apps.contains_key(id));
+
+        if include_custom {
+            known.push(CUSTOM_ACTIVITY_ID.to_owned());
+        }
+        for app in games {
+            let key = app.id.to_lowercase();
+            if !known.contains(&key) {
+                known.push(key);
+            }
+        }
+        if let Some(media) = media_id
+            && !known.contains(&media)
+        {
+            known.push(media);
+        }
+
+        let mut ordered = Vec::with_capacity(known.len());
+        for saved in &self.priority_order {
+            if known.contains(saved) && !ordered.contains(saved) {
+                ordered.push(saved.clone());
+            }
+        }
+        // When `custom` has not yet been placed explicitly relative to games,
+        // keep newly enabled custom activity easy to preview at the front unless
+        // a preferred game was chosen earlier.
+        for key in known {
+            if !ordered.contains(&key) {
+                if key == CUSTOM_ACTIVITY_ID
+                    && self
+                        .custom_activity
+                        .as_ref()
+                        .is_some_and(CustomActivity::is_active)
+                    && self.preferred_app_id.is_none()
+                    && !ordered.is_empty()
+                {
+                    ordered.insert(0, key);
+                } else {
+                    ordered.push(key);
+                }
+            }
+        }
+        ordered
+    }
+
+    /// Moves an item within the visible priority list and updates `priority_order`.
+    pub fn move_priority(&mut self, from: usize, to: usize, visible_ids: &[String]) -> Vec<String> {
+        let mut next: Vec<String> = visible_ids.iter().map(|id| id.to_lowercase()).collect();
+        if from < next.len() && to < next.len() && from != to {
+            let item = next.remove(from);
+            next.insert(to, item);
+        }
+        for saved in &self.priority_order {
+            if !next.contains(saved) {
+                next.push(saved.clone());
+            }
+        }
+        self.set_priority_order(next);
+        self.preferred_app_id = None;
+        self.priority_order.clone()
+    }
+
+    /// Whether the active custom activity ranks ahead of all running enabled detected apps and active music.
+    pub fn custom_outranks_detected(&self) -> bool {
+        let Some(custom) = self.custom_activity.as_ref().filter(|c| c.is_active()) else {
+            return false;
+        };
+        let _ = custom;
+        let mut running_other: Vec<String> = self
+            .registered_apps
+            .values()
+            .filter(|app| {
+                app.running
+                    && self
+                        .rule_for(&app.id)
+                        .map_or(app.enabled, |rule| rule.enabled)
+            })
+            .map(|app| app.id.to_lowercase())
+            .collect();
+        if self
+            .enabled_media()
+            .is_some_and(|track| !track.requires_music_rpc)
+            && let Some(media_id) = self.media_priority_id()
+            && !running_other.contains(&media_id)
+        {
+            running_other.push(media_id);
+        }
+        if running_other.is_empty() {
+            return true;
+        }
+        if let Some(custom_pos) = self
+            .priority_order
+            .iter()
+            .position(|id| id == CUSTOM_ACTIVITY_ID)
+        {
+            let first_other_pos = self
+                .priority_order
+                .iter()
+                .position(|id| running_other.contains(id));
+            first_other_pos.is_none_or(|other_pos| custom_pos < other_pos)
+        } else {
+            self.preferred_app_id
+                .as_ref()
+                .is_none_or(|pref| !running_other.contains(pref))
+        }
+    }
+
     /// Enables or disables global activity sharing.
     pub fn set_global_sharing(&mut self, enabled: bool) {
         self.global_sharing_enabled = enabled;
@@ -285,6 +530,23 @@ impl ActivityManager {
     /// Updates the active media track.
     pub fn set_media_track(&mut self, track: Option<MediaTrack>) {
         self.active_media = track;
+    }
+
+    /// Optimistically seeks the active or simulated media track to `position_ms`.
+    pub fn seek_media(&mut self, position_ms: u64, now_ms: u64) {
+        let target = if self.active_scenario.is_some() {
+            self.simulated_media.as_mut()
+        } else {
+            self.active_media.as_mut()
+        };
+        if let Some(track) = target {
+            track.position_ms = if track.duration_ms == 0 {
+                position_ms
+            } else {
+                position_ms.min(track.duration_ms)
+            };
+            track.position_updated_ms = Some(now_ms);
+        }
     }
 
     /// Sets a simulated scenario for Fake Discord or manual testing.
@@ -613,7 +875,43 @@ impl ActivityManager {
             })
             .collect();
 
-        // 3. If a preferred application is running and enabled, it takes precedence
+        let active_custom = self
+            .custom_activity
+            .as_ref()
+            .filter(|custom| custom.is_active());
+        let active_media = self
+            .enabled_media()
+            .filter(|track| !track.requires_music_rpc);
+        let media_id = self.media_priority_id();
+
+        // 3. Explicit drag-and-drop unified priority order
+        if !self.priority_order.is_empty() {
+            for key in &self.priority_order {
+                if key == CUSTOM_ACTIVITY_ID {
+                    if let Some(custom) = active_custom {
+                        return SelectedActivity::Custom(custom.clone());
+                    }
+                    continue;
+                }
+                if let Some(app) = candidates
+                    .iter()
+                    .find(|app| app.id.eq_ignore_ascii_case(key))
+                {
+                    let mut app = (*app).clone();
+                    if app.started_ms.is_none() {
+                        app.started_ms = Some(now_ms);
+                    }
+                    return SelectedActivity::Game(app);
+                }
+                if media_id.as_deref() == Some(key.as_str())
+                    && let Some(track) = active_media
+                {
+                    return SelectedActivity::Media(track.clone());
+                }
+            }
+        }
+
+        // 4. Legacy preferred application fallback
         if let Some(preferred) = &self.preferred_app_id
             && let Some(app) = candidates
                 .iter()
@@ -626,7 +924,12 @@ impl ActivityManager {
             return SelectedActivity::Game(app);
         }
 
-        // 4. Sort candidates: highest priority first, then earliest started_ms, then display name
+        // 5. Active Custom Activity fallback (when enabled and not placed below games)
+        if let Some(custom) = active_custom {
+            return SelectedActivity::Custom(custom.clone());
+        }
+
+        // 6. Sort candidates: highest priority first, then earliest started_ms, then display name
         candidates.sort_by(|a, b| {
             b.priority
                 .cmp(&a.priority)
@@ -642,10 +945,7 @@ impl ActivityManager {
             return SelectedActivity::Game(app);
         }
 
-        if let Some(media) = self
-            .enabled_media()
-            .filter(|track| !track.requires_music_rpc)
-        {
+        if let Some(media) = active_media {
             return SelectedActivity::Media(media.clone());
         }
 
@@ -653,16 +953,14 @@ impl ActivityManager {
     }
 
     pub fn enabled_media(&self) -> Option<&MediaTrack> {
-        let media = if self.active_scenario.is_some() {
-            &self.simulated_media
-        } else {
-            &self.active_media
-        };
-        media.as_ref().filter(|track| {
-            track
+        self.raw_media().filter(|track| {
+            let key = track
                 .source
-                .as_ref()
-                .is_none_or(|source| self.activity_enabled(source))
+                .as_deref()
+                .map(str::trim)
+                .filter(|source| !source.is_empty())
+                .unwrap_or("media");
+            self.activity_enabled(key)
         })
     }
 
@@ -713,6 +1011,41 @@ impl SelectedActivity {
                 link: None,
                 emoji: None,
             }),
+            SelectedActivity::Custom(custom) => {
+                if !custom.is_active() {
+                    return None;
+                }
+                let opt = |value: &str| {
+                    let trimmed = value.trim();
+                    (!trimmed.is_empty()).then(|| Box::from(trimmed))
+                };
+                let kind = match custom.kind {
+                    CustomActivityKind::Playing => yapfast_discord::activity::Kind::Playing,
+                    CustomActivityKind::Listening => yapfast_discord::activity::Kind::Listening,
+                    CustomActivityKind::Watching => yapfast_discord::activity::Kind::Watching,
+                    CustomActivityKind::Competing => yapfast_discord::activity::Kind::Competing,
+                    CustomActivityKind::Streaming => yapfast_discord::activity::Kind::Streaming,
+                };
+                Some(Activity {
+                    kind,
+                    name: Box::from(custom.name.trim()),
+                    details: opt(&custom.details),
+                    state: opt(&custom.state),
+                    party: None,
+                    application_id: None,
+                    start: custom
+                        .show_elapsed
+                        .then(|| custom.started_ms.unwrap_or(now_ms)),
+                    end: None,
+                    large_image: opt(&custom.large_image),
+                    large_text: opt(&custom.large_text),
+                    small_image: opt(&custom.small_image),
+                    small_text: opt(&custom.small_text),
+                    url: custom.valid_stream_url().map(Box::from),
+                    link: None,
+                    emoji: None,
+                })
+            }
             SelectedActivity::Media(track) => {
                 let start_ms = track
                     .position_updated_ms
@@ -1014,5 +1347,137 @@ mod tests {
         assert_eq!(manager.resolve(now), SelectedActivity::None);
         manager.set_global_sharing(false);
         assert_eq!(manager.resolve(now), SelectedActivity::SharingDisabled);
+    }
+
+    #[test]
+    fn unified_drag_priority_and_custom_activity_kinds() {
+        let mut manager = ActivityManager::new();
+        let now = 900_000;
+        let game = AppIdentity {
+            id: "eldenring.exe".into(),
+            display_name: "Elden Ring".into(),
+            icon_url: None,
+            running: true,
+            enabled: true,
+            priority: 10,
+            started_ms: Some(now - 5_000),
+            details: None,
+            state: None,
+            party: None,
+            large_image: None,
+            large_text: None,
+            small_image: None,
+            small_text: None,
+        };
+        let track = MediaTrack {
+            requires_music_rpc: false,
+            title: "Midnight City".into(),
+            artist: "M83".into(),
+            album: "Hurry Up".into(),
+            duration_ms: 240_000,
+            position_ms: 10_000,
+            position_updated_ms: Some(now),
+            is_playing: true,
+            thumbnail_url: None,
+            thumbnail: None,
+            url: None,
+            source: Some("Spotify".into()),
+        };
+        manager.update_detected_processes(vec![game], now);
+        manager.set_media_track(Some(track));
+
+        // Reorder media above game -> Media wins despite game running.
+        manager.set_priority_order(vec!["spotify".into(), "eldenring.exe".into()]);
+        assert!(matches!(
+            manager.resolve(now),
+            SelectedActivity::Media(ref m) if m.title == "Midnight City"
+        ));
+
+        // Enable custom activity and drag it above both -> Custom wins.
+        let custom = CustomActivity {
+            enabled: true,
+            kind: CustomActivityKind::Streaming,
+            name: "Late Night Dev".into(),
+            details: "Rust + Slint".into(),
+            state: "Coding".into(),
+            stream_url: "https://twitch.tv/yapfast".into(),
+            show_elapsed: true,
+            started_ms: Some(now - 60_000),
+            ..Default::default()
+        };
+        manager.set_custom_activity(Some(custom.clone()));
+        let visible = manager.ordered_priority_ids(true);
+        let custom_idx = visible
+            .iter()
+            .position(|id| id == CUSTOM_ACTIVITY_ID)
+            .unwrap();
+        manager.move_priority(custom_idx, 0, &visible);
+        assert!(manager.custom_outranks_detected());
+        assert!(matches!(manager.resolve(now), SelectedActivity::Custom(_)));
+
+        // Drag game above custom -> Game wins; custom no longer outranks detected.
+        let visible = manager.ordered_priority_ids(true);
+        let game_idx = visible.iter().position(|id| id == "eldenring.exe").unwrap();
+        manager.move_priority(game_idx, 0, &visible);
+        assert!(!manager.custom_outranks_detected());
+        assert!(matches!(
+            manager.resolve(now),
+            SelectedActivity::Game(ref g) if g.display_name == "Elden Ring"
+        ));
+
+        // Check Streaming URL validation rejects http:// and control chars.
+        let bad = CustomActivity {
+            enabled: true,
+            kind: CustomActivityKind::Streaming,
+            name: "Bad".into(),
+            stream_url: "http://insecure.example".into(),
+            ..Default::default()
+        };
+        assert_eq!(bad.valid_stream_url(), None);
+        assert_eq!(custom.valid_stream_url(), Some("https://twitch.tv/yapfast"));
+
+        // Verify all 5 kinds convert to Discord Activity variants.
+        #[cfg(feature = "discord")]
+        for (kind, expected) in [
+            (
+                CustomActivityKind::Playing,
+                yapfast_discord::activity::Kind::Playing,
+            ),
+            (
+                CustomActivityKind::Listening,
+                yapfast_discord::activity::Kind::Listening,
+            ),
+            (
+                CustomActivityKind::Watching,
+                yapfast_discord::activity::Kind::Watching,
+            ),
+            (
+                CustomActivityKind::Competing,
+                yapfast_discord::activity::Kind::Competing,
+            ),
+            (
+                CustomActivityKind::Streaming,
+                yapfast_discord::activity::Kind::Streaming,
+            ),
+        ] {
+            let item = SelectedActivity::Custom(CustomActivity {
+                enabled: true,
+                kind,
+                name: "Test".into(),
+                stream_url: "https://twitch.tv/test".into(),
+                ..Default::default()
+            })
+            .into_discord_activity(now)
+            .unwrap();
+            assert_eq!(item.kind, expected);
+        }
+
+        // Disabled custom activity falls back cleanly.
+        manager.set_custom_activity(Some(CustomActivity {
+            enabled: false,
+            ..custom
+        }));
+        assert!(!manager.custom_outranks_detected());
+        assert!(matches!(manager.resolve(now), SelectedActivity::Game(_)));
     }
 }

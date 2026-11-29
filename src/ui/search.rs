@@ -3,38 +3,87 @@
 use chrono::Local;
 use slint::SharedString;
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "discord")]
+use yapfast_core::yapfast_discord::ready::PRIVATE;
 use yapfast_core::{
     application::AppState,
     chat::{SearchUserBinding, SearchUserFilter},
     discord,
-    yapfast_discord::ready::PRIVATE,
 };
+#[cfg(not(feature = "discord"))]
+const PRIVATE: &str = "@me";
 use yapfast_ui::SearchFilterItem;
 
 use super::{cached_picture, initial, role_color, tint};
 
-const CATEGORIES: &[(&str, &str)] = &[
-    ("from:", "user"),
-    ("mentions:", "user"),
-    ("has:", "link, embed, or file"),
-    ("before:", "date (YYYY-MM-DD)"),
-    ("during:", "date (YYYY-MM-DD)"),
-    ("after:", "date (YYYY-MM-DD)"),
-    ("in:", "channel"),
-    ("pinned:", "true or false"),
-];
+fn categories() -> [(&'static str, &'static str); 8] {
+    [
+        ("from:", super::i18n::tr("user", "пользователь")),
+        ("mentions:", super::i18n::tr("user", "пользователь")),
+        (
+            "has:",
+            super::i18n::tr("link, embed, or file", "ссылка, вложение или файл"),
+        ),
+        (
+            "before:",
+            super::i18n::tr("date (YYYY-MM-DD)", "дата (ГГГГ-ММ-ДД)"),
+        ),
+        (
+            "during:",
+            super::i18n::tr("date (YYYY-MM-DD)", "дата (ГГГГ-ММ-ДД)"),
+        ),
+        (
+            "after:",
+            super::i18n::tr("date (YYYY-MM-DD)", "дата (ГГГГ-ММ-ДД)"),
+        ),
+        ("in:", super::i18n::tr("channel", "канал")),
+        (
+            "pinned:",
+            super::i18n::tr("true or false", "true или false"),
+        ),
+    ]
+}
 
-const HAS_OPTIONS: &[(&str, &str)] = &[
-    ("image", "Messages with images"),
-    ("file", "Messages with file attachments"),
-    ("link", "Messages with links"),
-    ("video", "Messages with video"),
-    ("sound", "Messages with audio files"),
-    ("embed", "Messages with embeds"),
-    ("poll", "Messages with polls"),
-    ("sticker", "Messages with stickers"),
-    ("forward", "Forwarded messages"),
-];
+fn has_options() -> [(&'static str, &'static str); 9] {
+    [
+        (
+            "image",
+            super::i18n::tr("Messages with images", "Сообщения с изображениями"),
+        ),
+        (
+            "file",
+            super::i18n::tr("Messages with file attachments", "Сообщения с файлами"),
+        ),
+        (
+            "link",
+            super::i18n::tr("Messages with links", "Сообщения со ссылками"),
+        ),
+        (
+            "video",
+            super::i18n::tr("Messages with video", "Сообщения с видео"),
+        ),
+        (
+            "sound",
+            super::i18n::tr("Messages with audio files", "Сообщения с аудио"),
+        ),
+        (
+            "embed",
+            super::i18n::tr("Messages with embeds", "Сообщения со вставками"),
+        ),
+        (
+            "poll",
+            super::i18n::tr("Messages with polls", "Сообщения с опросами"),
+        ),
+        (
+            "sticker",
+            super::i18n::tr("Messages with stickers", "Сообщения со стикерами"),
+        ),
+        (
+            "forward",
+            super::i18n::tr("Forwarded messages", "Пересланные сообщения"),
+        ),
+    ]
+}
 
 struct UserCandidate {
     id: String,
@@ -95,6 +144,7 @@ pub(super) fn prune_search_bindings(query: &str, bindings: &mut Vec<SearchUserBi
     if bindings.is_empty() {
         return;
     }
+    #[cfg(feature = "discord")]
     if let Ok(parsed) = yapfast_core::yapfast_discord::search::Query::parse(query) {
         let has_term = |filter: SearchUserFilter, token: &str| {
             let needle = token.trim().trim_start_matches('@').to_lowercase();
@@ -142,29 +192,43 @@ fn resolve_discord_user(
     guild: Option<&str>,
     uid: &str,
 ) -> (String, Option<String>, Option<String>, Option<u32>) {
+    #[cfg(not(feature = "discord"))]
+    let _ = guild;
     if state.discord_user.as_deref() == Some(uid) {
-        let name = state
-            .discord_names
-            .as_ref()
-            .and_then(|names| {
-                let n = names.read();
-                guild
-                    .and_then(|g| n.name(g, uid).map(str::to_owned))
-                    .or_else(|| n.user_name(uid).map(str::to_owned))
-            })
-            .or_else(|| state.account_name.clone())
-            .unwrap_or_else(|| "You".to_owned());
-        let username = state.account_username.clone().or_else(|| {
+        #[cfg(feature = "discord")]
+        let (name, username, avatar) = (
             state
                 .discord_names
                 .as_ref()
-                .and_then(|names| names.read().username(uid).map(str::to_owned))
-        });
-        let avatar = state
-            .discord_names
-            .as_ref()
-            .map(|names| names.read().avatar(guild, uid))
-            .or_else(|| state.account_avatar.clone());
+                .and_then(|names| {
+                    let n = names.read();
+                    guild
+                        .and_then(|g| n.name(g, uid).map(str::to_owned))
+                        .or_else(|| n.user_name(uid).map(str::to_owned))
+                })
+                .or_else(|| state.account_name.clone())
+                .unwrap_or_else(|| "You".to_owned()),
+            state.account_username.clone().or_else(|| {
+                state
+                    .discord_names
+                    .as_ref()
+                    .and_then(|names| names.read().username(uid).map(str::to_owned))
+            }),
+            state
+                .discord_names
+                .as_ref()
+                .map(|names| names.read().avatar(guild, uid))
+                .or_else(|| state.account_avatar.clone()),
+        );
+        #[cfg(not(feature = "discord"))]
+        let (name, username, avatar) = (
+            state
+                .account_name
+                .clone()
+                .unwrap_or_else(|| "You".to_owned()),
+            state.account_username.clone(),
+            state.account_avatar.clone(),
+        );
         let color = state
             .members
             .iter()
@@ -191,6 +255,7 @@ fn resolve_discord_user(
         );
     }
 
+    #[cfg(feature = "discord")]
     if let Some(names_lock) = &state.discord_names {
         let names = names_lock.read();
         let display = guild
@@ -319,7 +384,9 @@ fn collect_person_candidates(state: &AppState, filter_value: &str) -> Vec<UserCa
                 .flatten()
                 .chain(&state.found_members)
             {
+                #[allow(unused_mut)]
                 let mut username = m.username.clone();
+                #[cfg(feature = "discord")]
                 if username.is_none()
                     && let Some(names) = &state.discord_names
                 {
@@ -336,6 +403,7 @@ fn collect_person_candidates(state: &AppState, filter_value: &str) -> Vec<UserCa
                     false,
                 );
             }
+            #[cfg(feature = "discord")]
             if let Some(names_lock) = &state.discord_names {
                 let ids = names_lock.read().guild_members(guild_id);
                 for uid in ids {
@@ -369,11 +437,12 @@ fn collect_person_candidates(state: &AppState, filter_value: &str) -> Vec<UserCa
             }
         }
         SearchScope::Unknown => {
-            for c in state.mention_candidates().into_iter().filter(|c| !c.group && !c.channel) {
-                let id = c
-                    .username
-                    .clone()
-                    .unwrap_or_else(|| c.name.clone());
+            for c in state
+                .mention_candidates()
+                .into_iter()
+                .filter(|c| !c.group && !c.channel)
+            {
+                let id = c.username.clone().unwrap_or_else(|| c.name.clone());
                 push_unique(
                     &mut local,
                     &mut seen_ids,
@@ -430,6 +499,7 @@ fn collect_person_candidates(state: &AppState, filter_value: &str) -> Vec<UserCa
             true,
         );
     }
+    #[cfg(feature = "discord")]
     if let Some(names_lock) = &state.discord_names {
         let extra_ids = names_lock.read().search_people(None, filter_value);
         for uid in extra_ids {
@@ -500,7 +570,7 @@ pub(super) fn compute_search_suggestions(
         color: Default::default(),
         has_color: false,
         heading: if idx == 0 {
-            "SEARCH OPTIONS".into()
+            super::i18n::tr("SEARCH OPTIONS", "ПАРАМЕТРЫ ПОИСКА").into()
         } else {
             SharedString::default()
         },
@@ -509,11 +579,11 @@ pub(super) fn compute_search_suggestions(
     };
 
     if last_token.is_empty() {
-        return CATEGORIES
-            .iter()
+        return categories()
+            .into_iter()
             .filter(|(cat, _)| in_server || *cat != "in:")
             .enumerate()
-            .map(|(idx, pair)| make_category_item(idx, pair))
+            .map(|(idx, pair)| make_category_item(idx, &pair))
             .collect();
     }
 
@@ -528,10 +598,10 @@ pub(super) fn compute_search_suggestions(
         match key_lower.as_str() {
             "from" | "mentions" => {
                 let external_tag = match active_scope(state) {
-                    SearchScope::Server(_) => "Not in server",
-                    SearchScope::GroupDm(_) => "Not in group",
-                    SearchScope::OneToOneDm(_) => "Not in DM",
-                    SearchScope::Unknown => "External",
+                    SearchScope::Server(_) => super::i18n::tr("Not in server", "Не на сервере"),
+                    SearchScope::GroupDm(_) => super::i18n::tr("Not in group", "Не в группе"),
+                    SearchScope::OneToOneDm(_) => super::i18n::tr("Not in DM", "Не в ЛС"),
+                    SearchScope::Unknown => super::i18n::tr("External", "Внешний"),
                 };
                 let users = collect_person_candidates(state, val_filter);
                 let mut seen_external_header = false;
@@ -550,25 +620,26 @@ pub(super) fn compute_search_suggestions(
                         } else {
                             format!("{key_lower}:{} ", u.name)
                         };
+                        let friend_word = super::i18n::tr("Friend", "Друг");
                         let detail = match (u.username.as_deref(), u.external, u.friend) {
                             (Some(un), false, _) => format!("@{un}"),
                             (None, false, _) => String::new(),
                             (Some(un), true, true) => {
-                                format!("@{un} · Friend · {external_tag}")
+                                format!("@{un} · {friend_word} · {external_tag}")
                             }
                             (Some(un), true, false) => format!("@{un} · {external_tag}"),
-                            (None, true, true) => format!("Friend · {external_tag}"),
+                            (None, true, true) => format!("{friend_word} · {external_tag}"),
                             (None, true, false) => external_tag.to_owned(),
                         };
                         let heading = if idx == 0 {
                             if key_lower == "from" {
-                                "FROM USERS".into()
+                                super::i18n::tr("FROM USERS", "ОТ ПОЛЬЗОВАТЕЛЕЙ").into()
                             } else {
-                                "MENTIONS".into()
+                                super::i18n::tr("MENTIONS", "УПОМИНАНИЯ").into()
                             }
                         } else if u.external && !seen_external_header {
                             seen_external_header = true;
-                            "OTHER KNOWN USERS".into()
+                            super::i18n::tr("OTHER KNOWN USERS", "ДРУГИЕ ПОЛЬЗОВАТЕЛИ").into()
                         } else {
                             SharedString::default()
                         };
@@ -628,8 +699,8 @@ pub(super) fn compute_search_suggestions(
                     .collect();
             }
             "has" => {
-                return HAS_OPTIONS
-                    .iter()
+                return has_options()
+                    .into_iter()
                     .filter(|(name, _)| {
                         val_lower.is_empty() || name.to_lowercase().contains(&val_lower)
                     })
@@ -639,15 +710,15 @@ pub(super) fn compute_search_suggestions(
                         SearchFilterItem {
                             kind: 3,
                             token: token.into(),
-                            label: (*name).into(),
-                            detail: (*desc).into(),
+                            label: name.into(),
+                            detail: desc.into(),
                             avatar: Default::default(),
                             initial: Default::default(),
                             tint: Default::default(),
                             color: Default::default(),
                             has_color: false,
                             heading: if idx == 0 {
-                                "CONTENT TYPES".into()
+                                super::i18n::tr("CONTENT TYPES", "ТИПЫ КОНТЕНТА").into()
                             } else {
                                 SharedString::default()
                             },
@@ -663,13 +734,21 @@ pub(super) fn compute_search_suggestions(
                     .format("%Y-%m-%d")
                     .to_string();
                 let options = [
-                    (format!("{key_lower}:{today} "), "Today", today.as_str()),
+                    (
+                        format!("{key_lower}:{today} "),
+                        super::i18n::tr("Today", "Сегодня"),
+                        today.as_str(),
+                    ),
                     (
                         format!("{key_lower}:{yesterday} "),
-                        "Yesterday",
+                        super::i18n::tr("Yesterday", "Вчера"),
                         yesterday.as_str(),
                     ),
-                    (format!("{key_lower}:YYYY-MM-DD"), "Format", "YYYY-MM-DD"),
+                    (
+                        format!("{key_lower}:YYYY-MM-DD"),
+                        super::i18n::tr("Format", "Формат"),
+                        super::i18n::tr("YYYY-MM-DD", "ГГГГ-ММ-ДД"),
+                    ),
                 ];
                 return options
                     .into_iter()
@@ -685,7 +764,7 @@ pub(super) fn compute_search_suggestions(
                         color: Default::default(),
                         has_color: false,
                         heading: if idx == 0 {
-                            "DATES".into()
+                            super::i18n::tr("DATES", "ДАТЫ").into()
                         } else {
                             SharedString::default()
                         },
@@ -696,8 +775,19 @@ pub(super) fn compute_search_suggestions(
             }
             "pinned" => {
                 let options = [
-                    ("pinned:true ", "true", "Only pinned messages"),
-                    ("pinned:false ", "false", "Exclude pinned messages"),
+                    (
+                        "pinned:true ",
+                        "true",
+                        super::i18n::tr("Only pinned messages", "Только закреплённые сообщения"),
+                    ),
+                    (
+                        "pinned:false ",
+                        "false",
+                        super::i18n::tr(
+                            "Exclude pinned messages",
+                            "Исключить закреплённые сообщения",
+                        ),
+                    ),
                 ];
                 return options
                     .into_iter()
@@ -714,7 +804,7 @@ pub(super) fn compute_search_suggestions(
                         color: Default::default(),
                         has_color: false,
                         heading: if idx == 0 {
-                            "PINNED".into()
+                            super::i18n::tr("PINNED", "ЗАКРЕПЛЁННЫЕ").into()
                         } else {
                             SharedString::default()
                         },
@@ -729,7 +819,8 @@ pub(super) fn compute_search_suggestions(
 
     // Partial word without colon: match categories or return all
     let token_lower = last_token.to_lowercase();
-    let matching: Vec<_> = CATEGORIES
+    let cats = categories();
+    let matching: Vec<_> = cats
         .iter()
         .filter(|(cat, _)| in_server || *cat != "in:")
         .filter(|(cat, _)| cat.starts_with(&token_lower) || cat.contains(&token_lower))
@@ -740,8 +831,7 @@ pub(super) fn compute_search_suggestions(
     if !matching.is_empty() {
         matching
     } else {
-        CATEGORIES
-            .iter()
+        cats.iter()
             .filter(|(cat, _)| in_server || *cat != "in:")
             .enumerate()
             .map(|(idx, pair)| make_category_item(idx, pair))
@@ -829,16 +919,25 @@ pub(super) fn apply_search_suggestion(
 
 /// Highlights search keywords in the message body using bold markdown styling.
 pub(super) fn highlight_search_terms(text: &str, query: &str) -> String {
-    let Ok(parsed) = yapfast_core::yapfast_discord::search::Query::parse(query) else {
-        return text.to_string();
+    #[cfg(feature = "discord")]
+    let content_owned;
+    #[cfg(feature = "discord")]
+    let content = {
+        let Ok(parsed) = yapfast_core::yapfast_discord::search::Query::parse(query) else {
+            return text.to_string();
+        };
+        content_owned = parsed.content;
+        content_owned.as_str()
     };
-    if parsed.content.trim().is_empty() {
+    #[cfg(not(feature = "discord"))]
+    let content = query;
+    if content.trim().is_empty() {
         return text.to_string();
     }
     let mut terms: Vec<String> = Vec::new();
     let mut in_quotes = false;
     let mut current = String::new();
-    for ch in parsed.content.chars() {
+    for ch in content.chars() {
         match ch {
             '"' => {
                 in_quotes = !in_quotes;

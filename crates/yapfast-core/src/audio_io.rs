@@ -70,6 +70,7 @@ pub use lasting::{LastingInput, LastingOutput};
 /// threads take, and real-time scheduling on Linux where the user's limits
 /// allow it. Otherwise the thread carries on as it was. It lasts until the
 /// thread ends.
+#[cfg_attr(not(feature = "discord"), allow(dead_code))]
 pub fn raise_thread_priority() {
     platform::raise_priority();
 }

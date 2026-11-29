@@ -294,6 +294,10 @@ impl<Surface> RendererSealed for SkiaWGPURendererGeneric<Surface> {
     fn supports_transformations(&self) -> bool {
         self.renderer.supports_transformations()
     }
+
+    fn purge_caches(&self) {
+        self.renderer.purge_caches();
+    }
 }
 
 // Assert the consumer-visible signatures of every renderer name. Building the crate only

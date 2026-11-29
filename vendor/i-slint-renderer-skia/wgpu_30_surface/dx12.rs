@@ -91,7 +91,7 @@ pub fn release_dx12_swapchain_surface(
     gr_context: &mut skia_safe::gpu::DirectContext,
     skia_surface: &mut skia_safe::Surface,
 ) {
-    gr_context.flush_surface_with_access(
+    let _ = gr_context.flush_surface_with_access(
         skia_surface,
         skia_safe::surfaces::BackendSurfaceAccess::Present,
         &skia_safe::gpu::FlushInfo::default(),

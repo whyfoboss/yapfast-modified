@@ -233,10 +233,13 @@ threads](servers.md#a-channels-list-of-threads).
 
 ## Profiles
 
-Clicking someone in a channel's member list or under a voice channel, or
-following a Discord `/users/{id}` link,
-shows their profile in a small card beside it, whose picture, banner or name
-enlarges it into a centred one. The card leaves the dates and roles to the
+Clicking someone in a channel's member list, under a voice channel (or on a
+non-streaming participant's voice stage tile), or following a Discord `/users/{id}`
+link shows their profile in a small card beside it (enlarging into a centred
+card on stage). Voice and server profiles also hydrate live status and activities
+from `Discord::known_presence` (backed by a FIFO-bounded 2,048-entry
+`PresenceCache` populated from `READY_SUPPLEMENTAL`, `PRESENCE_UPDATE`, and
+`GUILD_MEMBER_LIST_UPDATE`) and update live while open. The card leaves the dates and roles to the
 full profile, and ends in a box, "Message @name", as Discord's does: Enter
 opens or starts the DM with them and sends what it holds there, without
 touching the DM's own composer. The box shows only for someone Yapfast can
@@ -414,9 +417,13 @@ nameplate among `collectibles` takes them off.
 - **Avatar decoration**, `avatar_decoration_data: {asset, sku_id, expires_at}`:
   a picture 1.2 times the avatar's size, centred on it, as Discord's
   `--decoration-to-avatar-ratio` has it. It shows around the avatar on
-  messages, in the member list and group DM member lists, on the profile card,
-  in the DM list for a one-to-one DM, and for this account on its card at the
-  bottom of the sidebar and in My account. Not on the small avatar in a reply's
+  messages, in the member list, group DM member lists, voice channel tiles
+  and sidebars, on the profile card, in the DM list for a one-to-one DM, and for
+  this account on its card at the bottom of the sidebar and in My account (both
+  static icons and animated collectibles, including
+  `/avatar-decoration-presets/...passthrough=true` when animations are enabled;
+  decorations for voice participants and visible rooms are retained across
+  picture trims and keep continuous APNG frame playback). Not on the small avatar in a reply's
   quote or in a mention, where Discord shows none either. Where the status dot
   sits on an avatar, the dot is drawn over the decoration; Discord cuts a hole
   for it, which Slint can't, so the dot's ring takes the row's colour.
@@ -908,29 +915,40 @@ second. Two missing checks trigger a fresh scan and clear the activity or
 replace it with another running game. Gateway presence limits still apply.
 Only the game's name, its application id and when it started go to Discord.
 
-Game and application Rich Presence comes first, then the custom games,
-Discord's list and Steam. Detected games take precedence over music.
-A custom game is an executable and the name to show after Playing: a file
-name matches the executable in any folder, a full path only there, and
-Windows and Wine paths ignore case. Custom games and per-application sharing
-rules are this device's, kept in `layout.json` (`game_activity_rules`, with
-migration from legacy `game_executables`), and a change rescans at once.
+Game and application Rich Presence comes first by default, followed by enabled
+games and active media sessions. Legacy `game_executables` and
+`preferred_activity_id` entries in `layout.json` are still migrated on load
+into `game_activity_rules` and `activity_priority_order` for backward
+compatibility, while the legacy Custom Games UI section and "Make Primary"
+controls have been replaced by unified priority ordering.
 
-### Rich Presence preview and multi-game management
+### Rich Presence preview and multi-activity priority
 
 Settings → Game activity includes an interactive Rich Presence Preview,
 using the production `ActivityCard` widget. It renders the currently selected
 activity identically to user profile cards, with elapsed timers, party sizes,
 rich metadata, and a live music progress bar.
 
-- **Per-Application Controls:** Each detected or custom game in "Detected
-  Applications" has an individual enable/disable toggle, a running status dot,
-  and a "Make Primary" button to prioritize it over other running titles.
-- **Deterministic Selection & Fallback:** When multiple games run simultaneously,
-  Yapfast deterministically selects the user's primary application if running,
-  then the highest-priority enabled game, falling back to earlier started
-  games or active media sessions (SMTC / Spotify). Disabling running games
-  smoothly transfers focus to the next permitted candidate.
+- **Unified Drag-and-Drop Priority & Custom Activity:** Running/configured
+  games, SMTC/media sources, and an optional Custom Activity appear in one
+  ordered `ACTIVITY PRIORITY` list (`DetectedAppRow` using voice-participant-style
+  drag & drop: dragged source fades to `0.35`, a floating ghost follows at `0.85`,
+  and a `2px` `Theme.accent` insertion bar highlights the drop target, plus
+  accessible move buttons). Rows omit redundant `GAME` badges and redundant
+  executable/path subtitles, displaying a `32x32` rounded activity icon
+  (`large_image`, CDN URL, cached Win32 `.exe` icon extracted via
+  `SHGetFileInfoW`/`GetDIBits` with RAII handle cleanup, or a thematic SVG
+  fallback + live status dot). Reordering items persists `activity_priority_order`
+  in `layout.json`, updates the preview immediately, and pushes the highest
+  enabled active entry to the Discord Gateway. Turning on the opt-in
+  **Custom Activity** switch in Settings → Plugins exposes a Rich Presence
+  builder supporting `Playing`, `Listening`, `Watching`, `Competing`, and
+  `Streaming` (with validated `https://` URL, details, state, images, and
+  elapsed timer); while disabled (default), it uses zero UI widgets and
+  publishes nothing.
+- **Per-Application Controls:** Each entry in Activity Priority has an individual
+  enable/disable toggle and running status dot. Disabling the top active entry
+  transfers focus deterministically to the next enabled candidate.
 - **Preview Test Scenarios:** A toolbar provides 10 deterministic test states
   (Minecraft, 3 Games, Selective Disable, All Disabled, Music Playing, Music
   Paused, Game + Music, Party 2/5, Missing Art, No Activity) and a "Live Auto"

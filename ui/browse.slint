@@ -1,5 +1,5 @@
 import { ListView } from "scrollview.slint";
-import { Theme, Tip, Middle, Label } from "theme.slint";
+import { Theme, ThemeStyle, Tip, Middle, Label, I18n } from "theme.slint";
 import { ActionButton, TextField } from "controls.slint";
 import { SettingsSwitch } from "settings.slint";
 
@@ -27,7 +27,7 @@ component BrowseItem inherits Rectangle {
     in property <BrowseRow> channel;
     callback toggled(bool);
     callback view;
-    property <string> locked-tip: "You must unfollow this category to add or remove specific channels.";
+    property <string> locked-tip: I18n.t("You must unfollow this category to add or remove specific channels.", "Отпишитесь от категории, чтобы включать или отключать отдельные каналы.");
     height: 56px;
     border-radius: 8px;
     background: pointer.has-hover && !root.channel.by-category ? Theme.raised : transparent;
@@ -73,7 +73,7 @@ component BrowseItem inherits Rectangle {
         Middle {
             ActionButton {
                 small: true;
-                text: root.channel.voice ? "Join" : root.channel.forum ? "Open" : "View";
+                text: root.channel.voice ? I18n.t("Join", "Войти") : root.channel.forum ? I18n.t("Open", "Открыть") : I18n.t("View", "Просмотр");
                 label: self.text + " " + root.channel.name;
                 clicked => { root.view(); }
             }
@@ -109,12 +109,12 @@ export component BrowseScreen inherits Rectangle {
         padding: 16px; padding-bottom: 0px; spacing: 8px;
         TextField {
             min-height: 36px; text-size: 15px; pad: 10px; fill: Theme.sunken; ring: false;
-            placeholder: "Search channels"; label: "Search channels"; text <=> root.filter;
+            placeholder: I18n.t("Search channels", "Поиск каналов"); label: I18n.t("Search channels", "Поиск каналов"); text <=> root.filter;
             edited => { root.filter-edited(); }
         }
         if root.rows.length == 0: HorizontalLayout {
             padding-left: 8px; padding-top: 8px;
-            Label { text: root.filter != "" ? "No channel's name matches that." : "There are no channels to browse."; }
+            Label { text: root.filter != "" ? I18n.t("No channel's name matches that.", "Каналы не найдены.") : I18n.t("There are no channels to browse.", "Нет доступных каналов."); }
         }
         ListView {
             vertical-stretch: 1;
@@ -124,14 +124,20 @@ export component BrowseScreen inherits Rectangle {
                 if row.category: HorizontalLayout {
                     padding-left: 12px; padding-right: 12px; height: 44px; spacing: 12px;
                     Text {
-                        text: row.name; font-size: 17px; font-weight: 700; color: Theme.text;
+                        text: ThemeStyle.tui-chrome ? "> " + row.name.to-uppercase() : row.name;
+                        accessible-label: row.name;
+                        font-family: ThemeStyle.tui-chrome ? "Consolas" : ThemeStyle.font-family;
+                        font-size: ThemeStyle.tui-chrome ? 12px : 15px;
+                        font-weight: ThemeStyle.tui-chrome ? 700 : 600;
+                        letter-spacing: ThemeStyle.tui-chrome ? 0.5px : 0px;
+                        color: ThemeStyle.tui-chrome ? Theme.accent : Theme.text;
                         vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                         accessible-role: text;
                     }
                     Middle {
                         SettingsSwitch {
                             width: 172px; horizontal-stretch: 0;
-                            text: "Follow category"; controlled: true; checked: row.followed;
+                            text: I18n.t("Follow category", "Отслеживать категорию"); controlled: true; checked: row.followed;
                             toggled(on) => { root.follow(row.id, on); }
                         }
                     }

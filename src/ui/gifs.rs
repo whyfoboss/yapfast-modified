@@ -241,7 +241,7 @@ impl Adapter {
                     let newest = state.shown_favorite_gifs().first().map(|f| f.src.clone());
                     tile(
                         1,
-                        "Favorites",
+                        super::i18n::tr("Favorites", "Избранное"),
                         "",
                         newest.as_deref().unwrap_or_default(),
                         Shape::Fixed(HOME_TILE),
@@ -250,7 +250,7 @@ impl Adapter {
                     let trending = picker.trending_preview.as_ref().map(|gif| gif.src.as_str());
                     tile(
                         2,
-                        "Trending GIFs",
+                        super::i18n::tr("Trending GIFs", "Популярные GIF"),
                         "",
                         trending.unwrap_or_default(),
                         Shape::Fixed(HOME_TILE),
@@ -277,7 +277,11 @@ impl Adapter {
                 } else if let Some(error) = &picker.error {
                     note = error.clone();
                 } else if picker.results.is_empty() {
-                    note = "No GIFs match your search.".into();
+                    note = super::i18n::tr(
+                        "No GIFs match your search.",
+                        "По вашему запросу GIF не найдены.",
+                    )
+                    .into();
                 }
                 for gif in picker.results.iter().filter(|_| !picker.loading) {
                     let favorite = state.is_favorite_gif(&gif.url);
@@ -290,9 +294,17 @@ impl Adapter {
                 Some(all) => {
                     let shown = state.shown_favorite_gifs();
                     if all.is_empty() {
-                        note = "Click the star in the corner of a GIF to favorite it. Favorites will show up here!".into();
+                        note = super::i18n::tr(
+                            "Click the star in the corner of a GIF to favorite it. Favorites will show up here!",
+                            "Нажмите на звёздочку в углу GIF, чтобы добавить её в избранное — она появится здесь!",
+                        )
+                        .into();
                     } else if shown.is_empty() {
-                        note = "No favorite GIFs match your search.".into();
+                        note = super::i18n::tr(
+                            "No favorite GIFs match your search.",
+                            "В избранном нет GIF по вашему запросу.",
+                        )
+                        .into();
                     }
                     for favorite in shown {
                         let shape = Shape::of(favorite.width, favorite.height);

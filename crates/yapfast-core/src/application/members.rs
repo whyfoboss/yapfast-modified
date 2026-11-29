@@ -556,6 +556,120 @@ impl Application {
         let _ = (place, user, change);
         vec![]
     }
+
+    /// Requests additional member-list pages beyond 100 rows as the UI scrolls down.
+    pub(super) fn members_viewport(&mut self, start: usize, end: usize) -> Vec<Effect> {
+        #[cfg(feature = "discord")]
+        {
+            if self.state.preview || !self.state.discord_server_open() {
+                return vec![];
+            }
+            let Some(room) = self.state.selected_room().filter(|room| !room.forum) else {
+                return vec![];
+            };
+            let room_id = room.id.clone();
+            const PAGE: usize = yapfast_discord::member_list::ROWS;
+            let page_start = (start / PAGE) * PAGE;
+            let page_end = (end.saturating_add(30) / PAGE) * PAGE;
+            if self
+                .last_member_range
+                .as_ref()
+                .is_some_and(|(last_room, last_start, last_end)| {
+                    last_room == &room_id && *last_start == page_start && *last_end == page_end
+                })
+            {
+                return vec![];
+            }
+            self.last_member_range = Some((room_id.clone(), page_start, page_end));
+            vec![Effect::Backend(Command::Discord(
+                DiscordCommand::MemberRange {
+                    room: room_id,
+                    start,
+                    end,
+                },
+            ))]
+        }
+        #[cfg(not(feature = "discord"))]
+        {
+            let _ = (start, end);
+            vec![]
+        }
+    }
+
+    /// Total and online member counts for the selected server channel's member list.
+    pub fn member_counts(&self) -> (u64, u64) {
+        let Some(room) = self
+            .state
+            .selected_room()
+            .filter(|room| !room.direct && !room.forum && self.state.lists_members())
+        else {
+            return (0, 0);
+        };
+        #[cfg(feature = "discord")]
+        let total = self
+            .state
+            .servers
+            .iter()
+            .find(|server| server.channels.contains(&room.id))
+            .and_then(|server| {
+                self.discord.as_ref().and_then(|snapshot| {
+                    let raw = discord::server_id(&server.id);
+                    snapshot
+                        .servers
+                        .iter()
+                        .find(|entry| entry.id == raw)
+                        .and_then(|entry| entry.member_count)
+                })
+            })
+            .map_or(room.members, |count| count.max(room.members));
+        #[cfg(not(feature = "discord"))]
+        let total = room.members;
+
+        #[cfg(feature = "discord")]
+        let listed_online: Option<u64> = self.discord.as_ref().and_then(|snapshot| {
+            let channel = discord::parse_room(&room.id).map(|(_, ch)| ch)?;
+            snapshot
+                .listed_online
+                .as_ref()
+                .filter(|(listed_ch, _)| listed_ch == channel)
+                .map(|(_, count)| *count)
+        });
+        #[cfg(not(feature = "discord"))]
+        let listed_online: Option<u64> = None;
+
+        let mut total = total;
+        let mut online = 0u64;
+        #[cfg(feature = "discord")]
+        if let Some(count) = listed_online {
+            online = count;
+        }
+        if let Some(Ok(members)) = &self.state.members {
+            if total == 0 {
+                total = members.len() as u64;
+            }
+            if listed_online.is_none() && !members.is_empty() {
+                online = members
+                    .iter()
+                    .filter(|member| {
+                        member
+                            .group
+                            .as_deref()
+                            .is_none_or(|g| !g.to_ascii_lowercase().starts_with("offline"))
+                            && matches!(
+                                member.presence,
+                                Some(
+                                    crate::chat::Presence::Online
+                                        | crate::chat::Presence::Mobile
+                                        | crate::chat::Presence::Idle
+                                        | crate::chat::Presence::DoNotDisturb
+                                )
+                            )
+                    })
+                    .count() as u64;
+            }
+        }
+        (total, online.min(total))
+    }
 }
 
 #[cfg(all(feature = "discord", any(test, feature = "test-fixtures")))]

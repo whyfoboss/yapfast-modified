@@ -107,9 +107,11 @@ static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 static LOGIN: Mutex<Option<String>> = Mutex::new(None);
 /// The key they're encrypted with, while the credential store gives one.
 static KEY: Mutex<Option<Key>> = Mutex::new(None);
+type CachedLists = (Option<Arc<[Arc<MemberList>]>>, u64);
+
 /// The member lists to save with the account, as the service last kept them,
 /// with a monotonic version so [`keep`] skips writes when nothing persistent changed.
-static LISTS: Mutex<(Option<Arc<[MemberList]>>, u64)> = Mutex::new((None, 0));
+static LISTS: Mutex<CachedLists> = Mutex::new((None, 0));
 
 #[derive(Deserialize)]
 struct Saved {
@@ -126,7 +128,7 @@ struct Saved {
 struct Saving<'a> {
     snapshot: &'a Snapshot,
     names: LockedNames<'a>,
-    lists: &'a [MemberList],
+    lists: &'a [&'a MemberList],
 }
 
 /// The names, read only while they're written, so learning names waits
@@ -735,7 +737,7 @@ fn write_sealed_with(
 }
 
 /// The member lists to save with the account from now on.
-pub(crate) fn keep_lists(lists: Vec<MemberList>) {
+pub(crate) fn keep_lists(lists: Vec<Arc<MemberList>>) {
     let mut state = lock(&LISTS);
     state.0 = if lists.is_empty() {
         None
@@ -745,7 +747,7 @@ pub(crate) fn keep_lists(lists: Vec<MemberList>) {
     state.1 = state.1.wrapping_add(1);
 }
 
-fn current_lists() -> (Option<Arc<[MemberList]>>, u64) {
+fn current_lists() -> (Option<Arc<[Arc<MemberList>]>>, u64) {
     let state = lock(&LISTS);
     (state.0.clone(), state.1)
 }
@@ -757,7 +759,11 @@ fn names_saved_version(names: &RwLock<Names>) -> u64 {
         .saved_version()
 }
 
-fn dirty_version(snapshot: &Snapshot, names: &RwLock<Names>, lists_version: u64) -> (u64, u64, u64) {
+fn dirty_version(
+    snapshot: &Snapshot,
+    names: &RwLock<Names>,
+    lists_version: u64,
+) -> (u64, u64, u64) {
     (
         snapshot.persistent_version,
         names_saved_version(names),
@@ -1174,12 +1180,13 @@ fn save(
     file: &Path,
     snapshot: &Snapshot,
     names: &RwLock<Names>,
-    lists: &[MemberList],
+    lists: &[Arc<MemberList>],
 ) -> anyhow::Result<()> {
+    let refs: Vec<&MemberList> = lists.iter().map(Arc::as_ref).collect();
     let saving = Saving {
         snapshot,
         names: LockedNames(names),
-        lists,
+        lists: &refs,
     };
     write_sealed(file, &saving)
 }

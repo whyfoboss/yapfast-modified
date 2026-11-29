@@ -19,6 +19,7 @@ use crate::{
     cache,
     event::Event,
     gateway::{Dispatch, Gateway},
+    member_list,
     member_list::{ListedMember, MemberList, Presence},
     message::Names,
     ready::PRIVATE,
@@ -41,11 +42,13 @@ pub(super) struct MemberLists {
     group: Option<String>,
     /// Member lists of channels shown lately, newest last, to show again at
     /// once while Discord sends them afresh.
-    kept: Vec<MemberList>,
+    kept: Vec<Arc<MemberList>>,
     /// The member list of the channel on screen, while connected.
-    shown: Option<MemberList>,
+    shown: Option<Arc<MemberList>>,
     /// The readers each server's subscription lists, while connected.
     subscribed: HashMap<String, String>,
+    /// Row slices currently subscribed per guild for member pagination.
+    subscribed_ranges: HashMap<String, Vec<(usize, usize)>>,
     /// When the list on screen goes stale, unless Discord still sends it.
     stale: Pin<Box<Sleep>>,
     /// This account's presence as it last told Discord, which its row
@@ -55,11 +58,12 @@ pub(super) struct MemberLists {
 
 impl MemberLists {
     pub(super) fn new(
-        mut kept: Vec<MemberList>,
+        kept: Vec<MemberList>,
         live: broadcast::Sender<Live>,
         names: Arc<RwLock<Names>>,
         own: Presence,
     ) -> Self {
+        let mut kept: Vec<Arc<MemberList>> = kept.into_iter().map(Arc::new).collect();
         if kept.len() > LISTS {
             let drop_count = kept.len() - LISTS;
             kept.drain(..drop_count);
@@ -75,6 +79,7 @@ impl MemberLists {
             kept,
             shown: None,
             subscribed: HashMap::new(),
+            subscribed_ranges: HashMap::new(),
             stale: Box::pin(tokio::time::sleep(LIST_FRESH)),
             own,
         }
@@ -97,22 +102,46 @@ impl MemberLists {
             .and_then(|list| Some((list.channel().to_owned(), list.count()?)))
     }
 
+    /// Online members count reported by the active list's groups.
+    pub(super) fn listed_online(&self) -> Option<(String, u64)> {
+        self.shown
+            .as_ref()
+            .and_then(|list| Some((list.channel().to_owned(), list.online_count()?)))
+    }
+
     /// Picks up the list on screen in a new session, which has no
-    /// subscriptions: those of servers on screen go again.
+    /// subscriptions: the active server/channel goes first, followed by other
+    /// viewed servers.
     pub(super) async fn connect(&mut self, tracker: &Tracker, gateway: &mut Gateway) -> Result<()> {
         self.shown = self.listing.clone().map(|(guild, channel)| {
             let readers = tracker.readers(&guild, &channel);
             self.take(&guild, &channel, &readers)
         });
         self.subscribed.clear();
+        self.subscribed_ranges.clear();
+        let active_guild = self
+            .shown
+            .as_ref()
+            .filter(|list| self.viewing.contains(list.guild()))
+            .map(|list| {
+                (
+                    list.guild().to_owned(),
+                    list.readers().to_owned(),
+                    list.channel().to_owned(),
+                )
+            });
+        if let Some((guild, readers, channel)) = &active_guild {
+            self.subscribed.insert(guild.clone(), readers.clone());
+            self.subscribed_ranges
+                .insert(guild.clone(), vec![(0, member_list::ROWS - 1)]);
+            gateway.subscribe(guild, Some(channel.as_str())).await?;
+        }
+        let active_id = active_guild.as_ref().map(|(guild, _, _)| guild.as_str());
         for guild in &self.viewing {
-            let mut channel = None;
-            if let Some(list) = self.shown.as_ref().filter(|list| list.guild() == guild) {
-                self.subscribed
-                    .insert(guild.clone(), list.readers().to_owned());
-                channel = Some(list.channel().to_owned());
+            if Some(guild.as_str()) == active_id {
+                continue;
             }
-            gateway.subscribe(guild, channel.as_deref()).await?;
+            gateway.subscribe(guild, None).await?;
         }
         self.stale.as_mut().reset(Instant::now() + LIST_FRESH);
         Ok(())
@@ -126,6 +155,7 @@ impl MemberLists {
             self.keep(list);
         }
         self.subscribed.clear();
+        self.subscribed_ranges.clear();
     }
 
     /// Notes a channel on screen while Discord can't be told, and shows the
@@ -178,7 +208,7 @@ impl MemberLists {
         match self.shown.as_mut() {
             // Channels with the same readers share a list.
             Some(list) if list.guild() == guild && list.readers() == readers => {
-                list.show_for(&channel);
+                Arc::make_mut(list).show_for(&channel);
             }
             _ => {
                 let list = self.take(&guild, &channel, &readers);
@@ -188,7 +218,7 @@ impl MemberLists {
             }
         }
         // Shown at once from the cache, until Discord's sync.
-        if self.shown.as_ref().is_some_and(MemberList::synced) {
+        if self.shown.as_deref().is_some_and(MemberList::synced) {
             self.publish(tracker);
         }
         let sent = self.refresh(gateway).await;
@@ -235,7 +265,47 @@ impl MemberLists {
         }
         self.subscribed
             .insert(list.guild().to_owned(), list.readers().to_owned());
-        gateway.subscribe(list.guild(), Some(list.channel())).await
+        let initial = vec![(0, member_list::ROWS - 1)];
+        self.subscribed_ranges
+            .insert(list.guild().to_owned(), initial.clone());
+        gateway
+            .subscribe_ranges(list.guild(), list.channel(), &initial)
+            .await
+    }
+
+    /// Requests additional member-list `[start, end]` row pages beyond the initial 100
+    /// rows when the UI scrolls near or past the currently loaded rows, or when an earlier
+    /// middle slice is still `Row::Unknown`. Lists larger than `MAX_ROWS` cap pagination at
+    /// `MAX_ROWS` rows cleanly.
+    pub(super) async fn member_range(
+        &mut self,
+        tracker: &Tracker,
+        gateway: &mut Gateway,
+        guild: &str,
+        channel: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        let Some(list) = self.shown.as_ref() else {
+            return Ok(());
+        };
+        let readers = tracker.readers(guild, channel);
+        if list.guild() != guild || list.readers() != readers || !list.synced() {
+            return Ok(());
+        }
+        let Some(ranges) = plan_member_ranges(list, start, end) else {
+            return Ok(());
+        };
+        if self.subscribed_ranges.get(guild) == Some(&ranges) {
+            return Ok(());
+        }
+        let list_channel = list.channel().to_owned();
+        self.subscribed.insert(guild.to_owned(), readers);
+        self.subscribed_ranges
+            .insert(guild.to_owned(), ranges.clone());
+        gateway
+            .subscribe_ranges(guild, &list_channel, &ranges)
+            .await
     }
 
     /// Takes in a member list update, for the list on screen or one kept;
@@ -248,13 +318,14 @@ impl MemberLists {
         let (mut changed, mut counted) = (false, false);
         if let Some(list) = self.shown.as_mut() {
             let count = list.count();
-            changed = list.apply(data, &mut names);
-            counted = list.count() != count;
+            let online = list.online_count();
+            changed = Arc::make_mut(list).apply(data, &mut names);
+            counted = list.count() != count || list.online_count() != online;
         }
         // Or a list kept from before, which Discord still sends.
         if !changed {
             for kept in &mut self.kept {
-                if kept.apply(data, &mut names) {
+                if Arc::make_mut(kept).apply(data, &mut names) {
                     break;
                 }
             }
@@ -281,7 +352,11 @@ impl MemberLists {
 
     /// Takes in a presence for the list on screen.
     pub(super) fn presence(&mut self, tracker: &Tracker, data: &Value) {
-        if self.shown.as_mut().is_some_and(|list| list.presence(data)) {
+        if self
+            .shown
+            .as_mut()
+            .is_some_and(|list| Arc::make_mut(list).presence(data))
+        {
             self.publish(tracker);
         }
     }
@@ -402,16 +477,19 @@ impl MemberLists {
             channel: channel.to_owned(),
             members,
         });
+        let online = list.online_count();
         if let Some(count) = list.count() {
             snapshots.send_modify(|snapshot| {
-                Arc::make_mut(snapshot).listed = Some((channel.to_owned(), count))
+                let s = Arc::make_mut(snapshot);
+                s.listed = Some((channel.to_owned(), count));
+                s.listed_online = online.map(|n| (channel.to_owned(), n));
             });
         }
     }
 
     /// Keeps a member list Discord sent, for when a channel with the same
     /// readers is shown again.
-    fn keep(&mut self, list: MemberList) {
+    fn keep(&mut self, list: Arc<MemberList>) {
         if !list.synced() {
             return;
         }
@@ -429,7 +507,7 @@ impl MemberLists {
 
     /// The member list kept for channels with these readers, shown for
     /// `channel`, or an empty one.
-    fn take(&mut self, guild: &str, channel: &str, readers: &str) -> MemberList {
+    fn take(&mut self, guild: &str, channel: &str, readers: &str) -> Arc<MemberList> {
         match self
             .kept
             .iter()
@@ -437,12 +515,63 @@ impl MemberLists {
         {
             Some(index) => {
                 let mut list = self.kept.remove(index);
-                list.show_for(channel);
+                Arc::make_mut(&mut list).show_for(channel);
                 list
             }
-            None => MemberList::new(guild.to_owned(), channel.to_owned(), readers.to_owned()),
+            None => Arc::new(MemberList::new(
+                guild.to_owned(),
+                channel.to_owned(),
+                readers.to_owned(),
+            )),
         }
     }
+}
+
+/// Computes up to three `[start, end]` row pages to subscribe for a member list,
+/// mapping UI member indices back to server indices and filling middle `Row::Unknown` gaps.
+fn plan_member_ranges(list: &MemberList, start: usize, end: usize) -> Option<Vec<(usize, usize)>> {
+    let expected = list.expected_rows().min(member_list::MAX_ROWS);
+    let first_gap = list.first_unknown(expected)?;
+    if expected <= member_list::ROWS {
+        return None;
+    }
+    let server_start = list.server_index_for_ui_row(start);
+    let server_end = list.server_index_for_ui_row(end).max(server_start);
+    let max_last = expected.saturating_sub(1).min(member_list::MAX_ROWS - 1);
+    let lookahead_end = server_end.saturating_add(30).min(max_last);
+    let check_start = server_start.min(lookahead_end);
+    if list.known_range(check_start, lookahead_end) && first_gap > lookahead_end {
+        return None;
+    }
+
+    const PAGE: usize = member_list::ROWS;
+    let page_range = |page_start: usize| -> (usize, usize) {
+        let clamped_start = page_start.min(max_last);
+        (
+            clamped_start,
+            clamped_start
+                .saturating_add(PAGE - 1)
+                .min(member_list::MAX_ROWS - 1),
+        )
+    };
+
+    let mut ranges = vec![page_range(0)];
+    let gap_page = (first_gap / PAGE) * PAGE;
+    if gap_page > 0 && gap_page <= max_last {
+        ranges.push(page_range(gap_page));
+    }
+    let view_page = (server_start / PAGE) * PAGE;
+    if view_page > 0 && view_page <= max_last {
+        ranges.push(page_range(view_page));
+    }
+    let look_page = (lookahead_end / PAGE) * PAGE;
+    if look_page > 0 && look_page <= max_last {
+        ranges.push(page_range(look_page));
+    }
+    ranges.sort_unstable();
+    ranges.dedup();
+    ranges.truncate(3);
+    Some(ranges)
 }
 
 #[cfg(test)]
@@ -471,7 +600,7 @@ mod tests {
         list.apply(&sync("everyone"), &mut Names::default());
         assert!(list.synced());
         lists.listing = Some(("10".into(), "11".into()));
-        lists.shown = Some(list);
+        lists.shown = Some(Arc::new(list));
         lists.disconnected();
         assert!(lists.shown.is_none());
         // The next session takes it up again rather than starting empty.
@@ -486,11 +615,19 @@ mod tests {
         let names = Arc::<RwLock<Names>>::default();
         let tracker = Tracker::from_ready("1".into(), &json!({}), names.clone());
         let mut lists = MemberLists::new(Vec::new(), live, names, Presence::Online);
-        lists.shown = Some(MemberList::new("10".into(), "11".into(), "everyone".into()));
+        lists.shown = Some(Arc::new(MemberList::new(
+            "10".into(),
+            "11".into(),
+            "everyone".into(),
+        )));
         lists.update(&tracker, &sync("everyone"));
         // Another channel, with other readers, is shown: Discord stops sending
         // the first list, and its sync comes once more, late.
-        let second = MemberList::new("10".into(), "12".into(), "3007946959".into());
+        let second = Arc::new(MemberList::new(
+            "10".into(),
+            "12".into(),
+            "3007946959".into(),
+        ));
         let first = lists.shown.replace(second).unwrap();
         lists.keep(first);
         lists.update(
@@ -515,7 +652,11 @@ mod tests {
         let names = Arc::<RwLock<Names>>::default();
         let tracker = Tracker::from_ready("2".into(), &json!({}), names.clone());
         let mut lists = MemberLists::new(Vec::new(), live, names, Presence::Offline);
-        lists.shown = Some(MemberList::new("10".into(), "11".into(), "everyone".into()));
+        lists.shown = Some(Arc::new(MemberList::new(
+            "10".into(),
+            "11".into(),
+            "everyone".into(),
+        )));
         // Invisible, the account is listed online, as Discord sends it.
         let mut sync = sync("everyone");
         sync["ops"][0]["items"][1]["member"]["presence"] = json!({"status": "online"});
@@ -539,5 +680,46 @@ mod tests {
         let lists = MemberLists::new(kept, live, names, Presence::Online);
         assert_eq!(lists.kept.len(), LISTS);
         assert_eq!(lists.kept[0].channel(), "15");
+    }
+
+    #[test]
+    fn plan_member_ranges_fills_middle_holes_and_caps_above_max_rows() {
+        let mut names = Names::default();
+        let mut list = MemberList::new("10".into(), "11".into(), "everyone".into());
+        let mk = |i: usize| json!({"member": {"user": {"id": format!("{}", 1000 + i), "username": format!("u{i}")}, "roles": [], "nick": null}});
+        let page0: Vec<Value> = (0..100).map(mk).collect();
+        let page2: Vec<Value> = (200..300).map(mk).collect();
+        // Server has 300 rows, page 0 and page 2 arrived -> rows_len() == 300 >= expected,
+        // but [100..200] is a hole of Row::Unknown that MUST still be subscribed.
+        list.apply(
+            &json!({
+                "guild_id": "10",
+                "id": "everyone",
+                "member_count": 299,
+                "groups": [{"id": "online", "count": 299}],
+                "ops": [
+                    {"op": "SYNC", "range": [0, 99], "items": page0},
+                    {"op": "SYNC", "range": [200, 299], "items": page2},
+                ],
+            }),
+            &mut names,
+        );
+        let ranges = plan_member_ranges(&list, 80, 110).expect("must request missing hole");
+        assert!(ranges.contains(&(0, 99)));
+        assert!(ranges.contains(&(100, 199)));
+
+        // Lists larger than MAX_ROWS cap requests cleanly at MAX_ROWS - 1.
+        list.apply(
+            &json!({
+                "guild_id": "10",
+                "id": "everyone",
+                "member_count": 5000,
+                "groups": [{"id": "online", "count": 5000}],
+                "ops": [],
+            }),
+            &mut names,
+        );
+        let capped = plan_member_ranges(&list, 2500, 2600).expect("must plan within MAX_ROWS");
+        assert!(capped.iter().all(|&(_, end)| end < member_list::MAX_ROWS));
     }
 }

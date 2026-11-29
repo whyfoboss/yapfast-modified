@@ -583,3 +583,76 @@ fn server_mute_deafen_move_and_disconnect_change_straight_from_the_menu() {
         "Cara isn't in voice"
     );
 }
+
+#[test]
+fn member_counts_never_mix_channels_or_override_confirmed_zero_online() {
+    let mut app = staff();
+    let other_channel = "discord:10:15";
+    // Add a second text channel in the same server with the exact same total member count (10).
+    let mut second_room = (*app
+        .state
+        .rooms
+        .iter()
+        .find(|room| room.id == GENERAL)
+        .unwrap()
+        .as_ref())
+    .clone();
+    second_room.id = other_channel.into();
+    second_room.name = "random".into();
+    second_room.members = 10;
+    for room in &mut app.state.rooms {
+        if room.id == GENERAL {
+            Arc::make_mut(room).members = 10;
+        }
+    }
+    app.state.rooms.push(Arc::new(second_room));
+    for server in &mut app.state.servers {
+        if server.id == SERVER {
+            Arc::make_mut(server).channels.push(other_channel.into());
+        }
+    }
+    if let Some(snapshot) = app.discord.as_mut() {
+        let snap = Arc::make_mut(snapshot);
+        snap.listed = Some(("11".into(), 10));
+        snap.listed_online = Some(("11".into(), 7));
+    }
+
+    // Channel 11 gets its own confirmed 7 online.
+    app.state.selected = Some(GENERAL.into());
+    assert_eq!(app.member_counts(), (10, 7));
+
+    // Channel 12 has the same total (10), but must NOT inherit channel 11's online count (7).
+    app.state.selected = Some(other_channel.into());
+    app.state.members = Some(Ok(vec![crate::chat::ChatMember {
+        id: "4".into(),
+        bot: false,
+        name: "Dave".into(),
+        username: Some("dave".into()),
+        role: crate::chat::Role::Member,
+        avatar: None,
+        decoration: None,
+        nameplate: None,
+        style: None,
+        group: Some("Online — 1".into()),
+        group_icon: None,
+        role_icon: None,
+        presence: Some(crate::chat::Presence::Online),
+        color: None,
+        activity: None,
+        activities: Default::default(),
+        roles: Default::default(),
+        timed_out_until: None,
+        tag: None,
+        boosting_since: None,
+    }]));
+    assert_eq!(app.member_counts(), (10, 1));
+
+    // Confirmed Some(0) online for channel 11 must stay 0 even if state.members has stale online rows.
+    if let Some(snapshot) = app.discord.as_mut() {
+        let snap = Arc::make_mut(snapshot);
+        snap.listed = Some(("11".into(), 10));
+        snap.listed_online = Some(("11".into(), 0));
+    }
+    app.state.selected = Some(GENERAL.into());
+    assert_eq!(app.member_counts(), (10, 0));
+}

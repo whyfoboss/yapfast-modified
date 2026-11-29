@@ -74,6 +74,10 @@ impl Keys {
         self.shift
     }
 
+    pub fn has_modifiers(&self) -> bool {
+        self.control || self.alt || self.shift
+    }
+
     pub fn event(&mut self, event: &WindowEvent) -> Outcome {
         match event {
             WindowEvent::ModifiersChanged(modifiers) => {

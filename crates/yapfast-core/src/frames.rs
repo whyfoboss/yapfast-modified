@@ -31,6 +31,12 @@ const SLOTS: u32 = 3;
 /// Set beside the middle slot's index when the worker put a frame there that
 /// the UI hasn't taken.
 const FRESH: u32 = 4;
+const PACKED_I420: u32 = 1;
+const PREVIEW_HIDDEN: u32 = 2;
+const PREVIEW_REFRESH: u32 = 4;
+const PREVIEW_THROTTLED: u32 = 8;
+#[cfg(feature = "discord")]
+const BACKGROUND_PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// The header at the start of the file; slots follow it.
 #[repr(C)]
@@ -39,7 +45,9 @@ struct Header {
     capacity: u32,
     /// The middle slot's index, with [`FRESH`].
     middle: AtomicU32,
-    i420: u32,
+    /// Packed format and the UI's demand for outgoing preview frames. Bit 0
+    /// remains the format bit in older frame mappings.
+    flags: AtomicU32,
     /// Each slot's frame size, as width and height in pixels.
     sizes: [[AtomicU32; 2]; SLOTS as usize],
     /// When each slot's frame shows in a video file, in milliseconds.
@@ -122,14 +130,7 @@ mod win_section {
                 let wide = HSTRING::from(&name);
                 // SAFETY: pagefile-backed named section sized to `total` bytes.
                 let handle = unsafe {
-                    CreateFileMappingW(
-                        INVALID_HANDLE_VALUE,
-                        None,
-                        PAGE_READWRITE,
-                        high,
-                        low,
-                        &wide,
-                    )
+                    CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, high, low, &wide)
                 }
                 .context("could not create the video frames mapping")?;
                 // SAFETY: immediate inspection after CreateFileMappingW.
@@ -259,8 +260,12 @@ impl Mapping {
         unsafe { &*self.map.as_ptr().cast::<Header>() }
     }
 
+    fn packed(&self) -> bool {
+        self.header().flags.load(Ordering::Relaxed) & PACKED_I420 != 0
+    }
+
     fn frame_len(&self, width: u32, height: u32) -> usize {
-        capacity(width, height, self.header().i420 != 0)
+        capacity(width, height, self.packed())
     }
 
     fn slot(&self, index: u32) -> *mut u8 {
@@ -321,6 +326,7 @@ impl Frames {
         Self::create_format(width, height, false)
     }
 
+    #[cfg_attr(not(feature = "discord"), allow(dead_code))]
     pub(crate) fn create_i420(width: u32, height: u32) -> Result<Self> {
         Self::create_format(width, height, true)
     }
@@ -373,6 +379,37 @@ impl Frames {
         })
     }
 
+    /// Whether the outgoing worker should publish frames to this local preview.
+    pub fn set_preview_visible(&self, visible: bool) {
+        self.set_preview_demand(visible, false);
+    }
+
+    /// A visible outgoing preview updates less often while the window is unfocused.
+    pub fn set_preview_demand(&self, visible: bool, throttled: bool) {
+        let demand = if !visible {
+            PREVIEW_HIDDEN
+        } else if throttled {
+            PREVIEW_THROTTLED
+        } else {
+            0
+        };
+        let _ = self.mapping.header().flags.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |value| {
+                let previous = value & (PREVIEW_HIDDEN | PREVIEW_THROTTLED);
+                (previous != demand).then(|| {
+                    let value = (value & !(PREVIEW_HIDDEN | PREVIEW_THROTTLED)) | demand;
+                    if visible && (previous & PREVIEW_HIDDEN != 0 || !throttled) {
+                        value | PREVIEW_REFRESH
+                    } else {
+                        value
+                    }
+                })
+            },
+        );
+    }
+
     /// Where the worker opens the file, until [`Self::unlink`].
     pub fn path(&self) -> Option<PathBuf> {
         self.name
@@ -403,8 +440,10 @@ impl Frames {
         show: impl FnOnce(u32, u32, &[u8], Option<I420<'_>>) -> T,
     ) -> Option<T> {
         self.take(|w, h, pixels| {
-            let picture =
-                (self.mapping.header().i420 != 0).then(|| I420::from_packed(w, h, pixels));
+            let picture = self
+                .mapping
+                .packed()
+                .then(|| I420::from_packed(w, h, pixels));
             show(w, h, pixels, picture)
         })
     }
@@ -435,7 +474,10 @@ impl Frames {
         // SAFETY: `*front` stays the UI's front slot until `take_timed` swaps
         // it into `middle`; the worker never writes to `*front`.
         let pixels = unsafe { std::slice::from_raw_parts(self.mapping.slot(*front), length) };
-        let picture = (header.i420 != 0).then(|| I420::from_packed(width, height, pixels));
+        let picture = self
+            .mapping
+            .packed()
+            .then(|| I420::from_packed(width, height, pixels));
         Some(show(width, height, pixels, picture))
     }
 
@@ -510,6 +552,7 @@ impl Writer {
         self.write_timed(width, height, 0, fill);
     }
 
+    #[cfg_attr(not(feature = "discord"), allow(dead_code))]
     pub(crate) fn write_video(
         &mut self,
         picture: I420<'_>,
@@ -517,7 +560,7 @@ impl Writer {
         height: u32,
         scratch: &mut Vec<u8>,
     ) {
-        let packed = self.mapping.header().i420 != 0;
+        let packed = self.mapping.packed();
         self.write(width, height, |pixels| {
             if packed {
                 picture.pack(pixels, width, height);
@@ -525,6 +568,41 @@ impl Writer {
                 picture.to_rgba(scratch, pixels, width, height);
             }
         });
+    }
+
+    #[cfg(feature = "discord")]
+    pub(crate) fn preview_ready(&self, last: Option<std::time::Instant>) -> bool {
+        let value = self.mapping.header().flags.load(Ordering::Relaxed);
+        value & PREVIEW_HIDDEN == 0
+            && (value & PREVIEW_REFRESH != 0
+                || value & PREVIEW_THROTTLED == 0
+                || last.is_none_or(|last| last.elapsed() >= BACKGROUND_PREVIEW_INTERVAL))
+    }
+
+    #[cfg(all(feature = "discord", windows, hwenc))]
+    pub(crate) fn preview_visible(&self) -> bool {
+        self.mapping.header().flags.load(Ordering::Relaxed) & PREVIEW_HIDDEN == 0
+    }
+
+    #[cfg(feature = "discord")]
+    pub(crate) fn preview_refresh_requested(&self) -> bool {
+        self.mapping.header().flags.load(Ordering::Relaxed) & (PREVIEW_HIDDEN | PREVIEW_REFRESH)
+            == PREVIEW_REFRESH
+    }
+
+    /// Checks demand before scaling. Consume the refresh request before writing
+    /// so a renewed request racing with publication is kept for the next frame.
+    #[cfg(feature = "discord")]
+    pub(crate) fn begin_preview_frame(&self) -> bool {
+        let flags = &self.mapping.header().flags;
+        let value = flags.load(Ordering::Relaxed);
+        if value & PREVIEW_HIDDEN != 0 {
+            return false;
+        }
+        if value & PREVIEW_REFRESH != 0 {
+            return flags.fetch_and(!PREVIEW_REFRESH, Ordering::Relaxed) & PREVIEW_HIDDEN == 0;
+        }
+        true
     }
 
     /// As [`Self::write`], for a frame of a video file showing at `time_ms`.
@@ -676,5 +754,38 @@ mod tests {
             frames.current_stream(|w, h, pixels, _| (w, h, pixels.len())),
             Some((2, 2, 16))
         );
+    }
+
+    #[cfg(feature = "discord")]
+    #[test]
+    fn preview_demand_tracks_visibility_throttle_and_refresh() {
+        let frames = Frames::create_i420(4, 2).unwrap();
+        let path = frames.path().unwrap();
+        let writer = Writer::open(&path).unwrap();
+        frames.unlink();
+
+        assert!(writer.preview_ready(None));
+        assert!(writer.begin_preview_frame());
+        assert!(!writer.preview_refresh_requested());
+
+        frames.set_preview_demand(false, true);
+        assert!(!writer.preview_ready(None));
+        assert!(!writer.begin_preview_frame());
+
+        frames.set_preview_demand(true, true);
+        assert!(writer.preview_refresh_requested());
+        assert!(writer.preview_ready(None));
+        assert!(writer.begin_preview_frame());
+        assert!(!writer.preview_refresh_requested());
+        assert!(!writer.preview_ready(Some(std::time::Instant::now())));
+        assert!(writer.preview_ready(Some(
+            std::time::Instant::now()
+                - BACKGROUND_PREVIEW_INTERVAL
+                - std::time::Duration::from_millis(5)
+        )));
+
+        frames.set_preview_demand(true, false);
+        assert!(writer.preview_refresh_requested());
+        assert!(writer.preview_ready(Some(std::time::Instant::now())));
     }
 }

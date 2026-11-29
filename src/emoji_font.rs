@@ -19,10 +19,8 @@ pub fn register(family: &str, glyphs: &[(char, Vec<u8>)], also: &[(u32, char)]) 
     )
 }
 
-/// Registers `font` as [`register_blob`] does, and makes it the one emoji
-/// font: the generic emoji family, which text with an emoji asks after its own
-/// typeface, is it alone, and the system's emoji fonts leave the families text
-/// falls back through, so none of their emoji show. True when the font loaded.
+/// Registers the bundled emoji glyphs. Windows prefers its native emoji font
+/// for Unicode; rewritten message text still selects the bundled PUA glyphs.
 pub fn register_emoji(family: &str, font: fontique::Blob<u8>) -> bool {
     if !register_blob(family, font) {
         return false;
@@ -31,23 +29,44 @@ pub fn register_emoji(family: &str, font: fontique::Blob<u8>) -> bool {
     let Some(emoji) = collection.family_by_name(family).map(|found| found.id()) else {
         return false;
     };
+    let native = cfg!(windows)
+        .then(|| {
+            collection
+                .family_by_name("Segoe UI Emoji")
+                .map(|family| family.id())
+        })
+        .flatten();
+    // Segoe UI Symbol has monochrome versions of the same code points.
+    // Keep the base UI family first, but let the native colour face win
+    // before the symbol face when neither is the requested family.
+    let symbols = native
+        .and_then(|_| collection.family_by_name("Segoe UI Symbol"))
+        .map(|family| family.id());
     for generic in [
         fontique::GenericFamily::SansSerif,
         fontique::GenericFamily::SystemUi,
     ] {
-        let families: Vec<_> = collection.generic_families(generic).collect();
-        let kept: Vec<_> = families
-            .into_iter()
-            .filter(|id| {
-                *id == emoji
-                    || !collection
-                        .family_name(*id)
-                        .is_some_and(|name| name.to_lowercase().contains("emoji"))
-            })
-            .collect();
-        collection.set_generic_families(generic, kept.into_iter());
+        let mut kept: Vec<_> = collection.generic_families(generic).collect();
+        kept.retain(|&id| {
+            Some(id) != native
+                && id != emoji
+                && !collection
+                    .family_name(id)
+                    .is_some_and(|name| name.to_ascii_lowercase().contains("emoji"))
+        });
+        if let Some(native) = native {
+            let position = kept
+                .iter()
+                .position(|id| Some(*id) == symbols)
+                .unwrap_or(kept.len());
+            kept.insert(position, native);
+        }
+        collection.set_generic_families(generic, kept.into_iter().chain([emoji]));
     }
-    collection.set_generic_families(fontique::GenericFamily::Emoji, std::iter::once(emoji));
+    collection.set_generic_families(
+        fontique::GenericFamily::Emoji,
+        native.into_iter().chain([emoji]),
+    );
     true
 }
 

@@ -7145,7 +7145,19 @@ async function api(req: Request, path: string, origin: string): Promise<Response
   // "Server"'s channels and categories, which Crew, and so Alice, may
   // manage: making one, reading, changing and deleting it, as Discord does.
   if (method === "POST" && path === `/guilds/${GUILD}/channels`) {
+    const manageChannels = 1n << 4n;
+    if ((serverPermissions(ALICE) & manageChannels) === 0n) {
+      return json({ message: "Missing Permissions", code: 50013 }, 403);
+    }
     const body: any = await req.json().catch(() => ({}));
+    if ("permission_overwrites" in body) {
+      const overwrites = Array.isArray(body.permission_overwrites)
+        ? body.permission_overwrites.map((entry: any) => overwriteOf(entry))
+        : [];
+      if (!Array.isArray(body.permission_overwrites) || !mayOverwrite({ permission_overwrites: [] }, overwrites)) {
+        return json({ message: "Missing Permissions", code: 50013 }, 403);
+      }
+    }
     const type = body.type ?? 0;
     const known = guildChannels();
     const parent = body.parent_id ?? null;

@@ -1,6 +1,6 @@
 import { ScrollView, ListView } from "scrollview.slint";
-import { Theme, Middle, Label, Tip, Popup, Looks } from "theme.slint";
-import { ActionButton, IconButton, Avatar, CallButton, VolumeSlider, MenuItem } from "controls.slint";
+import { Theme, ThemeStyle, Middle, Label, Tip, Popup, Looks, MenuSurface, I18n } from "theme.slint";
+import { ActionButton, IconButton, Avatar, CallButton, VolumeSlider, MenuItem, Motion } from "controls.slint";
 import { EmojiCell, EmojiFace } from "messages.slint";
 
 export struct PersonRow {
@@ -36,13 +36,13 @@ export struct PersonRow {
 // Clickable when it opens the stream.
 export component LivePill inherits Rectangle {
     in property <bool> clickable;
-    in property <string> label: "Watch stream";
+    in property <string> label: I18n.t("Watch stream", "Смотреть стрим");
     callback clicked;
     width: live-text.preferred-width + 10px; height: 16px; border-radius: 8px;
     background: root.clickable && live-touch.has-hover ? Theme.danger-hover : Theme.danger;
-    accessible-role: button; accessible-enabled: root.clickable; accessible-label: root.clickable ? root.label : "Live";
+    accessible-role: button; accessible-enabled: root.clickable; accessible-label: root.clickable ? root.label : I18n.t("Live", "В эфире");
     accessible-action-default => { if root.clickable { root.clicked(); } }
-    live-text := Text { text: "LIVE"; color: Theme.on-danger; font-size: 10px; font-weight: 800; letter-spacing: 0.4px; }
+    live-text := Text { text: I18n.t("LIVE", "ЭФИР"); color: Theme.on-danger; font-size: 10px; font-weight: 800; letter-spacing: 0.4px; }
     live-touch := TouchArea {
         enabled: root.clickable; mouse-cursor: root.clickable ? MouseCursor.pointer : MouseCursor.default;
         clicked => { root.clicked(); }
@@ -138,8 +138,7 @@ export component SignalIcon inherits Image {
     image-fit: contain;
 }
 
-// Over the call's status or its signal icon: the ping as a tooltip, and a
-// click opens the details, at this point in the window.
+// Over the call's status or its signal icon: clicking opens connection details.
 export component LinkTouch inherits TouchArea {
     in property <int> tip-side: 0;
     callback open(length, length, length, length);
@@ -148,13 +147,6 @@ export component LinkTouch inherits TouchArea {
     changed has-hover => {
         if self.has-hover {
             CallLink.read();
-            if CallLink.ping != "" {
-                Tip.text = CallLink.ping; Tip.side = root.tip-side;
-                Tip.x = self.absolute-position.x + self.width / 2;
-                Tip.y = root.tip-side == 2 ? self.absolute-position.y + self.height : self.absolute-position.y;
-            }
-        } else if Tip.text == CallLink.ping {
-            Tip.text = "";
         }
     }
     clicked => {
@@ -192,7 +184,7 @@ component LinkRow inherits HorizontalLayout {
 // the packets lost, and while end-to-end encrypted, the voice privacy code to
 // compare with the others in the call. While this account's screen is live,
 // a Stream tab says how it goes out.
-export component CallLinkCard inherits Rectangle {
+export component CallLinkCard inherits MenuSurface {
     out property <length> content-height: link-content.preferred-height;
     callback copy(string);
     // The tab picked: 0 Connection, 1 Privacy, 2 Stream; Connection shows
@@ -202,25 +194,27 @@ export component CallLinkCard inherits Rectangle {
         : root.tab == 2 && CallLink.streaming ? 2 : 0;
     property <bool> copied;
     background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 8px;
-    drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
-    accessible-role: groupbox; accessible-label: "Voice details";
+    drop-shadow-blur: Popup.shadow-blur(24px, root.build >= 0.999); drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
+    accessible-role: groupbox; accessible-label: I18n.t("Voice details", "Сведения о подключении");
     init => { CallLink.read(); }
-    Timer { interval: 1s; running: true; triggered => { CallLink.read(); } }
+    Timer { interval: 1s; running: !Motion.surface-paused && root.opacity > 0.01; triggered => { CallLink.read(); } }
     Timer { interval: 2s; running: root.copied; triggered => { root.copied = false; } }
     link-content := VerticalLayout {
+        opacity: root.part(0, 0);
         padding: 16px; spacing: 10px;
         if CallLink.code.length > 0 || CallLink.streaming: HorizontalLayout {
             spacing: 16px; alignment: start;
-            LinkTab { text: "Connection"; on: root.shown == 0; clicked => { root.tab = 0; } }
-            if CallLink.code.length > 0: LinkTab { text: "Privacy"; on: root.shown == 1; clicked => { root.tab = 1; } }
-            if CallLink.streaming: LinkTab { text: "Stream"; on: root.shown == 2; clicked => { root.tab = 2; } }
+            LinkTab { text: I18n.t("Connection", "Подключение"); on: root.shown == 0; clicked => { root.tab = 0; } }
+            if CallLink.code.length > 0: LinkTab { text: I18n.t("Privacy", "Приватность"); on: root.shown == 1; clicked => { root.tab = 1; } }
+            if CallLink.streaming: LinkTab { text: I18n.t("Stream", "Стрим"); on: root.shown == 2; clicked => { root.tab = 2; } }
         }
         if root.shown == 0: VerticalLayout {
+            opacity: root.part(0.5, 1);
             spacing: 8px;
             Rectangle {
                 height: 80px; border-radius: 6px; background: Theme.sunken; clip: true;
                 accessible-role: image;
-                accessible-label: "Ping over the last five minutes, up to " + CallLink.graph-top + " ms";
+                accessible-label: I18n.t("Ping over the last five minutes, up to ", "Пинг за последние 5 минут, до ") + CallLink.graph-top + I18n.t(" ms", " мс");
                 Rectangle { y: 0px; height: 1px; background: Theme.line; }
                 Rectangle { y: parent.height / 2; height: 1px; background: Theme.line; }
                 Path {
@@ -229,37 +223,39 @@ export component CallLinkCard inherits Rectangle {
                     commands: CallLink.graph;
                     stroke: Theme.link; stroke-width: 2px;
                 }
-                Text { x: 6px; y: 4px; text: CallLink.graph-top + " ms"; color: Theme.muted; font-size: 11px; }
-                Text { x: 6px; y: parent.height / 2 + 4px; text: CallLink.graph-top / 2 + " ms"; color: Theme.muted; font-size: 11px; }
+                Text { x: 6px; y: 4px; text: CallLink.graph-top + I18n.t(" ms", " мс"); color: Theme.muted; font-size: 11px; }
+                Text { x: 6px; y: parent.height / 2 + 4px; text: CallLink.graph-top / 2 + I18n.t(" ms", " мс"); color: Theme.muted; font-size: 11px; }
             }
-            LinkRow { label: "Average ping:"; value: CallLink.average != "" ? CallLink.average : "Unknown"; }
-            if CallLink.ping != "": LinkRow { label: "Last ping:"; value: CallLink.ping; }
-            if CallLink.loss != "": LinkRow { label: "Outbound packet loss rate:"; value: CallLink.loss; }
+            LinkRow { label: I18n.t("Average ping:", "Средний пинг:"); value: CallLink.average != "" ? CallLink.average : I18n.t("Unknown", "Неизвестно"); }
+            if CallLink.ping != "": LinkRow { label: I18n.t("Last ping:", "Текущий пинг:"); value: CallLink.ping; }
+            if CallLink.loss != "": LinkRow { label: I18n.t("Outbound packet loss rate:", "Потеря исходящих пакетов:"); value: CallLink.loss; }
             Text {
-                text: "You may notice delayed audio at 250 ms or higher. If the problem persists, disconnect and try again."
-                    + (CallLink.loss != "" ? " You may sound robotic if your packet loss rate is over 10%." : "");
+                text: I18n.t("You may notice delayed audio at 250 ms or higher. If the problem persists, disconnect and try again.", "При пинге 250 мс и выше возможна задержка звука. Если проблема не проходит, переподключитесь.")
+                    + (CallLink.loss != "" ? I18n.t(" You may sound robotic if your packet loss rate is over 10%.", " При потере пакетов свыше 10% голос может искажаться.") : "");
                 color: Theme.muted; font-size: 13px; wrap: word-wrap;
             }
         }
         if root.shown == 2: VerticalLayout {
+            opacity: root.part(0.5, 1);
             spacing: 8px;
-            LinkRow { label: "Encoder:"; value: CallLink.encoder; }
-            LinkRow { label: "Codec:"; value: CallLink.codec; }
-            LinkRow { label: "Resolution:"; value: CallLink.picture; }
-            LinkRow { label: "Sending:"; value: CallLink.sent; }
-            LinkRow { label: "Aiming for:"; value: CallLink.target; }
-            LinkRow { label: "Keyframes viewers asked for:"; value: CallLink.keyframes; }
-            LinkRow { label: "Packets resent:"; value: CallLink.resent; }
+            LinkRow { label: I18n.t("Encoder:", "Кодер:"); value: CallLink.encoder; }
+            LinkRow { label: I18n.t("Codec:", "Кодек:"); value: CallLink.codec; }
+            LinkRow { label: I18n.t("Resolution:", "Разрешение:"); value: CallLink.picture; }
+            LinkRow { label: I18n.t("Sending:", "Исходящий битрейт:"); value: CallLink.sent; }
+            LinkRow { label: I18n.t("Aiming for:", "Целевой битрейт:"); value: CallLink.target; }
+            LinkRow { label: I18n.t("Keyframes viewers asked for:", "Запрошено ключевых кадров:"); value: CallLink.keyframes; }
+            LinkRow { label: I18n.t("Packets resent:", "Повторно отправлено пакетов:"); value: CallLink.resent; }
             Text {
-                text: "The bitrate follows what Discord estimates your connection carries. Fast motion at a low bitrate looks blocky to viewers.";
+                text: I18n.t("The bitrate follows what Discord estimates your connection carries. Fast motion at a low bitrate looks blocky to viewers.", "Битрейт подстраивается под оценку соединения Discord. При низком битрейте быстрые сцены выглядят рассыпающимися.");
                 color: Theme.muted; font-size: 13px; wrap: word-wrap;
             }
         }
         if root.shown == 1: VerticalLayout {
+            opacity: root.part(0.5, 1);
             spacing: 10px;
-            Text { text: "Voice Privacy Code"; color: Theme.text; font-size: 15px; font-weight: 700; }
+            Text { text: I18n.t("Voice Privacy Code", "Код безопасности звонка"); color: Theme.text; font-size: 15px; font-weight: 700; }
             Text {
-                text: "A new code is generated when people join or leave this call. Compare it with the others in the call: everyone sees the same numbers.";
+                text: I18n.t("A new code is generated when people join or leave this call. Compare it with the others in the call: everyone sees the same numbers.", "Код обновляется при входе или выходе участников. Сверьте его с собеседниками — у всех должны быть одинаковые цифры.");
                 color: Theme.secondary; font-size: 13px; wrap: word-wrap;
             }
             Rectangle {
@@ -278,7 +274,7 @@ export component CallLinkCard inherits Rectangle {
             HorizontalLayout {
                 alignment: center;
                 ActionButton {
-                    text: root.copied ? "Copied" : "Copy"; small: true;
+                    text: root.copied ? I18n.t("Copied", "Скопировано") : I18n.t("Copy", "Копировать"); small: true;
                     icon: @image-url("icons/copy.svg");
                     clicked => {
                         root.copy(CallLink.code[0] + " " + CallLink.code[1] + " " + CallLink.code[2] + " "
@@ -289,7 +285,7 @@ export component CallLinkCard inherits Rectangle {
             }
             Rectangle { height: 1px; background: Theme.line; }
             Text {
-                text: "Only you and the others in this call can hear you. Nobody else, not even Discord, can listen in.";
+                text: I18n.t("Only you and the others in this call can hear you. Nobody else, not even Discord, can listen in.", "Слышать разговор могут только участники звонка — даже Discord не имеет доступа.");
                 color: Theme.secondary; font-size: 13px; wrap: word-wrap;
             }
         }
@@ -299,7 +295,7 @@ export component CallLinkCard inherits Rectangle {
                 padding: 8px; spacing: 8px;
                 Image { source: @image-url("icons/lock.svg"); width: 16px; colorize: Theme.live; image-fit: contain; }
                 Text {
-                    text: CallLink.end-to-end ? "End-to-end encrypted" : "Secure connection";
+                    text: CallLink.end-to-end ? I18n.t("End-to-end encrypted", "Сквозное шифрование") : I18n.t("Secure connection", "Защищённое соединение");
                     color: Theme.live; font-size: 13px; font-weight: 700; vertical-alignment: center;
                 }
             }
@@ -315,15 +311,26 @@ component DockButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> on;
     callback clicked;
-    height: 32px; border-radius: 8px;
-    background: root.on ? (touch.has-hover ? Theme.live.with-alpha(0.32) : Theme.live.with-alpha(0.22))
-        : touch.has-hover && root.enabled ? Theme.hover : Theme.raised;
+    height: 32px;
+    border-radius: ThemeStyle.spotify-dock ? 16px : ThemeStyle.night-chrome ? 3px : 8px;
+    border-width: 0px;
+    border-color: transparent;
+    background: root.on
+        ? (ThemeStyle.spotify-dock
+            ? (touch.has-hover ? Theme.accent-hover : Theme.accent)
+            : (touch.has-hover ? Theme.live.with-alpha(0.32) : Theme.live.with-alpha(0.22)))
+        : touch.has-hover && root.enabled ? Theme.hover
+        : ThemeStyle.spotify-dock ? Theme.raised
+        : ThemeStyle.night-chrome ? Theme.raised
+        : Theme.raised;
     animate background { duration: Theme.quick; }
     accessible-role: button; accessible-label: root.label; accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     Image {
         source: root.icon; width: 20px; height: 20px;
-        colorize: !root.enabled ? Theme.faint : root.on || touch.has-hover ? Theme.text : Theme.secondary;
+        colorize: !root.enabled ? Theme.faint
+            : root.on ? (ThemeStyle.spotify-dock ? Theme.on-accent : Theme.text)
+            : touch.has-hover ? Theme.text : Theme.secondary;
     }
     touch := TouchArea {
         enabled: root.enabled; mouse-cursor: MouseCursor.pointer;
@@ -367,9 +374,12 @@ export component VoiceDock inherits Rectangle {
     in property <bool> camera-starting;
     /// The call has Discord's soundboard.
     in property <bool> can-soundboard;
+    in property <bool> show-fake-deafen;
+    in property <bool> fake-deafened;
     /// Noise suppression is on; it can be turned on and off from the call.
     in property <bool> noise-on;
     in property <bool> can-noise;
+    callback toggle-fake-deafen;
     callback toggle-noise;
     callback leave-voice;
     callback dismiss-voice-error;
@@ -384,7 +394,7 @@ export component VoiceDock inherits Rectangle {
     callback open-call-link(length, length, length, length);
     /// Shows the call's channel or DM.
     callback open-call;
-    background: Theme.panel;
+    background: ThemeStyle.spotify-dock ? Theme.edge : Theme.panel;
     VerticalLayout {
         padding-top: 10px; padding-bottom: 8px; padding-right: 8px; spacing: 6px;
         HorizontalLayout {
@@ -410,7 +420,7 @@ export component VoiceDock inherits Rectangle {
                         Text { text: root.voice-status; color: root.voice-color; font-size: 15px; font-weight: 700; overflow: elide; }
                         if root.voice-time != "": Text {
                             text: root.voice-time; color: Theme.muted; font-size: 13px; vertical-alignment: center;
-                            accessible-label: "Call time " + root.voice-time;
+                            accessible-label: I18n.t("Call time ", "Время звонка ") + root.voice-time;
                         }
                         Rectangle { horizontal-stretch: 1; }
                     }
@@ -431,7 +441,7 @@ export component VoiceDock inherits Rectangle {
                             background: Theme.text;
                         }
                         detail-focus := FocusScope {
-                            accessible-role: button; accessible-label: root.voice-detail + ". Open the call";
+                            accessible-role: button; accessible-label: root.voice-detail + I18n.t(". Open the call", ". Открыть звонок");
                             accessible-action-default => { root.open-call(); }
                             key-pressed(event) => {
                                 if event.text == "\n" || event.text == " " {
@@ -451,15 +461,22 @@ export component VoiceDock inherits Rectangle {
                     open(x, y, width, height) => { root.open-call-link(x, y, width, height); }
                 }
             }
+            if root.voice-active && root.show-fake-deafen: IconButton {
+                icon: root.fake-deafened ? @image-url("icons/fake-deafen-on.svg") : @image-url("icons/fake-deafen.svg");
+                label: root.fake-deafened ? I18n.t("Disable Fake Deafen", "Откл. ложное заглушение") : I18n.t("Fake Deafen", "Ложное заглушение");
+                tint: root.fake-deafened ? Theme.accent : Theme.text;
+                fill: root.fake-deafened ? Theme.accent.with-alpha(0.22) : transparent;
+                clicked => { root.toggle-fake-deafen(); }
+            }
             // Beside leaving, as in Vesktop. Off shows red, so it isn't forgotten.
             if root.voice-active && root.can-noise: IconButton {
                 icon: root.noise-on ? @image-url("icons/noise-bars.svg") : @image-url("icons/noise-bars-off.svg");
-                label: root.noise-on ? "Turn off noise suppression" : "Turn on noise suppression";
+                label: root.noise-on ? I18n.t("Turn off noise suppression", "Выключить шумоподавление") : I18n.t("Turn on noise suppression", "Включить шумоподавление");
                 alert: !root.noise-on;
                 clicked => { root.toggle-noise(); }
             }
             if root.voice-active: IconButton {
-                icon: @image-url("icons/phone-off.svg"); label: "Leave voice"; danger: true;
+                icon: @image-url("icons/phone-off.svg"); label: I18n.t("Leave voice", "Отключиться"); danger: true;
                 enabled: !root.voice-leaving;
                 clicked => { root.leave-voice(); }
             }
@@ -476,16 +493,16 @@ export component VoiceDock inherits Rectangle {
             }
             VerticalLayout {
                 alignment: center; horizontal-stretch: 1;
-                Text { text: "Your screen"; color: Theme.text; font-size: 14px; font-weight: 700; overflow: elide; }
+                Text { text: I18n.t("Your screen", "Ваш экран"); color: Theme.text; font-size: 14px; font-weight: 700; overflow: elide; }
                 Text {
                     text: !root.share-live ? root.share-status
-                        : root.share-watchers > 0 ? "Streaming to " + root.voice-name + " · " + root.share-watchers + " watching"
-                        : "Streaming to " + root.voice-name;
+                        : root.share-watchers > 0 ? I18n.t("Streaming to ", "Стрим в ") + root.voice-name + " · " + root.share-watchers + I18n.t(" watching", " смотрят")
+                        : I18n.t("Streaming to ", "Стрим в ") + root.voice-name;
                     color: Theme.muted; font-size: 13px; overflow: elide;
                 }
             }
             IconButton {
-                icon: @image-url("icons/screen-share-off.svg"); label: "Stop sharing"; danger: true;
+                icon: @image-url("icons/screen-share-off.svg"); label: I18n.t("Stop sharing", "Остановить показ"); danger: true;
                 clicked => { root.toggle-share(); }
             }
         }
@@ -493,14 +510,14 @@ export component VoiceDock inherits Rectangle {
             padding-left: 8px; spacing: 8px;
             if root.can-soundboard: DockButton {
                 horizontal-stretch: 1; enabled: root.voice-ready;
-                icon: @image-url("icons/soundboard.svg"); label: "Open Soundboard";
+                icon: @image-url("icons/soundboard.svg"); label: I18n.t("Open Soundboard", "Открыть звуковую панель");
                 clicked => { root.open-soundboard(self.absolute-position.x, self.absolute-position.y); }
             }
             if root.can-film: DockButton {
                 horizontal-stretch: 1; enabled: root.voice-ready; on: root.camera-on;
                 icon: root.camera-on ? @image-url("icons/video.svg") : @image-url("icons/video-off.svg");
-                label: root.camera-starting ? "Starting camera..." : root.camera-on ? "Turn off camera" : "Turn on camera";
-                opacity: root.camera-starting ? (0.6 + 0.4 * sin(animation-tick() / 1ms * 0.36deg)) : 1;
+                label: root.camera-starting ? I18n.t("Starting camera...", "Запуск камеры...") : root.camera-on ? I18n.t("Turn off camera", "Выключить камеру") : I18n.t("Turn on camera", "Включить камеру");
+                opacity: root.camera-starting && Motion.playing ? (0.6 + 0.4 * sin(animation-tick() / 1ms * 0.36deg)) : 1;
                 clicked => { root.toggle-camera(); }
             }
             // Stopping is beside "Your screen"; while the system's dialog
@@ -508,7 +525,7 @@ export component VoiceDock inherits Rectangle {
             if root.can-share || root.sharing: DockButton {
                 horizontal-stretch: 1; enabled: root.voice-ready && (!root.sharing || root.share-live); on: root.sharing;
                 icon: @image-url("icons/screen-share.svg");
-                label: root.sharing ? "Switch screen or window" : "Share your screen";
+                label: root.sharing ? I18n.t("Switch screen or window", "Сменить экран или окно") : I18n.t("Share your screen", "Поделиться экраном");
                 clicked => { root.open-share-menu(self.absolute-position.x, self.absolute-position.y); }
             }
         }
@@ -523,7 +540,7 @@ export component VoiceDock inherits Rectangle {
         }
         if !root.voice-active || root.voice-error != "": HorizontalLayout {
             padding-left: 54px;
-            ActionButton { text: "Dismiss"; ghost: true; small: true; clicked => { root.dismiss-voice-error(); } }
+            ActionButton { text: I18n.t("Dismiss", "Скрыть"); ghost: true; small: true; clicked => { root.dismiss-voice-error(); } }
             Rectangle { horizontal-stretch: 1; }
         }
     }
@@ -550,11 +567,11 @@ export component CallInvite inherits VerticalLayout {
     HorizontalLayout {
         alignment: center; spacing: 16px;
         if root.call-incoming: CallButton {
-            icon: @image-url("icons/phone-off.svg"); label: "Decline"; fill: Theme.danger;
+            icon: @image-url("icons/phone-off.svg"); label: I18n.t("Decline", "Отклонить"); fill: Theme.danger;
             clicked => { root.answer-call(root.call-room, false); }
         }
         CallButton {
-            icon: @image-url("icons/phone.svg"); label: root.call-incoming ? "Accept" : "Join the call";
+            icon: @image-url("icons/phone.svg"); label: root.call-incoming ? I18n.t("Accept", "Принять") : I18n.t("Join the call", "Присоединиться к звонку");
             fill: Theme.live; enabled: root.can-join;
             clicked => { root.answer-call(root.call-room, true); }
         }
@@ -580,10 +597,10 @@ export component JoinVoice inherits VerticalLayout {
     }
     Text { text: root.room-name; color: Theme.text; font-size: 26px; font-weight: 900; horizontal-alignment: center; overflow: elide; }
     Text { text: root.voice-description; color: Theme.secondary; horizontal-alignment: center; wrap: word-wrap; }
-    if !root.preview && !root.call-encrypted: Text { text: "This channel is unencrypted. Yapfast only joins encrypted voice channels."; color: Theme.accent; font-size: 15px; horizontal-alignment: center; wrap: word-wrap; }
+    if !root.preview && !root.call-encrypted: Text { text: I18n.t("This channel is unencrypted. Yapfast only joins encrypted voice channels.", "Канал не зашифрован. Yapfast подключается только к зашифрованным голосовым каналам."); color: Theme.accent; font-size: 15px; horizontal-alignment: center; wrap: word-wrap; }
     HorizontalLayout {
         alignment: center; padding-top: 6px;
-        ActionButton { min-height: 42px; text: root.voice-active ? "Switch voice channel" : "Join voice"; primary: true; enabled: root.can-join; clicked => { root.join-voice(); } }
+        ActionButton { min-height: 42px; text: root.voice-active ? I18n.t("Switch voice channel", "Переключить канал") : I18n.t("Join voice", "Войти в голосовой канал"); primary: true; enabled: root.can-join; clicked => { root.join-voice(); } }
     }
 }
 
@@ -610,7 +627,7 @@ export component StreamPip inherits Rectangle {
     width: 320px; height: 180px; border-radius: 8px; clip: true;
     background: #000000;
     border-width: 1px; border-color: Theme.edge;
-    accessible-role: button; accessible-label: root.title + ". Return to the call";
+    accessible-role: button; accessible-label: root.title + I18n.t(". Return to the call", ". Вернуться в звонок");
     accessible-action-default => { root.open-call(); }
     Image { width: parent.width; height: parent.height; source: root.frame; image-fit: contain; }
     // The stage is black in every theme, so its note is a fixed grey.
@@ -721,13 +738,13 @@ component StageTile inherits Rectangle {
         if root.loading && root.visible: Rectangle {
             width: 24px; height: 24px;
             accessible-role: text;
-            accessible-label: "Opening stream";
+            accessible-label: I18n.t("Opening stream", "Открытие стрима");
             for dot in 8: Rectangle {
                 width: 3px; height: 3px; border-radius: 1.5px;
                 x: 10.5px + 9px * cos(dot * 45deg);
                 y: 10.5px + 9px * sin(dot * 45deg);
                 background: Theme.text;
-                opacity: 0.2 + 0.8 * Math.mod(dot - animation-tick() / 100ms, 8) / 8;
+                opacity: 0.2 + 0.8 * Math.mod(dot - (Motion.playing ? animation-tick() / 100ms : 0.0), 8) / 8;
             }
         }
 
@@ -763,7 +780,7 @@ component StageTile inherits Rectangle {
                 visible: root.focused && !root.is-multi-grid; enabled: root.focused && !root.is-multi-grid;
                 x: parent.width - self.width - 10px; y: parent.height - self.size - 10px; height: self.size;
                 icon: root.full ? @image-url("icons/minimize.svg") : @image-url("icons/maximize.svg");
-                label: root.full ? "Exit full screen" : "Full screen"; tint: #ffffff;
+                label: root.full ? I18n.t("Exit full screen", "Выйти из полноэкранного режима") : I18n.t("Full screen", "На весь экран"); tint: #ffffff;
                 fill: #000000a6; radius: 16px;
                 clicked => { root.full-screen(!root.full); }
             }
@@ -795,11 +812,11 @@ component StageTile inherits Rectangle {
                         }
                         changed has-hover => {
                             if self.has-hover {
-                                Tip.text = "Watch multiple streams";
+                                Tip.text = I18n.t("Watch multiple streams", "Смотреть несколько стримов");
                                 Tip.side = 0;
                                 Tip.x = eye-btn.absolute-position.x + eye-btn.width / 2;
                                 Tip.y = eye-btn.absolute-position.y;
-                            } else if Tip.text == "Watch multiple streams" {
+                            } else if Tip.text == I18n.t("Watch multiple streams", "Смотреть несколько стримов") {
                                 Tip.text = "";
                             }
                         }
@@ -814,7 +831,7 @@ component StageTile inherits Rectangle {
                     HorizontalLayout {
                         padding-left: 10px; padding-right: 10px;
                         watch-label := Text {
-                            text: "Watch stream"; color: #ffffff; font-size: 12px; font-weight: 700; vertical-alignment: center;
+                            text: I18n.t("Watch stream", "Смотреть стрим"); color: #ffffff; font-size: 12px; font-weight: 700; vertical-alignment: center;
                         }
                     }
                     watch-touch := TouchArea {
@@ -1177,7 +1194,7 @@ export component ParticipantGrid inherits Flickable {
         full: root.full;
         is-multi-grid: root.is-multi-grid;
         background: #000000;
-        label: "Your screen, " + root.share-status;
+        label: I18n.t("Your screen, ", "Ваш экран, ") + root.share-status;
         viewers: root.share-viewers; viewer-names: root.share-viewer-names;
         clicked => {
             if root.compact { root.compact = false; root.focus-tile(self.slot); } else if root.is-focus-mode {
@@ -1192,12 +1209,11 @@ export component ParticipantGrid inherits Flickable {
         Image { width: parent.width; height: parent.height; source: root.share-frame; image-fit: contain; }
         if root.share-frame.width == 0: VerticalLayout {
             alignment: center; spacing: 10px;
-            // Black in every theme, as a stream's stage.
-            Image { height: 34px; source: @image-url("icons/screen-share.svg"); image-fit: contain; colorize: #b5b8c1; }
-            Text { text: root.share-status; color: #b5b8c1; font-size: 14px; horizontal-alignment: center; wrap: word-wrap; }
+            Image { height: 34px; source: @image-url("icons/screen-share.svg"); image-fit: contain; colorize: Theme.muted; }
+            Text { text: root.share-status; color: Theme.muted; font-size: 14px; horizontal-alignment: center; wrap: word-wrap; }
         }
         TileChip {
-            tile-width: parent.width; tile-height: parent.height; name: "Your screen"; live: root.share-live;
+            tile-width: parent.width; tile-height: parent.height; name: I18n.t("Your screen", "Ваш экран"); live: root.share-live;
             note: !root.share-live && root.share-frame.width > 0 ? root.share-status : "";
             hover-only: root.share-live;
             hovered: parent.has-hover;
@@ -1230,10 +1246,10 @@ export component ParticipantGrid inherits Flickable {
         is-multi-grid: root.is-multi-grid;
         video-frame: self.stream-pic; speaking-video: self.video-ready && self.person.speaking;
         background: self.video-ready ? #000000 : Theme.raised;
-        label: self.watched ? self.person.name + "'s screen" : "Watch " + self.person.name + "'s stream";
+        label: self.watched ? I18n.t(self.person.name + "'s screen", "Экран " + self.person.name) : I18n.t("Watch " + self.person.name + "'s stream", "Смотреть стрим " + self.person.name);
         viewers: self.video-ready ? root.watch-viewers : [];
         viewer-names: self.video-ready ? root.watch-viewer-names : "";
-        stop-label: self.watched ? "Stop watching" : "";
+        stop-label: self.watched ? I18n.t("Stop watching", "Прекратить просмотр") : "";
         can-watch: !self.watched;
         loading: self.watched && !self.video-ready;
         watch-stream => { root.watch-stream(self.person.id); }
@@ -1263,14 +1279,14 @@ export component ParticipantGrid inherits Flickable {
         }
         if !stream.watched: VerticalLayout {
             alignment: center; spacing: 10px;
-            Image { height: 30px; source: @image-url("icons/screen-share.svg"); image-fit: contain; colorize: #b5b8c1; }
+            Image { height: 30px; source: @image-url("icons/screen-share.svg"); image-fit: contain; colorize: Theme.muted; }
         }
         if !stream.video-ready: Rectangle {
             x: 8px; y: 8px;
             width: stream-live-badge.preferred-width + 8px; height: 16px; border-radius: 3px;
             background: Theme.danger;
             stream-live-badge := Text {
-                text: "LIVE"; color: #ffffff; font-size: 9px; font-weight: 800; letter-spacing: 0.5px;
+                text: I18n.t("LIVE", "ЭФИР"); color: #ffffff; font-size: 9px; font-weight: 800; letter-spacing: 0.5px;
                 vertical-alignment: center; horizontal-alignment: center;
             }
         }
@@ -1315,10 +1331,10 @@ export component ParticipantGrid inherits Flickable {
         is-multi-grid: root.is-multi-grid;
         video-frame: self.video-ready ? self.stream-pic : @image-url(""); speaking-video: self.video-ready && tile.person.speaking;
         background: self.filmed || self.video-ready ? #000000 : Theme.raised;
-        label: self.watched && (self.is-large || self.loading) ? tile.person.name + "'s screen" : tile.person.name + ", " + tile.person.status + (tile.person.video ? ", camera on" : "");
+        label: self.watched && (self.is-large || self.loading) ? I18n.t(tile.person.name + "'s screen", "Экран " + tile.person.name) : tile.person.name + ", " + tile.person.status + (tile.person.video ? I18n.t(", camera on", ", камера включена") : "");
         viewers: self.video-ready ? root.watch-viewers : [];
         viewer-names: self.video-ready ? root.watch-viewer-names : "";
-        stop-label: self.watched ? "Stop watching" : "";
+        stop-label: self.watched ? I18n.t("Stop watching", "Прекратить просмотр") : "";
         can-watch: self.streams-here && !self.watched;
         loading: self.watched && !self.video-ready;
         watch-stream => { root.watch-stream(tile.person.id); }
@@ -1326,6 +1342,10 @@ export component ParticipantGrid inherits Flickable {
         clicked => {
             if self.streams-here && !self.watched {
                 root.watch-stream(tile.person.id);
+            } else if root.compact && tile.person.watched {
+                // The watched stream has its own tile; this person's tile in the
+                // strip restores the stage without moving the focus.
+                root.compact = false;
             } else if root.compact && self.watched {
                 root.compact = false; root.focus-tile(self.slot);
             } else if self.watched {
@@ -1374,7 +1394,7 @@ export component ParticipantGrid inherits Flickable {
             width: live-badge.preferred-width + 8px; height: 16px; border-radius: 3px;
             background: Theme.danger;
             live-badge := Text {
-                text: "LIVE"; color: #ffffff; font-size: 9px; font-weight: 800; letter-spacing: 0.5px;
+                text: I18n.t("LIVE", "ЭФИР"); color: #ffffff; font-size: 9px; font-weight: 800; letter-spacing: 0.5px;
                 vertical-alignment: center; horizontal-alignment: center;
             }
         }
@@ -1385,15 +1405,15 @@ export component ParticipantGrid inherits Flickable {
         if tile.person.local && root.camera-starting: Rectangle {
             x: 10px; y: 10px; height: 26px;
             width: starting-label.preferred-width + 20px; border-radius: 13px;
-            background: #000000a6; opacity: (0.6 + 0.4 * sin(animation-tick() / 1ms * 0.36deg));
-            starting-label := Text { text: "Starting camera..."; color: #ffffff; font-size: 13px; font-weight: 700; }
+            background: #000000a6; opacity: Motion.playing ? 0.6 + 0.4 * sin(animation-tick() / 1ms * 0.36deg) : 1.0;
+            starting-label := Text { text: I18n.t("Starting camera...", "Запуск камеры..."); color: #ffffff; font-size: 13px; font-weight: 700; }
         }
         person-chip := TileChip {
             tile-width: parent.width; tile-height: parent.height;
             avatar-clearance: !tile.filmed && !tile.video-ready;
             name: tile.person.name; live: tile.is-large && tile.person.live && (tile.person.local || !tile.person.video);
             name-color: tile.person.has-color ? tile.person.color : #ffffff;
-            note: tile.person.status != "Muted" && tile.person.status != "Deafened" && tile.person.status != "Speaking" && tile.person.status != "Listening" ? tile.person.status : "";
+            note: tile.person.status != I18n.t("Muted", "Микрофон отключён") && tile.person.status != I18n.t("Deafened", "Звук отключён") && tile.person.status != I18n.t("Speaking", "Говорит") && tile.person.status != I18n.t("Listening", "Слушает") ? tile.person.status : "";
             larger-compact-name: root.is-focus-mode && tile.in-strip;
             hover-only: tile.video-ready || (root.is-focus-mode && tile.in-strip);
             hovered: root.is-focus-mode && tile.in-strip ? root.stage-hovered : tile.has-hover;
@@ -1419,8 +1439,8 @@ export component ParticipantGrid inherits Flickable {
         y: 10px;
         width: self.min-width; height: self.min-height;
         z: 10;
-        small: true; text: "Вид";
-        label: root.grid-mode ? "Вид: переключить на фокус" : "Вид: переключить на сетку";
+        small: true; text: I18n.t("View", "Вид");
+        label: root.grid-mode ? I18n.t("View: switch to focus", "Вид: переключить на фокус") : I18n.t("View: switch to grid", "Вид: переключить на сетку");
         icon: @image-url("icons/layout-grid.svg");
         clicked => {
             root.compact = false;
@@ -1462,7 +1482,7 @@ export component CallControls inherits HorizontalLayout {
     IconButton {
         size: 52px; glyph: 22px; radius: 26px;
         icon: root.muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
-        label: root.muted ? "Unmute" : "Mute"; alert: root.muted; tint: Theme.text;
+        label: root.muted ? I18n.t("Unmute", "Включить микрофон") : I18n.t("Mute", "Выключить микрофон"); alert: root.muted; tint: Theme.text;
         enabled: root.voice-ready;
         fill: self.alert ? Theme.danger.with-alpha(0.18) : Theme.raised;
         clicked => { root.toggle-mute(); }
@@ -1470,7 +1490,7 @@ export component CallControls inherits HorizontalLayout {
     if root.show-fake-deafen: IconButton {
         size: 52px; glyph: 22px; radius: 26px;
         icon: root.fake-deafened ? @image-url("icons/fake-deafen-on.svg") : @image-url("icons/fake-deafen.svg");
-        label: root.fake-deafened ? "Disable Fake Deafen" : "Fake Deafen";
+        label: root.fake-deafened ? I18n.t("Disable Fake Deafen", "Откл. ложное заглушение") : I18n.t("Fake Deafen", "Ложное заглушение");
         tint: root.fake-deafened ? Theme.accent : Theme.text;
         enabled: root.voice-ready;
         fill: root.fake-deafened ? Theme.accent.with-alpha(0.22) : Theme.raised;
@@ -1479,29 +1499,29 @@ export component CallControls inherits HorizontalLayout {
     IconButton {
         size: 52px; glyph: 22px; radius: 26px;
         icon: root.deafened ? @image-url("icons/headphone-off.svg") : @image-url("icons/headphones.svg");
-        label: root.deafened ? "Undeafen" : "Deafen"; alert: root.deafened; tint: Theme.text;
+        label: root.deafened ? I18n.t("Undeafen", "Включить звук") : I18n.t("Deafen", "Выключить звук"); alert: root.deafened; tint: Theme.text;
         enabled: root.voice-ready;
         fill: self.alert ? Theme.danger.with-alpha(0.18) : Theme.raised;
         clicked => { root.toggle-deafen(); }
     }
     if root.can-soundboard: IconButton {
         size: 52px; glyph: 22px; radius: 26px;
-        icon: @image-url("icons/soundboard.svg"); label: "Open Soundboard"; tint: Theme.text;
+        icon: @image-url("icons/soundboard.svg"); label: I18n.t("Open Soundboard", "Открыть звуковую панель"); tint: Theme.text;
         enabled: root.voice-ready; fill: Theme.raised;
         clicked => { root.open-soundboard(self.absolute-position.x, self.absolute-position.y); }
     }
     if root.can-film: IconButton {
         size: 52px; glyph: 22px; radius: 26px;
         icon: root.camera-on ? @image-url("icons/video.svg") : @image-url("icons/video-off.svg");
-        label: root.camera-starting ? "Starting camera..." : root.camera-on ? "Turn off camera" : "Turn on camera"; tint: Theme.text;
-        enabled: root.voice-ready; opacity: root.camera-starting ? (0.6 + 0.4 * sin(animation-tick() / 1ms * 0.36deg)) : 1;
+        label: root.camera-starting ? I18n.t("Starting camera...", "Запуск камеры...") : root.camera-on ? I18n.t("Turn off camera", "Выключить камеру") : I18n.t("Turn on camera", "Включить камеру"); tint: Theme.text;
+        enabled: root.voice-ready; opacity: root.camera-starting && Motion.playing ? (0.6 + 0.4 * sin(animation-tick() / 1ms * 0.36deg)) : 1;
         fill: root.camera-on ? Theme.live.with-alpha(0.22) : Theme.raised;
         clicked => { root.toggle-camera(); }
     }
     if root.can-share || root.sharing: IconButton {
         size: 52px; glyph: 22px; radius: 26px;
         icon: root.sharing ? @image-url("icons/screen-share-off.svg") : @image-url("icons/screen-share.svg");
-        label: root.sharing ? "Stop sharing" : "Share your screen"; tint: Theme.text;
+        label: root.sharing ? I18n.t("Stop sharing", "Остановить показ") : I18n.t("Share your screen", "Поделиться экраном"); tint: Theme.text;
         enabled: root.voice-ready;
         fill: root.sharing ? Theme.live.with-alpha(0.22) : Theme.raised;
         clicked => {
@@ -1516,7 +1536,7 @@ export component CallControls inherits HorizontalLayout {
         width: 76px; height: 52px; border-radius: 26px;
         background: leave-touch.has-hover ? Theme.danger-hover : Theme.danger;
         opacity: root.voice-leaving ? 0.5 : 1;
-        accessible-role: button; accessible-label: "Leave voice"; accessible-enabled: !root.voice-leaving;
+        accessible-role: button; accessible-label: I18n.t("Leave voice", "Отключиться"); accessible-enabled: !root.voice-leaving;
         accessible-action-default => { if !root.voice-leaving { root.leave-voice(); } }
         Image { source: @image-url("icons/phone-off.svg"); width: 22px; height: 22px; colorize: Theme.on-danger; }
         leave-touch := TouchArea { enabled: !root.voice-leaving; mouse-cursor: MouseCursor.pointer; clicked => { root.leave-voice(); } }
@@ -1536,7 +1556,7 @@ export component IncomingCall inherits Rectangle {
     background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
     drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
     accessible-role: groupbox;
-    accessible-label: "Incoming call from " + root.incoming-name;
+    accessible-label: I18n.t("Incoming call from ", "Входящий звонок от ") + root.incoming-name;
     // Clicks on the card never reach what's under it.
     TouchArea { }
     incoming-content := VerticalLayout {
@@ -1548,7 +1568,7 @@ export component IncomingCall inherits Rectangle {
                 // A ring that pulses while it rings.
                 Rectangle {
                     border-radius: self.width / 2; border-width: 3px; border-color: Theme.live;
-                    opacity: 0.45 + 0.4 * sin(animation-tick() / 1ms * 0.36deg);
+                    opacity: Motion.playing ? 0.45 + 0.4 * sin(animation-tick() / 1ms * 0.36deg) : 0.65;
                 }
                 Avatar {
                     x: 10px; y: 10px; size: 72px;
@@ -1561,11 +1581,11 @@ export component IncomingCall inherits Rectangle {
         HorizontalLayout {
             alignment: center; spacing: 20px; padding-top: 6px;
             CallButton {
-                icon: @image-url("icons/phone-off.svg"); label: "Decline"; fill: Theme.danger;
+                icon: @image-url("icons/phone-off.svg"); label: I18n.t("Decline", "Отклонить"); fill: Theme.danger;
                 clicked => { root.answer-call(root.incoming-room, false); }
             }
             CallButton {
-                icon: @image-url("icons/phone.svg"); label: "Accept"; fill: Theme.live;
+                icon: @image-url("icons/phone.svg"); label: I18n.t("Accept", "Принять"); fill: Theme.live;
                 clicked => { root.answer-call(root.incoming-room, true); }
             }
         }
@@ -1598,11 +1618,17 @@ export component SwitchDialog inherits Rectangle {
     TouchArea { enabled: root.switching; clicked => { root.cancel-switch(); } }
     Rectangle {
         width: min(420px, root.width - 48px); height: switch-content.preferred-height;
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
-        accessible-label: root.joins ? "Watch stream?" : "Switch voice channel?";
+        accessible-label: root.joins ? I18n.t("Watch stream?", "Смотреть стрим?") : I18n.t("Switch voice channel?", "Сменить голосовой канал?");
         // Clicks on the dialog itself never reach the backdrop.
         TouchArea { enabled: root.switching; }
         switch-keys := FocusScope {
@@ -1625,15 +1651,15 @@ export component SwitchDialog inherits Rectangle {
                     }
                     VerticalLayout {
                         spacing: 6px; horizontal-stretch: 1;
-                        Text { text: root.joins ? "Watch stream?" : "Switch voice channel?"; color: Theme.text; font-size: 18px; font-weight: 700; }
+                        Text { text: root.joins ? I18n.t("Watch stream?", "Смотреть стрим?") : I18n.t("Switch voice channel?", "Сменить голосовой канал?"); color: Theme.text; font-size: 18px; font-weight: 700; }
                         Text { text: root.switch-text; color: Theme.secondary; font-size: 15px; wrap: word-wrap; }
                     }
                 }
                 HorizontalLayout {
                     alignment: end; spacing: 8px;
                     // A fading dialog no longer acts.
-                    ActionButton { text: "Cancel"; ghost: true; clicked => { if root.switching { root.cancel-switch(); } } }
-                    ActionButton { text: root.joins ? "Join" : "Switch channel"; primary: true; clicked => { if root.switching { root.confirm-switch(); } } }
+                    ActionButton { text: I18n.t("Cancel", "Отмена"); ghost: true; clicked => { if root.switching { root.cancel-switch(); } } }
+                    ActionButton { text: root.joins ? I18n.t("Join", "Подключиться") : I18n.t("Switch channel", "Переключить"); primary: true; clicked => { if root.switching { root.confirm-switch(); } } }
                 }
             }
         }
@@ -1648,12 +1674,12 @@ export component InputLevel inherits VerticalLayout {
     /// Why the level can't be shown, if it can't.
     in property <string> meter-note;
     padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 4px; spacing: 8px;
-    Text { text: "INPUT LEVEL"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+    Text { text: I18n.t("INPUT LEVEL", "УРОВЕНЬ ВХОДНОГО СИГНАЛА"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
     HorizontalLayout {
         height: 10px; spacing: 3px;
         accessible-role: progress-indicator;
-        accessible-label: "Input level";
-        accessible-value: round(root.input-level * 100) + "%" + (root.muted ? ", muted" : "");
+        accessible-label: I18n.t("Input level", "Уровень сигнала");
+        accessible-value: round(root.input-level * 100) + "%" + (root.muted ? I18n.t(", muted", ", микрофон выключен") : "");
         // Muted, the level still shows, in a faded green: heard here, sent nowhere.
         for segment in 24: Rectangle {
             border-radius: 2px;
@@ -1662,7 +1688,7 @@ export component InputLevel inherits VerticalLayout {
         }
     }
     if root.meter-note != "": Label { text: root.meter-note; }
-    if root.meter-note == "" && root.muted: Label { text: "Muted. Nothing you say is sent."; }
+    if root.meter-note == "" && root.muted: Label { text: I18n.t("Muted. Nothing you say is sent.", "Микрофон отключён. Ваш голос не передаётся."); }
 }
 
 /// A screen in the share menu, and once it's taken, a picture of it.
@@ -1720,7 +1746,7 @@ component ScreenCard inherits Rectangle {
 
 // Going live: what to share, where Yapfast lists it, and the resolution, frame
 // rate and quality to share it at; or while sharing, what to share instead.
-export component ShareMenu inherits Rectangle {
+export component ShareMenu inherits MenuSurface {
     /// The screens, then the windows, then the cameras, to share; a pick
     /// counts the screens first.
     in property <[ShareScreen]> screens;
@@ -1746,7 +1772,7 @@ export component ShareMenu inherits Rectangle {
     /// button that starts the stream, which stays.
     out property <length> full-height: choices.preferred-height + start.preferred-height + 12px;
     background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 8px;
-    drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
+    drop-shadow-blur: Popup.shadow-blur(24px, root.build >= 0.999); drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
     VerticalLayout {
         padding: 6px; spacing: 0px;
         ScrollView {
@@ -1755,7 +1781,7 @@ export component ShareMenu inherits Rectangle {
                 spacing: 2px;
                 if root.screens.length > 0: HorizontalLayout {
                     padding-left: 8px; padding-top: 4px; padding-bottom: 4px;
-                    Text { text: "SCREENS"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                    Text { text: I18n.t("SCREENS", "ЭКРАНЫ"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 }
                 // Two to a row; one alone sits in the middle.
                 if root.screens.length > 0: Rectangle {
@@ -1764,6 +1790,7 @@ export component ShareMenu inherits Rectangle {
                     property <length> card-height: self.card * 9 / 16 + 30px;
                     height: ceil(root.screens.length / 2) * (self.card-height + self.gap) - self.gap;
                     for screen[index] in root.screens: ScreenCard {
+                        opacity: root.part(index / max(1, root.screens.length - 1), 2);
                         x: root.screens.length == 1 ? (parent.width - parent.card) / 2 : mod(index, 2) * (parent.card + parent.gap);
                         y: floor(index / 2) * (parent.card-height + parent.gap);
                         width: parent.card; height: parent.card-height;
@@ -1773,73 +1800,86 @@ export component ShareMenu inherits Rectangle {
                 }
                 if root.windows.length > 0: HorizontalLayout {
                     padding-left: 8px; padding-top: root.screens.length > 0 ? 8px : 4px; padding-bottom: 4px;
-                    Text { text: "WINDOWS"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                    Text { text: I18n.t("WINDOWS", "ОКНА"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 }
                 // Every window, and every camera below: the menu scrolls as
                 // one, since a list scrolling inside it kept the wheel at its
                 // end, and the choices under it out of reach from there.
                 if root.windows.length > 0: VerticalLayout {
                     for window[index] in root.windows: MenuItem {
+                        build: root.build; build-above: root.from-bottom;
+                        build-position: (self.absolute-position.y - choices.absolute-position.y) / max(1px, choices.height - self.height);
                         text: window; checked: root.screens.length + index == root.pick-source;
                         clicked => { root.pick-source = root.screens.length + index; }
                     }
                 }
                 if root.asks-dialog: HorizontalLayout {
                     padding-left: 8px; padding-top: 4px; padding-bottom: 4px;
-                    Text { text: "SCREEN"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                    Text { text: I18n.t("SCREEN", "ЭКРАН"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 }
                 if root.asks-dialog: MenuItem {
-                    text: "Screen or window"; subtitle: "Picked in the system's dialog";
+                        build: root.build; build-above: root.from-bottom;
+                        build-position: (self.absolute-position.y - choices.absolute-position.y) / max(1px, choices.height - self.height);
+                    text: I18n.t("Screen or window", "Экран или окно"); subtitle: I18n.t("Picked in the system's dialog", "Выбор в системном окне");
                     checked: root.dialog-index == root.pick-source;
                     clicked => { root.pick-source = root.dialog-index; }
                 }
                 if root.cameras.length > 0: HorizontalLayout {
                     padding-left: 8px; padding-top: root.dialog-index > 0 || root.asks-dialog ? 8px : 4px; padding-bottom: 4px;
-                    Text { text: "CAMERAS"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                    Text { text: I18n.t("CAMERAS", "КАМЕРЫ"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 }
                 if root.cameras.length > 0: VerticalLayout {
                     for camera[index] in root.cameras: MenuItem {
+                        build: root.build; build-above: root.from-bottom;
+                        build-position: (self.absolute-position.y - choices.absolute-position.y) / max(1px, choices.height - self.height);
                         text: camera; checked: root.first-camera + index == root.pick-source;
                         clicked => { root.pick-source = root.first-camera + index; }
                     }
                 }
                 if !root.switching: HorizontalLayout {
                     padding-left: 8px; padding-top: root.lists ? 8px : 4px; padding-bottom: 4px;
-                    Text { text: "RESOLUTION"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                    Text { text: I18n.t("RESOLUTION", "РАЗРЕШЕНИЕ"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 }
                 if !root.switching: VerticalLayout {
                     spacing: 2px;
-                    for choice[index] in ["720p", "1080p", "Source"]: MenuItem {
+                    for choice[index] in (I18n.ru ? ["720p", "1080p", "Исходное"] : ["720p", "1080p", "Source"]): MenuItem {
+                        build: root.build; build-above: root.from-bottom;
+                        build-position: (self.absolute-position.y - choices.absolute-position.y) / max(1px, choices.height - self.height);
                         text: choice; checked: index == root.pick-resolution;
                         clicked => { root.pick-resolution = index; }
                     }
                 }
                 if !root.switching: HorizontalLayout {
                     padding-left: 8px; padding-top: 8px; padding-bottom: 4px;
-                    Text { text: "FRAME RATE"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                    Text { text: I18n.t("FRAME RATE", "ЧАСТОТА КАДРОВ"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 }
                 if !root.switching: VerticalLayout {
                     spacing: 2px;
                     for fps in [15, 30, 60]: MenuItem {
-                        text: fps + " fps"; checked: fps == root.pick-fps;
+                        build: root.build; build-above: root.from-bottom;
+                        build-position: (self.absolute-position.y - choices.absolute-position.y) / max(1px, choices.height - self.height);
+                        text: fps + I18n.t(" fps", " FPS"); checked: fps == root.pick-fps;
                         clicked => { root.pick-fps = fps; }
                     }
                 }
                 if !root.switching: HorizontalLayout {
                     padding-left: 8px; padding-top: 8px; padding-bottom: 4px;
-                    Text { text: "ENCODING"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                    Text { text: I18n.t("ENCODING", "КОДИРОВАНИЕ"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 }
                 if !root.switching: MenuItem {
-                    text: "Higher quality"; subtitle: "Sharper, at twice the CPU";
+                        build: root.build; build-above: root.from-bottom;
+                        build-position: (self.absolute-position.y - choices.absolute-position.y) / max(1px, choices.height - self.height);
+                    text: I18n.t("Higher quality", "Высокое качество"); subtitle: I18n.t("Sharper, at twice the CPU", "Чётче картинка ценой двойной нагрузки на CPU");
                     checkbox: true; checked: root.pick-high-quality;
                     clicked => { root.pick-high-quality = !root.pick-high-quality; }
                 }
             }
         }
         start := HorizontalLayout {
+            opacity: root.part(1, 1);
             padding: 4px; padding-top: 10px;
             ActionButton {
-                text: root.switching ? "Switch" : "Go Live"; icon: @image-url("icons/screen-share.svg"); primary: true; horizontal-stretch: 1;
+                text: root.switching ? I18n.t("Switch", "Переключить") : I18n.t("Go Live", "Начать стрим"); icon: @image-url("icons/screen-share.svg"); primary: true; horizontal-stretch: 1;
                 clicked => { root.go-live(root.pick-source, root.pick-resolution, root.pick-fps, root.pick-high-quality); }
             }
         }
@@ -1849,6 +1889,8 @@ export component ShareMenu inherits Rectangle {
 // Someone's volumes, from a right click on them in a call: their voice, and
 // their stream's while they share their screen.
 export component VolumeMenu inherits Rectangle {
+    in property <float> build: 1.0;
+    in property <bool> build-above;
     in property <string> volume-person;
     in property <string> volume-name;
     in property <bool> volume-live;
@@ -1859,19 +1901,21 @@ export component VolumeMenu inherits Rectangle {
     /// the last of a drag.
     callback volume-changed(string, bool, int, bool);
     background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 8px;
-    drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
-    accessible-role: groupbox; accessible-label: root.volume-name + "'s volume";
+    drop-shadow-blur: Popup.shadow-blur(24px, root.build >= 0.999); drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
+    accessible-role: groupbox; accessible-label: I18n.t(root.volume-name + "'s volume", "Громкость " + root.volume-name);
     volume-content := VerticalLayout {
         padding: 12px; spacing: 12px;
-        Text { text: root.volume-name; color: Theme.text; font-size: 15px; font-weight: 700; overflow: elide; }
+        Text { opacity: Popup.chunk-opacity(Popup.menu-phase(root.build, 0, root.build-above, 1)); text: root.volume-name; color: Theme.text; font-size: 15px; font-weight: 700; overflow: elide; }
         VolumeSlider {
-            label: "User volume";
+            opacity: Popup.chunk-opacity(Popup.menu-phase(root.build, 0.4, root.build-above, 2));
+            label: I18n.t("User volume", "Громкость пользователя");
             value <=> root.voice-volume;
             changed(volume) => { root.volume-changed(root.volume-person, false, volume, false); }
             committed(volume) => { root.volume-changed(root.volume-person, false, volume, true); }
         }
         if root.volume-live: VolumeSlider {
-            label: "Stream volume";
+            opacity: Popup.chunk-opacity(Popup.menu-phase(root.build, 0.8, root.build-above, 2));
+            label: I18n.t("Stream volume", "Громкость стрима");
             value <=> root.stream-volume;
             changed(volume) => { root.volume-changed(root.volume-person, true, volume, false); }
             committed(volume) => { root.volume-changed(root.volume-person, true, volume, true); }
@@ -1891,7 +1935,7 @@ component SoundButton inherits Rectangle {
     in property <string> emoji-font;
     in property <bool> enabled;
     in property <bool> extras;
-    in property <string> verb: "Play";
+    in property <string> verb: I18n.t("Play", "Проиграть");
     callback clicked;
     callback preview;
     callback favorite(bool);
@@ -1922,7 +1966,7 @@ component SoundButton inherits Rectangle {
         x: parent.width - 2 * (self.width + 4px); y: (parent.height - self.height) / 2;
         size: 26px; glyph: 15px; radius: 6px; fill: Theme.button-default-hover;
         visible: root.extras && root.hovered;
-        icon: @image-url("icons/volume-2.svg"); label: "Preview " + root.sound.name;
+        icon: @image-url("icons/volume-2.svg"); label: I18n.t("Preview ", "Прослушать ") + root.sound.name;
         clicked => { root.preview(); }
     }
     star := IconButton {
@@ -1931,7 +1975,7 @@ component SoundButton inherits Rectangle {
         visible: root.extras && (root.hovered || root.sound.favorite);
         icon: root.sound.favorite ? @image-url("icons/star-filled.svg") : @image-url("icons/star.svg");
         tint: root.sound.favorite ? #f0b232 : Theme.secondary;
-        label: root.sound.favorite ? "Remove from Favorites" : "Add to Favorites";
+        label: root.sound.favorite ? I18n.t("Remove from Favorites", "Убрать из избранного") : I18n.t("Add to Favorites", "В избранное");
         clicked => { root.favorite(!root.sound.favorite); }
     }
 }
@@ -1941,13 +1985,13 @@ component SoundButton inherits Rectangle {
 // plays one for everyone in the call; while that can't be, the note says
 // why. With extras, each offers hearing it first and starring it. Settings
 // uses it to choose an entrance sound, with its own title and no extras.
-export component Soundboard inherits Rectangle {
+export component Soundboard inherits MenuSurface {
     in property <[SoundRow]> rows;
     in property <string> emoji-font;
-    in property <string> title: "Soundboard";
+    in property <string> title: I18n.t("Soundboard", "Звуковая панель");
     in property <bool> extras: true;
     /// What a click does to a sound, as its accessible label says.
-    in property <string> verb: "Play";
+    in property <string> verb: I18n.t("Play", "Проиграть");
     /// Why no sound can be played now, such as being deafened; empty when
     /// they can.
     in property <string> note;
@@ -1960,7 +2004,7 @@ export component Soundboard inherits Rectangle {
     width: 372px;
     height: min(440px, top.preferred-height + max(1, root.rows.length) * root.row-height + 10px);
     background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 10px;
-    drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
+    drop-shadow-blur: Popup.shadow-blur(24px, root.build >= 0.999); drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
     clip: true;
     accessible-role: groupbox; accessible-label: root.title;
     keys := FocusScope {
@@ -1972,14 +2016,16 @@ export component Soundboard inherits Rectangle {
     }
     VerticalLayout {
         top := VerticalLayout {
+            opacity: root.part(0, 1);
             padding: 14px; padding-bottom: 4px; spacing: 4px;
             Text { text: root.title; color: Theme.text; font-size: 16px; font-weight: 700; }
             if root.note != "": Text { text: root.note; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
-            if root.rows.length == 0: Text { text: "Loading sounds..."; color: Theme.muted; font-size: 13px; }
+            if root.rows.length == 0: Text { text: I18n.t("Loading sounds...", "Загрузка звуков..."); color: Theme.muted; font-size: 13px; }
         }
         ListView {
             vertical-stretch: 1;
-            for row in root.rows: VerticalLayout {
+            for row[index] in root.rows: VerticalLayout {
+                opacity: root.part(index / max(1, root.rows.length - 1), 1);
                 height: root.row-height; padding-left: 10px; padding-right: 10px;
                 if row.heading != "": Text {
                     text: row.heading; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px;

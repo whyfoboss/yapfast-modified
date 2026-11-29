@@ -26,6 +26,36 @@ use crate::{
 /// does.
 const VERSION: u8 = 8;
 pub(crate) const HANDSHAKE: Duration = Duration::from_secs(15);
+#[cfg(not(test))]
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_millis(500);
+/// Upper bound on waiting for a voice gateway heartbeat ACK (`op 6`) so a
+/// half-open TCP/TLS socket is detected promptly even with long intervals.
+const HEARTBEAT_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Transient ICMP "port unreachable" errors that Windows delivers to the
+/// next receive on a connected UDP socket (`WSAECONNRESET` / `ConnectionRefused`).
+pub(crate) fn is_transient_udp_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// Receives a UDP datagram, ignoring transient ICMP reset/refused errors on
+/// connected sockets (Windows `WSAECONNRESET`). Cancel-safe in `tokio::select!`.
+pub(crate) async fn recv_udp(udp: &UdpSocket, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match udp.recv(buf).await {
+            Ok(length) => return Ok(length),
+            Err(error) if is_transient_udp_error(&error) => {
+                tracing::debug!(%error, "ignoring transient UDP receive error");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -62,12 +92,14 @@ fn heartbeat(milliseconds: f64) -> Duration {
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(crate) async fn send_json(ws: &mut Socket, op: u8, data: Value) -> Result<()> {
-    ws.send(Message::text(json!({"op": op, "d": data}).to_string()))
-        .await?;
-    Ok(())
+    let payload = json!({"op": op, "d": data}).to_string();
+    timeout(IO_TIMEOUT, ws.send(Message::text(payload)))
+        .await
+        .context("Discord's voice server stopped taking commands")?
+        .context("could not send to Discord's voice server")
 }
 
-async fn send_out(ws: &mut Socket, out: Vec<Out>) -> Result<()> {
+pub(crate) async fn send_out(ws: &mut Socket, out: Vec<Out>) -> Result<()> {
     for out in out {
         let message = match out {
             Out::Json(event) => Message::text(serde_json::to_string(&event)?),
@@ -75,7 +107,10 @@ async fn send_out(ws: &mut Socket, out: Vec<Out>) -> Result<()> {
                 Message::binary(serialize_binary_event(&event).map_err(|error| anyhow!("{error}"))?)
             }
         };
-        ws.send(message).await?;
+        timeout(IO_TIMEOUT, ws.send(message))
+            .await
+            .context("Discord's voice server stopped taking DAVE messages")?
+            .context("could not send DAVE message to Discord's voice server")?;
     }
     Ok(())
 }
@@ -222,12 +257,7 @@ async fn discover_waiting(udp: &UdpSocket, ssrc: u32, wait: Duration) -> Result<
                 Ok(Ok(length)) => length,
                 // An ICMP "port unreachable" for an earlier packet, which
                 // Windows hands to the next receive on the socket.
-                Ok(Err(error))
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
-                    ) =>
-                {
+                Ok(Err(error)) if is_transient_udp_error(&error) => {
                     tracing::debug!(ask, %error, "address discovery: no answer yet");
                     continue;
                 }
@@ -314,6 +344,8 @@ pub(crate) struct Connection {
     pub early: Vec<(u64, Value)>,
     /// The last sequence number the server sent, for heartbeats.
     pub seq: Option<u64>,
+    /// When the last unacknowledged `op 3` heartbeat left, cleared on `op 6`.
+    awaiting_ack_since: Option<tokio::time::Instant>,
 }
 
 impl Connection {
@@ -458,6 +490,7 @@ impl Connection {
             codec,
             early,
             seq,
+            awaiting_ack_since: None,
         })
     }
 
@@ -501,11 +534,37 @@ impl Connection {
             .context("the voice server took too long to resume")??;
         self.ws = ws;
         self.seq = seq;
+        self.awaiting_ack_since = None;
         tracing::info!(server = %identity.server_id, "resumed the Discord voice connection");
         Ok(())
     }
 
+    /// How long a sent `op 3` heartbeat waits for its `op 6` ACK before the
+    /// WebSocket is considered half-open.
+    pub fn ack_timeout(&self) -> Duration {
+        self.interval.min(HEARTBEAT_ACK_TIMEOUT)
+    }
+
+    /// When the currently outstanding heartbeat ACK times out, if one is pending.
+    pub fn ack_deadline(&self) -> Option<tokio::time::Instant> {
+        self.awaiting_ack_since
+            .map(|since| since + self.ack_timeout())
+    }
+
+    /// Returns an error if a pending heartbeat ACK has exceeded [`Self::ack_timeout`].
+    pub fn check_heartbeat_ack(&self) -> Result<()> {
+        if let Some(since) = self.awaiting_ack_since
+            && since.elapsed() >= self.ack_timeout()
+        {
+            bail!("Discord's voice server stopped answering heartbeats");
+        }
+        Ok(())
+    }
+
     pub async fn heartbeat(&mut self) -> Result<()> {
+        if self.awaiting_ack_since.is_some() {
+            bail!("Discord's voice server stopped answering heartbeats");
+        }
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as u64);
@@ -514,7 +573,9 @@ impl Connection {
             3,
             json!({"t": nonce, "seq_ack": self.seq.map_or(-1, |seq| seq as i64)}),
         )
-        .await
+        .await?;
+        self.awaiting_ack_since = Some(tokio::time::Instant::now());
+        Ok(())
     }
 
     /// The round trip a heartbeat ACK (op 6) measures: from the
@@ -537,6 +598,9 @@ impl Connection {
                 Ok(None)
             }
             Incoming::Json(op, data) => {
+                if op == 6 {
+                    self.awaiting_ack_since = None;
+                }
                 if let Some(user) = announced(op, &data) {
                     self.dave.recognise(user);
                 }
@@ -701,5 +765,190 @@ mod tests {
         answer[8] = b':';
         answer[1] = 1;
         assert!(discovered(&answer).is_err());
+    }
+
+    async fn open_local_connection(
+        heartbeat_interval_ms: u64,
+    ) -> (Connection, tokio::task::JoinHandle<()>) {
+        let udp_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_server.local_addr().unwrap().port();
+        let udp_task = tokio::spawn(async move {
+            let mut packet = [0u8; 74];
+            if let Ok((_, from)) = udp_server.recv_from(&mut packet).await {
+                let mut answer = [0u8; 74];
+                answer[..8].copy_from_slice(&[0, 2, 0, 70, 0, 0, 0, 7]);
+                answer[8..17].copy_from_slice(b"127.0.0.1");
+                answer[72..].copy_from_slice(&50_000u16.to_be_bytes());
+                let _ = udp_server.send_to(&answer, from).await;
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::text(
+                json!({"op": 8, "d": {"heartbeat_interval": heartbeat_interval_ms}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let _identify = ws.next().await.unwrap().unwrap();
+            ws.send(Message::text(
+                json!({
+                    "op": 2,
+                    "d": {
+                        "ssrc": 7,
+                        "ip": "127.0.0.1",
+                        "port": udp_port,
+                        "modes": ["aead_aes256_gcm_rtpsize"],
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            let _select = ws.next().await.unwrap().unwrap();
+            ws.send(Message::text(
+                json!({
+                    "op": 4,
+                    "d": {
+                        "mode": "aead_aes256_gcm_rtpsize",
+                        "secret_key": vec![1u8; 32],
+                        "dave_protocol_version": 0,
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            // Keep socket open without sending op 6 unless driven by test.
+            let _ = udp_task.await;
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+
+        let identity = Identity {
+            endpoint: format!("ws://{addr}"),
+            server_id: "1".into(),
+            user_id: "2".into(),
+            session_id: "s".into(),
+            token: "t".into(),
+            streams: json!([]),
+            user: 2,
+            group: 1,
+        };
+        let connection = Connection::open(&identity, json!([]), &[]).await.unwrap();
+        (connection, server)
+    }
+
+    #[tokio::test]
+    async fn missing_heartbeat_ack_fails_and_op6_clears_it() {
+        let (mut connection, server) = open_local_connection(1_000).await;
+        assert!(connection.ack_deadline().is_none());
+
+        connection.heartbeat().await.unwrap();
+        assert!(connection.ack_deadline().is_some());
+
+        // Sending another heartbeat before op 6 arrives fails immediately.
+        let error = connection.heartbeat().await.unwrap_err();
+        assert!(
+            error.to_string().contains("stopped answering heartbeats"),
+            "{error:#}"
+        );
+
+        // Receiving op 6 clears awaiting_ack_since and allows subsequent heartbeats.
+        let handled = connection
+            .handle(Incoming::Json(6, json!({"t": 123})))
+            .await
+            .unwrap();
+        assert!(matches!(handled, Some((6, _))));
+        assert!(connection.ack_deadline().is_none());
+        connection.heartbeat().await.unwrap();
+
+        // Waiting past ack_timeout without op 6 triggers check_heartbeat_ack().
+        let deadline = connection.ack_deadline().expect("ack pending");
+        tokio::time::sleep_until(deadline + Duration::from_millis(20)).await;
+        let error = connection.check_heartbeat_ack().unwrap_err();
+        assert!(
+            error.to_string().contains("stopped answering heartbeats"),
+            "{error:#}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_json_times_out_on_stalled_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let silent = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let (mut ws, _) = websocket::connect(&url).await.unwrap();
+        let payload = "x".repeat(256 * 1024);
+        let started = tokio::time::Instant::now();
+        let mut timed_out = None;
+        for _ in 0..128 {
+            if let Err(error) = send_json(&mut ws, 3, json!({"pad": payload})).await {
+                timed_out = Some(error);
+                break;
+            }
+        }
+        let error = timed_out.expect("send_json must time out when peer stops reading");
+        assert!(
+            error.to_string().contains("stopped taking commands"),
+            "{error:#}"
+        );
+        assert!(
+            started.elapsed() < IO_TIMEOUT * 6,
+            "{:?}",
+            started.elapsed()
+        );
+        silent.abort();
+    }
+
+    #[tokio::test]
+    async fn recv_udp_ignores_transient_connection_reset_and_receives_valid_datagrams() {
+        assert!(is_transient_udp_error(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "WSAECONNRESET"
+        )));
+        assert!(is_transient_udp_error(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "ECONNREFUSED"
+        )));
+        assert!(!is_transient_udp_error(&std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "fatal"
+        )));
+
+        // Connected UDP socket sending to a closed loopback port queues
+        // WSAECONNRESET (Windows) / ECONNREFUSED (Linux); recv_udp must ignore it.
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(dead_addr).await.unwrap();
+        let _ = client.send(b"probe").await;
+        let mut buf = [0u8; 64];
+        let result =
+            tokio::time::timeout(Duration::from_millis(80), recv_udp(&client, &mut buf)).await;
+        assert!(
+            result.is_err(),
+            "transient ICMP reset/refused must be ignored instead of surfacing as an error: {result:?}"
+        );
+
+        // Valid datagrams from a live peer still arrive normally.
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        receiver.connect(peer.local_addr().unwrap()).await.unwrap();
+        peer.send_to(b"hello", receiver.local_addr().unwrap())
+            .await
+            .unwrap();
+        let len = recv_udp(&receiver, &mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"hello");
     }
 }

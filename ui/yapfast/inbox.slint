@@ -1,4 +1,4 @@
-import { Theme, Middle } from "../theme.slint";
+import { Theme, Middle, MenuSurface, I18n } from "../theme.slint";
 import { Avatar } from "../controls.slint";
 import { ListView } from "../scrollview.slint";
 
@@ -69,7 +69,8 @@ component InboxLine inherits Rectangle {
 /// The inbox popout under the title bar's Inbox button, with Discord's first
 /// two tabs: Unreads, the channels and conversations with unread messages, and
 /// Mentions, those that mention this account.
-export component InboxPopout inherits Rectangle {
+export component InboxPopout inherits MenuSurface {
+    from-right: true;
     in property <[InboxRow]> rows;
     in-out property <int> tab: 0;
     callback changed-tab;
@@ -92,22 +93,23 @@ export component InboxPopout inherits Rectangle {
                 height: 48px;
                 HorizontalLayout {
                     padding-left: 16px; padding-right: 16px; spacing: 8px;
-                    Middle { Text { text: "Inbox"; font-size: 16px; font-weight: 700; color: Theme.text; } }
+                    Middle { Text { text: I18n.t("Inbox", "Почта"); font-size: 16px; font-weight: 700; color: Theme.text; } }
                     Rectangle { horizontal-stretch: 1; }
-                    Middle { InboxTab { width: 80px; text: "Unreads"; selected: root.tab == 0; clicked => { root.tab = 0; root.changed-tab(); } } }
-                    Middle { InboxTab { width: 92px; text: "Mentions"; selected: root.tab == 1; clicked => { root.tab = 1; root.changed-tab(); } } }
+                    Middle { InboxTab { width: 108px; text: I18n.t("Unreads", "Непрочитанные"); selected: root.tab == 0; clicked => { root.tab = 0; root.changed-tab(); } } }
+                    Middle { InboxTab { width: 98px; text: I18n.t("Mentions", "Упоминания"); selected: root.tab == 1; clicked => { root.tab = 1; root.changed-tab(); } } }
                 }
             }
             Rectangle { height: 1px; background: Theme.line; }
             Rectangle {
                 vertical-stretch: 1;
                 if root.rows.length == 0: Text {
-                    text: root.tab == 0 ? "Unread messages from your unmuted channels show up here." : "Nothing mentions you right now.";
+                    text: root.tab == 0 ? I18n.t("Unread messages from your unmuted channels show up here.", "Здесь появятся непрочитанные сообщения из каналов без отключения звука.") : I18n.t("Nothing mentions you right now.", "Упоминаний пока нет.");
                     color: Theme.muted; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
                     x: 16px; width: parent.width - 32px; height: 120px; y: 16px;
                 }
                 ListView {
-                    for row in root.rows: InboxLine {
+                    for row[index] in root.rows: InboxLine {
+                        opacity: root.part(index / max(1, root.rows.length - 1), 1);
                         entry: row;
                         clicked => { root.open(row.id); }
                     }

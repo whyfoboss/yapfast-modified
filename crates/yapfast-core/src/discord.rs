@@ -736,8 +736,14 @@ fn dm_room(snapshot: &Snapshot, dm: &Conversation, premium: u8, me: &str) -> Cha
             Box::new(chat::RequestPreview {
                 text: match (preview.text.trim(), preview.files) {
                     ("", 0) => String::new(),
-                    ("", 1) => "Sent a file".into(),
-                    ("", files) => format!("Sent {files} files"),
+                    ("", 1) => crate::clock::tr("Sent a file", "Отправлен файл").into(),
+                    ("", files) => {
+                        if crate::clock::language() == crate::clock::Language::Russian {
+                            format!("Отправлено файлов: {files}")
+                        } else {
+                            format!("Sent {files} files")
+                        }
+                    }
                     (text, _) => one_line(&chat::notification_text(text)),
                 },
                 at: yapfast_discord::message::snowflake_ms(&preview.id),
@@ -762,7 +768,11 @@ fn server_rooms(
         .filter(|(_, channel)| {
             let listed = show_hidden || channel.marks.access != Access::Hidden;
             yapfast_discord::ready::trace_channel_label(
-                "server-rooms", &channel.id, Some(&channel.name), None, Some(listed),
+                "server-rooms",
+                &channel.id,
+                Some(&channel.name),
+                None,
+                Some(listed),
             );
             listed
         })
@@ -1487,7 +1497,11 @@ impl PictureLoads {
         };
         let (data, buffer) = match discord.kept_picture(&pending.url, MAX_PICTURE_BYTES).await {
             Some(kept) => {
-                tracing::trace!(url = %pending.url, bytes = kept.len(), "read a Discord picture from cache");
+                tracing::trace!(
+                    url = redacted_url(&pending.url),
+                    bytes = kept.len(),
+                    "read a Discord picture from cache"
+                );
                 (kept, Some(reading))
             }
             None => {
@@ -1515,7 +1529,11 @@ impl PictureLoads {
             }
         };
         if pending.events().is_none() {
-            tracing::debug!(url = %pending.url, bytes = data.len(), "prefetched a picture");
+            tracing::debug!(
+                url = redacted_url(&pending.url),
+                bytes = data.len(),
+                "prefetched a picture"
+            );
             return;
         }
         let buffer = match buffer {
@@ -1557,12 +1575,20 @@ impl PictureLoads {
         match decoded {
             Ok(Some(picture)) => pending.show(picture),
             _ => {
-                tracing::debug!(url = %pending.url, "could not decode a Discord picture");
+                tracing::debug!(
+                    url = redacted_url(&pending.url),
+                    "could not decode a Discord picture"
+                );
                 yapfast_discord::own_activity::invalidate_external_asset(&pending.url);
                 locked(&self.failed).insert(pending.url.clone());
             }
         }
     }
+}
+
+#[cfg(feature = "discord")]
+fn redacted_url(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
 }
 
 #[cfg(feature = "discord")]

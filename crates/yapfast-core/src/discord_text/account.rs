@@ -501,6 +501,12 @@ pub(super) fn command(
         }
         return None;
     }
+    if let Command::Discord(DiscordCommand::CustomActivity(custom)) = command {
+        if let Ok(discord) = discord {
+            discord.set_custom_activity(custom.map(|presence| *presence));
+        }
+        return None;
+    }
     if let Command::Discord(DiscordCommand::ShowGame(shown)) = command {
         match discord {
             Ok(discord) => {
@@ -877,11 +883,7 @@ pub(super) fn command(
     {
         let mut discord_bindings = yapfast_discord::service::SearchBindings::default();
         for binding in bindings {
-            let key = binding
-                .token
-                .trim()
-                .trim_start_matches('@')
-                .to_lowercase();
+            let key = binding.token.trim().trim_start_matches('@').to_lowercase();
             if key.is_empty() {
                 continue;
             }
@@ -940,9 +942,10 @@ pub(super) fn command(
                                             .filter(|a| a.shown == Shown::Message)
                                             .cloned()
                                             .collect();
-                                        guard
-                                            .search
-                                            .insert((hit.room.clone(), hit.message.item.clone()), atts);
+                                        guard.search.insert(
+                                            (hit.room.clone(), hit.message.item.clone()),
+                                            atts,
+                                        );
                                     }
                                 }
                             }

@@ -29,6 +29,19 @@ pub fn reapply_window_icon(window: &yapfast_ui::YapfastWindow) {
     let _ = window;
 }
 
+/// Updates only the in-memory running window icon while previewing unsaved theme colours,
+/// without writing `.ico` files to disk or spawning shortcut refresh scripts.
+pub fn preview_theme(
+    window: &yapfast_ui::YapfastWindow,
+    accent: slint::Color,
+    foreground: slint::Color,
+) {
+    #[cfg(windows)]
+    platform::preview_theme(window, accent, foreground);
+    #[cfg(not(windows))]
+    let _ = (window, accent, foreground);
+}
+
 /// Matches the window icon, tray, toast, and Windows shortcuts to the selected theme.
 pub fn apply_theme(
     window: &yapfast_ui::YapfastWindow,
@@ -142,10 +155,10 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use slint::winit_030::winit::platform::windows::WindowExtWindows;
     use slint::winit_030::winit::{
         dpi::PhysicalSize,
         platform::windows::{IconExtWindows, WindowAttributesExtWindows},
+        raw_window_handle::{HasWindowHandle, RawWindowHandle},
         window::{Icon, WindowAttributes},
     };
     use slint::{ComponentHandle, winit_030::WinitWindowAccessor};
@@ -153,9 +166,19 @@ mod platform {
         Mutex,
         atomic::{AtomicU64, Ordering},
     };
-    use windows_sys::Win32::UI::Shell::{SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXICON, SM_CXSMICON, SYSTEM_METRICS_INDEX,
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            Shell::{
+                SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify,
+            },
+            WindowsAndMessaging::{
+                CreateIcon, DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetSystemMetrics, HICON,
+                ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SYSTEM_METRICS_INDEX, SendMessageW,
+                SetClassLongPtrW, WM_SETICON,
+            },
+        },
     };
 
     /// The icon in packaging/windows/yapfast.rc.
@@ -163,6 +186,7 @@ mod platform {
     static SHORTCUT_UPDATE: Mutex<()> = Mutex::new(());
     static ICON_VERSION: AtomicU64 = AtomicU64::new(0);
     static THEME_COLORS: Mutex<(u32, u32)> = Mutex::new((0xffff_bf47, 0xff1d_1607));
+    static WINDOW_ICONS: Mutex<(isize, isize)> = Mutex::new((0, 0));
 
     fn theme_colors() -> (slint::Color, slint::Color) {
         let (accent, foreground) = *THEME_COLORS
@@ -183,18 +207,99 @@ mod platform {
         crate::notify::set_icon_theme(accent, foreground);
     }
 
+    fn create_hicon(
+        metric: SYSTEM_METRICS_INDEX,
+        accent: slint::Color,
+        foreground: slint::Color,
+    ) -> HICON {
+        // SAFETY: GetSystemMetrics only reads a system metric.
+        let side = (unsafe { GetSystemMetrics(metric) } as u32).clamp(16, 256);
+        let Some(pixels) = super::render_rgba(side, accent, foreground) else {
+            return std::ptr::null_mut();
+        };
+        let colour: Vec<u8> = pixels
+            .as_slice()
+            .iter()
+            .flat_map(|pixel| [pixel.b, pixel.g, pixel.r, pixel.a])
+            .collect();
+        // Rows of the 1-bit mask are padded to 16 bits; zeroed so alpha controls transparency.
+        let mask = vec![0u8; side.div_ceil(16) as usize * 2 * side as usize];
+        // SAFETY: both buffers cover `side` rows of `side` pixels for the process instance.
+        unsafe {
+            CreateIcon(
+                GetModuleHandleW(std::ptr::null()),
+                side as i32,
+                side as i32,
+                1,
+                32,
+                mask.as_ptr(),
+                colour.as_ptr(),
+            )
+        }
+    }
+
     pub fn reapply_window_icon(window: &yapfast_ui::YapfastWindow) {
         let (accent, foreground) = theme_colors();
-        let small = icon_at(SM_CXSMICON, accent, foreground);
-        let large = icon_at(SM_CXICON, accent, foreground);
+        let small = create_hicon(SM_CXSMICON, accent, foreground);
+        let large = create_hicon(SM_CXICON, accent, foreground);
+        let mut applied = false;
         let _ = window.window().with_winit_window(|winit| {
-            if let Some(small) = small {
-                winit.set_window_icon(Some(small));
+            let Ok(handle) = winit.window_handle() else {
+                return;
+            };
+            let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+                return;
+            };
+            let hwnd = win32.hwnd.get() as HWND;
+            // SAFETY: `hwnd` is a valid live window handle belonging to this thread and the new
+            // `HICON` handles stay alive in `WINDOW_ICONS` until replaced and destroyed below.
+            unsafe {
+                if !small.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+                    SetClassLongPtrW(hwnd, GCLP_HICONSM, small as isize);
+                }
+                if !large.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, large as isize);
+                    SetClassLongPtrW(hwnd, GCLP_HICON, large as isize);
+                }
             }
-            if let Some(large) = large {
-                winit.set_taskbar_icon(Some(large));
-            }
+            applied = true;
         });
+        if !applied {
+            // SAFETY: unapplied handles created above must be freed immediately.
+            unsafe {
+                if !small.is_null() {
+                    DestroyIcon(small);
+                }
+                if !large.is_null() {
+                    DestroyIcon(large);
+                }
+            }
+            return;
+        }
+        let mut slot = WINDOW_ICONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let old_small = if !small.is_null() {
+            std::mem::replace(&mut slot.0, small as isize)
+        } else {
+            0
+        };
+        let old_large = if !large.is_null() {
+            std::mem::replace(&mut slot.1, large as isize)
+        } else {
+            0
+        };
+        drop(slot);
+        // SAFETY: old handles have already been replaced on both the window and class.
+        unsafe {
+            if old_small != 0 {
+                DestroyIcon(old_small as HICON);
+            }
+            if old_large != 0 {
+                DestroyIcon(old_large as HICON);
+            }
+        }
     }
 
     fn icon_at(
@@ -211,6 +316,15 @@ mod platform {
             .or_else(|| Icon::from_resource(ICON, Some(PhysicalSize::new(side, side))).ok())
     }
 
+    pub fn preview_theme(
+        window: &yapfast_ui::YapfastWindow,
+        accent: slint::Color,
+        foreground: slint::Color,
+    ) {
+        set_initial_theme(accent, foreground);
+        reapply_window_icon(window);
+    }
+
     pub fn apply_theme(
         window: &yapfast_ui::YapfastWindow,
         accent: slint::Color,
@@ -218,8 +332,10 @@ mod platform {
     ) {
         use std::os::windows::process::CommandExt;
 
-        set_initial_theme(accent, foreground);
-        reapply_window_icon(window);
+        preview_theme(window, accent, foreground);
+        if cfg!(test) {
+            return;
+        }
 
         let Some(local) = std::env::var_os("LOCALAPPDATA") else {
             return;
@@ -231,19 +347,27 @@ mod platform {
             return;
         }
         let path = directory.join(format!(
-            "{:06x}-{:06x}.ico",
+            "v2-{:06x}-{:06x}.ico",
             accent.as_argb_encoded() & 0xffffff,
             foreground.as_argb_encoded() & 0xffffff
         ));
         if !path.exists() {
-            let (Some(png32), Some(png64), Some(png256)) = (
+            let (Some(png16), Some(png32), Some(png48), Some(png64), Some(png256)) = (
+                super::render_png(16, accent, foreground),
                 super::render_png(32, accent, foreground),
+                super::render_png(48, accent, foreground),
                 super::render_png(64, accent, foreground),
                 super::render_png(256, accent, foreground),
             ) else {
                 return;
             };
-            let ico = super::build_multi_ico(&[(32, &png32), (64, &png64), (256, &png256)]);
+            let ico = super::build_multi_ico(&[
+                (16, &png16),
+                (32, &png32),
+                (48, &png48),
+                (64, &png64),
+                (256, &png256),
+            ]);
             if std::fs::write(&path, ico).is_err() {
                 return;
             }
@@ -277,9 +401,12 @@ mod platform {
             if let Ok(output) = updated
                 && output.status.success()
             {
-                let _ = std::fs::write(&applied_path, expected_applied);
                 use std::os::windows::ffi::OsStrExt;
+                let mut refreshed = false;
                 for shortcut in String::from_utf8_lossy(&output.stdout).lines() {
+                    if shortcut.trim().is_empty() {
+                        continue;
+                    }
                     let path: Vec<u16> = std::ffi::OsStr::new(shortcut)
                         .encode_wide()
                         .chain(Some(0))
@@ -293,6 +420,20 @@ mod platform {
                             std::ptr::null(),
                         )
                     };
+                    refreshed = true;
+                }
+                if refreshed {
+                    let _ = std::fs::write(&applied_path, expected_applied);
+                    super::prune_old_icons(&directory, &path);
+                    // SAFETY: standard Explorer icon-cache flush notification with null IDLISTs.
+                    unsafe {
+                        SHChangeNotify(
+                            SHCNE_ASSOCCHANGED as i32,
+                            SHCNF_IDLIST,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                        );
+                    }
                 }
             }
         });
@@ -305,6 +446,22 @@ mod platform {
         attributes
             .with_window_icon(icon_at(SM_CXSMICON, accent, foreground))
             .with_taskbar_icon(icon_at(SM_CXICON, accent, foreground))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn prune_old_icons(directory: &std::path::Path, keep: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let keep_name = keep.file_name();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("ico")
+            && path.file_name() != keep_name
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -324,15 +481,27 @@ mod tests {
     }
 
     #[test]
-    fn themed_multi_size_ico_has_32_64_and_256_entries() {
-        let png32 = super::render_png(32, slint::Color::from_rgb_u8(255, 255, 255), slint::Color::from_rgb_u8(0, 0, 0)).unwrap();
-        let png64 = super::render_png(64, slint::Color::from_rgb_u8(255, 255, 255), slint::Color::from_rgb_u8(0, 0, 0)).unwrap();
-        let png256 = super::render_png(256, slint::Color::from_rgb_u8(255, 255, 255), slint::Color::from_rgb_u8(0, 0, 0)).unwrap();
-        let ico = super::build_multi_ico(&[(32, &png32), (64, &png64), (256, &png256)]);
-        assert_eq!(u16::from_le_bytes([ico[4], ico[5]]), 3);
-        assert_eq!(ico[6], 32);
-        assert_eq!(ico[6 + 16], 64);
-        assert_eq!(ico[6 + 32], 0, "256px width is encoded as 0 in ICO");
+    fn themed_multi_size_ico_has_all_five_sizes() {
+        let accent = slint::Color::from_rgb_u8(255, 255, 255);
+        let fg = slint::Color::from_rgb_u8(0, 0, 0);
+        let png16 = super::render_png(16, accent, fg).unwrap();
+        let png32 = super::render_png(32, accent, fg).unwrap();
+        let png48 = super::render_png(48, accent, fg).unwrap();
+        let png64 = super::render_png(64, accent, fg).unwrap();
+        let png256 = super::render_png(256, accent, fg).unwrap();
+        let ico = super::build_multi_ico(&[
+            (16, &png16),
+            (32, &png32),
+            (48, &png48),
+            (64, &png64),
+            (256, &png256),
+        ]);
+        assert_eq!(u16::from_le_bytes([ico[4], ico[5]]), 5);
+        assert_eq!(ico[6], 16);
+        assert_eq!(ico[6 + 16], 32);
+        assert_eq!(ico[6 + 32], 48);
+        assert_eq!(ico[6 + 48], 64);
+        assert_eq!(ico[6 + 64], 0, "256px width is encoded as 0 in ICO");
     }
 
     #[test]
@@ -346,6 +515,21 @@ mod tests {
         assert!(!super::should_update_shortcuts(&applied, exe, ico));
         let ico2 = std::path::Path::new("C:\\Icons\\b.ico");
         assert!(super::should_update_shortcuts(&applied, exe, ico2));
+    }
+
+    #[test]
+    fn prune_old_icons_keeps_current_ico_and_non_ico_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("v2-111111-222222.ico");
+        let keep = dir.path().join("v2-333333-444444.ico");
+        let note = dir.path().join("applied.txt");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&keep, b"keep").unwrap();
+        std::fs::write(&note, b"note").unwrap();
+        super::prune_old_icons(dir.path(), &keep);
+        assert!(!old.exists());
+        assert!(keep.exists());
+        assert!(note.exists());
     }
 }
 

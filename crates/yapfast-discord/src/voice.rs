@@ -230,6 +230,11 @@ impl Call {
     pub fn leave(&mut self) {
         let _ = self.orders.send(Order::Leave);
     }
+
+    /// Whether the underlying call thread has stopped and can no longer accept orders.
+    pub fn is_ended(&self) -> bool {
+        self.orders.is_closed()
+    }
 }
 
 impl Drop for Call {

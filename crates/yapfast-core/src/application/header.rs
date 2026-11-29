@@ -85,7 +85,9 @@ impl Application {
         self.search_request = self.search_request.wrapping_add(1);
         self.trim_offscreen_pictures(false);
         if had {
-            vec![Effect::Backend(Command::Discord(DiscordCommand::ClearSearch))]
+            vec![Effect::Backend(Command::Discord(
+                DiscordCommand::ClearSearch,
+            ))]
         } else {
             vec![]
         }
@@ -197,7 +199,9 @@ impl Application {
 
     fn more_results_for_jump(&mut self) -> Vec<Effect> {
         if self.state.search.as_ref().is_some_and(|search| {
-            search.jump_to.is_some_and(|number| number as usize > search.results.len())
+            search
+                .jump_to
+                .is_some_and(|number| number as usize > search.results.len())
         }) {
             return self.more_results();
         }

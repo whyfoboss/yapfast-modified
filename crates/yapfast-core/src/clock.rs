@@ -2,7 +2,42 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use chrono::{DateTime, Local, TimeZone};
+use chrono::{DateTime, Datelike, Local, TimeZone, Weekday};
+
+/// Active UI language for localized timestamps and status copy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Language {
+    #[default]
+    English,
+    Russian,
+}
+
+static LANGUAGE: AtomicU8 = AtomicU8::new(0);
+
+/// Sets the active language across timestamps and core status messages.
+pub fn set_language(language: Language) {
+    let raw = match language {
+        Language::English => 0,
+        Language::Russian => 1,
+    };
+    LANGUAGE.store(raw, Ordering::Relaxed);
+}
+
+/// Active language across timestamps and core status messages.
+pub fn language() -> Language {
+    match LANGUAGE.load(Ordering::Relaxed) {
+        1 => Language::Russian,
+        _ => Language::English,
+    }
+}
+
+/// Returns `ru` when Russian is active and `en` otherwise, with zero allocation.
+pub fn tr(en: &'static str, ru: &'static str) -> &'static str {
+    match language() {
+        Language::English => en,
+        Language::Russian => ru,
+    }
+}
 
 /// How a date's day, month and year are ordered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +121,7 @@ pub fn day(seconds: u64) -> String {
     if seconds == 0 {
         return String::new();
     }
-    day_in(&Local, seconds, format_for(false))
+    day_in(&Local, seconds, format_for(false), language())
 }
 
 fn time_in<Tz: TimeZone>(zone: &Tz, seconds: u64, twelve_hour: bool, with_seconds: bool) -> String
@@ -107,7 +142,14 @@ where
 /// the week before, `Tomorrow at …` or the weekday within the week after,
 /// and its [`day`] beyond.
 pub fn calendar(seconds: u64, now: u64, twelve_hour: bool) -> String {
-    calendar_in(&Local, seconds, now, twelve_hour, format_for(twelve_hour))
+    calendar_in(
+        &Local,
+        seconds,
+        now,
+        twelve_hour,
+        format_for(twelve_hour),
+        language(),
+    )
 }
 
 fn calendar_in<Tz: TimeZone>(
@@ -116,21 +158,39 @@ fn calendar_in<Tz: TimeZone>(
     now: u64,
     twelve_hour: bool,
     dates: DateFormat,
+    lang: Language,
 ) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
-    near_in(zone, seconds, now, twelve_hour).unwrap_or_else(|| day_in(zone, seconds, dates))
+    near_in(zone, seconds, now, twelve_hour, lang)
+        .unwrap_or_else(|| day_in(zone, seconds, dates, lang))
 }
 
 /// [`calendar`]'s words within a week of `now`; none beyond.
-fn near_in<Tz: TimeZone>(zone: &Tz, seconds: u64, now: u64, twelve_hour: bool) -> Option<String>
+fn near_in<Tz: TimeZone>(
+    zone: &Tz,
+    seconds: u64,
+    now: u64,
+    twelve_hour: bool,
+    lang: Language,
+) -> Option<String>
 where
     Tz::Offset: std::fmt::Display,
 {
     let then = at(zone, seconds);
     let days = (then.date_naive() - at(zone, now).date_naive()).num_days();
     let time = time_in(zone, seconds, twelve_hour, false);
+    if lang == Language::Russian {
+        return Some(match days {
+            0 => format!("Сегодня в {time}"),
+            -1 => format!("Вчера в {time}"),
+            1 => format!("Завтра в {time}"),
+            -6..=-2 => format!("В {} в {time}", russian_last_weekday(then.weekday())),
+            2..=6 => format!("{} в {time}", russian_weekday(then.weekday())),
+            _ => return None,
+        });
+    }
     Some(match days {
         0 => format!("Today at {time}"),
         -1 => format!("Yesterday at {time}"),
@@ -153,6 +213,7 @@ pub fn event(starts: u64, ends: Option<u64>, now: u64, twelve_hour: bool) -> Str
         now,
         twelve_hour,
         format_for(twelve_hour),
+        language(),
     )
 }
 
@@ -163,14 +224,19 @@ fn event_in<Tz: TimeZone>(
     now: u64,
     twelve_hour: bool,
     dates: DateFormat,
+    lang: Language,
 ) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
+    let at_word = match lang {
+        Language::English => "at",
+        Language::Russian => "в",
+    };
     let when = |seconds: u64| {
-        near_in(zone, seconds, now, twelve_hour).unwrap_or_else(|| {
+        near_in(zone, seconds, now, twelve_hour, lang).unwrap_or_else(|| {
             let time = time_in(zone, seconds, twelve_hour, false);
-            format!("{} at {time}", day_in(zone, seconds, dates))
+            format!("{} {at_word} {time}", day_in(zone, seconds, dates, lang))
         })
     };
     let start = when(starts);
@@ -196,6 +262,7 @@ pub fn sent(seconds: u64, now: u64, twelve_hour: bool, with_seconds: bool) -> St
         twelve_hour,
         with_seconds,
         format_for(twelve_hour),
+        language(),
     )
 }
 
@@ -206,6 +273,7 @@ fn sent_in<Tz: TimeZone>(
     twelve_hour: bool,
     with_seconds: bool,
     dates: DateFormat,
+    lang: Language,
 ) -> String
 where
     Tz::Offset: std::fmt::Display,
@@ -213,10 +281,14 @@ where
     let then = at(zone, seconds);
     let days = (then.date_naive() - at(zone, now).date_naive()).num_days();
     let time = time_in(zone, seconds, twelve_hour, with_seconds);
+    let (yesterday, tomorrow) = match lang {
+        Language::English => ("Yesterday at", "Tomorrow at"),
+        Language::Russian => ("Вчера в", "Завтра в"),
+    };
     match days {
         0 => time,
-        -1 => format!("Yesterday at {time}"),
-        1 => format!("Tomorrow at {time}"),
+        -1 => format!("{yesterday} {time}"),
+        1 => format!("{tomorrow} {time}"),
         _ => format!("{} {time}", then.format(dates.numeric())),
     }
 }
@@ -226,16 +298,66 @@ pub fn date(seconds: u64) -> Option<chrono::NaiveDate> {
     (seconds != 0).then(|| at(&Local, seconds).date_naive())
 }
 
-fn day_in<Tz: TimeZone>(zone: &Tz, seconds: u64, dates: DateFormat) -> String
+fn day_in<Tz: TimeZone>(zone: &Tz, seconds: u64, dates: DateFormat, lang: Language) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
+    let then = at(zone, seconds);
+    if lang == Language::Russian && dates != DateFormat::YearMonthDay {
+        return format!(
+            "{} {} {}",
+            then.day(),
+            russian_month(then.month()),
+            then.year()
+        );
+    }
     let format = match dates {
         DateFormat::DayMonthYear => "%-d %B %Y",
         DateFormat::MonthDayYear => "%B %-d, %Y",
         DateFormat::YearMonthDay => "%Y-%m-%d",
     };
-    at(zone, seconds).format(format).to_string()
+    then.format(format).to_string()
+}
+
+const fn russian_month(month: u32) -> &'static str {
+    match month {
+        1 => "января",
+        2 => "февраля",
+        3 => "марта",
+        4 => "апреля",
+        5 => "мая",
+        6 => "июня",
+        7 => "июля",
+        8 => "августа",
+        9 => "сентября",
+        10 => "октября",
+        11 => "ноября",
+        _ => "декабря",
+    }
+}
+
+const fn russian_weekday(weekday: Weekday) -> &'static str {
+    match weekday {
+        Weekday::Mon => "Понедельник",
+        Weekday::Tue => "Вторник",
+        Weekday::Wed => "Среда",
+        Weekday::Thu => "Четверг",
+        Weekday::Fri => "Пятница",
+        Weekday::Sat => "Суббота",
+        Weekday::Sun => "Воскресенье",
+    }
+}
+
+const fn russian_last_weekday(weekday: Weekday) -> &'static str {
+    match weekday {
+        Weekday::Mon => "прошлый понедельник",
+        Weekday::Tue => "прошлый вторник",
+        Weekday::Wed => "прошлую среду",
+        Weekday::Thu => "прошлый четверг",
+        Weekday::Fri => "прошлую пятницу",
+        Weekday::Sat => "прошлую субботу",
+        Weekday::Sun => "прошлое воскресенье",
+    }
 }
 
 fn at<Tz: TimeZone>(zone: &Tz, seconds: u64) -> DateTime<Tz> {
@@ -261,13 +383,18 @@ mod tests {
         assert_eq!(time_in(&utc, seconds + 5, false, true), "23:30:05");
         assert_eq!(time_in(&utc, seconds + 5, true, true), "11:30:05 PM");
         assert_eq!(
-            day_in(&utc, seconds, DateFormat::DayMonthYear),
+            day_in(&utc, seconds, DateFormat::DayMonthYear, Language::English),
             "6 October 2026"
         );
         assert_eq!(time_in(&plus_two, seconds, false, false), "01:30");
         assert_eq!(time_in(&plus_two, seconds, true, false), "1:30 AM");
         assert_eq!(
-            day_in(&plus_two, seconds, DateFormat::DayMonthYear),
+            day_in(
+                &plus_two,
+                seconds,
+                DateFormat::DayMonthYear,
+                Language::English
+            ),
             "7 October 2026"
         );
         assert_eq!(day(0), "");
@@ -280,27 +407,69 @@ mod tests {
         let utc = FixedOffset::east_opt(0).unwrap();
         let day = 86_400;
         assert_eq!(
-            calendar_in(&utc, now - 60, now, false, DateFormat::DayMonthYear),
+            calendar_in(
+                &utc,
+                now - 60,
+                now,
+                false,
+                DateFormat::DayMonthYear,
+                Language::English
+            ),
             "Today at 23:29"
         );
         assert_eq!(
-            calendar_in(&utc, now - day, now, true, DateFormat::DayMonthYear),
+            calendar_in(
+                &utc,
+                now - day,
+                now,
+                true,
+                DateFormat::DayMonthYear,
+                Language::English
+            ),
             "Yesterday at 11:30 PM"
         );
         assert_eq!(
-            calendar_in(&utc, now - 6 * day, now, false, DateFormat::DayMonthYear),
+            calendar_in(
+                &utc,
+                now - 6 * day,
+                now,
+                false,
+                DateFormat::DayMonthYear,
+                Language::English
+            ),
             "Last Wednesday at 23:30"
         );
         assert_eq!(
-            calendar_in(&utc, now - 7 * day, now, false, DateFormat::DayMonthYear),
+            calendar_in(
+                &utc,
+                now - 7 * day,
+                now,
+                false,
+                DateFormat::DayMonthYear,
+                Language::English
+            ),
             "29 September 2026"
         );
         assert_eq!(
-            calendar_in(&utc, now + day, now, false, DateFormat::DayMonthYear),
+            calendar_in(
+                &utc,
+                now + day,
+                now,
+                false,
+                DateFormat::DayMonthYear,
+                Language::English
+            ),
             "Tomorrow at 23:30"
         );
         assert_eq!(
-            calendar_in(&utc, now + 4 * day, now, false, DateFormat::DayMonthYear),
+            calendar_in(
+                &utc,
+                now + 4 * day,
+                now,
+                false,
+                DateFormat::DayMonthYear,
+                Language::English
+            ),
             "Saturday at 23:30"
         );
     }
@@ -312,7 +481,15 @@ mod tests {
         let utc = FixedOffset::east_opt(0).unwrap();
         let (hour, day) = (3_600, 86_400);
         assert_eq!(
-            event_in(&utc, now + day, None, now, false, DateFormat::DayMonthYear),
+            event_in(
+                &utc,
+                now + day,
+                None,
+                now,
+                false,
+                DateFormat::DayMonthYear,
+                Language::English
+            ),
             "Tomorrow at 23:30"
         );
         assert_eq!(
@@ -322,7 +499,8 @@ mod tests {
                 None,
                 now,
                 true,
-                DateFormat::DayMonthYear
+                DateFormat::DayMonthYear,
+                Language::English
             ),
             "16 October 2026 at 11:30 PM",
             "a week away or more still says when"
@@ -335,7 +513,8 @@ mod tests {
                 Some(starts + hour),
                 now,
                 false,
-                DateFormat::DayMonthYear
+                DateFormat::DayMonthYear,
+                Language::English
             ),
             "16 October 2026 at 21:30 – 22:30"
         );
@@ -346,7 +525,8 @@ mod tests {
                 Some(now + day + hour),
                 now,
                 false,
-                DateFormat::DayMonthYear
+                DateFormat::DayMonthYear,
+                Language::English
             ),
             "Tomorrow at 23:30 – Thursday at 00:30",
             "an end on another day says which"
@@ -358,7 +538,8 @@ mod tests {
                 Some(now + day),
                 now,
                 false,
-                DateFormat::DayMonthYear
+                DateFormat::DayMonthYear,
+                Language::English
             ),
             "Tomorrow at 23:30"
         );
@@ -371,15 +552,39 @@ mod tests {
         let utc = FixedOffset::east_opt(0).unwrap();
         let day = 86_400;
         assert_eq!(
-            sent_in(&utc, now - 60, now, false, false, DateFormat::DayMonthYear),
+            sent_in(
+                &utc,
+                now - 60,
+                now,
+                false,
+                false,
+                DateFormat::DayMonthYear,
+                Language::English
+            ),
             "23:29"
         );
         assert_eq!(
-            sent_in(&utc, now - 55, now, true, true, DateFormat::MonthDayYear),
+            sent_in(
+                &utc,
+                now - 55,
+                now,
+                true,
+                true,
+                DateFormat::MonthDayYear,
+                Language::English
+            ),
             "11:29:05 PM"
         );
         assert_eq!(
-            sent_in(&utc, now - day, now, true, false, DateFormat::MonthDayYear),
+            sent_in(
+                &utc,
+                now - day,
+                now,
+                true,
+                false,
+                DateFormat::MonthDayYear,
+                Language::English
+            ),
             "Yesterday at 11:30 PM"
         );
         assert_eq!(
@@ -389,7 +594,8 @@ mod tests {
                 now,
                 false,
                 false,
-                DateFormat::DayMonthYear
+                DateFormat::DayMonthYear,
+                Language::English
             ),
             "04/10/2026 23:30"
         );
@@ -400,12 +606,21 @@ mod tests {
                 now,
                 true,
                 false,
-                DateFormat::MonthDayYear
+                DateFormat::MonthDayYear,
+                Language::English
             ),
             "10/04/2026 11:30 PM"
         );
         assert_eq!(
-            sent_in(&utc, now + day, now, false, false, DateFormat::DayMonthYear),
+            sent_in(
+                &utc,
+                now + day,
+                now,
+                false,
+                false,
+                DateFormat::DayMonthYear,
+                Language::English
+            ),
             "Tomorrow at 23:30"
         );
         // Days turn at local midnight: two hours east, two hours ago was yesterday.
@@ -417,7 +632,8 @@ mod tests {
                 now,
                 false,
                 false,
-                DateFormat::DayMonthYear
+                DateFormat::DayMonthYear,
+                Language::English
             ),
             "21:30"
         );
@@ -428,7 +644,8 @@ mod tests {
                 now,
                 false,
                 false,
-                DateFormat::DayMonthYear
+                DateFormat::DayMonthYear,
+                Language::English
             ),
             "Yesterday at 23:30"
         );
@@ -440,24 +657,115 @@ mod tests {
         let now = 1_791_329_400;
         let then = now - 2 * 86_400;
         let utc = FixedOffset::east_opt(0).unwrap();
-        let sent = |dates| sent_in(&utc, then, now, false, false, dates);
+        let sent = |dates| sent_in(&utc, then, now, false, false, dates, Language::English);
         assert_eq!(sent(DateFormat::DayMonthYear), "04/10/2026 23:30");
         assert_eq!(sent(DateFormat::MonthDayYear), "10/04/2026 23:30");
         assert_eq!(sent(DateFormat::YearMonthDay), "2026-10-04 23:30");
         assert_eq!(
-            day_in(&utc, then, DateFormat::MonthDayYear),
+            day_in(&utc, then, DateFormat::MonthDayYear, Language::English),
             "October 4, 2026"
         );
-        assert_eq!(day_in(&utc, then, DateFormat::YearMonthDay), "2026-10-04");
         assert_eq!(
-            calendar_in(&utc, now - 9 * 86_400, now, false, DateFormat::YearMonthDay),
+            day_in(&utc, then, DateFormat::YearMonthDay, Language::English),
+            "2026-10-04"
+        );
+        assert_eq!(
+            calendar_in(
+                &utc,
+                now - 9 * 86_400,
+                now,
+                false,
+                DateFormat::YearMonthDay,
+                Language::English
+            ),
             "2026-09-27"
         );
         // Five and a half hours east, the half hour carries into the next day.
         let india = FixedOffset::east_opt(330 * 60).unwrap();
         assert_eq!(
-            sent_in(&india, then, now, false, false, DateFormat::YearMonthDay),
+            sent_in(
+                &india,
+                then,
+                now,
+                false,
+                false,
+                DateFormat::YearMonthDay,
+                Language::English
+            ),
             "2026-10-05 05:00"
+        );
+    }
+
+    #[test]
+    fn russian_dates_and_relative_times_localize_cleanly() {
+        // Tuesday 2026-10-06 23:30 UTC.
+        let now = 1_791_329_400;
+        let utc = FixedOffset::east_opt(0).unwrap();
+        let day = 86_400;
+        assert_eq!(
+            sent_in(
+                &utc,
+                now - day,
+                now,
+                false,
+                false,
+                DateFormat::DayMonthYear,
+                Language::Russian
+            ),
+            "Вчера в 23:30"
+        );
+        assert_eq!(
+            sent_in(
+                &utc,
+                now + day,
+                now,
+                false,
+                false,
+                DateFormat::DayMonthYear,
+                Language::Russian
+            ),
+            "Завтра в 23:30"
+        );
+        assert_eq!(
+            calendar_in(
+                &utc,
+                now,
+                now,
+                false,
+                DateFormat::DayMonthYear,
+                Language::Russian
+            ),
+            "Сегодня в 23:30"
+        );
+        assert_eq!(
+            calendar_in(
+                &utc,
+                now - 3 * day,
+                now,
+                false,
+                DateFormat::DayMonthYear,
+                Language::Russian
+            ),
+            "В прошлую субботу в 23:30"
+        );
+        assert_eq!(
+            calendar_in(
+                &utc,
+                now + 3 * day,
+                now,
+                false,
+                DateFormat::DayMonthYear,
+                Language::Russian
+            ),
+            "Пятница в 23:30"
+        );
+        assert_eq!(
+            day_in(&utc, now, DateFormat::DayMonthYear, Language::Russian),
+            "6 октября 2026"
+        );
+        assert_eq!(
+            day_in(&utc, now, DateFormat::YearMonthDay, Language::Russian),
+            "2026-10-06"
         );
     }
 }

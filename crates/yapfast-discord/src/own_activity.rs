@@ -11,7 +11,10 @@ type Activity = Option<Arc<Value>>;
 
 /// Correlates activity diagnostics within one process without logging track names.
 pub fn trace_track(title: &str) -> u64 {
-    use std::{hash::{BuildHasher, RandomState}, sync::OnceLock};
+    use std::{
+        hash::{BuildHasher, RandomState},
+        sync::OnceLock,
+    };
     static KEY: OnceLock<RandomState> = OnceLock::new();
     KEY.get_or_init(RandomState::new).hash_one(title)
 }
@@ -124,14 +127,15 @@ impl MusicPlayback {
                             })))
         };
         let is_soundcloud = rpc.name.eq_ignore_ascii_case("SoundCloud");
-        let split_match = split_artist_track(&track_title).is_some_and(|(parsed_artist, parsed_track)| {
-            matches_candidate(parsed_track)
-                && ((self.soundcloud_source && is_soundcloud)
-                    || rpc
-                        .state
-                        .as_deref()
-                        .is_some_and(|state| artists_match(parsed_artist, &normalize(state))))
-        });
+        let split_match =
+            split_artist_track(&track_title).is_some_and(|(parsed_artist, parsed_track)| {
+                matches_candidate(parsed_track)
+                    && ((self.soundcloud_source && is_soundcloud)
+                        || rpc
+                            .state
+                            .as_deref()
+                            .is_some_and(|state| artists_match(parsed_artist, &normalize(state))))
+            });
         if !matches_candidate(&track_title) && !split_match {
             return false;
         }
@@ -161,25 +165,10 @@ impl MusicPlayback {
 fn artist_tokens(normalized: &str) -> Vec<&str> {
     let mut parts = vec![normalized];
     for sep in [
-        ",",
-        ";",
-        " & ",
-        " + ",
-        " × ",
-        " x ",
-        " feat. ",
-        " feat ",
-        " ft. ",
-        " ft ",
-        " w/ ",
-        " / ",
-        " · ",
-        " • ",
+        ",", ";", " & ", " + ", " × ", " x ", " feat. ", " feat ", " ft. ", " ft ", " w/ ", " / ",
+        " · ", " • ",
     ] {
-        parts = parts
-            .into_iter()
-            .flat_map(|part| part.split(sep))
-            .collect();
+        parts = parts.into_iter().flat_map(|part| part.split(sep)).collect();
     }
     parts
         .into_iter()
@@ -210,15 +199,7 @@ fn title_credits_artist(normalized_title: &str, normalized_artist: &str) -> bool
     }
     let artist_parts = artist_tokens(normalized_artist);
     for sep in [
-        " + ",
-        " & ",
-        " feat. ",
-        " feat ",
-        " ft. ",
-        " ft ",
-        " w/ ",
-        " prod. ",
-        " prod ",
+        " + ", " & ", " feat. ", " feat ", " ft. ", " ft ", " w/ ", " prod. ", " prod ",
     ] {
         if normalized_title.contains(sep) {
             for segment in normalized_title.split(sep).skip(1) {
@@ -317,9 +298,14 @@ pub struct Playing {
 }
 
 impl Playing {
-    /// The game an activity names, if it names one.
+    /// The game or activity an entry names, if any.
+    #[cfg(test)]
     pub(crate) fn of(activity: &Value) -> Option<Self> {
-        if !eligible(activity) {
+        Self::of_own(activity, false)
+    }
+
+    pub(crate) fn of_own(activity: &Value, is_custom: bool) -> Option<Self> {
+        if !is_custom && !eligible(activity) {
             return None;
         }
         let name = activity["name"].as_str()?.trim();
@@ -330,6 +316,81 @@ impl Playing {
                 .and_then(Value::as_u64),
             activity: crate::activity::activity(activity).map(Arc::new),
         })
+    }
+}
+
+/// User-defined Rich Presence payload serialized for Discord Gateway Op 3.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomPresence {
+    pub kind: u8,
+    pub name: String,
+    pub details: Option<String>,
+    pub state: Option<String>,
+    pub large_image: Option<String>,
+    pub large_text: Option<String>,
+    pub small_image: Option<String>,
+    pub small_text: Option<String>,
+    pub stream_url: Option<String>,
+    pub start_ms: Option<u64>,
+    pub supersedes_detected: bool,
+}
+
+impl CustomPresence {
+    fn clean_text(raw: &str, max_chars: usize) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return None;
+        }
+        Some(trimmed.chars().take(max_chars).collect())
+    }
+
+    pub fn to_json(&self) -> Option<Value> {
+        if !matches!(self.kind, 0 | 1 | 2 | 3 | 5) {
+            return None;
+        }
+        let name = Self::clean_text(&self.name, 128)?;
+        let mut activity = serde_json::json!({
+            "type": self.kind,
+            "name": name,
+        });
+        let map = activity.as_object_mut()?;
+        if let Some(details) = self
+            .details
+            .as_deref()
+            .and_then(|s| Self::clean_text(s, 128))
+        {
+            map.insert("details".into(), Value::String(details));
+        }
+        if let Some(state) = self.state.as_deref().and_then(|s| Self::clean_text(s, 128)) {
+            map.insert("state".into(), Value::String(state));
+        }
+        if self.kind == 1
+            && let Some(url) = self
+                .stream_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| u.starts_with("https://") && !u.chars().any(char::is_control))
+        {
+            map.insert("url".into(), Value::String(url.chars().take(512).collect()));
+        }
+        if let Some(start) = self.start_ms.filter(|&ms| ms > 0) {
+            map.insert("timestamps".into(), serde_json::json!({ "start": start }));
+        }
+        let mut assets = serde_json::Map::new();
+        for (key, value, limit) in [
+            ("large_image", self.large_image.as_deref(), 256),
+            ("large_text", self.large_text.as_deref(), 128),
+            ("small_image", self.small_image.as_deref(), 256),
+            ("small_text", self.small_text.as_deref(), 128),
+        ] {
+            if let Some(cleaned) = value.and_then(|v| Self::clean_text(v, limit)) {
+                assets.insert(key.into(), Value::String(cleaned));
+            }
+        }
+        if !assets.is_empty() {
+            map.insert("assets".into(), Value::Object(assets));
+        }
+        Some(activity)
     }
 }
 
@@ -352,7 +413,13 @@ pub(crate) fn start(
                 #[cfg(not(any(target_os = "linux", windows)))]
                 let rpc = watch::channel(None).1;
                 tokio::select! {
-                    () = combine(rpc, detected, crate::game_detection::custom_games::subscribe_disabled(), activity.clone()) => return,
+                    () = combine(
+                        rpc,
+                        detected,
+                        crate::game_detection::custom_games::subscribe_disabled(),
+                        crate::game_detection::custom_games::subscribe_priority_order(),
+                        activity.clone(),
+                    ) => return,
                     () = hidden(&mut shown) => {}
                 }
                 activity.send_replace(None);
@@ -378,10 +445,49 @@ async fn hidden(shown: &mut watch::Receiver<bool>) {
     std::future::pending().await
 }
 
+pub(crate) fn select_activity(
+    rpc_activity: Activity,
+    game: Activity,
+    priority_order: &[Vec<String>],
+) -> Activity {
+    let rank = |activity: &Arc<Value>| {
+        activity["name"].as_str().and_then(|name| {
+            crate::game_detection::custom_games::priority_rank(priority_order, name)
+        })
+    };
+    match (rpc_activity, game) {
+        (Some(rpc_act), Some(game_act)) => match (rank(&rpc_act), rank(&game_act)) {
+            (Some(r), Some(g)) => {
+                if r <= g {
+                    Some(rpc_act)
+                } else {
+                    Some(game_act)
+                }
+            }
+            (Some(_), None) => Some(rpc_act),
+            (None, Some(_)) => Some(game_act),
+            (None, None) => {
+                if rpc_act["name"]
+                    .as_str()
+                    .is_some_and(|name| !crate::activity::music_integration(name))
+                {
+                    Some(rpc_act)
+                } else {
+                    Some(game_act)
+                }
+            }
+        },
+        (Some(rpc_act), None) => Some(rpc_act),
+        (None, Some(game_act)) => Some(game_act),
+        (None, None) => None,
+    }
+}
+
 async fn combine(
     mut rpc: watch::Receiver<Activity>,
     mut detected: watch::Receiver<Activity>,
     mut disabled: watch::Receiver<Vec<String>>,
+    mut priority_order: watch::Receiver<Vec<Vec<String>>>,
     shown: watch::Sender<Activity>,
 ) {
     let mut rpc_open = true;
@@ -400,16 +506,7 @@ async fn combine(
             .then(|| detected.borrow().clone())
             .flatten()
             .filter(enabled);
-        let next = rpc_activity
-            .as_ref()
-            .filter(|activity| {
-                activity["name"]
-                    .as_str()
-                    .is_some_and(|name| !crate::activity::music_integration(name))
-            })
-            .cloned()
-            .or(game)
-            .or(rpc_activity);
+        let next = select_activity(rpc_activity, game, &priority_order.borrow());
         shown.send_if_modified(|old| {
             if *old == next {
                 false
@@ -423,6 +520,7 @@ async fn combine(
             result = rpc.changed(), if rpc_open => rpc_open = result.is_ok(),
             result = detected.changed(), if detection_open => detection_open = result.is_ok(),
             _ = disabled.changed() => {}
+            _ = priority_order.changed() => {}
         }
     }
 }
@@ -450,7 +548,9 @@ pub fn format_pause_status(position_ms: u64, duration_ms: u64) -> String {
 }
 
 pub(crate) fn is_paused_state(state: Option<&str>) -> bool {
-    state.is_some_and(|s| s == "Paused" || s.starts_with("Paused on ") || s.starts_with("Paused at "))
+    state.is_some_and(|s| {
+        s == "Paused" || s.starts_with("Paused on ") || s.starts_with("Paused at ")
+    })
 }
 
 /// Holds the track through SoundCloud's RPC clear or idle activity on pause.
@@ -459,13 +559,16 @@ pub(crate) fn soundcloud_on_pause(
     previous: &mut Activity,
     music: Option<&MusicPlayback>,
 ) -> Activity {
-    if current.as_ref().is_some_and(|activity| {
-        activity["name"] == "SoundCloud" && activity["type"] == 2
-    }) {
+    if current
+        .as_ref()
+        .is_some_and(|activity| activity["name"] == "SoundCloud" && activity["type"] == 2)
+    {
         *previous = current.clone();
         return current;
     }
-    if current.as_ref().is_none_or(|activity| activity["name"] == "SoundCloud")
+    if current
+        .as_ref()
+        .is_none_or(|activity| activity["name"] == "SoundCloud")
         && let Some(music) = music
         && let Some(track) = previous.as_ref()
         && crate::activity::activity(track).is_some_and(|rpc| music.matches(&rpc))
@@ -482,91 +585,123 @@ pub(crate) fn soundcloud_on_pause(
     current
 }
 
+#[cfg(test)]
 pub(crate) fn merge(presence: &mut Value, activity: Option<&Value>, music: Option<&MusicPlayback>) {
     merge_with_fallback(presence, activity, music, true);
 }
 
+#[cfg(test)]
 pub(crate) fn merge_with_fallback(
     presence: &mut Value,
     activity: Option<&Value>,
     music: Option<&MusicPlayback>,
     allow_stale_replace: bool,
 ) {
-    if let Some(activities) = presence["activities"].as_array_mut() {
-        activities.retain(|value| value["type"] == 4);
-        if let Some(activity) = activity.filter(|activity| eligible(activity)) {
-            let mut activity = activity.clone();
-            if let Some(music) = music {
-                let matched =
-                    crate::activity::activity(&activity).is_some_and(|rpc| music.matches(&rpc));
-                let replace_stale_track = allow_stale_replace
-                    && !matched
-                    && music.soundcloud_source
-                    && !music.title.trim().is_empty()
-                    && activity["name"]
-                        .as_str()
-                        .is_some_and(|name| name.eq_ignore_ascii_case("SoundCloud"));
-                if replace_stale_track {
-                    // Keep the integration identity, but discard assets and links for the old track.
-                    activity = serde_json::json!({
-                        "type": 2,
-                        "name": activity["name"],
-                        "application_id": activity["application_id"],
-                        "details": music.title.chars().take(128).collect::<String>(),
-                        "state": music.artist.chars().take(128).collect::<String>(),
-                    });
+    let _ = merge_with_custom(presence, activity, music, None, allow_stale_replace);
+}
+
+pub(crate) fn merge_with_custom(
+    presence: &mut Value,
+    activity: Option<&Value>,
+    music: Option<&MusicPlayback>,
+    custom: Option<&CustomPresence>,
+    allow_stale_replace: bool,
+) -> bool {
+    let Some(activities) = presence["activities"].as_array_mut() else {
+        return false;
+    };
+    activities.retain(|value| value["type"] == 4);
+    let detected = activity.filter(|activity| eligible(activity));
+    if let Some(custom) = custom
+        && (custom.supersedes_detected || detected.is_none())
+        && let Some(payload) = custom.to_json()
+    {
+        activities.push(payload);
+        return true;
+    }
+    if let Some(activity) = detected {
+        let mut activity = activity.clone();
+        if let Some(music) = music {
+            let matched =
+                crate::activity::activity(&activity).is_some_and(|rpc| music.matches(&rpc));
+            let replace_stale_track = allow_stale_replace
+                && !matched
+                && music.soundcloud_source
+                && !music.title.trim().is_empty()
+                && activity["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("SoundCloud"));
+            if replace_stale_track {
+                // Keep the integration identity and any service badge (small asset),
+                // discarding the previous track's large cover and link.
+                let mut replacement = serde_json::json!({
+                    "type": 2,
+                    "name": activity["name"],
+                    "application_id": activity["application_id"],
+                    "details": music.title.chars().take(128).collect::<String>(),
+                    "state": music.artist.chars().take(128).collect::<String>(),
+                });
+                if let Some(small_image) = activity["assets"]["small_image"].as_str() {
+                    let mut assets = serde_json::Map::new();
+                    assets.insert("small_image".into(), Value::String(small_image.to_owned()));
+                    if let Some(small_text) = activity["assets"]["small_text"].as_str() {
+                        assets.insert("small_text".into(), Value::String(small_text.to_owned()));
+                    }
+                    replacement["assets"] = Value::Object(assets);
                 }
-                if matched || replace_stale_track {
-                    if let Some(start) = music.start_ms {
-                        if replace_stale_track || music.duration_ms > 0 {
-                            activity["timestamps"] = serde_json::json!({
-                                "start": start, "end": start.saturating_add(music.duration_ms)
-                            });
-                            if music.duration_ms == 0 {
-                                activity["timestamps"] = serde_json::json!({"start": start});
-                            }
+                activity = replacement;
+            }
+            if matched || replace_stale_track {
+                if let Some(start) = music.start_ms {
+                    if replace_stale_track || music.duration_ms > 0 {
+                        activity["timestamps"] = serde_json::json!({
+                            "start": start, "end": start.saturating_add(music.duration_ms)
+                        });
+                        if music.duration_ms == 0 {
+                            activity["timestamps"] = serde_json::json!({"start": start});
                         }
-                    } else if let Some(activity) = activity.as_object_mut() {
-                        // Discord timestamps run against the viewer's clock.
-                        activity.remove("timestamps");
-                        if activity
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| name.eq_ignore_ascii_case("SoundCloud"))
-                        {
-                            activity.insert(
-                                "state".into(),
-                                Value::String(format_pause_status(
-                                    music.position_ms,
-                                    music.duration_ms,
-                                )),
-                            );
+                    }
+                } else if let Some(activity) = activity.as_object_mut() {
+                    // Discord timestamps run against the viewer's clock.
+                    activity.remove("timestamps");
+                    if activity
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| name.eq_ignore_ascii_case("SoundCloud"))
+                    {
+                        activity.insert(
+                            "state".into(),
+                            Value::String(format_pause_status(
+                                music.position_ms,
+                                music.duration_ms,
+                            )),
+                        );
+                    } else {
+                        let position = if music.duration_ms > 0 {
+                            music.position_ms.min(music.duration_ms)
                         } else {
-                            let position = if music.duration_ms > 0 {
-                                music.position_ms.min(music.duration_ms)
-                            } else {
-                                music.position_ms
-                            } / 1000;
-                            let artist = activity
-                                .get("state")
-                                .and_then(Value::as_str)
-                                .unwrap_or(&music.artist);
-                            activity.insert(
-                                "state".into(),
-                                Value::String(format!(
-                                    "Paused at {}:{:02} · {}",
-                                    position / 60,
-                                    position % 60,
-                                    artist
-                                )),
-                            );
-                        }
+                            music.position_ms
+                        } / 1000;
+                        let artist = activity
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&music.artist);
+                        activity.insert(
+                            "state".into(),
+                            Value::String(format!(
+                                "Paused at {}:{:02} · {}",
+                                position / 60,
+                                position % 60,
+                                artist
+                            )),
+                        );
                     }
                 }
             }
-            activities.push(activity);
         }
+        activities.push(activity);
     }
+    false
 }
 
 #[cfg(test)]
@@ -642,7 +777,10 @@ mod tests {
         assert_eq!(paused["details"], "Track");
         assert_eq!(paused["state"], "Paused on 1:49");
         assert_eq!(format_pause_status(48_000, 72_000), "Paused on 0:48");
-        assert_eq!(format_pause_status(3_665_000, 4_000_000), "Paused on 1:01:05");
+        assert_eq!(
+            format_pause_status(3_665_000, 4_000_000),
+            "Paused on 1:01:05"
+        );
         assert_eq!(format_pause_status(0, 0), "Paused");
 
         playback.start_ms = Some(2000);
@@ -694,7 +832,8 @@ mod tests {
         let (detected, detected_rx) = watch::channel(None);
         let (shown, mut receiver) = watch::channel(None);
         let (_disabled, rules) = watch::channel(Vec::new());
-        let worker = tokio::spawn(combine(rpc_rx, detected_rx, rules, shown));
+        let (_prio, prio_rx) = watch::channel(Vec::new());
+        let worker = tokio::spawn(combine(rpc_rx, detected_rx, rules, prio_rx, shown));
         let soundcloud = Arc::new(json!({"type":2,"name":"SoundCloud","details":"Track"}));
         rpc.send_replace(Some(soundcloud.clone()));
         receiver.changed().await.unwrap();
@@ -719,7 +858,8 @@ mod tests {
         let (detected, detected_rx) = watch::channel(None);
         let (shown, mut receiver) = watch::channel(None);
         let (disabled, rules) = watch::channel(Vec::new());
-        let worker = tokio::spawn(combine(rpc_rx, detected_rx, rules, shown));
+        let (_prio, prio_rx) = watch::channel(Vec::new());
+        let worker = tokio::spawn(combine(rpc_rx, detected_rx, rules, prio_rx, shown));
         let game = Arc::new(json!({"type":0,"name":"Game"}));
         detected.send_replace(Some(game.clone()));
         receiver.changed().await.unwrap();
@@ -935,5 +1075,154 @@ mod tests {
         assert_eq!(soundcloud_on_pause(None, &mut previous, None), None);
         assert!(previous.is_none());
         assert_eq!(soundcloud_on_pause(None, &mut previous, Some(&smtc)), None);
+    }
+
+    #[test]
+    fn custom_presence_formats_all_kinds_and_respects_priority() {
+        let mut custom = CustomPresence {
+            kind: 3, // Watching
+            name: "  Custom Stream ".into(),
+            details: Some(" Episode 4 ".into()),
+            state: Some(" SEASON 1 ".into()),
+            large_image: Some("https://cdn.example.com/large.png".into()),
+            large_text: Some("Cover".into()),
+            small_image: Some("mp:external/badge.png".into()),
+            small_text: Some("HD".into()),
+            stream_url: Some("https://twitch.tv/yapfast".into()),
+            start_ms: Some(1_700_000_000_000),
+            supersedes_detected: false,
+        };
+
+        let detected = json!({"type": 0, "name": "Detected Game"});
+        let mut presence =
+            json!({"activities": [{"type": 4, "name": "Custom Status", "state": "AFK"}]});
+
+        // With `supersedes_detected == false` and an active detected game, detected game stays.
+        let used = merge_with_custom(&mut presence, Some(&detected), None, Some(&custom), true);
+        assert!(!used);
+        assert_eq!(presence["activities"].as_array().unwrap().len(), 2);
+        assert_eq!(presence["activities"][0]["type"], 4);
+        assert_eq!(presence["activities"][1]["name"], "Detected Game");
+
+        // With `supersedes_detected == true`, custom replaces detected while keeping custom status (type 4).
+        custom.supersedes_detected = true;
+        let used = merge_with_custom(&mut presence, Some(&detected), None, Some(&custom), true);
+        assert!(used);
+        assert_eq!(presence["activities"].as_array().unwrap().len(), 2);
+        let item = &presence["activities"][1];
+        assert_eq!(item["type"], 3);
+        assert_eq!(item["name"], "Custom Stream");
+        assert_eq!(item["details"], "Episode 4");
+        assert_eq!(item["state"], "SEASON 1");
+        assert_eq!(item["timestamps"]["start"], 1_700_000_000_000_u64);
+        assert_eq!(
+            item["assets"]["large_image"],
+            "https://cdn.example.com/large.png"
+        );
+        assert!(
+            item.get("url").is_none(),
+            "url is only emitted for Streaming"
+        );
+        assert!(Playing::of_own(item, true).is_some());
+
+        // Streaming (type 1) emits validated https:// url.
+        custom.kind = 1;
+        let streaming_json = custom.to_json().unwrap();
+        assert_eq!(streaming_json["type"], 1);
+        assert_eq!(streaming_json["url"], "https://twitch.tv/yapfast");
+
+        // Verify remaining valid types (0 Playing, 2 Listening, 5 Competing).
+        for kind in [0, 2, 5] {
+            custom.kind = kind;
+            assert_eq!(custom.to_json().unwrap()["type"], kind);
+        }
+
+        // Clearing custom activity restores detected game / empty list cleanly.
+        let used = merge_with_custom(&mut presence, None, None, None, true);
+        assert!(!used);
+        assert_eq!(presence["activities"].as_array().unwrap().len(), 1);
+        assert_eq!(presence["activities"][0]["type"], 4);
+    }
+
+    #[test]
+    fn stale_track_replacement_keeps_small_badge_while_clearing_stale_cover() {
+        let rpc = json!({
+            "type": 2,
+            "name": "SoundCloud",
+            "application_id": "1090770350251458592",
+            "details": "Old Track",
+            "state": "Old Artist",
+            "assets": {
+                "large_image": "mp:external/old/https/i1.sndcdn.com/old.jpg",
+                "small_image": "sc_logo",
+                "small_text": "SoundCloud"
+            }
+        });
+        let next_music = MusicPlayback {
+            title: "New Track".into(),
+            artist: "New Artist".into(),
+            position_ms: 0,
+            start_ms: Some(10_000),
+            duration_ms: 180_000,
+            soundcloud_source: true,
+        };
+        let mut presence = json!({"activities": []});
+        merge_with_custom(&mut presence, Some(&rpc), Some(&next_music), None, true);
+        let item = &presence["activities"][0];
+        assert_eq!(item["details"], "New Track");
+        assert!(item["assets"].get("large_image").is_none());
+        assert_eq!(item["assets"]["small_image"], "sc_logo");
+        assert_eq!(item["assets"]["small_text"], "SoundCloud");
+    }
+
+    #[tokio::test]
+    async fn combine_respects_priority_order_between_music_and_detected_game() {
+        let game = Arc::new(json!({
+            "type": 0,
+            "name": "Cyberpunk 2077",
+            "application_id": "123456"
+        }));
+        let music = Arc::new(json!({
+            "type": 2,
+            "name": "SoundCloud",
+            "application_id": "1090770350251458592",
+            "details": "Track A",
+            "state": "Artist A"
+        }));
+
+        // Default order (empty priority): detected game wins over music RPC.
+        let picked = select_activity(Some(music.clone()), Some(game.clone()), &[]);
+        assert_eq!(picked.as_deref().unwrap()["name"], "Cyberpunk 2077");
+
+        // User drags SoundCloud above Cyberpunk 2077 -> music wins in Discord presence.
+        let (rpc_tx, rpc_rx) = watch::channel(Some(music.clone()));
+        let (game_tx, game_rx) = watch::channel(Some(game.clone()));
+        let (_dis_tx, dis_rx) = watch::channel(Vec::<String>::new());
+        let (prio_tx, prio_rx) = watch::channel(vec![
+            vec!["soundcloud".to_owned()],
+            vec!["cyberpunk2077.exe".to_owned(), "cyberpunk 2077".to_owned()],
+        ]);
+        let (shown_tx, mut shown_rx) = watch::channel(None);
+        let task = tokio::spawn(combine(rpc_rx, game_rx, dis_rx, prio_rx, shown_tx));
+
+        shown_rx
+            .wait_for(|v| v.as_deref().is_some_and(|a| a["name"] == "SoundCloud"))
+            .await
+            .unwrap();
+
+        // User reorders Cyberpunk 2077 back above SoundCloud -> game wins immediately.
+        prio_tx
+            .send(vec![
+                vec!["cyberpunk2077.exe".to_owned(), "cyberpunk 2077".to_owned()],
+                vec!["soundcloud".to_owned()],
+            ])
+            .unwrap();
+        shown_rx
+            .wait_for(|v| v.as_deref().is_some_and(|a| a["name"] == "Cyberpunk 2077"))
+            .await
+            .unwrap();
+
+        drop((rpc_tx, game_tx, prio_tx, shown_rx));
+        let _ = task.await;
     }
 }

@@ -15,7 +15,12 @@ use super::{
 };
 
 /// Discord's words for a permission this account can't change.
-const NOT_HELD: &str = "You cannot modify this permission because none of your roles have it.";
+fn not_held() -> &'static str {
+    super::i18n::tr(
+        "You cannot modify this permission because none of your roles have it.",
+        "Вы не можете изменить это право, потому что ни одна из ваших ролей им не обладает.",
+    )
+}
 
 /// Delete Channel's id in the sidebar, which closes the settings and asks.
 const DELETE_CHANNEL: i32 = 99;
@@ -62,8 +67,13 @@ impl Adapter {
         }];
         for section in app.channel_sections(room) {
             let (text, icon) = match section {
-                ChannelSection::Overview => ("Overview", &self.icons.edit),
-                ChannelSection::Permissions => ("Permissions", &self.icons.roles),
+                ChannelSection::Overview => {
+                    (super::i18n::tr("Overview", "Обзор"), &self.icons.edit)
+                }
+                ChannelSection::Permissions => (
+                    super::i18n::tr("Permissions", "Права доступа"),
+                    &self.icons.roles,
+                ),
             };
             rows.push(SettingsRow {
                 heading: false,
@@ -81,9 +91,9 @@ impl Adapter {
             });
             rows.push(SettingsRow {
                 text: if screen.kind == ChannelKind::Category {
-                    "Delete Category"
+                    super::i18n::tr("Delete Category", "Удалить категорию")
                 } else {
-                    "Delete Channel"
+                    super::i18n::tr("Delete Channel", "Удалить канал")
                 }
                 .into(),
                 icon: self.icons.delete.clone(),
@@ -156,15 +166,21 @@ impl Adapter {
         let category = screen.kind == ChannelKind::Category;
         let voice = screen.kind == ChannelKind::Voice;
         prompt.title = if category {
-            "Category Settings"
+            super::i18n::tr("Category Settings", "Настройки категории")
         } else {
-            "Channel Permissions"
+            super::i18n::tr("Channel Permissions", "Права канала")
         }
         .into();
         prompt.subtitle = if category {
-            "Use permissions to customize who can do what in this category."
+            super::i18n::tr(
+                "Use permissions to customize who can do what in this category.",
+                "Настройте права, чтобы определить, кто и что может делать в этой категории.",
+            )
         } else {
-            "Use permissions to customize who can do what in this channel."
+            super::i18n::tr(
+                "Use permissions to customize who can do what in this channel.",
+                "Настройте права, чтобы определить, кто и что может делать в этом канале.",
+            )
         }
         .into();
         if !category && let Some((_, name)) = app.sync_category(room) {
@@ -178,22 +194,31 @@ impl Adapter {
         };
         prompt.private = page.private(access);
         prompt.private_title = if category {
-            "Private Category"
+            super::i18n::tr("Private Category", "Приватная категория")
         } else {
-            "Private Channel"
+            super::i18n::tr("Private Channel", "Приватный канал")
         }
         .into();
         prompt.private_text = if category {
-            "By making a category private, only select members and roles will be able to view this category. Linked channels in this category will automatically match to this setting."
+            super::i18n::tr(
+                "By making a category private, only select members and roles will be able to view this category. Linked channels in this category will automatically match to this setting.",
+                "Если сделать категорию приватной, её смогут видеть только выбранные участники и роли. Синхронизированные каналы этой категории автоматически примут эту настройку.",
+            )
         } else if voice {
-            "By making a channel private, only select members and roles will have access to view or connect to this channel."
+            super::i18n::tr(
+                "By making a channel private, only select members and roles will have access to view or connect to this channel.",
+                "Если сделать канал приватным, просматривать его и подключаться к нему смогут только выбранные участники и роли.",
+            )
         } else {
-            "By making a channel private, only select members and roles will be able to view this channel."
+            super::i18n::tr(
+                "By making a channel private, only select members and roles will be able to view this channel.",
+                "Если сделать канал приватным, видеть его смогут только выбранные участники и роли.",
+            )
         }
         .into();
         // Locked as the core decides: any of the access bits.
         if (0..64).any(|bit| access & (1 << bit) != 0 && rules.locked(bit)) {
-            prompt.private_lock = NOT_HELD.into();
+            prompt.private_lock = not_held().into();
         }
         prompt.may_edit = app
             .channel_sections(room)
@@ -243,7 +268,7 @@ impl Adapter {
                     bit: i32::try_from(bit).unwrap_or_default(),
                     state: state_id(Overwrites::state(&shown, bit)),
                     lock_text: if rules.locked(bit) {
-                        NOT_HELD.into()
+                        not_held().into()
                     } else {
                         SharedString::default()
                     },

@@ -82,7 +82,11 @@ impl Stage<'_> {
         self.participants
             .iter()
             .enumerate()
-            .filter(|(_, person)| person.streaming && !person.local && self.watching.iter().any(|watch| watch.user == person.id))
+            .filter(|(_, person)| {
+                person.streaming
+                    && !person.local
+                    && self.watching.iter().any(|watch| watch.user == person.id)
+            })
             .map(|(index, _)| index)
     }
 
@@ -102,7 +106,8 @@ impl Stage<'_> {
             Focus::Person(id) => Some(self.before() + self.index(id)?),
             Focus::Stream(id) => {
                 let person = self.index(id)?;
-                self.streams().position(|stream| stream == person)
+                self.streams()
+                    .position(|stream| stream == person)
                     .map(|stream| usize::from(self.sharing) + stream)
             }
         }
@@ -237,7 +242,13 @@ mod tests {
     }
 
     fn watching(id: &str) -> Watching {
-        Watching { user: id.into(), name: id.into(), opening: true, frames: None, viewers: vec![] }
+        Watching {
+            user: id.into(),
+            name: id.into(),
+            opening: true,
+            frames: None,
+            viewers: vec![],
+        }
     }
 
     #[test]

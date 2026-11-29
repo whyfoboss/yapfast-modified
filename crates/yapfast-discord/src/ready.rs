@@ -1380,6 +1380,7 @@ pub fn server(guild: &Value) -> Option<Server> {
     let banner = guild["banner"]
         .as_str()
         .or_else(|| guild["properties"]["banner"].as_str())
+        .filter(|hash| !hash.is_empty())
         .map(|hash| self::banner(&id, hash));
     let features = guild["features"]
         .as_array()
@@ -1626,7 +1627,10 @@ pub fn trace_channel_label(
     obfuscated: Option<bool>,
     listed: Option<bool>,
 ) {
-    let Some(target) = channel_trace_targets().iter().position(|target| target == id) else {
+    let Some(target) = channel_trace_targets()
+        .iter()
+        .position(|target| target == id)
+    else {
         return;
     };
     let label = match name {
@@ -1640,12 +1644,16 @@ pub fn trace_channel_label(
 }
 
 pub(crate) fn trace_channel_payload(stage: &'static str, channel: &Value) {
-    if channel_trace_enabled() && let Some(id) = channel["id"].as_str() {
+    if channel_trace_enabled()
+        && let Some(id) = channel["id"].as_str()
+    {
         trace_channel_label(
             stage,
             id,
             channel["name"].as_str(),
-            channel["flags"].as_u64().map(|flags| flags & (1 << 17) != 0),
+            channel["flags"]
+                .as_u64()
+                .map(|flags| flags & (1 << 17) != 0),
             None,
         );
     }

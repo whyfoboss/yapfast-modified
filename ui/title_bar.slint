@@ -1,4 +1,4 @@
-import { Theme } from "theme.slint";
+import { Theme, I18n } from "theme.slint";
 
 // One of the title bar's window buttons: a glyph on a ground that shows on hover.
 component WindowButton inherits Rectangle {
@@ -64,16 +64,16 @@ export component TitleBar inherits Rectangle {
     HorizontalLayout {
         alignment: end;
         WindowButton {
-            icon: @image-url("icons/minus.svg"); label: "Minimize"; dim: !root.focused;
+            icon: @image-url("icons/minus.svg"); label: I18n.t("Minimize", "Свернуть"); dim: !root.focused;
             clicked => { root.minimize-window(); }
         }
         WindowButton {
             icon: root.maximized ? @image-url("icons/restore.svg") : @image-url("icons/square.svg");
-            label: root.maximized ? "Restore" : "Maximize"; dim: !root.focused;
+            label: root.maximized ? I18n.t("Restore", "Восстановить") : I18n.t("Maximize", "Развернуть"); dim: !root.focused;
             clicked => { root.maximize-window(); }
         }
         WindowButton {
-            icon: @image-url("icons/x.svg"); label: "Close"; dim: !root.focused;
+            icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); dim: !root.focused;
             clicked => { root.close-window(); }
         }
     }

@@ -28,6 +28,14 @@ pub fn command(
         handle_edit_history(room, item, discord, channels, events);
         return;
     }
+    if let Command::Discord(DiscordCommand::MemberRange { room, start, end }) = &command {
+        if let (Ok(discord), Some((guild, channel))) = (discord, discord::parse_room(room))
+            && guild != discord::DM_GUILD
+        {
+            discord.member_range(guild, channel, *start, *end);
+        }
+        return;
+    }
     if let Command::Discord(DiscordCommand::ClearMessageLog) = &command {
         let evicted = channels.logger.clear();
         purge_deleted(channels, &evicted, discord, done, events);
@@ -295,19 +303,14 @@ pub fn command(
                 index,
                 path,
             } => {
-                let url = channels
-                    .find_attachment(&room, &item, index)
-                    .map(|a| a.url);
+                let url = channels.find_attachment(&room, &item, index).map(|a| a.url);
                 open_channel::save_attachment(discord, done, room, url, path);
                 return;
             }
             Command::CopyAttachment { room, item, index } => {
-                let url = channels.find_attachment(&room, &item, index).map(|a| {
-                    a.still_url
-                        .as_deref()
-                        .unwrap_or(&a.url)
-                        .to_owned()
-                });
+                let url = channels
+                    .find_attachment(&room, &item, index)
+                    .map(|a| a.still_url.as_deref().unwrap_or(&a.url).to_owned());
                 open_channel::copy_attachment(discord, done, room, url, None);
                 return;
             }
@@ -817,6 +820,15 @@ pub fn live(
     }
     if let Ok(Live::Emojis(emojis)) = &event {
         let _ = events.send(Event::DiscordEmojis(account::emojis(emojis.clone())));
+        return;
+    }
+    if let Ok(Live::Presence { user, presence }) = &event {
+        let _ = events.send(Event::Presence {
+            user: user.clone(),
+            presence: discord::presence(presence.presence),
+            activity: presence.activity.clone(),
+            activities: presence.activities.clone(),
+        });
         return;
     }
     if let Ok(Live::Notify { guild, message }) = &event {

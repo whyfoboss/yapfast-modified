@@ -314,13 +314,28 @@ impl Staged {
         let metadata = std::fs::metadata(&path)
             .ok()
             .filter(std::fs::Metadata::is_file)
-            .ok_or_else(|| format!("Yapfast could not read {name}."))?;
+            .ok_or_else(|| {
+                format!(
+                    "{} {name}.",
+                    crate::clock::tr("Yapfast could not read", "Yapfast не удалось прочитать")
+                )
+            })?;
         if metadata.len() > limit {
-            return Err(format!(
-                "{name} is {}; files here can be up to {}.",
-                file_size(metadata.len()),
-                file_size(limit)
-            ));
+            return Err(
+                if crate::clock::language() == crate::clock::Language::Russian {
+                    format!(
+                        "Размер {name} — {}; здесь допустимы файлы до {}.",
+                        file_size(metadata.len()),
+                        file_size(limit)
+                    )
+                } else {
+                    format!(
+                        "{name} is {}; files here can be up to {}.",
+                        file_size(metadata.len()),
+                        file_size(limit)
+                    )
+                },
+            );
         }
         let image = path
             .extension()
@@ -368,21 +383,37 @@ impl Refusal {
 
     pub fn title(&self) -> &'static str {
         match self {
-            Self::Invalid => "Invalid file type",
-            Self::TooMany => "Too many uploads!",
-            Self::TooLarge(_) => "Your files are too powerful",
+            Self::Invalid => crate::clock::tr("Invalid file type", "Неподдерживаемый тип файла"),
+            Self::TooMany => crate::clock::tr("Too many uploads!", "Слишком много файлов!"),
+            Self::TooLarge(_) => {
+                crate::clock::tr("Your files are too powerful", "Файлы слишком большие")
+            }
         }
     }
 
     pub fn help(&self) -> String {
         match self {
-            Self::Invalid => "That file type is not supported.".into(),
-            Self::TooMany => format!("You can only upload {MAX_FILES} files at a time!"),
+            Self::Invalid => crate::clock::tr(
+                "That file type is not supported.",
+                "Этот тип файла не поддерживается.",
+            )
+            .into(),
+            Self::TooMany => {
+                if crate::clock::language() == crate::clock::Language::Russian {
+                    format!("За один раз можно загрузить не более {MAX_FILES} файлов.")
+                } else {
+                    format!("You can only upload {MAX_FILES} files at a time!")
+                }
+            }
             // As Discord's client writes sizes here, to two places.
-            Self::TooLarge(limit) => format!(
-                "Max file size is {:.2} MB please.",
-                *limit as f64 / 1_048_576.
-            ),
+            Self::TooLarge(limit) => {
+                let mb = *limit as f64 / 1_048_576.;
+                if crate::clock::language() == crate::clock::Language::Russian {
+                    format!("Максимальный размер файла — {mb:.2} МБ.")
+                } else {
+                    format!("Max file size is {mb:.2} MB please.")
+                }
+            }
         }
     }
 }
@@ -830,7 +861,10 @@ pub fn is_frame_layer(url: &str) -> bool {
 /// A banner with an animated Discord hash has a matching GIF.
 pub fn moving_banner(url: &str) -> Option<String> {
     let (path, query) = url.split_once(".png?")?;
-    path.rsplit('/').next()?.starts_with("a_").then(|| format!("{path}.gif?{query}"))
+    path.rsplit('/')
+        .next()?
+        .starts_with("a_")
+        .then(|| format!("{path}.gif?{query}"))
 }
 
 #[cfg(feature = "discord")]
@@ -3132,6 +3166,8 @@ pub enum DiscordCommand {
     ShowGame(bool),
     #[cfg(feature = "discord")]
     MusicPlayback(Option<yapfast_discord::own_activity::MusicPlayback>),
+    #[cfg(feature = "discord")]
+    CustomActivity(Option<Box<yapfast_discord::own_activity::CustomPresence>>),
     /// Set how loud the soundboard plays, as Discord keeps it, from 0 to
     /// 100; [`Event::SoundboardVolumeSet`] follows.
     SoundboardVolume(f32),
@@ -3298,6 +3334,12 @@ pub enum DiscordCommand {
     EditHistory {
         room: String,
         item: String,
+    },
+    /// Request additional server member-list slices for `[start, end]` row indices.
+    MemberRange {
+        room: String,
+        start: usize,
+        end: usize,
     },
     /// Clear all logged messages and edit history from memory.
     ClearMessageLog,
@@ -4162,6 +4204,13 @@ pub enum Event {
     ProfileRecent {
         user: String,
         recent: Vec<RecentActivity>,
+    },
+    /// Someone's live Discord presence or active games/media updated.
+    Presence {
+        user: String,
+        presence: Presence,
+        activity: Option<String>,
+        activities: Activities,
     },
     /// The profile Yapfast kept of someone [`DiscordCommand::Profile`] asked
     /// for, to show until [`Event::Profile`] comes.
@@ -5371,7 +5420,7 @@ pub async fn run(
                             command,
                             discord_error
                                 .as_deref()
-                                .unwrap_or(crate::discord_text::NOT_LINKED),
+                                .unwrap_or(crate::discord_text::not_linked()),
                             &events,
                         ),
                     },

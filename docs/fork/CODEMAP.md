@@ -23,14 +23,27 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   Discord, 9 is Plugins. `SettingsFrame` (`:400`) and `SettingsNavigation` show the rail.
   Rows with Discord come from `with-discord` (`:373`); without it,
   `without-discord`.
-- Plugins page: `PluginsSettings` (`ui/settings.slint:1540`) groups behavioral
-  plugins and extensions: Better Animations, Read All Notifications Button,
-  Role Colours Everywhere, Message Logger (with Clear Log), Show Hidden Channels,
-  Don't Show When You're Typing, and an **Experimental** section containing Fake
-  Deafen (`fake_deafen_plugin` in `Layout`, off by default).
+- Plugins page: `PluginsSettings` (`ui/settings.slint`) groups behavioral
+  plugins and extensions: Better Animations (persisted `settings_expanded` and
+  migrated v1 `BetterAnimSettings` in `Layout.anim`, selective 4-tile
+  `AnimPreviewStage` Live Preview, `Server & DM Switch` presets `Slide`/`Iris`/`Whip-Flip`,
+  `Channel Switch` presets `Slide`/`Cube Turn`/`Iris`/`Whip-Flip`, continuous `340 ms`
+  clipped vertical `Cube Turn` showing up to 10 live `outgoing-cube-messages`,
+  directional `Layer Build` menu entrances in `Popup`,
+  composer and voice dock height reveals driven by the Sidebar motion setting,
+  `SlidingPanel` `16 ms` open + fixed `panel-width` without child reflow,
+  full-row `ChannelRow` `Lift`, `Point Bloom`, `MessageContent` entrances under
+  `Popup.fade == false`, settled-state `drop-shadow-blur` gating), built-in
+  `SmoothCaret` (`ui/controls.slint`, `ui/composer.slint`), opt-in High-FPS /
+  Ultra-Smooth Animations (`12 ms` tick / `10 ms` min emoji delay with Software
+  renderer warning & "Open Advanced" button), Read All Notifications Button, Role
+  Colours Everywhere, Message Logger (with Clear Log), Show Hidden Channels, Don't
+  Show When You're Typing, Custom Activity (off by default), and an **Experimental**
+  section containing Fake Deafen (`fake_deafen_plugin` in `Layout`, off by default).
 - Read All button: `ReadAllButton` (`ui/rail.slint:845`) is placed in `ServerRail`
-  below the DM item and above the server list separator. Enabled when
-  `read_all_notifications_button` is on. Dispatches `Action::ReadAllNotifications`
+  below the DM item and above the server list separator. Always renders literal
+  `"read all"` across locales when `read_all_notifications_button` is on.
+  Dispatches `Action::ReadAllNotifications`
   (`crates/yapfast-core/src/application/rooms.rs::mark_all_read`) marking all
   unread guild channels and threads read while excluding DMs.
 - Discord page: `DiscordSettings` (`ui/settings.slint:1450`) with
@@ -54,51 +67,100 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
 ## 2. Theme
 
 - Files: `ui/theme.slint`, `src/ui/theme.rs`, `src/ui/appearance.rs`,
-  `ui/settings.slint`, `docs/themes.md`, `docs/yapfast-ui.md`.
-- `export global Theme` in `ui/theme.slint` lists every colour (rail,
-  sidebar, panel, chat, raised, text, accent, and so on). Widgets read the
-  global; no widget owns a palette.
-- Built-ins: `BuiltIn` (`src/ui/theme.rs:599`) and
-  `BUILT_IN: [BuiltIn; 11]` (`:607`): `yap`, `onyx`, `bonfire`,
-  `catppuccin-mocha`, `dracula`, `nord`, `gruvbox-dark`, `tokyo-night`,
-  `catppuccin-latte`, `rose-pine-dawn`, `sakura`. `Theme` starts at `:26`;
-  `lookup` `:670`, `chosen` `:683`, custom `:731`, `tidy` `:822`,
-  `starts` `:845`, `cards` `:907`.
-- Custom format: `custom_themes` in `layout.json`; each has `id`, `name`,
-  `base`, `dark`, `colours` (for example `{"id":"custom:1","name":"Plum",
-  "base":"yap","dark":true,"colours":{"chat":"#2a1a3a"}}`). Missing colours
-  take the base theme's value. Ids are `custom:N`; `tidy` repairs collisions.
-- Picker: `ThemeCard` (`ui/settings.slint:782`), `ThemeTile` (`:808`), editor
-  rows `:883`, `AppearanceSettings` (`:915`). `src/ui/appearance.rs` wires
-  choose/edit/save/delete to `Layout.theme` and `Layout.custom_themes`.
-  The handler writes `layout.json` immediately.
+  `src/icon.rs`, `src/tray.rs`, `ui/yapfast/window-bar.slint`, `ui/settings.slint`,
+  `docs/themes.md`, `docs/yapfast-ui.md`.
+- `export global Theme` and `export global ThemeStyle` in `ui/theme.slint`
+  define colours and scalar geometry tokens (`font-family`, `panel-radius`,
+  `card-radius`, `button-radius`, `input-radius`, `panel-gap`, `window-pad`,
+  `border-width`, `panel-border-width`, `rail-radius`, `server-tile-radius`,
+  `avatar-radius-ratio` (kept at `0.5` across all `UI_THEMES`), `activity-radius`,
+  `button-style`, `nav-indicator-style`, `show-dividers`, `compact-density`,
+  `flat-surfaces`, `footer-height`, `footer-pad`, `rail-full-height`, `night-chrome`,
+  `scrollbar-width`, `subtle-control-borders`, `separate-chat-header`,
+  `header-height`, `full-width-header`, `rail-cards`, `square-scrollbars`,
+  `focus-only-input-borders`, `mac-window-controls`, `spotify-dock`,
+  `server-accent-ring`, `server-tile-border`, `fluent-elevation`, `accent-headings`,
+  `github-headers`, `message-dividers`, `flat-monolith`). Scrollbars use slim `4 px`
+  thumbs by default (`accent-headings` violet tinting; `square-scrollbars` uses flush
+  `12 px` square grey bars).
+  Rail/folder hover `Accent Sweep` bars are skipped when `server-tile-border` or
+  `server-accent-ring` is active; `Dark+` uses `#1b1b1d`/`#18181b` grounds with
+  lighter `#2c2b2f` content-sized author-group message islands (`message-cards: true`,
+  `message-inset: 12 px`, `message-group-gap: 10 px`, outer perimeter `1 px` borders),
+  recessed matte embeds/code/files, `#bb86fc`/`#cdaef3` pink-lavender labels
+  (`accent-headings`), subtle control borders (`subtle-control-borders`), and aligned
+  `56 px` floating footer (`footer-pad: 8 px`); `DiscordNight` pairs `#111111` chat,
+  matching `#161616` left sidebar + right `MemberPanel`, seamless `#1b1b1b`
+  rail/`VoiceDock`/account/`composer` (`night-chrome` + `flat-monolith`, borderless
+  panels), a warm yellow-amber `#f5c542` accent (`#141208` `on-accent`, `#f8cf5d`
+  links), centered role headings with full-width underlines, and a compact
+  `4 px` `Theme.sidebar` `ProfileCard` + matte `AccountPopover` with centered header,
+  `2 px` left-barred `ROLE` chips, `NOTE`, and flush `Theme.sunken` bottom message bar;
+  `Midnight` uses inverted slate hierarchy (`#14161d` dark panels over `#1e212b` `12 px`
+  gaps/inputs) with zero panel/control/divider borders (`border-width: 0`,
+  `panel-border-width: 0`, `show-dividers: false`), `separate-chat-header`, standard
+  aligned channel rows (no left selection dot), and `focus-only-input-borders`,
+  with an inset composer and a muted teal default folder colour; `System24` uses
+  non-overlapping `18 px` embedded `TuiHeaderBar` ribbons (`[SERVERS]`, `[CHANNELS]`,
+  `[MEMBERS]`, `[CHAT]`, `[+]`), inline `>_` terminal composer prompt, unified
+  `Inter Variable` body/Cyrillic typography with `"Consolas"` restricted to TUI
+  headers/headings, softened glare-free emerald `#58b88a` palette,
+  and a signature mini-preview (`style-kind: 5`); and `spotify-dock` docks a
+  full-width `104 px` bottom bar (`Theme.rail` with `Theme.edge` seam) + `VoiceDock`
+  with an optically centered `play.svg` inside the `60×60 px` music-only SMTC player
+  (`MediaPlayer` + `SmtcController` in `crates/yapfast-core/src/activity/windows_smtc.rs` +
+  `src/ui/games.rs`) opposite a centered `50 px` pill composer (`25 px` radius),
+  collapsing the right composer reserve and expanding `StageView`/`MemberPanel` down on
+  non-composer views cleanly with `Looks.better-animations` (`180 ms` / `0 ms` snap).
+  The sidebar and workspace have separate `60 px` headers (`Theme.raised`), and the
+  right header joins chat and dock (`full-width-header`) carrying a `46 px`
+  `spotify-profile-pill` (`Theme.chat`), splitting `ServerRail` into `Theme.panel` cards
+  (`rail-cards`) with opaque `Theme.hover` / `Theme.line` folder surfaces, `square-scrollbars`,
+  and `focus-only-input-borders`. Across all non-TUI themes, category and member headings
+  render in natural case using bundled `Inter Variable` (`12 px`, weight `600`).
+- Custom UI themes vs palettes: `UI_THEMES` (`[UiTheme; 6]`: `default`,
+  `dark-plus`, `discord-night`, `spotify-discord`, `midnight`, `system24`) store structural styles in `Layout.ui_theme`
+  (migrating legacy `layout.json` files automatically, including retired layouts ->
+  `"default"` / `"bonfire"`) independently of `BUILT_IN` / `custom_themes` colour palettes in
+  `Layout.theme`, rendered by signature mini-previews in `UiThemeTile`
+  (`style-kind: 0..=5`). All signature chrome reads `Theme.*` tokens (except Midnight's
+  3 macOS window traffic-light dots) so palette changes recolor any custom UI theme intact.
+- Live Windows icons (`src/icon.rs`, `src/tray.rs`): `reapply_window_icon`
+  applies both `SendMessageW(WM_SETICON)` and `SetClassLongPtrW` (`DestroyIcon`
+  cleanup on replace); `preview_theme` updates only in-memory window/tray icons
+  during live colour edits, while `apply_theme` writes 5-size `v2-*.ico`
+  (`16/32/48/64/256`) for `.lnk` shortcuts, prunes old `.ico` files on successful
+  refresh, and calls `SHChangeNotify`; `WindowBar` renders themed `logo.svg`.
+- Picker: `UiThemeTile` and `ThemeTile` in `ui/settings.slint`; `src/ui/appearance.rs`
+  persists `Layout.ui_theme`, `Layout.theme`, and `Layout.custom_themes`.
 
 ## 3. i18n status
 
-- Status: no internationalisation yet. `rg` finds no `@tr(` in `ui/` or
-  `src/`, and no `gettext`/`translations` configuration in
-  `crates/yapfast-ui/build.rs`. Every visible string is a literal in
-  `.slint` (for example `SettingsTitle { text: "Appearance"; }`) or in Rust
-  UI refresh/formatting code.
-- Build: `crates/yapfast-ui/build.rs` calls
-  `slint_build::compile_with_config("../../ui/yapfast.slint",
-  CompilerConfiguration::new().with_style("fluent".into()))`. There is no
-  `with_bundled_translations(...)`, no `translations/` directory, and no
-  `init_translations!`.
-- Pinned Slint support: the git Slint 1.19 checkout used by Cargo supports
-  bundled translations. `slint_build::CompilerConfiguration::with_bundled_translations`
-  (`api/rs/build/lib.rs:226`) expects
-  `translations/<lang>/LC_MESSAGES/<crate>.po`; the public runtime side is
-  `select_bundled_translation` and `update_all_translations` (names from the
-  Slint API; exact calls are UNVERIFIED in this checkout). The `gettext`
-  Cargo feature exists but is not enabled by
-  `crates/yapfast-ui/Cargo.toml`.
-- Vendored runtime: `vendor/i-slint-core/translations.rs` has `translate`,
-  `TranslationsBundled`, `select_bundled_translation`, the bundled-frame and
-  plural APIs, and `mark_translations_dirty`; `tr` is an optional dependency
-  (`vendor/i-slint-core/Cargo.toml:117`). The vendored core is patched into
-  the build through `[patch."https://github.com/slint-ui/slint"]`.
-- UNVERIFIED: no translation has been built or loaded in this checkout.
+- Status: runtime English (`"en"`) / Russian (`"ru"`) localisation is built
+  without Slint `gettext` bundles.
+  - Core/formatting: `yapfast_core::clock::{Language, set_language, language, tr}`
+    stores the process-wide active `AtomicU8` (`LANGUAGE`, defaulting to
+    `English`), localizes relative/calendar timestamps, notices, activity
+    headings, member status notes, and `application.rs` / `chat.rs` /
+    `discord_text.rs` / `discord.rs` / `voice.rs` user-facing strings.
+  - UI layer: `ui/theme.slint` exports global `I18n` (`in-out property <bool> ru`,
+    `t(en, ru)`, and `plural(count, en-one, en-many, ru-one, ru-few, ru-many)`),
+    bound in `ui/yapfast.slint` (`Layout.language: Option<String>` in
+    `src/ui.rs`, persisted on save via `src/ui/callbacks.rs`). `src/ui/i18n.rs`
+    and `src/ui/messages.rs` / `src/ui/server_settings.rs` / `src/ui/refresh.rs`
+    handle Russian plural rules and audit-action translations.
+  - Live switching: toggling `LANGUAGE` (`English` / `Русский`) in
+    `AppearanceSettings` updates `I18n.ru`, `clock::LANGUAGE`, `ui_themes` cards,
+    and the window title immediately without restarting.
+  - Plugins title invariant: all 9 top-level toggle titles in `PluginsSettings`
+    (`ui/settings.slint`) remain strictly in English (`Better Animations`,
+    `Read All Notifications Button`, `Role colours everywhere`, `Message logger`,
+    `Show Hidden Channels`, `Don't Show When You're Typing`, `Custom Activity`,
+    `Server Member Count`, `Fake Deafen`) while section headings, sub-controls,
+    and descriptions localize to RU/EN.
+- Pinned Slint compiler support (`with_bundled_translations`) in
+  `crates/yapfast-ui/build.rs` and `vendor/i-slint-core/translations.rs` remains
+  unused.
 
 ## 4. Friends, requests, profiles
 
@@ -119,6 +181,9 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   `Action::ShowProfile` (`:2149`); both reach
   `Application::show_profile` (`crates/yapfast-core/src/application/profiles.rs:8`).
   `Action::ShowDmProfile` opens the DM's profile panel.
+- `ProfileCard` (`ui/people.slint`) and `AccountPopover` (`ui/yapfast/account-popover.slint`)
+  display profile badges in a 2x7 wrapped grid (up to 14 badges before a `+N`
+  expand toggle, gating unshown items with `if index < badge-grid.shown:`).
 - A friend request has no profile popup today: clicking opens the request
   conversation/DM (`open`), not the person card.
 
@@ -183,11 +248,12 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   toggle between Mute and Deafen when enabled in Plugins settings), `IncomingCall`
   (`:1069`), `StreamPip` (`:581`).
   Voices also appear in the rail and in `ui/people.slint`.
-- Menus: `src/ui/menus.rs::menu` (`:78`), `voice_target` (`:518`),
-  `move_rows` (`:524`), `choose` (`:810`); bindings
-  `on_prepare_menu`/`on_choose_menu` (`src/ui/callbacks.rs:1034`, `:1061`).
-  `Application::person_choices` and `voice_person_choices` are in
-  `crates/yapfast-core/src/application/members.rs`.
+- Menus & channel creation: `src/ui/menus.rs::menu` (`:78`), `voice_target`,
+  `move_rows`, `choose`; `Application::category_choices` and `new_channel`
+  (`crates/yapfast-core/src/application/places.rs`), `service.rs::create_channel`
+  (omitting empty `permission_overwrites` and pushing `Request::PutChannel`
+  immediately), `RoomList` empty-area right-click (`open-empty-menu`), and
+  `Application::person_choices` / `voice_person_choices` (`members.rs`).
 - Permissions: core `Application::may` (`application/server.rs:121`),
   `may_in_server` (`:160`), `outranks` (`:172`), `may_grant` (`:193`);
   Discord `server_permissions` (`ready.rs:1046`),
@@ -203,6 +269,12 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
 
 - Files: `ui/messages.slint`, `src/ui/messages.rs`, `src/ui/refresh.rs`,
   `crates/yapfast-core/src/chat.rs`, `ui/controls.slint`.
+- The native ListView retains measured heights in `vendor/i-slint-core/model/repeater.rs`. It uses
+  measured prefixes for the scrollbar and remeasures changed rows while
+  retaining the existing history anchor and jump behavior.
+- Navigation labels keep Unicode for platform font fallback. `src/emoji_font.rs`
+  gives Segoe UI Emoji priority on Windows while `src/emoji_text.rs`
+  maps message content to the bundled Twemoji private-use glyphs.
 - `MessageRow` (`ui/messages.slint:732`) includes `author`, `sender`,
   `color`/`has-color`, `name-style`, `bot`, `tag`, reply fields, and
   `author-styled`/`time-styled` for selectable text. The name is drawn with
@@ -269,11 +341,32 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   (`:669`) with large/small pictures and elapsed/left time; profile Activity
   tab (`:1140`); friend rows show an activity line
   (`ui/friends.slint:220`).
-- Pictures: `PictureStore` global (`ui/controls.slint:241`) with
-  `picture(url, revision)`, `request(url)`, `animated`, `frames`, `delays`,
-  `plays`; implemented around `src/ui/callbacks.rs:621-642` and
-  `src/ui/pictures.rs` (`picture` `:230`). `Picture`/`Motion` components hold
-  animation frames and stop timers when held (`ui/controls.slint:257`).
+- Pictures & memory bounds: `PictureStore` global (`ui/controls.slint`) wired
+  to `src/ui/pictures.rs` (`Previews` 3 MiB cap, `MAX_GLOBAL_CURSORS = 8` cross-animation
+  decoder budget, `sweep_now()` on room switch, focus loss, and window detach),
+  `Application::trim_offscreen_pictures_inner` (`KEPT_PICTURE_BYTES = 10 MiB`,
+  `ROOM_SWITCH_TRIM_BYTES = 3 MiB`, `LARGE_BANNER_TRIM_BYTES = 4 MiB`,
+  `MAX_OFFSCREEN_EMOJI = 64` / 2 MiB off-screen custom emoji cap, `shrink_to_fit()`
+  on over-allocated picture tables, and `activity_panel_pictures` +
+  `small_picture`-normalized activity thumbnail retention in `application.rs`),
+  `PREVIEW_CACHE_BYTES = 4 MiB` (`discord_text/channels.rs`),
+  `vendor/i-slint-renderer-skia` caps (`16 MiB` global resource cache, `6 MiB` font
+  cache, `28 MiB` Ganesh `DirectContext` cache, 15s throttled `ScratchResourcesOnly`
+  cleanup, synchronous `Window::purge_caches()` clearing Slint `image_cache`/
+  `layer_cache`/`path_cache`/`box_shadow_cache`/`text_layout_cache`/`partial_rendering_state`/
+  `FONT_CACHE`/`IMAGE_CACHE`, WGPU `DirectContext` + `device.poll`, and `skia_safe::graphics::purge_all_caches()`
+  alongside `drop_window`), `emoji_animation::Animations::sync` stopping repeating timers
+  when `!playing && decoding.is_empty()`, `src/ui/visibility.rs` 4 s debounced Windows 11
+  minimized/occluded low-memory mode (polling `OCCLUSION_POLL_INTERVAL = 2s` only while
+  unfocused+visible+unminimized, backing off to `OCCLUSION_LOW_MEMORY_POLL_INTERVAL = 5s`
+  in `Phase::LowMemory`, and stopping completely when focused or minimized) pausing
+  `Motion.surface-paused`/UI clocks without hiding taskbar or `Alt+Tab` presence,
+  `ui/voice.slint` gating `CallLinkCard` measure timers on `!Motion.surface-paused`,
+  `MediaHeapState.settings_open` idle release, `MAX_PRESENCE_CACHE = 512`
+  (`yapfast-discord/src/service.rs`), and `KEPT_NAMES = 64` (`catalog.rs`).
+- Activity Priority UI (`src/ui/games.rs`, `ui/settings.slint`): `DetectedAppRow`
+  with `32x32` rounded icons (cached Win32 `.exe` icons from `game_detection.rs`),
+  omitted redundant `GAME`/path metadata, and voice-participant-style DnD.
 
 ## 11. Go Live and watching streams
 
@@ -288,8 +381,30 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   `StreamServer` (`stream.rs:13-35`). The worker is a child process:
   `Job` (`stream_worker.rs:76`), `Worker::share` (`:1417`),
   `glance` (`:1444`), `watch` (`:1458`), `play` (`:1481`), `run` (`:357`).
-  Frames go through shared `Frames`; preview/watch sizes are constants in
-  that file.
+  Frames go through shared `Frames`; `crates/yapfast-core/src/picture.rs`
+  (`I420::scale_into` / `yapfast_i420_scale` backed by `native/picture.c`) and
+  `stream_worker.rs` reuse persistent `I420Buffer` allocations across captures
+  and preview/share scaling instead of per-frame heap reallocations. Preview/watch
+  sizes are constants in `stream_worker.rs`.
+- Watch resilience & StreamPip: `discord_voice.rs` implements capped backoff
+  auto-reconnect for `Watch` (with worker generation IDs, 5 s broadcaster-absent
+  grace, and `GatewayGrace` surviving 30 s transient outages/session moves via
+  isolated `Discord::voice_live`), 60 s healthy budget reset and
+  keyframe/keepalive hardening for `Share`, and `Action::GoToCall` clears
+  `voice_chat = false` so `StreamPip` always restores the call stage.
+  `stream_worker::watch` escalates frozen video (timed via `stall_started_at`,
+  respecting `Control::StreamPaused`) across 3 s (`PLI`+`FIR`), 6 s
+  (`reset_video_pipeline`), and 12 s (`ReconnectWatch`); `voice_connection.rs`
+  enforces `op 6 HEARTBEAT_ACK` / `IO_TIMEOUT` write deadlines and ignores
+  transient `WSAECONNRESET` UDP errors, while `stream_connection.rs` and
+  `dave.rs` recover DAVE epoch transitions, persistent decrypt failures, and
+  audio-only video blackouts. `StreamOpenings` isolates per-stream deadlines and
+  `Tracker` keeps `voice` states on `GuildDelete { unavailable: true }`.
+- Activity Priority & Custom Activity: `yapfast_core::activity::ActivityManager`
+  supports unified `priority_order`, `CustomActivity` (`Playing`, `Listening`,
+  `Watching`, `Competing`, `Streaming`), and `own_activity::CustomPresence` in
+  `service/session.rs`, wired via `ui/icons/grip-vertical.svg` and
+  `Settings -> Plugins / Game activity`.
 - Core state: `AppState.pending_watch: Option<(String, String)>`
   (`application.rs:538`) holds at most one stream to watch; `ShowVoicePerson`
   (`:2091`) starts a watch or shows the call; the pending watch is cleared on
@@ -341,9 +456,14 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   centered single-column modal (~600px wide) with banner, avatar overlay,
   display name and pronouns editing with pencil icons, compact Rich Presence /
   game activities directly beneath the username/pronouns, bio editing, member since,
-  and a compact "Customize" dialog (`ProfileCustomize`) for advanced customization
-  (nameplates, decorations, name styles, profile themes). Ordinary profile viewers
-  (`ProfileCard`) remain unchanged.
+  and a `264px` "Main Profile" customization column (`ProfileCustomize`) for
+  advanced customization (nameplates, decorations, name styles, profile themes).
+  Ordinary profile viewers (`ProfileCard` in `ui/people.slint` and
+  `ui/server.slint`) display resolved `RECENT ACTIVITY` game icons via
+  `ShowcasePicture`, backed by `Discord::recent_activity` batch lookup
+  (`/applications/public` -> `/games`) and `Application::pictures_on_screen`
+  retention (which also retains active server banners beside `header-box`
+  `changed banner-url` requests).
 
 ## 13. Tests and the fake Discord
 

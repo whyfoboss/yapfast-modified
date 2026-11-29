@@ -599,6 +599,11 @@ impl Window {
         self.0.set_minimized(minimized);
     }
 
+    /// Releases cached CPU and GPU rendering resources without hiding or destroying the window.
+    pub fn purge_caches(&self) {
+        self.0.purge_caches();
+    }
+
     /// The area of the window covered by the software keyboard is changing (animated).
     #[doc(hidden)]
     pub fn set_virtual_keyboard(

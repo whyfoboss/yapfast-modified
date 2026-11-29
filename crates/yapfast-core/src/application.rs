@@ -121,7 +121,12 @@ use profiles::{dm_profile, keep_board, names_games, same_board};
 const MENTION_SUGGESTIONS: usize = 8;
 const MENTION_GROUPS: usize = 4;
 
-const STOPPED: &str = "The connection has stopped. Restart Yapfast to restore your session.";
+fn stopped_notice() -> &'static str {
+    crate::clock::tr(
+        "The connection has stopped. Restart Yapfast to restore your session.",
+        "Соединение остановлено. Перезапустите Yapfast для восстановления сеанса.",
+    )
+}
 
 /// Reactions offered before someone has used any, in order.
 pub const DEFAULT_REACTIONS: [&str; 4] = ["👍", "❤️", "😂", "🎉"];
@@ -872,11 +877,11 @@ impl AppState {
             {
                 return Some((target.to_owned(), msg));
             }
-            if let Some(hit) = self
-                .search
-                .as_ref()
-                .and_then(|s| s.results.iter().find(|h| h.room == target && h.message.item == item))
-            {
+            if let Some(hit) = self.search.as_ref().and_then(|s| {
+                s.results
+                    .iter()
+                    .find(|h| h.room == target && h.message.item == item)
+            }) {
                 return Some((hit.room.clone(), &hit.message));
             }
             return None;
@@ -1100,6 +1105,15 @@ impl AppState {
             .and_then(|room| self.typing.get(room))
             .map(Vec::as_slice)
             .unwrap_or_default();
+        if crate::clock::language() == crate::clock::Language::Russian {
+            return match names {
+                [] => String::new(),
+                [one] => format!("{one} печатает..."),
+                [one, two] => format!("{one} и {two} печатают..."),
+                [one, two, three] => format!("{one}, {two} и {three} печатают..."),
+                _ => "Несколько человек печатают...".into(),
+            };
+        }
         match names {
             [] => String::new(),
             [one] => format!("{one} is typing..."),
@@ -1156,13 +1170,18 @@ impl AppState {
         }
         // Someone in a Discord voice channel, as it lists them, the open
         // one's first; their profile fills in the rest.
-        if let Some(person) = self
+        if let Some((guild, person)) = self
             .selected_room()
             .into_iter()
             .chain(self.rooms.iter().map(Arc::as_ref))
-            .flat_map(|room| &room.people)
-            .find(|person| person.id == user)
+            .find_map(|room| {
+                room.people
+                    .iter()
+                    .find(|person| person.id == user)
+                    .map(|person| (&room.id, person))
+            })
         {
+            let (presence, activity, activities) = self.cached_person_presence(user);
             return Some(ChatMember {
                 bot: false,
                 id: user.to_owned(),
@@ -1170,14 +1189,49 @@ impl AppState {
                 username: None,
                 role: Role::Member,
                 avatar: person.avatar.clone(),
-                decoration: None,
+                decoration: self.cached_person_decoration(guild, user),
                 nameplate: None,
                 style: None,
                 group: None,
-                presence: None,
+                presence,
                 color: None,
-                activity: None,
-                activities: Default::default(),
+                activity,
+                activities,
+                roles: Default::default(),
+                timed_out_until: None,
+                tag: None,
+                group_icon: None,
+                role_icon: None,
+                boosting_since: None,
+            });
+        }
+        if let Some(person) = self
+            .voice
+            .participants
+            .iter()
+            .find(|person| person.id == user)
+        {
+            let (presence, activity, activities) = self.cached_person_presence(user);
+            let decoration = self
+                .voice
+                .room
+                .as_deref()
+                .and_then(|room| self.cached_person_decoration(room, user));
+            return Some(ChatMember {
+                bot: false,
+                id: user.to_owned(),
+                name: person.user.clone(),
+                username: None,
+                role: Role::Member,
+                avatar: person.avatar.clone(),
+                decoration,
+                nameplate: None,
+                style: None,
+                group: None,
+                presence,
+                color: person.color,
+                activity,
+                activities,
                 roles: Default::default(),
                 timed_out_until: None,
                 tag: None,
@@ -1217,6 +1271,47 @@ impl AppState {
             role_icon: None,
             boosting_since: None,
         })
+    }
+
+    fn cached_person_presence(
+        &self,
+        user: &str,
+    ) -> (
+        Option<crate::chat::Presence>,
+        Option<String>,
+        crate::chat::Activities,
+    ) {
+        if let Some(friend) = self.friends.iter().find(|friend| friend.id == user) {
+            return (
+                friend.presence,
+                friend.activity.clone(),
+                friend.activities.clone(),
+            );
+        }
+        if let Some(dm) = self
+            .rooms
+            .iter()
+            .find(|room| room.direct && room.person.as_deref() == Some(user))
+            && (dm.presence.is_some() || dm.activity.is_some() || !dm.activities.is_empty())
+        {
+            return (dm.presence, dm.activity.clone(), dm.activities.clone());
+        }
+        (None, None, Default::default())
+    }
+
+    fn cached_person_decoration(&self, room: &str, user: &str) -> Option<Arc<str>> {
+        if self.discord_user.as_deref() == Some(user) {
+            return self.account_decoration.clone();
+        }
+        #[cfg(feature = "discord")]
+        if let Some(names) = self.discord_names.as_ref() {
+            let guild = discord::parse_room(room)
+                .map(|(guild, _)| guild)
+                .filter(|guild| *guild != yapfast_discord::ready::PRIVATE);
+            return names.read().decoration(guild, user);
+        }
+        let _ = room;
+        None
     }
 
     /// Who and what a message in the selected room may mention: its members, those
@@ -1439,14 +1534,18 @@ impl AppState {
     /// Explicit human-readable label for a search scope (`Server: ...`, `DM: ...`, etc.).
     pub fn search_place_label(&self, place: &str) -> String {
         if let Some(server) = self.servers.iter().find(|s| s.id == place) {
-            return format!("Server: {}", server.name);
+            return format!("{}: {}", crate::clock::tr("Server", "Сервер"), server.name);
         }
         if let Some(room) = self.rooms.iter().find(|r| r.id == place) {
             if room.direct {
                 if room.participants.len() > 2 || (room.person.is_none() && room.members > 2) {
-                    return format!("Group DM: {}", room.name);
+                    return format!(
+                        "{}: {}",
+                        crate::clock::tr("Group DM", "Групповые ЛС"),
+                        room.name
+                    );
                 }
-                return format!("DM: {}", room.name);
+                return format!("{}: {}", crate::clock::tr("DM", "ЛС"), room.name);
             }
             return format!("#{}", room.name);
         }
@@ -1792,7 +1891,10 @@ pub enum Action {
         index: usize,
     },
     /// Show an item's image attachment large.
-    ViewImage { item: String, index: usize },
+    ViewImage {
+        item: String,
+        index: usize,
+    },
     /// Show an image from a specific room (such as an unopened channel search hit).
     ViewImageInRoom {
         room: String,
@@ -2049,7 +2151,16 @@ pub enum Action {
     /// Ask Discord for server members matching a search filter prefix (`from:`/`mentions:`).
     SearchFilterMembers(String),
     /// Report the currently visible `[start, end)` result indices so previews load lazily.
-    SearchViewport { start: usize, end: usize },
+    SearchViewport {
+        start: usize,
+        end: usize,
+    },
+    /// Report visible `[start, end]` member-list row indices so rows past the
+    /// first 100 are subscribed lazily.
+    MembersViewport {
+        start: usize,
+        end: usize,
+    },
     /// Load the next page of the search's results.
     MoreResults,
     SearchStartAt(String),
@@ -2358,6 +2469,10 @@ pub enum Action {
     UnmuteOnJoin,
     /// Deafen as a call connects, as a preference asks; quietly too.
     DeafenOnJoin,
+    /// Enable or disable the experimental Fake Deafen plugin, clearing active or pending state when disabled.
+    SetFakeDeafenPlugin(bool),
+    /// Toggle Fake Deafen based on the latest desired target rather than a stale voice snapshot.
+    ToggleFakeDeafen,
     /// List Discord channels this account can't see, locked.
     ShowHiddenChannels(bool),
     /// Whether new replies notify the person they reply to.
@@ -2512,6 +2627,11 @@ pub struct Application {
     /// How many pictures other than custom emoji were kept the last time
     /// those off screen went.
     pictures_kept: usize,
+    /// Decoded bytes of non-emoji pictures currently in `AppState::pictures`.
+    non_emoji_picture_bytes: usize,
+    /// Decoded bytes of non-emoji pictures remaining protected after the last trim,
+    /// preventing redundant O(N) trims on every arrival while on-screen media stays large.
+    pictures_kept_bytes: usize,
     /// Decoded bytes of large banners added since the last off-screen trim.
     large_banner_arrivals: usize,
     /// How many of the pictures kept are custom emoji, which stay.
@@ -2526,6 +2646,7 @@ pub struct Application {
     #[cfg(feature = "discord")]
     emoji_cache_current: bool,
     /// The server icons fetched ahead, so each is fetched once.
+    #[cfg(feature = "discord")]
     server_icons_prefetched: HashSet<String>,
     /// Names searched for in the selected room, lowercased.
     searched: HashSet<String>,
@@ -2551,6 +2672,12 @@ pub struct Application {
     sent_draft: Option<String>,
     /// The files sent with it, which leave the composer once sent.
     sent_files: Vec<PathBuf>,
+    /// Tracks whether the Fake Deafen plugin was explicitly disabled so stale in-flight
+    /// activations cannot stick after disabling the toggle.
+    fake_deafen_plugin_disabled: bool,
+    /// Desired Fake Deafen target while waiting for `Event::Voice` confirmation so rapid
+    /// toggles alternate reliably instead of reading a stale snapshot.
+    fake_deafen_desired: Option<bool>,
     /// The message [`Action::Jump`] or [`Action::JumpToUnread`] brings into
     /// view once the timeline has it.
     seeking: Option<Seeking>,
@@ -2571,6 +2698,8 @@ pub struct Application {
     /// member list as they were left, shown again at once on going back
     /// while the backend sends them afresh.
     shown: Vec<Shown>,
+    /// Last member-list viewport chunk range sent for the open channel.
+    last_member_range: Option<(String, usize, usize)>,
 }
 
 /// A message to someone, held until their DM is open and ready to send.
@@ -2607,10 +2736,10 @@ const KEPT_PICTURES: usize = 256;
 /// Total decoded RGBA bytes of non-emoji pictures kept across channels and profiles.
 const KEPT_PICTURE_BYTES: usize = 10 * 1024 * 1024;
 /// Trim off-screen pictures on room switch, profile close, or search close above this size.
-const ROOM_SWITCH_TRIM_BYTES: usize = 4 * 1024 * 1024;
+const ROOM_SWITCH_TRIM_BYTES: usize = 3 * 1024 * 1024;
 /// A few banners can outweigh hundreds of avatars before the count limit trips.
 const LARGE_BANNER_BYTES: usize = 256 * 1024;
-const LARGE_BANNER_TRIM_BYTES: usize = 6 * 1024 * 1024;
+const LARGE_BANNER_TRIM_BYTES: usize = 4 * 1024 * 1024;
 /// Timeline rows either side of those on screen whose avatars stay when
 /// pictures go.
 const PICTURED_AROUND: usize = 30;
@@ -2643,6 +2772,14 @@ fn pictures_on_screen<'a>(
         .iter()
         .filter(move |_| list_avatars)
         .filter_map(|server| server.icon.as_deref())
+        .chain(match &state.navigation {
+            Navigation::Server(id) => state
+                .servers
+                .iter()
+                .find(|server| &server.id == id)
+                .and_then(|server| server.banner.as_deref()),
+            Navigation::DirectMessages => None,
+        })
         .chain(state.account_avatar.as_deref())
         .chain(cosmetics.decoration(state.account_decoration.as_deref()))
         .chain(
@@ -2839,10 +2976,44 @@ fn pictures_on_screen<'a>(
                             profile
                                 .servers
                                 .iter()
+                                .filter(move |_| view.large)
                                 .flat_map(|server| [&server.icon, &server.banner]),
                         )
-                        .chain(profile.friends.iter().map(|friend| &friend.avatar))
+                        .chain(
+                            profile
+                                .friends
+                                .iter()
+                                .filter(move |_| view.large)
+                                .map(|friend| &friend.avatar),
+                        )
+                        .chain(
+                            profile
+                                .recent
+                                .iter()
+                                .filter(move |_| view.large && view.activity_open)
+                                .map(|entry| &entry.picture),
+                        )
+                        .chain(
+                            profile
+                                .widgets
+                                .iter()
+                                .filter(move |_| view.large && view.board_open)
+                                .flat_map(|widget| widget.games.iter().map(|game| &game.icon)),
+                        )
+                        .chain(
+                            match &profile.wishlist {
+                                crate::chat::Wishlist::Loaded(items)
+                                    if view.large && view.wishlist_open =>
+                                {
+                                    items.as_slice()
+                                }
+                                _ => &[],
+                            }
+                            .iter()
+                            .map(|item| &item.picture),
+                        )
                         .filter_map(Option::as_deref)
+                        .chain(profile_activity_pictures(profile))
                         .chain(cosmetics.decoration(profile.decoration.as_deref()))
                         .chain(tag_badge(cosmetics, &profile.tag))
                         .chain(
@@ -2948,6 +3119,67 @@ fn pictures_on_screen<'a>(
                 .flat_map(NewDm::people)
                 .filter_map(|person| person.avatar.as_deref()),
         )
+        .chain(activity_panel_pictures(state).filter(move |_| list_avatars))
+}
+
+#[cfg(feature = "discord")]
+fn profile_activity_pictures(profile: &chat::Profile) -> impl Iterator<Item = &str> {
+    profile
+        .activities
+        .iter()
+        .flat_map(|act| [act.large_image.as_deref(), act.small_image.as_deref()])
+        .flatten()
+}
+
+#[cfg(not(feature = "discord"))]
+fn profile_activity_pictures(_profile: &chat::Profile) -> impl Iterator<Item = &str> {
+    std::iter::empty()
+}
+
+#[cfg(feature = "discord")]
+fn activity_panel_pictures(state: &AppState) -> impl Iterator<Item = &str> {
+    let in_channel = state
+        .selected_room()
+        .filter(|room| !room.direct && !room.forum)
+        .filter(|_| !state.activity_cards_hidden);
+    let room_server =
+        in_channel.and_then(|room| discord::parse_room(&room.id).map(|(server, _)| server));
+    let people = state
+        .activity_people
+        .iter()
+        .filter(move |(asked, _)| {
+            room_server.is_some()
+                && discord::parse_room(asked).map(|(server, _)| server) == room_server
+        })
+        .flat_map(|(_, people)| people.iter())
+        .map(|person| &*person.avatar)
+        .filter(|url| !url.is_empty());
+    let feed = state
+        .activity_feed
+        .iter()
+        .filter(move |_| in_channel.is_some())
+        .filter_map(|entry| entry.picture.as_deref());
+    let member_activities = state
+        .members
+        .iter()
+        .filter(move |_| in_channel.is_some())
+        .flatten()
+        .flatten()
+        .flat_map(|member| member.activities.iter())
+        .flat_map(|activity| {
+            [
+                activity.large_image.as_deref(),
+                activity.small_image.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+        });
+    people.chain(feed).chain(member_activities)
+}
+
+#[cfg(not(feature = "discord"))]
+fn activity_panel_pictures(_state: &AppState) -> impl Iterator<Item = &str> {
+    std::iter::empty()
 }
 
 /// The address of the picture of a server tag's badge.
@@ -2957,14 +3189,36 @@ fn tag_badge(cosmetics: Cosmetics, tag: &Option<chat::ServerTag>) -> Option<&str
 
 /// Discord's CDN keeps custom emoji under /emojis/.
 fn profile_art_visible(state: &AppState, url: &str) -> bool {
-    state.profile.iter().chain(&state.panel_profile).any(|view| {
-        view.profile.frame.iter().any(|layer| layer.src == url)
-            || view.profile.banner.as_deref().and_then(chat::moving_banner).as_deref() == Some(url)
-    })
+    state
+        .profile
+        .iter()
+        .chain(&state.panel_profile)
+        .any(|view| {
+            view.profile.frame.iter().any(|layer| layer.src == url)
+                || view
+                    .profile
+                    .banner
+                    .as_deref()
+                    .and_then(chat::moving_banner)
+                    .as_deref()
+                    == Some(url)
+        })
 }
 
 fn is_custom_emoji(url: &str) -> bool {
     url.contains("/emojis/")
+}
+
+fn animated_collectible_sibling(url: &str) -> Option<String> {
+    if let Some(base) = url.strip_suffix("/static")
+        && url.contains("/collectibles-shop/")
+    {
+        return Some(format!("{base}/animated"));
+    }
+    if url.contains("/avatar-decoration-presets/") && url.contains("passthrough=false") {
+        return Some(url.replacen("passthrough=false", "passthrough=true", 1));
+    }
+    None
 }
 
 /// A closed channel's recent message metadata, ready to show on reopening.
@@ -3050,7 +3304,13 @@ impl Application {
             .partition(|url| shown.contains(&url.as_str()) || profile_art_visible(state, url));
         self.effect_pictures = kept;
         for url in &gone {
-            self.state.pictures.remove(url);
+            if let Some(removed) = self.state.pictures.remove(url)
+                && !is_custom_emoji(url)
+            {
+                self.non_emoji_picture_bytes = self
+                    .non_emoji_picture_bytes
+                    .saturating_sub(removed.rgba.len());
+            }
             self.requested_pictures.remove(url);
         }
         if !gone.is_empty() {
@@ -3237,8 +3497,8 @@ impl Application {
             return;
         }
         let emoji = is_custom_emoji(&url);
-        let profile_art = chat::is_frame_layer(&url)
-            || (url.contains("/banners/") && url.contains(".gif?"));
+        let profile_art =
+            chat::is_frame_layer(&url) || (url.contains("/banners/") && url.contains(".gif?"));
         if profile_art && !profile_art_visible(&self.state, &url) {
             self.requested_pictures.remove(&url);
             return;
@@ -3250,13 +3510,33 @@ impl Application {
         if url.contains("/banners/") && bytes >= LARGE_BANNER_BYTES {
             self.large_banner_arrivals = self.large_banner_arrivals.saturating_add(bytes);
         }
-        if self.state.pictures.insert(url, picture).is_none() && emoji {
-            self.emoji_pictures += 1;
+        match self.state.pictures.insert(url, picture) {
+            None => {
+                if emoji {
+                    self.emoji_pictures += 1;
+                } else {
+                    self.non_emoji_picture_bytes =
+                        self.non_emoji_picture_bytes.saturating_add(bytes);
+                }
+            }
+            Some(previous) => {
+                if !emoji {
+                    self.non_emoji_picture_bytes = self
+                        .non_emoji_picture_bytes
+                        .saturating_sub(previous.rgba.len())
+                        .saturating_add(bytes);
+                }
+            }
         }
         self.state.picture_changes += 1;
         let others = self.state.pictures.len() - self.emoji_pictures;
         let count_limit = others > KEPT_PICTURES.max(self.pictures_kept + 64);
-        let evict_all = count_limit || self.non_emoji_picture_bytes() > KEPT_PICTURE_BYTES;
+        let bytes_limit = self.non_emoji_picture_bytes
+            > KEPT_PICTURE_BYTES.max(
+                self.pictures_kept_bytes
+                    .saturating_add(LARGE_BANNER_TRIM_BYTES),
+            );
+        let evict_all = count_limit || bytes_limit;
         if !evict_all && self.large_banner_arrivals < LARGE_BANNER_TRIM_BYTES {
             return;
         }
@@ -3265,12 +3545,7 @@ impl Application {
     }
 
     fn non_emoji_picture_bytes(&self) -> usize {
-        self.state
-            .pictures
-            .iter()
-            .filter(|(url, _)| !is_custom_emoji(url))
-            .map(|(_, picture)| picture.rgba.len())
-            .sum()
+        self.non_emoji_picture_bytes
     }
 
     pub fn trim_offscreen_pictures(&mut self, force: bool) {
@@ -3292,14 +3567,18 @@ impl Application {
             .map(|aside| aside.messages.as_slice());
         // Of a timeline, the rows on screen and those a short scroll away:
         // one that follows a busy channel can hold thousands, each with
-        // someone else's avatar.
+        // someone else's avatar. Without a reported viewport yet, cap to the
+        // newest window rather than protecting an unbounded history.
         let messages = &self.state.messages;
-        let timeline =
-            visible_range(messages, &self.visible_messages).map_or(&messages[..], |range| {
+        let fallback_window = 2 * PICTURED_AROUND + 32;
+        let timeline = visible_range(messages, &self.visible_messages).map_or_else(
+            || &messages[messages.len().saturating_sub(fallback_window)..],
+            |range| {
                 let start = range.start().saturating_sub(PICTURED_AROUND);
                 &messages[start..(range.end() + 1 + PICTURED_AROUND).min(messages.len())]
-            });
-        let shown: HashSet<String> = pictures_on_screen(&self.state, timeline, true)
+            },
+        );
+        let mut shown: HashSet<String> = pictures_on_screen(&self.state, timeline, true)
             .chain(
                 aside
                     .into_iter()
@@ -3307,11 +3586,80 @@ impl Application {
             )
             .map(str::to_owned)
             .collect();
-        let shown_or_emoji = |url: &String| shown.contains(url) || is_custom_emoji(url);
+        #[cfg(feature = "discord")]
+        if self.state.cosmetics.decorations
+            && let Some(names) = self.state.discord_names.as_ref()
+        {
+            let names = names.read();
+            let voice_guild = self
+                .state
+                .voice
+                .room
+                .as_deref()
+                .and_then(discord::parse_room)
+                .map(|(guild, _)| guild)
+                .filter(|guild| *guild != yapfast_discord::ready::PRIVATE);
+            for person in &self.state.voice.participants {
+                let raw = if person.local {
+                    self.state.account_decoration.clone()
+                } else {
+                    names.decoration(voice_guild, &person.id)
+                };
+                if let Some(url) = self.state.cosmetics.decoration(raw.as_deref()) {
+                    shown.insert(url.to_owned());
+                }
+            }
+            for room in self.state.scoped_rooms() {
+                let guild = discord::parse_room(&room.id)
+                    .map(|(guild, _)| guild)
+                    .filter(|guild| *guild != yapfast_discord::ready::PRIVATE);
+                for person in &room.people {
+                    let raw = names.decoration(guild, &person.id);
+                    if let Some(url) = self.state.cosmetics.decoration(raw.as_deref()) {
+                        shown.insert(url.to_owned());
+                    }
+                }
+            }
+        }
+        let siblings: Vec<String> = shown
+            .iter()
+            .filter_map(|url| animated_collectible_sibling(url))
+            .collect();
+        shown.extend(siblings);
+        #[cfg(feature = "discord")]
+        {
+            let small_copies: Vec<String> = shown
+                .iter()
+                .filter_map(|url| match yapfast_discord::activity::small_picture(url) {
+                    std::borrow::Cow::Owned(small) => Some(small),
+                    std::borrow::Cow::Borrowed(_) => None,
+                })
+                .collect();
+            shown.extend(small_copies);
+        }
+        const MAX_OFFSCREEN_EMOJI: usize = 64;
+        const MAX_OFFSCREEN_EMOJI_BYTES: usize = 2 * 1024 * 1024;
+        let mut kept_offscreen_emoji = 0usize;
+        let mut kept_offscreen_emoji_bytes = 0usize;
         let mut evicted_large = Vec::new();
         self.state.pictures.retain(|url, picture| {
-            let large_banner = url.contains("/banners/") && picture.rgba.len() >= LARGE_BANNER_BYTES;
-            if shown_or_emoji(url) || (!evict_all && !large_banner) {
+            if shown.contains(url) {
+                return true;
+            }
+            if is_custom_emoji(url) {
+                let bytes = picture.rgba.len();
+                if kept_offscreen_emoji < MAX_OFFSCREEN_EMOJI
+                    && kept_offscreen_emoji_bytes.saturating_add(bytes) <= MAX_OFFSCREEN_EMOJI_BYTES
+                {
+                    kept_offscreen_emoji += 1;
+                    kept_offscreen_emoji_bytes = kept_offscreen_emoji_bytes.saturating_add(bytes);
+                    return true;
+                }
+                return false;
+            }
+            let large_banner =
+                url.contains("/banners/") && picture.rgba.len() >= LARGE_BANNER_BYTES;
+            if !evict_all && !large_banner {
                 return true;
             }
             if !evict_all {
@@ -3322,13 +3670,31 @@ impl Application {
         if evict_all {
             let pictures = &self.state.pictures;
             self.requested_pictures
-                .retain(|url| shown_or_emoji(url) || pictures.contains_key(url));
+                .retain(|url| shown.contains(url) || pictures.contains_key(url));
         } else {
             for url in evicted_large {
                 self.requested_pictures.remove(&url);
             }
         }
+        if self.state.pictures.capacity() > self.state.pictures.len().saturating_mul(2) + 64 {
+            self.state.pictures.shrink_to_fit();
+        }
+        if self.requested_pictures.capacity() > self.requested_pictures.len().saturating_mul(2) + 64
+        {
+            self.requested_pictures.shrink_to_fit();
+        }
+        let (mut emoji_count, mut non_emoji_bytes) = (0usize, 0usize);
+        for (url, picture) in &self.state.pictures {
+            if is_custom_emoji(url) {
+                emoji_count += 1;
+            } else {
+                non_emoji_bytes = non_emoji_bytes.saturating_add(picture.rgba.len());
+            }
+        }
+        self.emoji_pictures = emoji_count;
+        self.non_emoji_picture_bytes = non_emoji_bytes;
         self.pictures_kept = self.state.pictures.len() - self.emoji_pictures;
+        self.pictures_kept_bytes = non_emoji_bytes;
         self.state.pictures.len() != before
     }
 
@@ -3791,6 +4157,7 @@ impl Application {
             Action::CloseSearch => self.close_search(),
             Action::SearchFilterMembers(query) => self.request_server_members(&query),
             Action::SearchViewport { start, end } => self.search_viewport(start, end),
+            Action::MembersViewport { start, end } => self.members_viewport(start, end),
             Action::MoreResults => self.more_results(),
             Action::SearchStartAt(position) => self.search_start_at(position),
             Action::OpenAddPeople => self.open_add_people(),
@@ -4236,6 +4603,8 @@ impl Application {
             Action::Voice(command) => self.voice_command(command),
             Action::UnmuteOnJoin => self.voice_command_quietly(voice::Command::Mute(false)),
             Action::DeafenOnJoin => self.voice_command_quietly(voice::Command::Deafen(true)),
+            Action::SetFakeDeafenPlugin(on) => self.set_fake_deafen_plugin(on),
+            Action::ToggleFakeDeafen => self.toggle_fake_deafen(),
         }
     }
 
@@ -4337,8 +4706,22 @@ impl Application {
                 {
                     self.state.pending_camera = None;
                 }
+                let mut rollback_fake_deafen = false;
+                if !state.active() {
+                    self.fake_deafen_desired = None;
+                } else if self.fake_deafen_plugin_disabled && state.fake_deafen {
+                    self.fake_deafen_desired = Some(false);
+                    rollback_fake_deafen = true;
+                } else if self.fake_deafen_desired == Some(state.fake_deafen) {
+                    self.fake_deafen_desired = None;
+                }
                 self.state.voice = state;
                 let mut effects = sounds;
+                if rollback_fake_deafen {
+                    effects.push(Effect::Backend(Command::Voice(voice::Command::FakeDeafen(
+                        false,
+                    ))));
+                }
                 effects.extend(self.watch_when_connected());
                 effects.extend(self.film_when_connected());
                 return effects;
@@ -4443,8 +4826,16 @@ impl Application {
             Event::Wishlist { id, wishlist } => self.wishlist_loaded(&id, wishlist),
             Event::ProfileBoard { user, widgets } => self.profile_board_named(&user, widgets),
             Event::ProfileRecent { user, recent } => self.profile_recent_came(&user, recent),
+            Event::Presence {
+                user,
+                presence,
+                activity,
+                activities,
+            } => self.apply_presence(&user, presence, activity, activities),
             Event::BadgeLevels { user, badges } => self.show_badge_levels(&user, badges),
-            Event::ProfileFrame { user, sku, frame } => self.show_profile_frame(&user, &sku, &frame),
+            Event::ProfileFrame { user, sku, frame } => {
+                self.show_profile_frame(&user, &sku, &frame)
+            }
             Event::ProfileEffect(effect) => {
                 // The few of the cards seen lately.
                 let profile_effects = &mut self.state.profile_effects;
@@ -4880,7 +5271,13 @@ impl Application {
                         .is_some_and(|viewer| viewer.room == room)
                 {
                     self.state.notice = Some(match result {
-                        Ok(()) => format!("Saved {name}."),
+                        Ok(()) => {
+                            if crate::clock::language() == crate::clock::Language::Russian {
+                                format!("Файл {name} сохранён.")
+                            } else {
+                                format!("Saved {name}.")
+                            }
+                        }
                         Err(error) => error.into(),
                     });
                 }
@@ -4894,7 +5291,13 @@ impl Application {
                 self.state.busy = false;
                 self.state.trusted = trusted;
                 self.state.notice = error.map(str::to_owned).or_else(|| {
-                    (!trusted).then(|| "This device is still unverified. Verify it in another client or enter your recovery key.".into())
+                    (!trusted).then(|| {
+                        crate::clock::tr(
+                            "This device is still unverified. Verify it in another client or enter your recovery key.",
+                            "Это устройство ещё не подтверждено. Подтвердите его в другом клиенте или введите ключ восстановления.",
+                        )
+                        .into()
+                    })
                 });
             }
             Event::Sync(online) => self.state.online = online,
@@ -4928,9 +5331,9 @@ impl Application {
     fn start(&mut self, start: chat::Start) -> Vec<Effect> {
         self.state.busy = true;
         self.state.notice = Some(if cfg!(feature = "matrix") {
-            "Connecting to Matrix...".into()
+            crate::clock::tr("Connecting to Matrix...", "Подключение к Matrix...").into()
         } else {
-            "Connecting to Discord...".into()
+            crate::clock::tr("Connecting to Discord...", "Подключение к Discord...").into()
         });
         vec![Effect::Start(start)]
     }
@@ -5158,10 +5561,14 @@ impl Application {
                 favorites.remove(index);
             }
             None if favorites.len() >= yapfast_discord::frecency::MOST_FAVORITE_EMOJIS => {
-                self.state.notice = Some(format!(
-                    "You can have up to {} favourite emoji.",
-                    yapfast_discord::frecency::MOST_FAVORITE_EMOJIS
-                ));
+                let limit = yapfast_discord::frecency::MOST_FAVORITE_EMOJIS;
+                self.state.notice = Some(
+                    if crate::clock::language() == crate::clock::Language::Russian {
+                        format!("Можно добавить не более {limit} избранных эмодзи.")
+                    } else {
+                        format!("You can have up to {limit} favourite emoji.")
+                    },
+                );
                 return vec![];
             }
             None => favorites.push(name),

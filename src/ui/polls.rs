@@ -63,10 +63,19 @@ pub(super) fn poll_card(
             total: if closed {
                 votes_text(total)
             } else {
-                "View original message to interact".to_owned()
+                super::i18n::tr(
+                    "View original message to interact",
+                    "Откройте исходное сообщение для голосования",
+                )
+                .to_owned()
             }
             .into(),
-            left: if closed { "Poll closed" } else { "" }.into(),
+            left: if closed {
+                super::i18n::tr("Poll closed", "Опрос завершён")
+            } else {
+                ""
+            }
+            .into(),
             ..Default::default()
         };
     }
@@ -74,8 +83,11 @@ pub(super) fn poll_card(
         question: poll.question.as_str().into(),
         prompt: match (closed, poll.multiselect) {
             (true, _) => "",
-            (false, true) => "Select one or more answers",
-            (false, false) => "Select one answer",
+            (false, true) => super::i18n::tr(
+                "Select one or more answers",
+                "Выберите один или несколько вариантов",
+            ),
+            (false, false) => super::i18n::tr("Select one answer", "Выберите один вариант"),
         }
         .into(),
         multiselect: poll.multiselect,
@@ -84,7 +96,7 @@ pub(super) fn poll_card(
         can_pick: !results,
         total: votes_text(total).into(),
         left: if closed {
-            "Poll closed".into()
+            super::i18n::tr("Poll closed", "Опрос завершён").into()
         } else {
             poll.expiry
                 .map(|expiry| time_left(expiry.saturating_sub(now)))
@@ -120,15 +132,19 @@ pub(super) fn open_poll(messages: &[Arc<ChatMessage>], now: u64) -> bool {
 
 /// "1 vote", "3 votes".
 fn votes_text(votes: usize) -> String {
-    if votes == 1 {
-        "1 vote".to_owned()
-    } else {
-        format!("{votes} votes")
-    }
+    super::i18n::votes_label(votes as u32)
 }
 
 /// How long a poll has left, as Discord's client says it.
 fn time_left(seconds: u64) -> String {
+    if super::i18n::is_ru() {
+        return match seconds {
+            86_400.. => format!("Осталось {} дн.", seconds / 86_400),
+            3_600.. => format!("Осталось {} ч.", seconds / 3_600),
+            60.. => format!("Осталось {} мин.", seconds / 60),
+            _ => "Меньше минуты".to_owned(),
+        };
+    }
     match seconds {
         86_400.. => format!("{}d left", seconds / 86_400),
         3_600.. => format!("{}h left", seconds / 3_600),

@@ -30,7 +30,11 @@ pub(super) fn command(
             };
             let events = events.clone();
             tokio::spawn(async move {
-                tracing::debug!(stage = "report_menu", request, "fetching message report menu");
+                tracing::debug!(
+                    stage = "report_menu",
+                    request,
+                    "fetching message report menu"
+                );
                 let result = discord
                     .message_report_menu()
                     .await
@@ -57,7 +61,11 @@ pub(super) fn command(
             let events = events.clone();
             let discord_submission = convert_submission(submission);
             tokio::spawn(async move {
-                tracing::debug!(stage = "report_submit", request, "submitting message report");
+                tracing::debug!(
+                    stage = "report_submit",
+                    request,
+                    "submitting message report"
+                );
                 let result = discord
                     .submit_message_report(&discord_submission)
                     .await
@@ -88,7 +96,11 @@ fn classify_error(stage: &'static str, error: &anyhow::Error) -> ReportError {
         .is_some()
     {
         if stage == "report_menu" {
-            tracing::warn!(stage, kind = "Network", "Discord report menu request timed out");
+            tracing::warn!(
+                stage,
+                kind = "Network",
+                "Discord report menu request timed out"
+            );
             return ReportError {
                 kind: ReportErrorKind::Network,
                 message: "Timed out loading report options from Discord. Please try again."
@@ -98,8 +110,9 @@ fn classify_error(stage: &'static str, error: &anyhow::Error) -> ReportError {
         tracing::warn!(stage, kind = "TimeoutUnknown", "Discord report timed out");
         return ReportError {
             kind: ReportErrorKind::TimeoutUnknown,
-            message: "Timed out waiting for Discord. It is unknown whether the report was received."
-                .to_owned(),
+            message:
+                "Timed out waiting for Discord. It is unknown whether the report was received."
+                    .to_owned(),
         };
     }
 
@@ -111,18 +124,29 @@ fn classify_error(stage: &'static str, error: &anyhow::Error) -> ReportError {
     let mapped = if status == Some(401) {
         ReportError {
             kind: ReportErrorKind::SessionRevoked,
-            message: "Your Discord session is no longer valid. Link Discord again to submit reports."
-                .to_owned(),
+            message: crate::clock::tr(
+                "Your Discord session is no longer valid. Link Discord again to submit reports.",
+                "Сеанс Discord больше не действителен. Подключите Discord заново, чтобы отправить жалобу.",
+            )
+            .to_owned(),
         }
     } else if matches!(code, Some(10008 | 10003)) || status == Some(404) {
         ReportError {
             kind: ReportErrorKind::DeletedOrMissing,
-            message: "Discord no longer has that message or channel.".to_owned(),
+            message: crate::clock::tr(
+                "Discord no longer has that message or channel.",
+                "Это сообщение или канал больше не существует в Discord.",
+            )
+            .to_owned(),
         }
     } else if status == Some(403) || matches!(code, Some(50001 | 50013)) {
         ReportError {
             kind: ReportErrorKind::Forbidden,
-            message: "Discord says you do not have permission to report that message.".to_owned(),
+            message: crate::clock::tr(
+                "Discord says you do not have permission to report that message.",
+                "Discord сообщает, что у вас нет прав пожаловаться на это сообщение.",
+            )
+            .to_owned(),
         }
     } else if status == Some(429) {
         ReportError {
@@ -132,12 +156,20 @@ fn classify_error(stage: &'static str, error: &anyhow::Error) -> ReportError {
     } else if yapfast_discord::api::is_network_error(error) {
         ReportError {
             kind: ReportErrorKind::Network,
-            message: "Could not reach Discord. Check your connection and try again.".to_owned(),
+            message: crate::clock::tr(
+                "Could not reach Discord. Check your connection and try again.",
+                "Не удалось связаться с Discord. Проверьте подключение и повторите попытку.",
+            )
+            .to_owned(),
         }
     } else if error.to_string().contains("empty report menu") {
         ReportError {
             kind: ReportErrorKind::InvalidMenu,
-            message: "Discord returned an empty report menu.".to_owned(),
+            message: crate::clock::tr(
+                "Discord returned an empty report menu.",
+                "Discord вернул пустое меню жалобы.",
+            )
+            .to_owned(),
         }
     } else {
         ReportError {
@@ -243,7 +275,10 @@ mod tests {
 
     #[test]
     fn timeout_classification_distinguishes_menu_fetch_from_submit() {
-        let menu_err = classify_error("report_menu", &anyhow::anyhow!(discord_report::ReportTimeout));
+        let menu_err = classify_error(
+            "report_menu",
+            &anyhow::anyhow!(discord_report::ReportTimeout),
+        );
         assert_eq!(menu_err.kind, ReportErrorKind::Network);
         assert!(
             !menu_err.message.contains("whether the report was received"),
@@ -251,11 +286,15 @@ mod tests {
             menu_err.message
         );
 
-        let submit_err =
-            classify_error("report_submit", &anyhow::anyhow!(discord_report::ReportTimeout));
+        let submit_err = classify_error(
+            "report_submit",
+            &anyhow::anyhow!(discord_report::ReportTimeout),
+        );
         assert_eq!(submit_err.kind, ReportErrorKind::TimeoutUnknown);
         assert!(
-            submit_err.message.contains("whether the report was received"),
+            submit_err
+                .message
+                .contains("whether the report was received"),
             "submit timeout must warn outcome is unknown: {}",
             submit_err.message
         );

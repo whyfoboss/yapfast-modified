@@ -167,9 +167,17 @@ impl Capture {
         let inputs = Inputs::default();
         let stop = Arc::new(AtomicBool::new(false));
         let capture = listen(inputs.clone(), stop.clone())?;
+        // Hand ownership of `capture` and `stop` to `Capture` immediately so any
+        // error in Opus encoder init or mixer thread spawn stops and joins `capture`.
+        let mut started = Self {
+            stop: stop.clone(),
+            threads: vec![capture],
+            inputs: inputs.clone(),
+            included: None,
+        };
         let mut encoder = opus::Encoder::new(2, opus::Application::Audio, BITRATE)?;
-        let stopping = stop.clone();
-        let mixing = inputs.clone();
+        let stopping = stop;
+        let mixing = inputs;
         let mixer = std::thread::Builder::new()
             .name("yapfast-stream-sound".into())
             .spawn(move || {
@@ -205,12 +213,7 @@ impl Capture {
                 }
             })
             .context("could not start mixing the stream's sound")?;
-        let mut started = Self {
-            stop,
-            threads: vec![capture, mixer],
-            inputs,
-            included: None,
-        };
+        started.threads.push(mixer);
         started.set_include_pid(include_pid);
         Ok(started)
     }
@@ -624,8 +627,15 @@ mod tests {
     #[ignore]
     fn plays_a_streams_sound_until_it_ends() {
         let (sounds, heard) = std::sync::mpsc::sync_channel(32);
-        for _ in 0..20 {
-            sounds.send(vec![0xf8, 0xff, 0xfe]).unwrap();
+        for seq in 0u16..20 {
+            sounds
+                .send(yapfast_discord::stream_connection::ReceivedSound {
+                    ssrc: 0,
+                    sequence: seq,
+                    timestamp: u32::from(seq) * 960,
+                    data: vec![0xf8, 0xff, 0xfe],
+                })
+                .unwrap();
         }
         drop(sounds);
         let started = Instant::now();
@@ -690,5 +700,30 @@ mod tests {
             },
         );
         assert!(!inputs.lock().unwrap().contains_key(&INCLUDED_SOURCE));
+    }
+
+    #[test]
+    fn capture_drop_stops_and_joins_early_thread_on_init_failure() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let exited_thread = exited.clone();
+        let worker = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            exited_thread.store(true, Ordering::SeqCst);
+        });
+        let capture = Capture {
+            stop,
+            threads: vec![worker],
+            inputs: Inputs::default(),
+            included: None,
+        };
+        drop(capture);
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "dropping partial Capture must stop and join its capture thread"
+        );
     }
 }

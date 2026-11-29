@@ -1965,7 +1965,10 @@ impl OpenChannel {
             can_edit: own && message.editable && !message.deleted,
             can_delete: self.rendered_with.deletes.allow(message, me) && shared && !message.deleted,
             can_react: ordinary && shared && !message.deleted,
-            can_forward: message.forwardable && self.rendered_with.may_forward && shared && !message.deleted,
+            can_forward: message.forwardable
+                && self.rendered_with.may_forward
+                && shared
+                && !message.deleted,
             pinned: message.pinned,
             can_pin: ordinary && shared && self.rendered_with.may_pin && !message.deleted,
             thread: self.thread_link(server, message),
@@ -2167,7 +2170,9 @@ fn change(
             let order = message.parse().unwrap_or_default();
             if let Some(logger) = logger
                 && logger.enabled
-                && !messages.get(&order).is_some_and(|message| message.ephemeral)
+                && !messages
+                    .get(&order)
+                    .is_some_and(|message| message.ephemeral)
             {
                 if let Some(known) = messages.get_mut(&order) {
                     known.deleted = true;

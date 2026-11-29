@@ -633,6 +633,18 @@ impl Assembler {
         self.waiting = true;
     }
 
+    /// Discards any partially assembled frame and waits for a fresh keyframe.
+    pub fn reset(&mut self) {
+        self.frame.clear();
+        self.timestamp = None;
+        self.expected = None;
+        self.damaged = false;
+        self.keyframe = false;
+        self.waiting = true;
+        self.obu.clear();
+        self.obu_open = false;
+    }
+
     pub fn push(&mut self, packet: &Packet) -> Pushed {
         self.push_packet(packet, false)
     }
@@ -1026,6 +1038,17 @@ pub fn picture_loss(sender: u32, media: u32) -> Vec<u8> {
     let mut packet = vec![0x81, 206, 0, 2];
     packet.extend_from_slice(&sender.to_be_bytes());
     packet.extend_from_slice(&media.to_be_bytes());
+    packet
+}
+
+/// A Full Intra Request (RFC 5104, FMT=4) from `sender` targeting `media`
+/// with rolling command sequence number `seq`.
+pub fn full_intra_request(sender: u32, media: u32, seq: u8) -> Vec<u8> {
+    let mut packet = vec![0x84, 206, 0, 4];
+    packet.extend_from_slice(&sender.to_be_bytes());
+    packet.extend_from_slice(&0u32.to_be_bytes());
+    packet.extend_from_slice(&media.to_be_bytes());
+    packet.extend_from_slice(&[seq, 0, 0, 0]);
     packet
 }
 
@@ -1627,6 +1650,15 @@ impl Reorder {
     /// forward sequence jump.
     pub fn resyncs(&self) -> u64 {
         self.resyncs
+    }
+
+    /// Discards queued packets and gap trackers when resetting a stalled stream.
+    pub fn clear(&mut self) {
+        self.next = None;
+        self.highest = None;
+        self.held.clear();
+        self.missing.clear();
+        self.consecutive_late = 0;
     }
 
     /// The highest extended sequence number received, and the packets
@@ -2269,7 +2301,10 @@ mod tests {
                 .find_map(|packet| assembler.push_for_decryption(&parse(packet).unwrap()).frame)
                 .expect("complete AV1 unit must reach decryption");
             assert!(!frame.keyframe, "the sender did not set the N bit");
-            assert_eq!(av1_recovery_keyframe(&frame.data), index == 0 || index == 15);
+            assert_eq!(
+                av1_recovery_keyframe(&frame.data),
+                index == 0 || index == 15
+            );
         }
     }
 
@@ -2640,20 +2675,47 @@ mod tests {
     #[test]
     fn h264_keyframe_recovers_after_pframe_tail_loss() {
         let mut assembler = Assembler::new(Codec::H264);
-        assert!(assembler.push(&parse(&packet(1, 90, true, &[0x65, 1])).unwrap()).frame.is_some());
+        assert!(
+            assembler
+                .push(&parse(&packet(1, 90, true, &[0x65, 1])).unwrap())
+                .frame
+                .is_some()
+        );
         // Unfinished delta loses its tail packet (seq 3 missing).
-        assert!(assembler.push(&parse(&packet(2, 180, false, &[0x41, 2])).unwrap()).frame.is_none());
+        assert!(
+            assembler
+                .push(&parse(&packet(2, 180, false, &[0x41, 2])).unwrap())
+                .frame
+                .is_none()
+        );
         // Complete H264 keyframe arrives as STAP-A (SPS + PPS) then FU-A IDR, with a gap at seq 3.
         let stap = [24, 0, 2, 0x67, 1, 0, 2, 0x68, 2];
         let first = [0x7c, 0x85, 10, 11];
         let last = [0x7c, 0x45, 12];
-        assert!(assembler.push(&parse(&packet(4, 270, false, &stap)).unwrap()).frame.is_none());
-        assert!(assembler.push(&parse(&packet(5, 270, false, &first)).unwrap()).frame.is_none());
+        assert!(
+            assembler
+                .push(&parse(&packet(4, 270, false, &stap)).unwrap())
+                .frame
+                .is_none()
+        );
+        assert!(
+            assembler
+                .push(&parse(&packet(5, 270, false, &first)).unwrap())
+                .frame
+                .is_none()
+        );
         let recovered = assembler.push(&parse(&packet(6, 270, true, &last)).unwrap());
-        let frame = recovered.frame.expect("complete H264 keyframe must recover after preceding P-frame loss");
+        let frame = recovered
+            .frame
+            .expect("complete H264 keyframe must recover after preceding P-frame loss");
         assert!(frame.keyframe);
         // Single-NAL IDR after loss also recovers directly.
-        assert!(assembler.push(&parse(&packet(7, 360, false, &[0x41, 3])).unwrap()).frame.is_none());
+        assert!(
+            assembler
+                .push(&parse(&packet(7, 360, false, &[0x41, 3])).unwrap())
+                .frame
+                .is_none()
+        );
         let recovered2 = assembler.push(&parse(&packet(9, 450, true, &[0x65, 4])).unwrap());
         assert!(recovered2.frame.is_some_and(|f| f.keyframe));
     }
@@ -2663,7 +2725,12 @@ mod tests {
         let mut packetizer = Packetizer::new(5, Codec::H265);
         let mut assembler = Assembler::new(Codec::H265);
         // Initial keyframe (VPS + IDR_W_RADL).
-        let idr = [&[0, 0, 0, 1, 0x40, 1, 9][..], &[0, 0, 0, 1, 0x26, 1][..], &[7; 100]].concat();
+        let idr = [
+            &[0, 0, 0, 1, 0x40, 1, 9][..],
+            &[0, 0, 0, 1, 0x26, 1][..],
+            &[7; 100],
+        ]
+        .concat();
         for pkt in packetizer.packets(&idr, 90, true) {
             assembler.push(&parse(&pkt).unwrap());
         }
@@ -2736,12 +2803,47 @@ mod tests {
                 assert_eq!(arrival, Arrival::Late);
             }
         }
-        assert!(accepted, "reorder must resync after consecutive late packets post-stall");
+        assert!(
+            accepted,
+            "reorder must resync after consecutive late packets post-stall"
+        );
         assert_eq!(reorder.resyncs(), 1);
         assert_eq!(reorder.ready(at(1500)).0.len(), 1);
         assert_eq!(
-            reorder.insert(held(jumped_start.wrapping_add(RESYNC_PACKETS as u16)), at(1510)),
+            reorder.insert(
+                held(jumped_start.wrapping_add(RESYNC_PACKETS as u16)),
+                at(1510)
+            ),
             Arrival::New
         );
+    }
+
+    #[test]
+    fn fir_and_pipeline_reset_behave_correctly() {
+        let fir = full_intra_request(11, 22, 7);
+        assert_eq!(fir.len(), 20);
+        assert_eq!(&fir[..4], &[0x84, 206, 0, 4]);
+        assert_eq!(&fir[4..8], &11u32.to_be_bytes());
+        assert_eq!(&fir[8..12], &0u32.to_be_bytes());
+        assert_eq!(&fir[12..16], &22u32.to_be_bytes());
+        assert_eq!(&fir[16..20], &[7, 0, 0, 0]);
+
+        let mut assembler = Assembler::new(Codec::H264);
+        let mut packetizer = Packetizer::new(22, Codec::H264);
+        // Feed a partial fragment, then reset: subsequent delta frame must wait for a keyframe.
+        let big = [&[0, 0, 0, 1, 0x65][..], &[9; 2500]].concat();
+        let mut pkts = packetizer.packets(&big, 3000, true);
+        let first = pkts.remove(0);
+        assembler.push(&parse(&first).unwrap());
+        assembler.reset();
+        let delta = [0, 0, 0, 1, 0x41, 1, 2, 3];
+        let delta_pkt = packetizer.packets(&delta, 6000, false).remove(0);
+        let dropped = assembler.push(&parse(&delta_pkt).unwrap());
+        assert!(dropped.frame.is_none());
+        assert!(dropped.lost);
+
+        let keyframe = [0, 0, 0, 1, 0x65, 4, 5, 6];
+        let key_pkt = packetizer.packets(&keyframe, 9000, true).remove(0);
+        assert!(assembler.push(&parse(&key_pkt).unwrap()).frame.is_some());
     }
 }

@@ -573,7 +573,11 @@ fn take(shared: &Shared, progress: &Progress, control: Control) {
             Some(size) => progress.downloaded(size),
             None => progress.failed(),
         },
-        Control::Send(_) | Control::Switch(_) | Control::Hear(_) | Control::IncludeAudioPid(_) => {}
+        Control::Send(_)
+        | Control::Switch(_)
+        | Control::Hear(_)
+        | Control::IncludeAudioPid(_)
+        | Control::StreamPaused(_) => {}
     }
     shared.changed.notify_all();
 }
@@ -1337,10 +1341,16 @@ mod tests {
         controls.send(Control::Seek(300)).unwrap();
         let seeking = Instant::now();
         loop {
-            if frames.take_timed(|_, _, _| ()).is_some_and(|(_, time)| time >= 250) {
+            if frames
+                .take_timed(|_, _, _| ())
+                .is_some_and(|(_, time)| time >= 250)
+            {
                 break;
             }
-            assert!(seeking.elapsed() < Duration::from_secs(5), "seeks with the gap still missing");
+            assert!(
+                seeking.elapsed() < Duration::from_secs(5),
+                "seeks with the gap still missing"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         stop.store(true, Ordering::Relaxed);

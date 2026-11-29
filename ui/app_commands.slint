@@ -4,7 +4,7 @@
 // lists its "Apps" from CommandChoice rows too (see MessageMenu in
 // messages.slint). See docs/discord/messages.md, "Apps' commands".
 
-import { Theme } from "theme.slint";
+import { Theme, MenuSurface, I18n } from "theme.slint";
 
 /// A row of the list over the composer: a command the picker offers, with
 /// its app's name and icon and the command's name ("config set" for a
@@ -19,7 +19,8 @@ export struct CommandChoice { id: string, app: string, icon: image, name: string
 export struct CommandOptionPill { name: string, description: string, value: string, required: bool, error: string, file: bool }
 
 // As composer.slint's SuggestionFrame, which imports this file.
-component CommandFrame inherits Rectangle {
+component CommandFrame inherits MenuSurface {
+    from-bottom: true;
     background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 8px;
     drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
 }
@@ -59,6 +60,7 @@ export component CommandList inherits CommandFrame {
             height: root.shown;
             content-height: root.choices.length * root.row-height;
             for choice[index] in root.choices: Rectangle {
+                opacity: root.part(index / max(1, root.choices.length - 1), 1);
                 y: index * root.row-height; height: root.row-height; width: list.width;
                 border-radius: 6px;
                 background: index == root.choice-index ? Theme.active : pick.has-hover ? Theme.hover : transparent;
@@ -131,7 +133,7 @@ export component CommandPills inherits FlexboxLayout {
         background: index == root.focused-index ? Theme.active : Theme.raised;
         opacity: !pill.required && pill.value == "" && index != root.focused-index ? 0.6 : 1;
         accessible-role: button;
-        accessible-label: pill.name + (pill.required ? ", required" : ", optional") + (pill.value != "" ? ", " + pill.value : "") + (pill.error != "" ? ", " + pill.error : "");
+        accessible-label: pill.name + (pill.required ? I18n.t(", required", ", обязательно") : I18n.t(", optional", ", необязательно")) + (pill.value != "" ? ", " + pill.value : "") + (pill.error != "" ? ", " + pill.error : "");
         TouchArea {
             mouse-cursor: pointer;
             clicked => { root.clicked(index); }

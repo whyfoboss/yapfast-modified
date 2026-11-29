@@ -7,10 +7,10 @@ use yapfast_core::{
         AFK_TIMEOUTS, AUDIT_ACTIONS, AuditInput, AuditKind, AuditLogPage, AuditSpan, AuditWords,
         BOOSTED, BanInput, BansPage, DEFAULT_ROLE_COLOR, EmojiInput, EmojiPage, ExpressionRules,
         InviteInput, InvitesPage, LEVEL_BOOSTS, MEMBER_PAGE_SIZES, MemberInput, MembersPage,
-        MfaRule, Ownership, OwnershipInput, PAUSE_HOURS, PermissionLock, PictureEdit, ROLE_COLORS,
-        ROLE_PERMISSIONS, RoleConfirm, RoleInput, RoleLock, RoleRules, RoleTab, RolesPage,
-        SETUP_TIPS, SafetyChoice, SafetyPage, SettingsChoice, SettingsPage, SettingsText,
-        SettingsToggle, StickerInput, StickersPage, WELCOME, WELCOME_STICKER,
+        MfaRule, Ownership, OwnershipInput, PAUSE_HOURS, PermissionInfo, PermissionLock,
+        PictureEdit, ROLE_COLORS, ROLE_PERMISSIONS, RoleConfirm, RoleInput, RoleLock, RoleRules,
+        RoleTab, RolesPage, SETUP_TIPS, SafetyChoice, SafetyPage, SettingsChoice, SettingsPage,
+        SettingsText, SettingsToggle, StickerInput, StickersPage, WELCOME, WELCOME_STICKER,
     },
     chat::{
         JoinMethod, MfaMethod, Permission, RoleManager, RoleMember, ServerPicture, ServerRole,
@@ -137,12 +137,14 @@ impl Adapter {
         for section in self.app.settings_sections(&settings.server) {
             // Under Discord's Expression, People and Moderation.
             let heading = match section {
-                SettingsSection::Emoji | SettingsSection::Stickers => "EXPRESSION",
+                SettingsSection::Emoji | SettingsSection::Stickers => {
+                    super::i18n::tr("EXPRESSION", "ВЫРАЖЕНИЕ")
+                }
                 SettingsSection::Members | SettingsSection::Roles | SettingsSection::Invites => {
-                    "PEOPLE"
+                    super::i18n::tr("PEOPLE", "УЧАСТНИКИ")
                 }
                 SettingsSection::Safety | SettingsSection::AuditLog | SettingsSection::Bans => {
-                    "MODERATION"
+                    super::i18n::tr("MODERATION", "МОДЕРАЦИЯ")
                 }
                 _ => "",
             };
@@ -155,17 +157,39 @@ impl Adapter {
                 });
             }
             let (text, icon) = match section {
-                SettingsSection::Profile => ("Server Profile", &self.icons.edit),
-                SettingsSection::Engagement => ("Engagement", &self.icons.unmute),
-                SettingsSection::BoostPerks => ("Boost Perks", &self.icons.pin),
-                SettingsSection::Members => ("Members", &self.icons.members),
-                SettingsSection::Roles => ("Roles", &self.icons.roles),
-                SettingsSection::Invites => ("Invites", &self.icons.invites),
-                SettingsSection::Safety => ("Safety Setup", &self.icons.lock),
-                SettingsSection::AuditLog => ("Audit Log", &self.icons.history),
-                SettingsSection::Bans => ("Bans", &self.icons.ban),
-                SettingsSection::Emoji => ("Emoji", &self.icons.emoji),
-                SettingsSection::Stickers => ("Stickers", &self.icons.note),
+                SettingsSection::Profile => (
+                    super::i18n::tr("Server Profile", "Профиль сервера"),
+                    &self.icons.edit,
+                ),
+                SettingsSection::Engagement => (
+                    super::i18n::tr("Engagement", "Вовлечение"),
+                    &self.icons.unmute,
+                ),
+                SettingsSection::BoostPerks => (
+                    super::i18n::tr("Boost Perks", "Бонусы буста"),
+                    &self.icons.pin,
+                ),
+                SettingsSection::Members => {
+                    (super::i18n::tr("Members", "Участники"), &self.icons.members)
+                }
+                SettingsSection::Roles => (super::i18n::tr("Roles", "Роли"), &self.icons.roles),
+                SettingsSection::Invites => (
+                    super::i18n::tr("Invites", "Приглашения"),
+                    &self.icons.invites,
+                ),
+                SettingsSection::Safety => (
+                    super::i18n::tr("Safety Setup", "Безопасность"),
+                    &self.icons.lock,
+                ),
+                SettingsSection::AuditLog => (
+                    super::i18n::tr("Audit Log", "Журнал аудита"),
+                    &self.icons.history,
+                ),
+                SettingsSection::Bans => (super::i18n::tr("Bans", "Баны"), &self.icons.ban),
+                SettingsSection::Emoji => (super::i18n::tr("Emoji", "Эмодзи"), &self.icons.emoji),
+                SettingsSection::Stickers => {
+                    (super::i18n::tr("Stickers", "Стикеры"), &self.icons.note)
+                }
             };
             rows.push(SettingsRow {
                 heading: false,
@@ -182,7 +206,7 @@ impl Adapter {
                 ..Default::default()
             });
             rows.push(SettingsRow {
-                text: "Delete Server".into(),
+                text: super::i18n::tr("Delete Server", "Удалить сервер").into(),
                 icon: self.icons.delete.clone(),
                 id: DELETE_SERVER,
                 danger: true,
@@ -241,10 +265,16 @@ impl Adapter {
             Some(SettingsPage::Engagement(page)) => {
                 let text = self.app.settings_channels(&settings.server, false);
                 let voice = self.app.settings_channels(&settings.server, true);
-                let (system_channels, system_channel) =
-                    channel_list("No System Messages", &text, page.system_channel.as_deref());
-                let (afk_channels, afk_channel) =
-                    channel_list("No Inactive Channel", &voice, page.afk_channel.as_deref());
+                let (system_channels, system_channel) = channel_list(
+                    super::i18n::tr("No System Messages", "Нет системных сообщений"),
+                    &text,
+                    page.system_channel.as_deref(),
+                );
+                let (afk_channels, afk_channel) = channel_list(
+                    super::i18n::tr("No Inactive Channel", "Нет канала неактивности"),
+                    &voice,
+                    page.afk_channel.as_deref(),
+                );
                 prompt.engagement = EngagementPrompt {
                     system_channels,
                     system_channel,
@@ -272,15 +302,24 @@ impl Adapter {
                         shown: url.is_some() || new.is_some(),
                         locked: if page.unlocked(kind) {
                             SharedString::default()
+                        } else if super::i18n::is_ru() {
+                            format!("Откроется на уровне {level}").into()
                         } else {
                             format!("Unlocks at Level {level}").into()
                         },
                     }
                 };
                 prompt.boost = BoostPrompt {
-                    level: match page.original.premium_tier {
-                        0 => "No Level".to_owned(),
-                        tier => format!("Level {tier}"),
+                    level: if super::i18n::is_ru() {
+                        match page.original.premium_tier {
+                            0 => "Без уровня".to_owned(),
+                            tier => format!("Уровень {tier}"),
+                        }
+                    } else {
+                        match page.original.premium_tier {
+                            0 => "No Level".to_owned(),
+                            tier => format!("Level {tier}"),
+                        }
                     }
                     .into(),
                     banner: shown(ServerPicture::Banner, 2),
@@ -356,11 +395,18 @@ impl Adapter {
         match ownership {
             Ownership::Delete(ask) => OwnershipPrompt {
                 kind: 1,
-                title: format!("Delete '{}'", ask.name).into(),
-                text: styled(&format!(
-                    "Are you sure you want to delete {}? This action cannot be undone.",
-                    bold(&ask.name)
-                )),
+                title: format!("{} '{}'", super::i18n::tr("Delete", "Удалить"), ask.name).into(),
+                text: styled(&if super::i18n::is_ru() {
+                    format!(
+                        "Вы действительно хотите удалить {}? Это действие нельзя отменить.",
+                        bold(&ask.name)
+                    )
+                } else {
+                    format!(
+                        "Are you sure you want to delete {}? This action cannot be undone.",
+                        bold(&ask.name)
+                    )
+                }),
                 by_name: ask.by_name,
                 wrong: ask.wrong,
                 sending: ask.sending,
@@ -376,21 +422,36 @@ impl Adapter {
                 let me = state.account_name.as_deref().unwrap_or_default();
                 OwnershipPrompt {
                     kind: 2,
-                    title: "Transfer Ownership".into(),
-                    text: styled(&format!(
-                        "This will transfer ownership of {} to {}. This cannot be undone!",
-                        bold(name),
-                        bold(tag)
-                    )),
+                    title: super::i18n::tr("Transfer Ownership", "Передача владения").into(),
+                    text: styled(&if super::i18n::is_ru() {
+                        format!(
+                            "Владение сервером {} будет передано пользователю {}. Это действие нельзя отменить!",
+                            bold(name),
+                            bold(tag)
+                        )
+                    } else {
+                        format!(
+                            "This will transfer ownership of {} to {}. This cannot be undone!",
+                            bold(name),
+                            bold(tag)
+                        )
+                    }),
                     owner_avatar: state.account_avatar.as_deref().unwrap_or_default().into(),
                     owner_initial: initials(me),
                     new_avatar: to.avatar.as_str().into(),
                     new_initial: initials(&to.name),
-                    acknowledge: styled(&format!(
-                        "I acknowledge that by transferring ownership of this server to {}, it \
-                         officially belongs to them.",
-                        bold(tag)
-                    )),
+                    acknowledge: styled(&if super::i18n::is_ru() {
+                        format!(
+                            "Я подтверждаю, что после передачи владения сервером пользователю {} сервер официально перейдёт к нему.",
+                            bold(tag)
+                        )
+                    } else {
+                        format!(
+                            "I acknowledge that by transferring ownership of this server to {}, it \
+                             officially belongs to them.",
+                            bold(tag)
+                        )
+                    }),
                     agreed: ask.agreed,
                     verified: ask.verified,
                     code: ask.code.is_some(),
@@ -422,11 +483,18 @@ impl Adapter {
             .map(|method| MfaChoice {
                 id: method_id(method),
                 text: match method {
-                    MfaMethod::App => "Use your authenticator app",
-                    MfaMethod::Sms => "Use a code sent to your phone",
-                    MfaMethod::Password => "Use your password",
-                    MfaMethod::Backup => "Use a backup code",
-                    MfaMethod::Passkey => "Use a passkey or security key",
+                    MfaMethod::App => {
+                        super::i18n::tr("Use your authenticator app", "Приложение-аутентификатор")
+                    }
+                    MfaMethod::Sms => {
+                        super::i18n::tr("Use a code sent to your phone", "Код по СМС")
+                    }
+                    MfaMethod::Password => super::i18n::tr("Use your password", "Пароль"),
+                    MfaMethod::Backup => super::i18n::tr("Use a backup code", "Резервный код"),
+                    MfaMethod::Passkey => super::i18n::tr(
+                        "Use a passkey or security key",
+                        "Ключ доступа или физический ключ",
+                    ),
                 }
                 .into(),
             })
@@ -434,24 +502,48 @@ impl Adapter {
         let listing = prompt.method.is_none() && !choices.is_empty();
         let (text, field) = match prompt.method {
             Some(MfaMethod::App) => (
-                "Enter the 6-digit code from your authenticator app.".to_owned(),
-                "6-digit code",
+                super::i18n::tr(
+                    "Enter the 6-digit code from your authenticator app.",
+                    "Введите 6-значный код из приложения-аутентификатора.",
+                )
+                .to_owned(),
+                super::i18n::tr("6-digit code", "6-значный код"),
             ),
             Some(MfaMethod::Sms) => (
                 match &prompt.phone {
-                    Some(phone) => format!("Enter the 6-digit code Discord sent to {phone}."),
-                    None => "Discord is sending a code to your phone.".to_owned(),
+                    Some(phone) => {
+                        if super::i18n::is_ru() {
+                            format!("Введите 6-значный код, отправленный Discord на {phone}.")
+                        } else {
+                            format!("Enter the 6-digit code Discord sent to {phone}.")
+                        }
+                    }
+                    None => super::i18n::tr(
+                        "Discord is sending a code to your phone.",
+                        "Discord отправляет код на ваш телефон.",
+                    )
+                    .to_owned(),
                 },
-                "6-digit code",
+                super::i18n::tr("6-digit code", "6-значный код"),
             ),
-            Some(MfaMethod::Password) => ("Enter your password.".to_owned(), "Password"),
+            Some(MfaMethod::Password) => (
+                super::i18n::tr("Enter your password.", "Введите ваш пароль.").to_owned(),
+                super::i18n::tr("Password", "Пароль"),
+            ),
             Some(MfaMethod::Backup) => (
-                "Enter one of your 8-digit backup codes. Each works only once.".to_owned(),
-                "Backup code",
+                super::i18n::tr(
+                    "Enter one of your 8-digit backup codes. Each works only once.",
+                    "Введите один из 8-значных резервных кодов. Каждый срабатывает только один раз.",
+                )
+                .to_owned(),
+                super::i18n::tr("Backup code", "Резервный код"),
             ),
             Some(MfaMethod::Passkey) | None => (
-                "Discord asks for a passkey or security key, which Yapfast can't use. Confirm in Discord's app, then try again."
-                    .to_owned(),
+                super::i18n::tr(
+                    "Discord asks for a passkey or security key, which Yapfast can't use. Confirm in Discord's app, then try again.",
+                    "Discord запрашивает ключ доступа или физический ключ, который Yapfast не поддерживает. Подтвердите вход в приложении Discord и повторите.",
+                )
+                .to_owned(),
                 "",
             ),
         };
@@ -488,12 +580,14 @@ pub(super) fn role_color(color: u32) -> slint::Color {
 /// A role's lock in Discord's words.
 fn lock_text(lock: Option<RoleLock>) -> &'static str {
     match lock {
-        Some(RoleLock::Highest) => {
-            "Role is locked because it is your highest ranked role. Please ask a higher rank or Server Owner for help."
-        }
-        Some(RoleLock::Higher) => {
-            "Role is locked because it is a higher rank than your highest role."
-        }
+        Some(RoleLock::Highest) => super::i18n::tr(
+            "Role is locked because it is your highest ranked role. Please ask a higher rank or Server Owner for help.",
+            "Роль заблокирована, так как это ваша самая высокая роль. Обратитесь к участнику с более высокой ролью или к владельцу сервера.",
+        ),
+        Some(RoleLock::Higher) => super::i18n::tr(
+            "Role is locked because it is a higher rank than your highest role.",
+            "Роль заблокирована, так как она выше вашей самой высокой роли.",
+        ),
         None => "",
     }
 }
@@ -550,7 +644,7 @@ fn roles_prompt(page: &RolesPage, rules: &RoleRules) -> RolesPrompt {
             .map(|role| role.name.as_str())
             .unwrap_or("@everyone")
             .into(),
-        heading: format!("ROLES – {}", rows.len()).into(),
+        heading: format!("{} – {}", super::i18n::tr("ROLES", "РОЛИ"), rows.len()).into(),
         rows: ModelRc::new(VecModel::from(rows)),
         search: page.search.as_str().into(),
         may_drag: page.search.is_empty(),
@@ -598,9 +692,13 @@ fn roles_prompt(page: &RolesPage, rules: &RoleRules) -> RolesPrompt {
     prompt.open_id = role.id.as_str().into();
     prompt.everyone = is_everyone;
     prompt.title = if is_everyone {
-        "Default Permissions".to_owned()
+        super::i18n::tr("Default Permissions", "Права по умолчанию").to_owned()
     } else {
-        format!("Edit Role — {}", role.name)
+        format!(
+            "{} — {}",
+            super::i18n::tr("Edit Role", "Редактировать роль"),
+            role.name
+        )
     }
     .into();
     prompt.tab = match draft.tab {
@@ -611,10 +709,14 @@ fn roles_prompt(page: &RolesPage, rules: &RoleRules) -> RolesPrompt {
     prompt.locked = lock.is_some();
     prompt.notice = match (lock, role.managed) {
         (Some(_), _) => lock_text(lock),
-        (None, Some(RoleManager::Booster)) => {
-            "This role is automatically managed by Discord for Server Boosting. It cannot be manually assigned to members or deleted."
-        }
-        (None, Some(_)) => "This role is automatically managed by an integration.",
+        (None, Some(RoleManager::Booster)) => super::i18n::tr(
+            "This role is automatically managed by Discord for Server Boosting. It cannot be manually assigned to members or deleted.",
+            "Эта роль автоматически управляется Discord для бустов сервера. Её нельзя выдать вручную или удалить.",
+        ),
+        (None, Some(_)) => super::i18n::tr(
+            "This role is automatically managed by an integration.",
+            "Эта роль автоматически управляется интеграцией.",
+        ),
         (None, None) => "",
     }
     .into();
@@ -657,7 +759,7 @@ fn roles_prompt(page: &RolesPage, rules: &RoleRules) -> RolesPrompt {
     prompt.icon_locked = if page.original.role_icons {
         SharedString::default()
     } else {
-        "Unlocks at Level 2".into()
+        super::i18n::tr("Unlocks at Level 2", "Откроется на уровне 2").into()
     };
     prompt.permission_search = page.permission_search.as_str().into();
     // The permissions the search finds, under their groups' headings.
@@ -669,7 +771,12 @@ fn roles_prompt(page: &RolesPage, rules: &RoleRules) -> RolesPrompt {
             .iter()
             .filter(|info| page.original.community || !info.community)
             .filter(|info| {
-                search.is_empty()
+                if search.is_empty() {
+                    return true;
+                }
+                let (title, description, _) = permission_copy(info);
+                title.to_lowercase().contains(&search)
+                    || description.to_lowercase().contains(&search)
                     || info.title.to_lowercase().contains(&search)
                     || info.description.to_lowercase().contains(&search)
             })
@@ -679,26 +786,29 @@ fn roles_prompt(page: &RolesPage, rules: &RoleRules) -> RolesPrompt {
         }
         permissions.push(PermissionRow {
             heading: true,
-            title: group.heading.to_uppercase().into(),
+            title: permission_group_heading(group.heading).into(),
             ..Default::default()
         });
         for info in shown {
             let bit = 1u64 << info.bit;
             let on = draft.permissions & bit != 0;
+            let (title, description, warning) = permission_copy(info);
             permissions.push(PermissionRow {
                 heading: false,
-                title: info.title.into(),
-                description: info.description.into(),
-                warning: info.warning.unwrap_or_default().into(),
+                title: title.into(),
+                description: description.into(),
+                warning: warning.into(),
                 bit: i32::try_from(info.bit).unwrap_or_default(),
                 on,
                 lock_text: match rules.permission_lock(&role.id, bit, on) {
-                    Some(PermissionLock::NotHeld) => {
-                        "You cannot modify this permission because none of your roles have it."
-                    }
-                    Some(PermissionLock::WouldLose) => {
-                        "You cannot modify this permission because removing it would remove it from you."
-                    }
+                    Some(PermissionLock::NotHeld) => super::i18n::tr(
+                        "You cannot modify this permission because none of your roles have it.",
+                        "Вы не можете изменить это право, потому что ни одна из ваших ролей им не обладает.",
+                    ),
+                    Some(PermissionLock::WouldLose) => super::i18n::tr(
+                        "You cannot modify this permission because removing it would remove it from you.",
+                        "Вы не можете изменить это право, так как это лишит его и вас.",
+                    ),
                     None => "",
                 }
                 .into(),
@@ -714,10 +824,18 @@ fn roles_prompt(page: &RolesPage, rules: &RoleRules) -> RolesPrompt {
     prompt.clear_lock = if clearable {
         SharedString::default()
     } else {
-        "You cannot clear permissions because it would remove one or more permissions from you."
-            .into()
+        super::i18n::tr(
+            "You cannot clear permissions because it would remove one or more permissions from you.",
+            "Невозможно сбросить права, так как это лишит вас одного или нескольких прав.",
+        )
+        .into()
     };
-    prompt.members_title = format!("Manage Members ({})", role.members).into();
+    prompt.members_title = format!(
+        "{} ({})",
+        super::i18n::tr("Manage Members", "Участники роли"),
+        role.members
+    )
+    .into();
     let shown = page.shown_members();
     prompt.members_loading = draft.members.is_none() && draft.tab == RoleTab::Members;
     prompt.members_error = match &draft.members {
@@ -828,6 +946,303 @@ const RED: u32 = 0xf23f43;
 /// Discord's words for a choice a Community server can't make.
 const NOT_FOR_COMMUNITY: &str = "This option is not available for Community Servers.";
 
+fn permission_group_heading(heading: &'static str) -> &'static str {
+    if !super::i18n::is_ru() {
+        return heading;
+    }
+    match heading {
+        "General Server Permissions" => "Основные права сервера",
+        "Membership Permissions" => "Права участников",
+        "Text Channel Permissions" => "Права текстовых каналов",
+        "Voice Channel Permissions" => "Права голосовых каналов",
+        "Apps Permissions" => "Права приложений",
+        "Stage Channel Permissions" => "Права трибун",
+        "Events Permissions" => "Права событий",
+        "Advanced Permissions" => "Расширенные права",
+        other => other,
+    }
+}
+
+pub(super) fn permission_title(info: &PermissionInfo) -> &'static str {
+    permission_copy(info).0
+}
+
+fn permission_copy(info: &PermissionInfo) -> (&'static str, &'static str, &'static str) {
+    if !super::i18n::is_ru() {
+        return (
+            info.title,
+            info.description,
+            info.warning.unwrap_or_default(),
+        );
+    }
+    permission_ru(info.bit).unwrap_or((
+        info.title,
+        info.description,
+        info.warning.unwrap_or_default(),
+    ))
+}
+
+fn permission_ru(bit: u32) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match bit {
+        10 => (
+            "Просматривать каналы",
+            "Позволяет участникам просматривать каналы по умолчанию (кроме приватных).",
+            "",
+        ),
+        4 => (
+            "Управлять каналами",
+            "Позволяет участникам создавать, редактировать и удалять каналы.",
+            "",
+        ),
+        28 => (
+            "Управлять ролями",
+            "Позволяет создавать новые роли, а также редактировать или удалять роли ниже своей высшей роли и менять права доступных каналов.",
+            "",
+        ),
+        43 => (
+            "Создавать выражения",
+            "Позволяет участникам добавлять на сервер пользовательские эмодзи, стикеры и звуки.",
+            "",
+        ),
+        30 => (
+            "Управлять выражениями",
+            "Позволяет участникам редактировать и удалять пользовательские эмодзи, стикеры и звуки на сервере.",
+            "",
+        ),
+        7 => (
+            "Просматривать журнал аудита",
+            "Позволяет участникам просматривать журнал изменений на сервере.",
+            "",
+        ),
+        19 => (
+            "Просматривать аналитику сервера",
+            "Позволяет просматривать статистику роста и активности сообщества, включая данные по каналам без прямого доступа.",
+            "",
+        ),
+        29 => (
+            "Управлять вебхуками",
+            "Позволяет создавать, редактировать и удалять вебхуки для публикации сообщений из других приложений и сайтов.",
+            "",
+        ),
+        5 => (
+            "Управлять сервером",
+            "Позволяет менять название сервера, регион, просматривать все приглашения, добавлять приложения и управлять правилами AutoMod.",
+            "",
+        ),
+        0 => (
+            "Создавать приглашения",
+            "Позволяет участникам приглашать новых пользователей на сервер.",
+            "",
+        ),
+        26 => (
+            "Изменять никнейм",
+            "Позволяет участникам менять собственный никнейм на этом сервере.",
+            "",
+        ),
+        27 => (
+            "Управлять никнеймами",
+            "Позволяет участникам менять никнеймы других участников.",
+            "",
+        ),
+        1 => (
+            "Выгонять, одобрять и отклонять участников",
+            "Позволяет выгонять участников с сервера (они смогут вернуться по новому приглашению), а также одобрять и отклонять заявки на вступление.",
+            "",
+        ),
+        2 => (
+            "Банить участников",
+            "Позволяет навсегда банить других участников на сервере и удалять историю их сообщений.",
+            "",
+        ),
+        40 => (
+            "Отправлять участников в таймаут",
+            "Участник в таймауте не сможет писать в чат, отвечать в ветках, ставить реакции и говорить в голосовых каналах или на трибунах.",
+            "",
+        ),
+        11 => (
+            "Отправлять сообщения и создавать посты",
+            "Позволяет отправлять сообщения в текстовых каналах и создавать посты на форумах.",
+            "",
+        ),
+        38 => (
+            "Отправлять сообщения в ветках и постах",
+            "Позволяет отправлять сообщения в ветках и постах форумных каналов.",
+            "",
+        ),
+        35 => (
+            "Создавать публичные ветки",
+            "Позволяет создавать ветки, видимые всем участникам канала.",
+            "",
+        ),
+        36 => (
+            "Создавать приватные ветки",
+            "Позволяет создавать ветки с доступом только по приглашению.",
+            "",
+        ),
+        14 => (
+            "Встраивать ссылки",
+            "Позволяет отображать предпросмотр ссылок в текстовых каналах.",
+            "",
+        ),
+        15 => (
+            "Прикреплять файлы",
+            "Позволяет загружать файлы и медиа в текстовых каналах.",
+            "",
+        ),
+        6 => (
+            "Добавлять реакции",
+            "Позволяет добавлять новые реакции к сообщениям. Если отключено, участники всё равно смогут нажимать на уже существующие реакции.",
+            "",
+        ),
+        18 => (
+            "Использовать внешние эмодзи",
+            "Позволяет использовать эмодзи с других серверов при наличии Discord Nitro.",
+            "",
+        ),
+        37 => (
+            "Использовать внешние стикеры",
+            "Позволяет использовать стикеры с других серверов при наличии Discord Nitro.",
+            "",
+        ),
+        17 => (
+            "Упоминать @everyone, @here и все роли",
+            "Позволяет использовать @everyone, @here и упоминать любые роли, даже если у роли отключено упоминание.",
+            "",
+        ),
+        13 => (
+            "Управлять сообщениями",
+            "Позволяет удалять сообщения других участников и скрывать вложения в них.",
+            "",
+        ),
+        51 => (
+            "Закреплять сообщения",
+            "Позволяет закреплять и откреплять любые сообщения.",
+            "",
+        ),
+        52 => (
+            "Обходить медленный режим",
+            "Позволяет отправлять сообщения без ограничений медленного режима.",
+            "",
+        ),
+        34 => (
+            "Управлять ветками и постами",
+            "Позволяет переименовывать, удалять, закрывать ветки и посты, включать медленный режим и просматривать приватные ветки.",
+            "",
+        ),
+        16 => (
+            "Читать историю сообщений",
+            "Позволяет читать ранее отправленные сообщения в каналах. Если отключено, видны только сообщения за время пребывания в сети.",
+            "",
+        ),
+        12 => (
+            "Отправлять сообщения Text-to-Speech",
+            "Позволяет отправлять озвучиваемые сообщения командой /tts для всех, у кого открыт канал.",
+            "",
+        ),
+        46 => (
+            "Отправлять голосовые сообщения",
+            "Позволяет участникам отправлять голосовые сообщения.",
+            "",
+        ),
+        49 => (
+            "Создавать опросы",
+            "Позволяет участникам создавать опросы.",
+            "",
+        ),
+        20 => (
+            "Подключаться",
+            "Позволяет участникам подключаться к голосовым каналам и слышать остальных.",
+            "",
+        ),
+        21 => (
+            "Говорить",
+            "Позволяет говорить в голосовых каналах. Если отключено, микрофон отключён по умолчанию, пока модератор его не включит.",
+            "",
+        ),
+        9 => (
+            "Видео",
+            "Позволяет включать камеру, демонстрировать экран и стримить игры на сервере.",
+            "",
+        ),
+        42 => (
+            "Использовать звуковую панель",
+            "Позволяет воспроизводить звуки из звуковой панели сервера.",
+            "",
+        ),
+        45 => (
+            "Использовать внешние звуки",
+            "Позволяет воспроизводить звуки с других серверов при наличии Discord Nitro.",
+            "",
+        ),
+        25 => (
+            "Использовать режим активации по голосу",
+            "Позволяет говорить без нажатия клавиши. Если отключено, требуется режим «Рация» (Push-to-talk).",
+            "",
+        ),
+        8 => (
+            "Приоритетный режим",
+            "Позволяет выделять голос участника в голосовом канале, автоматически приглушая остальных без этого права.",
+            "",
+        ),
+        22 => (
+            "Отключать участникам микрофон",
+            "Позволяет отключать микрофон другим участникам в голосовых каналах для всех.",
+            "",
+        ),
+        23 => (
+            "Отключать участникам звук",
+            "Позволяет отключать звук другим участникам в голосовых каналах, чтобы они не могли говорить и слышать.",
+            "",
+        ),
+        24 => (
+            "Перемещать участников",
+            "Позволяет отключать и перемещать участников между доступными голосовыми каналами.",
+            "",
+        ),
+        48 => (
+            "Задавать статус голосового канала",
+            "Позволяет создавать и редактировать статус голосового канала.",
+            "",
+        ),
+        31 => (
+            "Использовать команды приложений",
+            "Позволяет использовать слэш-команды и контекстные команды приложений.",
+            "",
+        ),
+        39 => (
+            "Использовать активности",
+            "Позволяет участникам запускать активности.",
+            "",
+        ),
+        50 => (
+            "Использовать внешние приложения",
+            "Позволяет приложениям из аккаунта участника публиковать сообщения в канале (иначе ответы видны только ему).",
+            "",
+        ),
+        32 => (
+            "Просить выступить",
+            "Позволяет отправлять запросы на выступление в каналах-трибунах; модераторы одобряют их вручную.",
+            "",
+        ),
+        44 => (
+            "Создавать события",
+            "Позволяет участникам создавать события на сервере.",
+            "",
+        ),
+        33 => (
+            "Управлять событиями",
+            "Позволяет редактировать и отменять события сервера.",
+            "",
+        ),
+        3 => (
+            "Администратор",
+            "Участники с этим правом получают все права на сервере и обходят все ограничения каналов, включая доступ ко всем приватным каналам.",
+            "Это опасное право.",
+        ),
+        _ => return None,
+    })
+}
+
 /// Safety Setup, as Discord words it for the kind of server.
 fn safety_prompt(page: &SafetyPage, rule: MfaRule) -> SafetyPrompt {
     let community = page.community();
@@ -838,7 +1253,10 @@ fn safety_prompt(page: &SafetyPage, rule: MfaRule) -> SafetyPrompt {
             description: if offered {
                 description
             } else {
-                NOT_FOR_COMMUNITY
+                super::i18n::tr(
+                    NOT_FOR_COMMUNITY,
+                    "Этот параметр недоступен для серверов сообщества.",
+                )
             }
             .into(),
             color: color.map_or(slint::Color::from_argb_u8(0, 0, 0, 0), |rgb| {
@@ -848,49 +1266,81 @@ fn safety_prompt(page: &SafetyPage, rule: MfaRule) -> SafetyPrompt {
         }
     };
     let levels = [
-        (0, "None", "Unrestricted", None),
+        (
+            0,
+            super::i18n::tr("None", "Нет"),
+            super::i18n::tr("Unrestricted", "Без ограничений"),
+            None,
+        ),
         (
             1,
-            "Low",
-            "Must have a verified email on their Discord account.",
+            super::i18n::tr("Low", "Низкий"),
+            super::i18n::tr(
+                "Must have a verified email on their Discord account.",
+                "Требуется подтверждённый e-mail в аккаунте Discord.",
+            ),
             Some(GREEN),
         ),
         (
             2,
-            "Medium",
-            "Must also be registered on Discord for longer than 5 minutes.",
+            super::i18n::tr("Medium", "Средний"),
+            super::i18n::tr(
+                "Must also be registered on Discord for longer than 5 minutes.",
+                "Аккаунт должен быть зарегистрирован в Discord не менее 5 минут.",
+            ),
             Some(YELLOW),
         ),
         (
             3,
-            "High",
-            "Must also be a member of this server for longer than 10 minutes.",
+            super::i18n::tr("High", "Высокий"),
+            super::i18n::tr(
+                "Must also be a member of this server for longer than 10 minutes.",
+                "Участник должен находиться на сервере не менее 10 минут.",
+            ),
             Some(ORANGE),
         ),
         (
             4,
-            "Highest",
-            "Must have a verified phone on their Discord account.",
+            super::i18n::tr("Highest", "Очень высокий"),
+            super::i18n::tr(
+                "Must have a verified phone on their Discord account.",
+                "Требуется привязанный к аккаунту Discord номер телефона.",
+            ),
             Some(RED),
         ),
     ];
     let filters = [
         (
             2,
-            "Filter messages from all members",
-            "All messages will be filtered for sensitive image-based media.",
+            super::i18n::tr(
+                "Filter messages from all members",
+                "Проверять сообщения всех участников",
+            ),
+            super::i18n::tr(
+                "All messages will be filtered for sensitive image-based media.",
+                "Все сообщения будут проверяться на нежелательные изображения.",
+            ),
             Some(RED),
         ),
         (
             1,
-            "Filter messages from server members without roles",
-            "Messages from server members without a role will be filtered for sensitive image-based media.",
+            super::i18n::tr(
+                "Filter messages from server members without roles",
+                "Проверять сообщения участников без ролей",
+            ),
+            super::i18n::tr(
+                "Messages from server members without a role will be filtered for sensitive image-based media.",
+                "Сообщения участников без роли будут проверяться на нежелательные изображения.",
+            ),
             Some(YELLOW),
         ),
         (
             0,
-            "Do not filter",
-            "Messages will not be filtered for sensitive image-based media.",
+            super::i18n::tr("Do not filter", "Не проверять"),
+            super::i18n::tr(
+                "Messages will not be filtered for sensitive image-based media.",
+                "Сообщения не будут проверяться автоматически.",
+            ),
             None,
         ),
     ];
@@ -912,31 +1362,35 @@ fn safety_prompt(page: &SafetyPage, rule: MfaRule) -> SafetyPrompt {
             option(value, title, description, color, page.offers_filter(value))
         })
         .collect();
-    let moderators = "Moderators must have two-factor authentication enabled to ban, kick, or timeout members and delete messages.";
+    let moderators = super::i18n::tr(
+        "Moderators must have two-factor authentication enabled to ban, kick, or timeout members and delete messages.",
+        "Модераторы должны включить 2FA, чтобы банить, выгонять, выдавать таймауты и удалять сообщения.",
+    );
+    let owner_only = super::i18n::tr(
+        "Only the server owner can change this setting if they have 2FA enabled.",
+        "Изменять этот параметр может только владелец сервера с включённой 2FA.",
+    );
     let (mfa_text, mfa_note) = match (community, rule) {
         (false, MfaRule::OwnerWithoutMfa) => (
-            format!(
-                "{moderators} Only the server owner can change this setting if they have 2FA enabled."
+            format!("{moderators} {owner_only}"),
+            super::i18n::tr(
+                "In order to change this setting, you must have 2FA enabled on your account.",
+                "Чтобы изменить этот параметр, включите 2FA в своём аккаунте.",
             ),
-            "In order to change this setting, you must have 2FA enabled on your account.",
         ),
-        (false, _) => (
-            format!(
-                "{moderators} Only the server owner can change this setting if they have 2FA enabled."
-            ),
-            "",
-        ),
+        (false, _) => (format!("{moderators} {owner_only}"), ""),
         (true, MfaRule::May) => (moderators.to_owned(), ""),
         (true, MfaRule::OwnerWithoutMfa) => (
-            format!("{moderators} To change this setting, first enable 2FA on your account."),
-            "",
-        ),
-        (true, MfaRule::NotOwner) => (
             format!(
-                "{moderators} Only the server owner can change this setting if they have 2FA enabled."
+                "{moderators} {}",
+                super::i18n::tr(
+                    "To change this setting, first enable 2FA on your account.",
+                    "Чтобы изменить этот параметр, сначала включите 2FA в своём аккаунте.",
+                )
             ),
             "",
         ),
+        (true, MfaRule::NotOwner) => (format!("{moderators} {owner_only}"), ""),
     };
     SafetyPrompt {
         verification_options: ModelRc::new(VecModel::from(verification_options)),
@@ -944,9 +1398,15 @@ fn safety_prompt(page: &SafetyPage, rule: MfaRule) -> SafetyPrompt {
         filter_options: ModelRc::new(VecModel::from(filter_options)),
         filter: i32::from(page.content_filter()),
         verification_text: if community {
-            "Members of the server must meet the following criteria before they can send messages. If a member has an assigned role and server onboarding is not enabled, this does not apply."
+            super::i18n::tr(
+                "Members of the server must meet the following criteria before they can send messages. If a member has an assigned role and server onboarding is not enabled, this does not apply.",
+                "Участники должны соответствовать этим требованиям для отправки сообщений. Если у участника есть роль и не включён онбординг, ограничение не действует.",
+            )
         } else {
-            "Members of the server must meet the following criteria before they can send messages in text channels or initiate a direct message conversation. If a member has an assigned role and server onboarding is not enabled, this does not apply. We recommend setting a verification level for a Community Server."
+            super::i18n::tr(
+                "Members of the server must meet the following criteria before they can send messages in text channels or initiate a direct message conversation. If a member has an assigned role and server onboarding is not enabled, this does not apply. We recommend setting a verification level for a Community Server.",
+                "Участники должны соответствовать этим требованиям для отправки сообщений и создания личных чатов. Для участников с ролью без онбординга правило не действует. Рекомендуется настроить уровень проверки для сервера сообщества.",
+            )
         }
         .into(),
         mfa_on: page.requires_mfa(),
@@ -976,7 +1436,11 @@ fn bans_prompt(page: &BansPage, may_unban: bool) -> BansPrompt {
         prompt.open = true;
         // Discord's title is the username alone.
         prompt.open_name = user.username.as_deref().unwrap_or(&user.name).into();
-        prompt.open_reason = ban.reason.as_deref().unwrap_or("No reason provided").into();
+        prompt.open_reason = ban
+            .reason
+            .as_deref()
+            .unwrap_or(super::i18n::tr("No reason provided", "Причина не указана"))
+            .into();
         prompt.open_error = page.open_error.as_deref().unwrap_or_default().into();
         prompt.unbanning = page.unbanning;
     }
@@ -1005,6 +1469,24 @@ fn role_chip(held: &[String], roles: &[ServerRole]) -> (SharedString, slint::Col
 /// How long ago, as Discord's Members words it: `account` for Joined
 /// Discord, which counts in days at least.
 fn ago(seconds: u64, account: bool) -> String {
+    if super::i18n::is_ru() {
+        const DAY: u64 = 86_400;
+        return match seconds {
+            0..DAY if account => "< 1 дн. назад".to_owned(),
+            0..60 => "только что".to_owned(),
+            60..3_600 => format!("{} мин. назад", seconds / 60),
+            3_600..DAY => format!("{} ч. назад", seconds / 3_600),
+            DAY..2_592_000 => format!("{} дн. назад", seconds / DAY),
+            2_592_000..31_104_000 => format!("{} мес. назад", seconds / 2_592_000),
+            _ => {
+                let y = seconds / 31_104_000;
+                format!(
+                    "{y} {} назад",
+                    super::i18n::ru_plural(y, "год", "года", "лет")
+                )
+            }
+        };
+    }
     let plural = |count: u64, one: &str, other: &str| {
         format!("{count} {} ago", if count == 1 { one } else { other })
     };
@@ -1023,12 +1505,22 @@ fn ago(seconds: u64, account: bool) -> String {
 
 /// The time left, as Discord's timeout tooltip counts it: "2h 3m 10s".
 fn time_left(seconds: u64) -> String {
-    let parts = [
-        (seconds / 86_400, "d"),
-        (seconds / 3_600 % 24, "h"),
-        (seconds / 60 % 60, "m"),
-        (seconds % 60, "s"),
-    ];
+    let ru = super::i18n::is_ru();
+    let parts = if ru {
+        [
+            (seconds / 86_400, "д"),
+            (seconds / 3_600 % 24, "ч"),
+            (seconds / 60 % 60, "м"),
+            (seconds % 60, "с"),
+        ]
+    } else {
+        [
+            (seconds / 86_400, "d"),
+            (seconds / 3_600 % 24, "h"),
+            (seconds / 60 % 60, "m"),
+            (seconds % 60, "s"),
+        ]
+    };
     let first = parts.iter().position(|(count, _)| *count > 0).unwrap_or(3);
     parts[first..]
         .iter()
@@ -1041,19 +1533,32 @@ fn time_left(seconds: u64) -> String {
 /// Discord doesn't say.
 fn join_method(joined: &JoinMethod) -> (String, bool) {
     let label = match joined {
-        JoinMethod::Unknown => return ("Unknown".to_owned(), true),
-        JoinMethod::Bot => "Bot Invite".to_owned(),
+        JoinMethod::Unknown => {
+            return (super::i18n::tr("Unknown", "Неизвестно").to_owned(), true);
+        }
+        JoinMethod::Bot => super::i18n::tr("Bot Invite", "Приглашение бота").to_owned(),
         JoinMethod::Integration(kind) => match kind.as_deref() {
-            Some("twitch") => "Twitch (Integration)".to_owned(),
-            Some("youtube") => "YouTube (Integration)".to_owned(),
-            _ => "Integration".to_owned(),
+            Some("twitch") => {
+                super::i18n::tr("Twitch (Integration)", "Twitch (интеграция)").to_owned()
+            }
+            Some("youtube") => {
+                super::i18n::tr("YouTube (Integration)", "YouTube (интеграция)").to_owned()
+            }
+            _ => super::i18n::tr("Integration", "Интеграция").to_owned(),
         },
-        JoinMethod::Discovery => "Server Discovery".to_owned(),
-        JoinMethod::Hub => "Student Hub".to_owned(),
+        JoinMethod::Discovery => super::i18n::tr("Server Discovery", "Каталог серверов").to_owned(),
+        JoinMethod::Hub => super::i18n::tr("Student Hub", "Студенческий центр").to_owned(),
         JoinMethod::Invite(code) | JoinMethod::Vanity(code) => code.clone(),
-        JoinMethod::Manual(Some(code)) => format!("Manual Verification ({code})"),
-        JoinMethod::Manual(None) => "Manual Verification".to_owned(),
-        JoinMethod::LinkedChannel => "Linked Channel".to_owned(),
+        JoinMethod::Manual(Some(code)) => format!(
+            "{} ({code})",
+            super::i18n::tr("Manual Verification", "Ручная проверка")
+        ),
+        JoinMethod::Manual(None) => {
+            super::i18n::tr("Manual Verification", "Ручная проверка").to_owned()
+        }
+        JoinMethod::LinkedChannel => {
+            super::i18n::tr("Linked Channel", "Связанный канал").to_owned()
+        }
     };
     (label, false)
 }
@@ -1103,7 +1608,12 @@ fn members_prompt(
                 more_roles,
                 timed_out: if member.timed_out_until > now {
                     let left = (member.timed_out_until - now).div_ceil(1000);
-                    format!("Timed out for {}", time_left(left)).into()
+                    format!(
+                        "{} {}",
+                        super::i18n::tr("Timed out for", "Таймаут ещё"),
+                        time_left(left)
+                    )
+                    .into()
                 } else {
                     SharedString::default()
                 },
@@ -1234,14 +1744,31 @@ fn invite_input(what: i32, text: SharedString, number: i32) -> Option<InviteInpu
 /// upload dialog while it's open.
 fn emoji_prompt(page: &EmojiPage, rules: &ExpressionRules) -> EmojiPrompt {
     let mut rows = vec![];
-    for (animated, heading) in [(false, "Emoji"), (true, "Animated Emoji")] {
+    for (animated, heading) in [
+        (false, super::i18n::tr("Emoji", "Эмодзи")),
+        (
+            true,
+            super::i18n::tr("Animated Emoji", "Анимированные эмодзи"),
+        ),
+    ] {
         let free = page.free(animated);
         rows.push(ServerEmojiRow {
             heading: heading.into(),
-            slots: match free {
-                0 => "no slots available".to_owned(),
-                1 => "1 slot available".to_owned(),
-                free => format!("{free} slots available"),
+            slots: if super::i18n::is_ru() {
+                match free {
+                    0 => "нет свободных слотов".to_owned(),
+                    free => format!(
+                        "{free} {} {}",
+                        super::i18n::ru_plural(free as u64, "слот", "слота", "слотов"),
+                        super::i18n::ru_plural(free as u64, "свободен", "свободны", "свободно")
+                    ),
+                }
+            } else {
+                match free {
+                    0 => "no slots available".to_owned(),
+                    1 => "1 slot available".to_owned(),
+                    free => format!("{free} slots available"),
+                }
             }
             .into(),
             ..Default::default()
@@ -1327,15 +1854,27 @@ fn stickers_prompt(page: &StickersPage, rules: &ExpressionRules) -> StickersProm
                 .collect();
             StickerCard {
                 title: match card.level {
-                    0 => "Free Slots".to_owned(),
-                    level => format!("Level {level}"),
+                    0 => super::i18n::tr("Free Slots", "Базовые слоты").to_owned(),
+                    level => format!("{} {level}", super::i18n::tr("Level", "Уровень")),
                 }
                 .into(),
                 status: if card.unlocked {
-                    let slots = if card.slots == 1 { "slot" } else { "slots" };
-                    format!("{free} of {} {slots} available", card.slots)
+                    if super::i18n::is_ru() {
+                        format!("Доступно {free} из {}", card.slots)
+                    } else {
+                        let slots = if card.slots == 1 { "slot" } else { "slots" };
+                        format!("{free} of {} {slots} available", card.slots)
+                    }
                 } else {
-                    format!("{} Boosts", LEVEL_BOOSTS[card.level])
+                    let b = LEVEL_BOOSTS[card.level];
+                    if super::i18n::is_ru() {
+                        format!(
+                            "{b} {}",
+                            super::i18n::ru_plural(b as u64, "буст", "буста", "бустов")
+                        )
+                    } else {
+                        format!("{b} Boosts")
+                    }
                 }
                 .into(),
                 unlocked: card.unlocked,
@@ -1510,21 +2049,27 @@ fn audit_log_prompt(page: &AuditLogPage, twelve_hour: bool) -> AuditLogPrompt {
             text: slint::StyledText::from_plain_text(item),
         }));
     }
-    let users: Vec<SharedString> = std::iter::once("All Users".into())
-        .chain(
-            page.actors
-                .iter()
-                .map(|(_, user)| user.name.as_str().into()),
-        )
-        .collect();
+    let users: Vec<SharedString> =
+        std::iter::once(super::i18n::tr("All Users", "Все пользователи").into())
+            .chain(
+                page.actors
+                    .iter()
+                    .map(|(_, user)| user.name.as_str().into()),
+            )
+            .collect();
     let user = page
         .user
         .as_ref()
         .and_then(|chosen| page.actors.iter().position(|(id, _)| id == chosen))
         .map_or(0, |index| i32::try_from(index + 1).unwrap_or_default());
-    let actions: Vec<SharedString> = std::iter::once("All Actions".into())
-        .chain(AUDIT_ACTIONS.iter().map(|(_, name)| (*name).into()))
-        .collect();
+    let actions: Vec<SharedString> =
+        std::iter::once(super::i18n::tr("All Actions", "Все действия").into())
+            .chain(
+                AUDIT_ACTIONS
+                    .iter()
+                    .map(|(_, name)| audit_action_label(name).into()),
+            )
+            .collect();
     let action = page
         .action
         .and_then(|chosen| {
@@ -1730,15 +2275,23 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
         state.borrow_mut().dialog(async move {
             let file = rfd::AsyncFileDialog::new()
                 .set_title(match kind {
-                    ServerPicture::Icon => "Change Server Icon",
-                    ServerPicture::Banner => "Upload Server Banner",
-                    ServerPicture::Splash => "Upload Invite Background",
-                    ServerPicture::RoleIcon => "Choose Role Icon",
-                    ServerPicture::Emoji => "Upload Emoji",
-                    ServerPicture::Sticker => "Upload Sticker",
+                    ServerPicture::Icon => {
+                        super::i18n::tr("Change Server Icon", "Сменить иконку сервера")
+                    }
+                    ServerPicture::Banner => {
+                        super::i18n::tr("Upload Server Banner", "Загрузить баннер сервера")
+                    }
+                    ServerPicture::Splash => {
+                        super::i18n::tr("Upload Invite Background", "Загрузить фон приглашения")
+                    }
+                    ServerPicture::RoleIcon => {
+                        super::i18n::tr("Choose Role Icon", "Выбрать иконку роли")
+                    }
+                    ServerPicture::Emoji => super::i18n::tr("Upload Emoji", "Загрузить эмодзи"),
+                    ServerPicture::Sticker => super::i18n::tr("Upload Sticker", "Загрузить стикер"),
                 })
                 .add_filter(
-                    "Pictures",
+                    super::i18n::tr("Pictures", "Изображения"),
                     // Discord's stickers are PNG, APNG, JPEG or GIF.
                     if kind == ServerPicture::Sticker {
                         &["png", "apng", "jpg", "jpeg", "gif"][..]
@@ -1762,4 +2315,116 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
             }
         });
     });
+}
+
+fn audit_action_label(name: &str) -> &str {
+    if !super::i18n::is_ru() {
+        return name;
+    }
+    match name {
+        "Update Server" => "Обновление сервера",
+        "Create Channel" => "Создание канала",
+        "Update Channel" => "Обновление канала",
+        "Delete Channel" => "Удаление канала",
+        "Create Channel Permissions" => "Создание прав канала",
+        "Update Channel Permissions" => "Обновление прав канала",
+        "Delete Channel Permissions" => "Удаление прав канала",
+        "Move Channel" => "Перемещение канала",
+        "Kick Member" => "Исключение участника",
+        "Prune Members" => "Очистка участников",
+        "Ban Member" => "Бан участника",
+        "Unban Member" => "Разбан участника",
+        "Update Member" => "Обновление участника",
+        "Update Member Roles" => "Обновление ролей участника",
+        "Move Member" => "Перемещение участника",
+        "Disconnect Member" => "Отключение участника",
+        "Add Bot" => "Добавление бота",
+        "Create Thread" => "Создание ветки",
+        "Update Thread" => "Обновление ветки",
+        "Delete Thread" => "Удаление ветки",
+        "Create Role" => "Создание роли",
+        "Update Role" => "Обновление роли",
+        "Delete Role" => "Удаление роли",
+        "Move Role" => "Перемещение роли",
+        "Create Customization Question" => "Создание вопроса адаптации",
+        "Update Customization Question" => "Обновление вопроса адаптации",
+        "Delete Customization Question" => "Удаление вопроса адаптации",
+        "Create Onboarding" => "Создание адаптации",
+        "Update Onboarding" => "Обновление адаптации",
+        "Create Server Guide" => "Создание гида по серверу",
+        "Update Server Guide" => "Обновление гида по серверу",
+        "Create Invite" => "Создание приглашения",
+        "Update Invite" => "Обновление приглашения",
+        "Delete Invite" => "Удаление приглашения",
+        "Create Webhook" => "Создание вебхука",
+        "Update Webhook" => "Обновление вебхука",
+        "Delete Webhook" => "Удаление вебхука",
+        "Create Emoji" => "Создание эмодзи",
+        "Update Emoji" => "Обновление эмодзи",
+        "Delete Emoji" => "Удаление эмодзи",
+        "Delete Messages" => "Удаление сообщений",
+        "Bulk Delete Messages" => "Массовое удаление сообщений",
+        "Pin Message" => "Закрепление сообщения",
+        "Unpin Message" => "Открепление сообщения",
+        "Create Integration" => "Создание интеграции",
+        "Update Integration" => "Обновление интеграции",
+        "Delete Integration" => "Удаление интеграции",
+        "Create Sticker" => "Создание стикера",
+        "Update Sticker" => "Обновление стикера",
+        "Delete Sticker" => "Удаление стикера",
+        "Start Stage" => "Запуск трибуны",
+        "Update Stage" => "Обновление трибуны",
+        "End Stage" => "Завершение трибуны",
+        "Create Event" => "Создание события",
+        "Update Event" => "Обновление события",
+        "Cancel Event" => "Отмена события",
+        "Update Command Permissions" => "Обновление прав команд",
+        "AutoMod Block Message" => "Блокировка AutoMod",
+        "Create AutoMod Rule" => "Создание правила AutoMod",
+        "Update AutoMod Rule" => "Обновление правила AutoMod",
+        "Cancel AutoMod Rule" => "Отмена правила AutoMod",
+        "Feature Item on Home" => "Закрепление на главной",
+        "Remove Item from Home" => "Снятие с главной",
+        "Create Soundboard Sound" => "Создание звука звуковой панели",
+        "Update Soundboard Sound" => "Обновление звука звуковой панели",
+        "Delete Soundboard Sound" => "Удаление звука звуковой панели",
+        "Create Voice Channel Status" => "Установка статуса голосового канала",
+        "Delete Voice Channel Status" => "Удаление статуса голосового канала",
+        _ => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_role_permission_and_group_has_russian_translation() {
+        for group in &ROLE_PERMISSIONS {
+            let ru_heading = match group.heading {
+                "General Server Permissions" => "Основные права сервера",
+                "Membership Permissions" => "Права участников",
+                "Text Channel Permissions" => "Права текстовых каналов",
+                "Voice Channel Permissions" => "Права голосовых каналов",
+                "Apps Permissions" => "Права приложений",
+                "Stage Channel Permissions" => "Права трибун",
+                "Events Permissions" => "Права событий",
+                "Advanced Permissions" => "Расширенные права",
+                other => panic!("missing Russian heading for permission group {other:?}"),
+            };
+            assert!(!ru_heading.is_empty());
+            for info in group.permissions {
+                let (title, description, warning) = permission_ru(info.bit)
+                    .unwrap_or_else(|| panic!("missing Russian translation for bit {}", info.bit));
+                assert!(!title.is_empty() && !description.is_empty());
+                if info.warning.is_some() {
+                    assert!(
+                        !warning.is_empty(),
+                        "missing Russian warning for bit {}",
+                        info.bit
+                    );
+                }
+            }
+        }
+    }
 }

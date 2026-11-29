@@ -4,6 +4,168 @@
 // a microphone's level goes from green through orange to red as it nears clipping.
 // These are the Yap theme's colours; the application sets others from Rust
 // (src/ui/theme.rs), so the defaults here only paint the first frame.
+// Whether profile effects, avatar decorations, animated collectibles,
+// display name styles, server tags and profile frames show. Defaults off to
+// save memory when unused.
+/// Active UI language (`ru: true` -> Russian, `false` -> English).
+/// Evaluated purely so switching languages updates every screen with zero string-slot overhead.
+export global I18n {
+    in-out property <bool> ru: false;
+    public pure function t(en: string, ru-text: string) -> string {
+        root.ru ? ru-text : en
+    }
+    public pure function plural(count: int, en-one: string, en-many: string, ru-one: string, ru-few: string, ru-many: string) -> string {
+        if !root.ru {
+            return count == 1 ? en-one : en-many;
+        }
+        let n = count < 0 ? -count : count;
+        let m10 = mod(n, 10);
+        let m100 = mod(n, 100);
+        if m10 == 1 && m100 != 11 { return ru-one; }
+        if m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) { return ru-few; }
+        return ru-many;
+    }
+}
+
+export global Looks {
+    in-out property <bool> profile-effects: true;
+    in-out property <bool> decorations: true;
+    in-out property <bool> moving: true;
+    in-out property <bool> name-styles: true;
+    in-out property <bool> server-tags: true;
+    in-out property <bool> profile-frames: true;
+    in-out property <bool> better-animations: false;
+}
+
+// Scalar animation settings for Better Animations (`Okdevme/BetterAnimations` style)
+// and optional High-FPS mode. Zero extra timers or allocations when disabled.
+export global AnimConfig {
+    /// Channel switch style: 0=Off, 1=Slide, 2=Cube Turn, 3=Iris / Portal, 4=Whip-Flip
+    in-out property <int> switch-style: 1;
+    /// Workspace (Server & DM) switch style: 0=Off, 1=Slide, 2=Iris / Portal, 3=Whip-Flip
+    in-out property <int> workspace-style: 1;
+    /// Tooltip: 0=Off, 1=Ribbon Unroll, 2=Point Bloom, 3=Pendulum, 4=Slip
+    in-out property <int> tooltip-style: 1;
+    /// Sidebar & right-panel slide: 0=Off, 1=Drawer Slide, 2=Accordion, 3=Cube Edge
+    in-out property <int> sidebar-style: 0;
+    /// Timeline message entrance: 0=Off, 1=Slip Up, 2=Accordion Pop, 3=Slide In
+    in-out property <int> message-style: 0;
+    in-out property <int> easing-choice: 0;
+    /// Modal style: 0=Off, 1=Scale, 2=Card Flip, 3=Shutter Unfold, 4=Out-of-bounds, 5=Iris Pop
+    in-out property <int> modal-style: 1;
+    /// Context menu & popover style: 0=Off, 1=Accordion / Unroll, 2=Fan / Pivot, 3=Point Bloom, 4=Slip, 5=Layer Build
+    in-out property <int> menu-style: 1;
+    /// Hover response style: 0=Off, 1=Subtle, 2=Lift, 3=Nudge, 4=Accent Sweep, 5=Pop / Spin
+    in-out property <int> hover-style: 1;
+    /// Speed indexes 0–2 retain the saved Fast, Normal and Relaxed choices.
+    in-out property <int> speed: 1;
+    /// Opt-in 60–100 FPS animation frame cadence (off by default to conserve CPU/GPU).
+    in-out property <bool> high-fps: false;
+    /// Whether the Better Animations section is expanded in Plugins settings.
+    in-out property <bool> settings-expanded: false;
+
+    public pure function enter(base: duration, preset: int) -> duration {
+        !Looks.better-animations || preset == 0 ? 0ms
+            : root.speed == 0 ? base * 0.85
+            : root.speed == 2 ? base * 1.4
+            : root.speed == 3 ? base * 0.65
+            : root.speed == 4 ? base * 1.8 : base
+    }
+
+    out property <duration> modal-enter: root.enter(220ms, root.modal-style);
+    out property <duration> modal-exit: root.enter(145ms, root.modal-style);
+    out property <duration> menu-enter: root.enter(root.menu-style == 5 ? 300ms : 150ms, root.menu-style);
+    out property <duration> hover-enter: root.enter(160ms, root.hover-style);
+    out property <duration> hover-exit: root.enter(130ms, root.hover-style);
+    out property <duration> switch-enter: root.enter(200ms, root.switch-style);
+    out property <duration> switch-exit: root.enter(80ms, root.switch-style);
+    out property <duration> effect-frame-ms: root.high-fps ? 12ms : 41ms;
+    out property <int> effect-step-ms: root.high-fps ? 12 : 41;
+    out property <int> picture-min-delay-ms: root.high-fps ? 10 : 40;
+}
+
+// Scalar layout geometry tokens for built-in custom UI themes. Defaults match Yap 1:1
+// so switching UI themes or colour palettes never recreates UI widgets.
+export global ThemeStyle {
+    in-out property <string> font-family: "";
+    in-out property <length> panel-radius: 0px;
+    in-out property <length> card-radius: 12px;
+    in-out property <length> button-radius: 6px;
+    in-out property <length> input-radius: 10px;
+    in-out property <length> panel-gap: 0px;
+    in-out property <length> window-pad: 0px;
+    in-out property <length> border-width: 1px;
+    in-out property <length> panel-border-width: 0px;
+    in-out property <length> rail-radius: 0px;
+    in-out property <length> server-tile-radius: 14px;
+    in-out property <float> avatar-radius-ratio: 0.5;
+    in-out property <length> activity-radius: 10px;
+    in-out property <int> button-style: 0;
+    in-out property <int> nav-indicator-style: 0;
+    in-out property <bool> show-dividers: true;
+    in-out property <bool> compact-density: false;
+    in-out property <bool> flat-surfaces: false;
+    in-out property <length> tooltip-radius: 6px;
+    in-out property <length> badge-tip-radius: 8px;
+    // Header: 0 inherited, 1 terminal, 2 framed, 3 floating, 4 borderless.
+    in-out property <int> header-style: 0;
+    // Composer: 0 inherited, 1 inset, 2 pill, 3 docked, 4 outline, 5 underline.
+    in-out property <int> composer-style: 0;
+    // Toggle: 0 inherited, 1 terminal, 2 pill, 3 Fluent.
+    in-out property <int> toggle-style: 0;
+    in-out property <length> message-inset: 0px;
+    in-out property <length> message-group-gap: 0px;
+    in-out property <bool> message-cards: false;
+    in-out property <bool> mac-window-controls: false;
+    in-out property <bool> spotify-dock: false;
+    in-out property <bool> server-accent-ring: false;
+    in-out property <bool> server-tile-border: false;
+    in-out property <bool> fluent-elevation: false;
+    in-out property <bool> accent-headings: false;
+    in-out property <bool> github-headers: false;
+    in-out property <bool> message-dividers: false;
+    in-out property <bool> flat-monolith: false;
+    in-out property <length> footer-height: 0px;
+    in-out property <length> footer-pad: -1px;
+    in-out property <bool> rail-full-height: false;
+    in-out property <bool> night-chrome: false;
+    in-out property <length> scrollbar-width: 4px;
+    in-out property <bool> subtle-control-borders: false;
+    in-out property <color> default-folder-color: #5865f2;
+    in-out property <color> folder-surface: transparent;
+    in-out property <bool> inset-composer: false;
+    in-out property <bool> separate-chat-header: false;
+    in-out property <length> header-height: 0px;
+    in-out property <bool> full-width-header: false;
+    in-out property <bool> tui-chrome: false;
+    in-out property <bool> rail-cards: false;
+    in-out property <bool> square-scrollbars: false;
+    in-out property <bool> focus-only-input-borders: false;
+}
+
+/// Global Windows SMTC / simulated media player state for the Spotify Discord dock.
+/// Idle timer runs strictly while `ThemeStyle.spotify-dock && has-track && playing`.
+export global MediaPlayer {
+    in-out property <bool> has-track: false;
+    in-out property <string> title: "";
+    in-out property <string> artist: "";
+    in-out property <string> source: "";
+    in-out property <bool> playing: false;
+    in-out property <int> duration-ms: 0;
+    in-out property <int> position-ms: 0;
+    in-out property <string> elapsed-text: "0:00";
+    in-out property <string> duration-text: "0:00";
+    in-out property <float> progress: 0.0;
+    in-out property <image> cover;
+    callback prev();
+    callback toggle();
+    callback next();
+    in-out property <int> track-generation;
+    pure callback format-position(int) -> string;
+    callback seek(float);
+    callback tick();
+}
+
 export global Theme {
     in-out property <color> rail: #111215;
     in-out property <color> sidebar: #17181c;
@@ -68,7 +230,7 @@ export global Theme {
     in-out property <color> avatar: #6b7280;
     /// Whether the theme is dark, for the std-widgets that follow the system's scheme.
     in-out property <bool> dark: true;
-    out property <duration> quick: 120ms;
+    out property <duration> quick: !Looks.moving || AnimConfig.hover-style == 0 ? 0ms : AnimConfig.speed == 0 ? 85ms : AnimConfig.speed == 2 ? 175ms : 120ms;
 }
 
 // Whether the keyboard, rather than the pointer, moved the focus. A focus
@@ -119,6 +281,32 @@ export global ReactionHover {
 }
 
 // Centres a fixed-size child across a row, which Slint layouts align to the top.
+/// Clean inline TUI header strip pinned inside panel headers when ThemeStyle.tui-chrome is set.
+export component TuiHeaderBar inherits Rectangle {
+    in property <string> label;
+    in property <string> meta;
+    height: 18px;
+    background: Theme.sunken;
+    clip: true;
+    HorizontalLayout {
+        padding-left: 8px; padding-right: 8px; spacing: 6px;
+        Text {
+            text: root.label; color: Theme.accent; font-family: "Consolas";
+            font-size: 10px; font-weight: 700; letter-spacing: 0.4px;
+            vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+        }
+        if root.meta != "": Text {
+            text: root.meta; color: Theme.muted; font-family: "Consolas";
+            font-size: 9px; font-weight: 600;
+            vertical-alignment: center; overflow: elide; horizontal-stretch: 0;
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px; width: parent.width; height: 1px;
+        background: Theme.line;
+    }
+}
+
 export component Middle inherits VerticalLayout {
     alignment: center;
 }
@@ -137,68 +325,252 @@ export global Twemoji {
 }
 
 // Whether Discord's things carry its badge. A build without Matrix shows
-// nothing else, so it leaves them off.
-// The profile switches in Settings → Appearance. The Rust side keeps them in
-// layout.json and leaves out what's off before anything is fetched; see
-// Cosmetics in the core.
-export global Looks {
-    in-out property <bool> profile-effects: true;
-    in-out property <bool> decorations: true;
-    in-out property <bool> moving: true;
-    in-out property <bool> name-styles: true;
-    in-out property <bool> server-tags: true;
-    in-out property <bool> profile-frames: true;
-    in-out property <bool> better-animations: false;
-}
-
 export global Badges {
     in property <bool> discord: true;
 }
 
-// How popups and overlays open, as Discord's modals do: the card grows subtly
-// from 92% as it fades in and lifts 10px, and returns as it fades out when it closes.
+// How popups, transitions, overlays, and hover interactions animate under Better Animations.
 export global Popup {
-    /// The card fades as it grows, on the GPU. Skia Software draws a
-    /// fading card into a layer as large as what changed, which is the
-    /// whole window under a dimmed backdrop, so there the card only grows.
+    /// Alpha fade enabled on GPU; Skia Software sets this false to skip expensive
+    /// offscreen alpha/scale compositing while preserving 60+ FPS clip-wipes & motion.
     in property <bool> fade: true;
-    out property <duration> duration-enter: Looks.better-animations ? 200ms : 0ms;
-    out property <duration> duration-exit: Looks.better-animations ? 135ms : 0ms;
-    out property <duration> duration: Looks.better-animations ? 200ms : 0ms;
-    out property <duration> menu-enter: Looks.better-animations ? 140ms : 0ms;
-    out property <duration> tooltip-enter: Looks.better-animations ? 150ms : 0ms;
-    out property <duration> popover-enter: Looks.better-animations ? 160ms : 0ms;
-    out property <duration> hover-enter: Looks.better-animations ? 160ms : 0ms;
-    out property <duration> hover-exit: Looks.better-animations ? 130ms : 0ms;
-    // Navigation / Channel & Workspace switch transitions (BetterAnimations-style)
-    out property <duration> switch-enter: Looks.better-animations ? 195ms : 0ms;
-    out property <duration> switch-exit: Looks.better-animations ? 75ms : 0ms;
-    // Channel / DM vertical offsets
-    out property <length> switch-offset: Looks.better-animations ? 24px : 0px;
-    out property <length> switch-drift: Looks.better-animations ? -6px : 0px;
-    // Server / DM workspace horizontal offsets
-    out property <length> switch-offset-x: Looks.better-animations ? 24px : 0px;
-    out property <length> switch-drift-x: Looks.better-animations ? -8px : 0px;
-    /// The card's size and opacity for how far it's open, from 0 to 1.
-    public pure function scale(amount: float) -> float { Looks.better-animations ? (0.92 + 0.08 * amount) : 1.0 }
-    public pure function lift(amount: float) -> length { Looks.better-animations ? ((1.0 - amount) * 10px) : 0px }
-    public pure function menu-scale(amount: float) -> float { Looks.better-animations ? (0.93 + 0.07 * amount) : 1.0 }
-    public pure function popover-scale(amount: float) -> float { Looks.better-animations ? (0.95 + 0.05 * amount) : 1.0 }
-    public pure function opacity(amount: float) -> float { root.fade ? (Looks.better-animations ? amount : (amount > 0 ? 1 : 0)) : (amount > 0 ? 1 : 0) }
+    out property <duration> duration-enter: AnimConfig.modal-enter;
+    out property <duration> duration-exit: AnimConfig.modal-exit;
+    out property <duration> duration: AnimConfig.modal-enter;
+    out property <duration> menu-enter: AnimConfig.menu-enter;
+    out property <duration> tooltip-enter: AnimConfig.enter(150ms, AnimConfig.tooltip-style);
+    out property <duration> popover-enter: AnimConfig.enter(root.staged-menu ? 300ms : 160ms, AnimConfig.menu-style);
+    out property <duration> popover-exit: AnimConfig.enter(105ms, AnimConfig.menu-style);
+    out property <duration> hover-enter: AnimConfig.hover-enter;
+    out property <duration> hover-exit: AnimConfig.hover-exit;
+    // Navigation / Channel & Workspace switch transitions:
+    // Channel (horiz=false): 0=Off, 1=Slide, 2=Cube Turn, 3=Iris / Portal, 4=Whip-Flip
+    // Workspace (horiz=true): 0=Off, 1=Slide, 2=Iris / Portal, 3=Whip-Flip
+    out property <duration> switch-enter: AnimConfig.switch-enter;
+    out property <duration> switch-exit: AnimConfig.switch-exit;
+    out property <length> switch-offset: Looks.better-animations ? (
+        AnimConfig.switch-style == 1 ? 22px
+        : AnimConfig.switch-style == 4 ? 56px
+        : 0px
+    ) : 0px;
+    out property <length> switch-drift: Looks.better-animations ? (
+        AnimConfig.switch-style == 1 ? -10px
+        : AnimConfig.switch-style == 4 ? -16px
+        : 0px
+    ) : 0px;
+    out property <length> switch-offset-x: Looks.better-animations ? (
+        AnimConfig.workspace-style == 1 ? 26px
+        : AnimConfig.workspace-style == 3 ? 56px
+        : 0px
+    ) : 0px;
+    out property <length> switch-drift-x: Looks.better-animations ? (
+        AnimConfig.workspace-style == 1 ? -12px
+        : AnimConfig.workspace-style == 3 ? -16px
+        : 0px
+    ) : 0px;
+    public pure function navigation-scale(style: int) -> float {
+        !Looks.better-animations ? 1.0
+            : style == 3 ? 0.84
+            : style == 4 ? 0.94
+            : 1.0
+    }
+    public pure function nav-scale-for(style: int, horiz: bool) -> float {
+        !Looks.better-animations ? 1.0
+            : horiz ? (style == 2 ? 0.84 : style == 3 ? 0.94 : 1.0)
+            : (style == 3 ? 0.84 : style == 4 ? 0.94 : 1.0)
+    }
+    public pure function nav-scale-x(style: int, horiz: bool) -> float {
+        root.nav-scale-for(style, horiz)
+    }
+    public pure function nav-scale-y(style: int, horiz: bool) -> float {
+        !Looks.better-animations ? 1.0
+            : !horiz && style == 2 ? 0.12
+            : root.nav-scale-for(style, horiz)
+    }
+    public pure function nav-rotation(style: int, horiz: bool) -> angle {
+        !Looks.better-animations ? 0deg
+            : (horiz ? style == 3 : style == 4) ? (horiz ? -2.2deg : 2.2deg)
+            : 0deg
+    }
+    out property <float> switch-scale: root.navigation-scale(AnimConfig.switch-style);
+    /// Hover style: 0=Off, 1=Subtle, 2=Lift, 3=Nudge, 4=Accent Sweep, 5=Pop / Spin
+    public pure function hover-scale(hovered: bool) -> float {
+        !Looks.better-animations || !hovered ? 1.0
+            : AnimConfig.hover-style == 2 ? 1.04
+            : AnimConfig.hover-style == 5 ? 1.12 : 1.0
+    }
+    public pure function hover-row-scale(hovered: bool) -> float {
+        !Looks.better-animations || !hovered ? 1.0
+            : AnimConfig.hover-style == 2 ? 1.02
+            : AnimConfig.hover-style == 5 ? 1.05 : 1.0
+    }
+    public pure function hover-lift(hovered: bool) -> length {
+        Looks.better-animations && hovered && AnimConfig.hover-style == 2 ? -2px : 0px
+    }
+    public pure function hover-shift(hovered: bool) -> length {
+        Looks.better-animations && hovered && AnimConfig.hover-style == 3 ? 6px : 0px
+    }
+    public pure function hover-accent-sweep(hovered: bool) -> bool {
+        Looks.better-animations && hovered && AnimConfig.hover-style == 4
+    }
+    public pure function hover-spin(hovered: bool, spin: angle) -> angle {
+        Looks.better-animations && hovered && AnimConfig.hover-style == 5 ? spin : 0deg
+    }
+    /// Modal style: 0=Off, 1=Scale, 2=Card Flip, 3=Shutter Unfold, 4=Out-of-bounds, 5=Iris Pop
+    public pure function scale(amount: float) -> float {
+        !Looks.better-animations ? 1.0
+            : AnimConfig.modal-style == 1 ? (0.84 + 0.16 * amount)
+            : AnimConfig.modal-style == 5 ? (0.68 + 0.32 * amount)
+            : 1.0
+    }
+    public pure function modal-scale-x(amount: float) -> float {
+        !Looks.better-animations ? 1.0
+            : AnimConfig.modal-style == 2 ? max(0.08, amount)
+            : root.scale(amount)
+    }
+    public pure function modal-scale-y(amount: float) -> float {
+        !Looks.better-animations ? 1.0
+            : AnimConfig.modal-style == 3 ? max(0.12, amount)
+            : root.scale(amount)
+    }
+    public pure function modal-rotation(amount: float) -> angle {
+        !Looks.better-animations ? 0deg
+            : AnimConfig.modal-style == 2 ? ((1.0 - amount) * -3deg) : 0deg
+    }
+    public pure function lift(amount: float) -> length {
+        !Looks.better-animations ? 0px
+            : AnimConfig.modal-style == 4 ? ((1.0 - amount) * 88px)
+            : AnimConfig.modal-style == 3 ? ((1.0 - amount) * 24px)
+            : AnimConfig.modal-style == 2 ? ((1.0 - amount) * 18px)
+            : AnimConfig.modal-style == 1 ? ((1.0 - amount) * 14px)
+            : AnimConfig.modal-style == 5 ? ((1.0 - amount) * 10px)
+            : 0px
+    }
+    out property <bool> staged-menu: Looks.better-animations && AnimConfig.menu-style == 5;
+
+    // Fade a staged part on GPU and reveal it past a threshold on software.
+    public pure function chunk-opacity(progress: float) -> float {
+        root.fade ? progress : (progress >= 0.24 ? 1.0 : 0.0)
+    }
+    public pure function chunk-phase(amount: float, start: float, span: float) -> float {
+        let step = clamp((amount - start) / span, 0.0, 1.0);
+        step * step * (3.0 - 2.0 * step)
+    }
+    // Position goes from the top of the content (0) to the bottom (1).
+    // Layers are the plates (0), their text (1), and icons or media (2).
+    public pure function menu-phase(amount: float, position: float, above: bool, layer: int) -> float {
+        if !root.staged-menu || amount >= 1.0 { return 1.0; }
+        let order = clamp(above ? 1.0 - position : position, 0.0, 1.0);
+        let start = layer == 0 ? 0.15 : layer == 2 ? 0.35 : 0.52;
+        let span = layer == 0 ? 0.25 : layer == 2 ? 0.28 : 0.36;
+        root.chunk-phase(amount, start + order * 0.12, span)
+    }
+    public pure function menu-surface-opacity(amount: float) -> float {
+        root.staged-menu
+            ? root.chunk-opacity(root.chunk-phase(amount, 0.0, 0.28))
+            : root.popover-opacity(amount)
+    }
+
+    /// 0=Off, 1=Accordion, 2=Fan, 3=Point Bloom, 4=Slip, 5=Layer Build.
+    public pure function menu-scale(amount: float) -> float {
+        !Looks.better-animations ? 1.0
+            : AnimConfig.menu-style == 2 ? (0.90 + 0.10 * amount)
+            : AnimConfig.menu-style == 3 ? (0.65 + 0.35 * amount)
+            : AnimConfig.menu-style == 4 ? (0.96 + 0.04 * amount)
+            : 1.0
+    }
+    public pure function menu-scale-x(amount: float) -> float {
+        !Looks.better-animations ? 1.0
+            : AnimConfig.menu-style == 1 ? 1.0
+            : root.menu-scale(amount)
+    }
+    public pure function menu-scale-y(amount: float) -> float {
+        !Looks.better-animations ? 1.0
+            : AnimConfig.menu-style == 1 ? max(0.15, amount)
+            : root.menu-scale(amount)
+    }
+    public pure function menu-rotation(amount: float, flip: bool) -> angle {
+        !Looks.better-animations ? 0deg
+            : AnimConfig.menu-style == 2 ? ((1.0 - amount) * (flip ? 6deg : -6deg)) : 0deg
+    }
+    public pure function menu-offset(amount: float) -> length {
+        !Looks.better-animations ? 0px
+            : AnimConfig.menu-style == 4 ? ((1.0 - amount) * 24px)
+            : AnimConfig.menu-style == 3 ? ((1.0 - amount) * 10px)
+            : 0px
+    }
+    public pure function menu-x-offset(amount: float, flip: bool) -> length {
+        Looks.better-animations && AnimConfig.menu-style == 3 ? ((1.0 - amount) * (flip ? 10px : -10px)) : 0px
+    }
+    public pure function popover-scale(amount: float) -> float {
+        root.menu-scale(amount)
+    }
+    public pure function popover-scale-x(amount: float) -> float {
+        root.menu-scale-x(amount)
+    }
+    public pure function popover-scale-y(amount: float) -> float {
+        root.menu-scale-y(amount)
+    }
+    public pure function popover-rotation(amount: float, flip: bool) -> angle {
+        root.menu-rotation(amount, flip)
+    }
+    public pure function popover-opacity(amount: float) -> float {
+        Looks.better-animations ? clamp(amount, 0.0, 1.0) : (amount > 0 ? 1.0 : 0.0)
+    }
+    public pure function opacity(amount: float) -> float {
+        Looks.better-animations && root.fade ? clamp(amount, 0.0, 1.0) : (amount > 0 ? 1.0 : 0.0)
+    }
+    /// Suppress expensive Gaussian shadow blurs while an animated surface is moving.
+    public pure function shadow-color(base: color, settled: bool) -> color {
+        ThemeStyle.flat-surfaces ? transparent : (!Looks.better-animations || settled ? base : transparent)
+    }
+    public pure function shadow-blur(base: length, settled: bool) -> length {
+        ThemeStyle.flat-surfaces ? 0px : (!Looks.better-animations || settled ? base : 0px)
+    }
+}
+
+// The shell and all of its rows share one clock. Mounting a popup starts it once.
+export component MenuSurface inherits Rectangle {
+    in property <bool> from-bottom;
+    in property <bool> from-right;
+    out property <float> build: 0;
+    init => { root.build = 1; }
+    animate build {
+        duration: Popup.popover-enter;
+        easing: Popup.staged-menu ? linear : AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo;
+    }
+    out property <length> slide: (root.from-bottom ? -1 : 1) * Popup.menu-offset(root.build);
+    opacity: Popup.menu-surface-opacity(root.build);
+    transform-scale-x: Popup.menu-scale-x(root.build);
+    transform-scale-y: Popup.menu-scale-y(root.build);
+    transform-rotation: Popup.menu-rotation(root.build, root.from-right);
+    transform-origin: {
+        x: root.from-right ? self.width : 0px,
+        y: root.from-bottom ? self.height : 0px
+    };
+    public pure function part(position: float, layer: int) -> float {
+        Popup.chunk-opacity(Popup.menu-phase(root.build, position, root.from-bottom, layer))
+    }
 }
 
 // The way in and out of a popup shown with `if`: `amount` goes from 0 to
-// 1 as it opens and back as it closes, and `shown` stays true until the
-// way out ends, which the popup's `if` waits for.
+// 1 as it opens and back as it closes with non-linear easing curves matching
+// the selected Better Animations preset, and `shown` holds until exit finishes.
 export component PopupMotion {
     in property <bool> open;
-    in property <duration> entrance: Popup.duration-enter;
-    out property <float> amount: self.open ? 1 : 0;
-    out property <bool> shown: self.open || (Looks.better-animations && self.amount > 0);
-    init => { if self.open { self.amount = 1; } }
-    changed open => { self.amount = self.open ? 1 : 0; }
-    animate amount {
-        duration: self.open ? self.entrance : Popup.duration-exit;
-        easing: ease-out;
-    }
+    in property <bool> anchored;
+    private property <duration> entrance: root.anchored ? Popup.popover-enter : Popup.duration-enter;
+    private property <duration> exit-duration: root.anchored ? Popup.popover-exit : Popup.duration-exit;
+    out property <float> amount: root.open ? 1 : 0;
+    out property <bool> shown: root.open || (Looks.better-animations && root.amount > 0);
+    states [
+        opening when root.open: {
+            amount: 1;
+            in { animate amount { duration: root.entrance; easing: root.anchored && Popup.staged-menu ? linear : AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo; } }
+        }
+        closed when !root.open: {
+            amount: 0;
+            in { animate amount { duration: root.exit-duration; easing: AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo; } }
+        }
+    ]
 }

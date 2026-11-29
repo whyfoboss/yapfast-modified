@@ -1,5 +1,5 @@
 import { ListView } from "scrollview.slint";
-import { Theme, Middle } from "theme.slint";
+import { Theme, Middle, MenuSurface, I18n } from "theme.slint";
 import { PictureStore, IconButton, ActionButton, TextField } from "controls.slint";
 import { HeaderSearch } from "header.slint";
 import { Composer, StagedTile, StagedFile } from "composer.slint";
@@ -105,8 +105,8 @@ component PostCard inherits Rectangle {
         background: pointer.has-hover ? Theme.raised : Theme.hover;
         border-color: pointer.has-hover ? Theme.active : Theme.line;
         accessible-role: button;
-        accessible-label: root.entry.name + (root.entry.new ? ", new" : "") + (root.entry.pinned ? ", pinned" : "")
-            + ", " + root.entry.replies + " replies, " + root.entry.time;
+        accessible-label: root.entry.name + (root.entry.new ? I18n.t(", new", ", новое") : "") + (root.entry.pinned ? I18n.t(", pinned", ", закреплено") : "")
+            + ", " + root.entry.replies + " " + I18n.t("replies", "ответов") + ", " + root.entry.time;
         accessible-action-default => { root.open(false); }
         pointer := TouchArea {
             mouse-cursor: MouseCursor.pointer;
@@ -122,7 +122,7 @@ component PostCard inherits Rectangle {
                 if root.has-tags: HorizontalLayout {
                     spacing: 6px; height: 20px;
                     if root.entry.pinned: Middle {
-                        Image { source: @image-url("icons/pin.svg"); width: 14px; height: 14px; colorize: Theme.muted; accessible-label: "Pinned"; }
+                        Image { source: @image-url("icons/pin.svg"); width: 14px; height: 14px; colorize: Theme.muted; accessible-label: I18n.t("Pinned", "Закреплено"); }
                     }
                     for tag in root.entry.tags: Middle { TagPill { tag: tag; } }
                     if root.entry.more-tags != "": Middle {
@@ -140,7 +140,7 @@ component PostCard inherits Rectangle {
                     if root.entry.new: Middle {
                         Rectangle {
                             width: badge.preferred-width + 10px; height: 16px; border-radius: 8px; background: Theme.accent;
-                            badge := Text { text: "NEW"; color: Theme.on-accent; font-size: 10px; font-weight: 800; letter-spacing: 0.3px; }
+                            badge := Text { text: I18n.t("NEW", "НОВОЕ"); color: Theme.on-accent; font-size: 10px; font-weight: 800; letter-spacing: 0.3px; }
                         }
                     }
                     Rectangle { horizontal-stretch: 1; }
@@ -186,7 +186,7 @@ component PostCard inherits Rectangle {
                     StoredImage { url: root.entry.picture-url; width: 72px; height: 72px; image-fit: cover; }
                     if root.entry.spoiler: Rectangle {
                         background: Theme.raised;
-                        Text { text: "SPOILER"; color: Theme.muted; font-size: 10px; font-weight: 800; }
+                        Text { text: I18n.t("SPOILER", "СПОЙЛЕР"); color: Theme.muted; font-size: 10px; font-weight: 800; }
                     }
                 }
             }
@@ -236,15 +236,15 @@ component NewPostForm inherits Rectangle {
     property <length> menu-x;
     property <length> menu-y;
     accessible-role: groupbox;
-    accessible-label: "New Post";
+    accessible-label: I18n.t("New Post", "Новая публикация");
     VerticalLayout {
         Rectangle {
             height: 48px;
             HorizontalLayout {
                 padding-left: 16px; padding-right: 10px; spacing: 10px;
                 Middle { Image { source: @image-url("icons/thread.svg"); width: 18px; height: 18px; colorize: Theme.muted; } }
-                Text { text: "New Post"; color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-                Middle { IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; tip-side: 2; clicked => { root.close(); } } }
+                Text { text: I18n.t("New Post", "Новая публикация"); color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                Middle { IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; tip-side: 2; clicked => { root.close(); } } }
             }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
         }
@@ -256,9 +256,9 @@ component NewPostForm inherits Rectangle {
                 padding: 16px; spacing: 16px; alignment: start;
                 VerticalLayout {
                     spacing: 8px;
-                    Text { text: "POST TITLE"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                    Text { text: I18n.t("POST TITLE", "ЗАГОЛОВОК"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                     title-field := TextField {
-                        text <=> root.title; placeholder: "Title"; label: "Post title";
+                        text <=> root.title; placeholder: I18n.t("Title", "Заголовок"); label: I18n.t("Post title", "Заголовок публикации");
                         enabled: !root.posting;
                         edited(text) => { root.title-edited(text); }
                         accepted => { message.focus-input(); }
@@ -267,7 +267,7 @@ component NewPostForm inherits Rectangle {
                 if root.tag-choices.length > 0: VerticalLayout {
                     spacing: 8px;
                     Text {
-                        text: root.tag-required ? "TAGS (REQUIRED)" : "TAGS";
+                        text: root.tag-required ? I18n.t("TAGS (REQUIRED)", "ТЕГИ (ОБЯЗАТЕЛЬНО)") : I18n.t("TAGS", "ТЕГИ");
                         color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px;
                     }
                     HorizontalLayout {
@@ -276,7 +276,7 @@ component NewPostForm inherits Rectangle {
                             height: 28px; border-radius: 14px; background: Theme.raised;
                             width: chip.preferred-width;
                             accessible-role: button;
-                            accessible-label: "Remove tag " + choice.tag.name;
+                            accessible-label: I18n.t("Remove tag ", "Убрать тег ") + choice.tag.name;
                             accessible-action-default => { root.toggle-tag(choice.id); }
                             chip := HorizontalLayout {
                                 padding-left: 10px; padding-right: 6px; spacing: 4px;
@@ -291,7 +291,7 @@ component NewPostForm inherits Rectangle {
                             }
                         }
                         add-tags := ActionButton {
-                            text: "Add tags"; icon: @image-url("icons/circle-plus.svg"); ghost: true; small: true;
+                            text: I18n.t("Add tags", "Добавить теги"); icon: @image-url("icons/circle-plus.svg"); ghost: true; small: true;
                             enabled: !root.posting && root.more-tags;
                             clicked => {
                                 root.menu-x = self.absolute-position.x - root.absolute-position.x;
@@ -307,11 +307,11 @@ component NewPostForm inherits Rectangle {
                         padding: 12px; spacing: 8px;
                         HorizontalLayout {
                             spacing: 6px;
-                            Text { text: "Post Guidelines"; color: Theme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                            Text { text: I18n.t("Post Guidelines", "Правила публикаций"); color: Theme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
                             Middle {
                                 IconButton {
                                     icon: root.show-guidelines ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
-                                    label: root.show-guidelines ? "Hide post guidelines" : "Show post guidelines";
+                                    label: root.show-guidelines ? I18n.t("Hide post guidelines", "Скрыть правила") : I18n.t("Show post guidelines", "Показать правила");
                                     size: 24px; glyph: 16px;
                                     clicked => { root.show-guidelines = !root.show-guidelines; }
                                 }
@@ -349,14 +349,14 @@ component NewPostForm inherits Rectangle {
                             VerticalLayout {
                                 alignment: end; padding-bottom: 8px;
                                 IconButton {
-                                    icon: @image-url("icons/circle-plus.svg"); label: "Attach files"; glyph: 22px;
+                                    icon: @image-url("icons/circle-plus.svg"); label: I18n.t("Attach files", "Прикрепить файлы"); glyph: 22px;
                                     enabled: root.can-attach && !root.posting;
                                     clicked => { root.attach(); }
                                 }
                             }
                             message := Composer {
-                                text <=> root.body; enabled: !root.posting; label: "Message";
-                                placeholder: "Enter a message...";
+                                text <=> root.body; enabled: !root.posting; label: I18n.t("Message", "Сообщение");
+                                placeholder: I18n.t("Enter a message...", "Введите сообщение...");
                                 edited(text) => { root.body-edited(text); }
                                 accepted => { root.create(); }
                                 paste => { self.paste-text(); }
@@ -368,7 +368,7 @@ component NewPostForm inherits Rectangle {
                 HorizontalLayout {
                     alignment: end;
                     ActionButton {
-                        text: root.posting ? "Posting..." : "Post"; primary: true;
+                        text: root.posting ? I18n.t("Posting...", "Публикация...") : I18n.t("Post", "Опубликовать"); primary: true;
                         enabled: !root.posting;
                         clicked => { root.create(); }
                     }
@@ -378,19 +378,22 @@ component NewPostForm inherits Rectangle {
     }
     tags-menu := PopupWindow {
         width: min(root.width - 32px, 320px);
+        height: tags-content.preferred-height;
         x: max(16px, min(root.width - self.width - 16px, root.menu-x));
-        y: max(8px, min(root.height - self.height - 8px, root.menu-y));
+        y: max(8px, min(root.height - tags-content.preferred-height - 8px, root.menu-y));
         close-policy: PopupClosePolicy.close-on-click-outside;
-        Rectangle {
+        tags-content := MenuSurface {
+            y: self.slide;
             background: Theme.sidebar; border-radius: 8px; border-width: 1px; border-color: Theme.edge;
             drop-shadow-blur: 16px; drop-shadow-color: #00000060;
             VerticalLayout {
                 padding: 6px;
                 HorizontalLayout {
                     padding-left: 8px;
-                    Text { text: "Select up to 5 tags"; color: Theme.muted; font-size: 12px; font-weight: 700; height: 28px; vertical-alignment: center; }
+                    Text { text: I18n.t("Select up to 5 tags", "Выберите до 5 тегов"); color: Theme.muted; font-size: 12px; font-weight: 700; height: 28px; vertical-alignment: center; }
                 }
-                for choice in root.tag-choices: tag-row := Rectangle {
+                for choice[index] in root.tag-choices: tag-row := Rectangle {
+                    opacity: tags-content.part(index / max(1, root.tag-choices.length - 1), 1);
                     property <bool> enabled: choice.chosen || root.more-tags;
                     height: 36px; border-radius: 4px;
                     background: row-touch.has-hover && self.enabled ? Theme.hover : transparent;
@@ -434,12 +437,12 @@ component NewPostForm inherits Rectangle {
             background: Theme.sidebar; border-radius: 10px; border-width: 1px; border-color: Theme.edge;
             ask := VerticalLayout {
                 padding: 16px; spacing: 10px;
-                Text { text: "Are you sure you want to go?"; color: Theme.text; font-size: 17px; font-weight: 700; wrap: word-wrap; }
-                Text { text: "Any changes you made will be lost if you exit now."; color: Theme.secondary; font-size: 14px; wrap: word-wrap; }
+                Text { text: I18n.t("Are you sure you want to go?", "Выйти без сохранения?"); color: Theme.text; font-size: 17px; font-weight: 700; wrap: word-wrap; }
+                Text { text: I18n.t("Any changes you made will be lost if you exit now.", "Все внесённые изменения будут потеряны."); color: Theme.secondary; font-size: 14px; wrap: word-wrap; }
                 HorizontalLayout {
                     alignment: end; spacing: 8px; padding-top: 6px;
-                    ActionButton { text: "Back to editing"; ghost: true; clicked => { root.stay(); } }
-                    ActionButton { text: "Exit"; danger: true; clicked => { root.leave(); } }
+                    ActionButton { text: I18n.t("Back to editing", "Вернуться"); ghost: true; clicked => { root.stay(); } }
+                    ActionButton { text: I18n.t("Exit", "Выйти"); danger: true; clicked => { root.leave(); } }
                 }
             }
         }
@@ -492,7 +495,7 @@ export component ForumPanel inherits Rectangle {
     callback stay-post;
     callback open-link(string);
     accessible-role: groupbox;
-    accessible-label: "Posts";
+    accessible-label: I18n.t("Posts", "Публикации");
     /// The list was scrolled by hand since it opened.
     property <bool> scrolled-by-hand;
     if root.composing: NewPostForm {
@@ -522,7 +525,7 @@ export component ForumPanel inherits Rectangle {
                 x: 16px; y: 16px; height: 36px;
                 width: parent.width - 32px - (root.can-post ? new-post.width + 8px : 0px);
                 text <=> root.query;
-                placeholder: "Search posts";
+                placeholder: I18n.t("Search posts", "Поиск публикаций");
                 search(text) => { root.search(text); }
                 clear => { root.query = ""; root.search(""); }
             }
@@ -530,7 +533,7 @@ export component ForumPanel inherits Rectangle {
                 visible: root.can-post;
                 x: parent.width - 16px - self.width; y: 16px;
                 width: self.min-width; height: 36px;
-                text: "New Post"; icon: @image-url("icons/thread.svg"); primary: true;
+                text: I18n.t("New Post", "Создать пост"); icon: @image-url("icons/thread.svg"); primary: true;
                 clicked => { root.new-post(); }
             }
         }
@@ -542,7 +545,7 @@ export component ForumPanel inherits Rectangle {
             padding: 32px; spacing: 8px; vertical-stretch: 1; alignment: center;
             Image { source: @image-url("icons/thread.svg"); height: 48px; image-fit: contain; colorize: Theme.faint; }
             Text {
-                text: root.searching ? "No results found" : "There are no posts yet.";
+                text: root.searching ? I18n.t("No results found", "Ничего не найдено") : I18n.t("There are no posts yet.", "Публикаций пока нет.");
                 color: Theme.text; font-size: 17px; font-weight: 700; horizontal-alignment: center;
             }
         }
@@ -569,7 +572,7 @@ export component ForumPanel inherits Rectangle {
         }
         if root.note == "" && !root.empty && root.loading: HorizontalLayout {
             padding: 8px; alignment: center;
-            Text { text: "Loading..."; color: Theme.muted; font-size: 13px; }
+            Text { text: I18n.t("Loading...", "Загрузка..."); color: Theme.muted; font-size: 13px; }
         }
     }
 }

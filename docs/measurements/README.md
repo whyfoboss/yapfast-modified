@@ -125,3 +125,75 @@ one build. Keep the hardware, workload, warm-up, window state and memory
 metric with every result. Dated records of past measurements are in the
 private `records.md` beside this file.
 
+## Windows 11 Skia & Cache Trim (--profile measure, 2026-11-27)
+
+Measured on Windows 11 with `--profile measure` (`target\measure\yapfast.exe`)
+using `--preview` and synthetic `testing/fake_discord.ts` (6 servers, 25 DMs,
+200 extra messages + 120-message burst, 6 s idle CPU window) across both
+`software` and `gpu` renderers before and after bounding Skia caches
+(`16 MiB` global / `6 MiB` font / `28 MiB` Ganesh `DirectContext`, 15 s
+`ScratchResourcesOnly` deferred cleanup) and core picture budgets (`10/3/4 MiB`,
+plus `PREVIEW_CACHE_BYTES = 4 MiB`):
+
+| Scenario | BEFORE PrivWS / WS / PrivBytes (IdleCPU%) | AFTER PrivWS / WS / PrivBytes (IdleCPU%) |
+| --- | --- | --- |
+| Preview (`software`) | 15.81 / 69.38 / 21.72 MiB (0.499% sys) | 15.02 / 68.44 / 21.11 MiB (0.304% sys) |
+| FakeDiscord Sync (`software`) | 30.96 / 99.25 / 38.65 MiB | 30.59 / 99.00 / 38.09 MiB |
+| FakeDiscord IdleTrim (`software`) | 31.01 / 99.48 / 38.21 MiB (3.364% sys) | 30.99 / 99.61 / 37.86 MiB (3.255% sys) |
+| Preview (`gpu`) | 63.99 / 154.21 / 217.16 MiB (1.324% sys) | 63.39 / 143.81 / 216.41 MiB (1.432% sys) |
+| FakeDiscord Sync (`gpu`) | 81.45 / 176.59 / 299.48 MiB | 81.63 / 176.91 / 235.45 MiB |
+| FakeDiscord IdleTrim (`gpu`) | 81.48 / 176.81 / 299.39 MiB (5.556% sys) | 81.82 / 177.30 / 235.45 MiB (5.577% sys) |
+
+For paired Windows desktop measurements, keep the renderer, window size, active
+channel, animation settings and fixtures the same. Record private working set,
+private commit and total working set separately. Open the same chat with
+Software, then Direct3D with High-FPS disabled and enabled. Include a second
+sample after scrolling and returning to idle. Read the renderer startup log
+to rule out a GPU fallback.
+
+On Windows, the default Slint Direct3D device caps WGPU's non-sampler bindings at
+65,536. WGPU uses that limit to size the shader-visible descriptor heap at
+device creation. Skia continues to manage its drawing resources separately.
+
+## Windows 11 Low-Memory & Idle Audit (--profile measure, 2026-11-29)
+
+Measured on Windows 11 (`1280x760`, `--preview`, isolated `--data-dir`,
+`better_animations: false`) across both `--renderer software` (`skia-software`)
+and `--renderer gpu` (`skia-direct3d`) on `--profile measure`
+(`target\measure\yapfast.exe`), sampling `WorkingSetPrivate` (`PrivWS`), total
+working set (`WS`), `PrivateUsage` (`PrivCommit`), and 3 s CPU% (system-wide
+and 1-core equivalent). Minimized and maximized-cover occlusion kept
+`IsWindowVisible=True` and `WS_EX_TOOLWINDOW=False` (preserving taskbar and
+Alt+Tab entries) while firing the 4 s `visibility` low-memory trim and cache
+purge:
+
+| Renderer / State | PrivWS / WS / PrivCommit (MiB) | CPU (sys / 1-core) |
+| --- | --- | --- |
+| BEFORE `software` open idle | 15.09 / 66.70 / 21.10 | 0% |
+| BEFORE `gpu` open idle | 63.21 / 141.93 / 191.79 | 16% (1-core) |
+| AFTER `software` open idle (8 s) | 16.33 / 68.90 / 22.33 | 0.3% / 4.2% |
+| AFTER `software` minimized (+6 s) | 4.33 / 10.73 / 22.18 | 0.0% / 0.0% |
+| AFTER `software` restored (+3 s, 45.2 ms call) | 11.55 / 31.07 / 23.72 | 0.5% / 6.2% |
+| AFTER `software` occluded (+7 s) | 10.09 / 20.86 / 24.56 | 0.0% / 0.0% |
+| AFTER `software` unoccluded (+3 s) | 11.19 / 27.99 / 24.70 | 0.3% / 3.6% |
+| AFTER `gpu` open idle (8 s) | 66.16 / 157.80 / 194.24 | 0.0% / 0.0% |
+| AFTER `gpu` minimized (+6 s) | 2.80 / 8.79 / 192.98 | 0.0% / 0.0% |
+| AFTER `gpu` restored (+3 s, 46.4 ms call) | 14.76 / 40.18 / 195.64 | 1.4% / 16.7% |
+| AFTER `gpu` occluded (+7 s) | 12.48 / 28.70 / 196.54 | 0.0% / 0.0% |
+| AFTER `gpu` unoccluded (+3 s) | 14.43 / 37.25 / 196.62 | 1.3% / 15.1% |
+
+## Post-Wave 4 & Wave 5 Windows 11 Verification (--profile measure, 2026-11-29)
+
+Measured on Windows 11 (`1120x760`, `--preview`, isolated `--data-dir`,
+`better_animations: false`, `OCCLUSION_LOW_MEMORY_POLL_INTERVAL = 5s`) with
+`target\measure\yapfast.exe` using `K32GetProcessMemoryInfo` (`PrivWS`, total
+`WS`, `PrivCommit`) and `GetProcessTimes` over 3 s windows:
+
+| Renderer / State | PrivWS / WS / PrivCommit (MiB) | CPU (sys / 1-core) |
+| --- | --- | --- |
+| `software` open idle (8 s) | 16.81 / 72.29 / 22.84 | 0.39% / 4.7% |
+| `software` minimized (+6 s) | 3.33 / 8.82 / 18.82 | 0.0% / 0.0% |
+| `software` restored (+3 s) | 9.96 / 23.45 / 23.94 | 0.0% / 0.0% |
+| `gpu` (`direct3d`) open idle (8 s) | 64.49 / 146.78 / 189.74 | 1.35% / 16.1% |
+| `gpu` (`direct3d`) minimized (+6 s) | 4.30 / 9.57 / 188.84 | 0.0% / 0.0% |
+| `gpu` (`direct3d`) restored (+3 s) | 12.54 / 32.97 / 190.48 | 1.08% / 13.0% |

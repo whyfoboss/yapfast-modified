@@ -145,6 +145,170 @@ struct RepeaterInner {
     scroll_to_row: Option<scroll::ScrollToRowRequest>,
     /// Yapfast: see `YapfastHold`.
     yapfast_hold: YapfastHold,
+    row_heights: Option<RowHeights>,
+}
+
+const HEIGHT_BLOCK: usize = 64;
+
+/// Only geometry is kept for rows that leave the viewport. Unknown entries use the
+/// first viewport's estimate until they are measured. One tall row must not reprice every unknown row.
+struct RowHeights {
+    width: LogicalLength,
+    estimate: core::cell::Cell<Option<Coord>>,
+    rows: Vec<Coord>,
+    blocks: Vec<(Coord, usize)>,
+    sum: Coord,
+    count: usize,
+}
+
+impl RowHeights {
+    fn new(width: LogicalLength, rows: usize) -> Self {
+        Self {
+            width,
+            estimate: Default::default(),
+            rows: alloc::vec![-1 as Coord; rows],
+            blocks: alloc::vec![(0 as Coord, 0); rows.div_ceil(HEIGHT_BLOCK)],
+            sum: 0 as Coord,
+            count: 0,
+        }
+    }
+
+    // -1 is unseen, -2 is unseen and dirty. A negative saved height keeps the
+    // previous extent until conditional children of a changed row have settled.
+    fn measured(entry: Coord) -> Option<Coord> {
+        if entry >= 0 as Coord {
+            Some(entry)
+        } else if entry <= -3 as Coord {
+            Some(-entry - 3 as Coord)
+        } else {
+            None
+        }
+    }
+
+    fn invalidate(&mut self, row: usize) {
+        let entry = &mut self.rows[row];
+        if *entry >= 0 as Coord {
+            *entry = -*entry - 3 as Coord;
+        } else if *entry == -1 as Coord {
+            *entry = -2 as Coord;
+        }
+    }
+
+    fn measure(&mut self, row: usize, height: Coord) {
+        let prev = Self::measured(core::mem::replace(&mut self.rows[row], height));
+        if prev == Some(height) {
+            return;
+        }
+        let block = &mut self.blocks[row / HEIGHT_BLOCK];
+        if let Some(prev) = prev {
+            block.0 -= prev;
+            block.1 -= 1;
+            self.sum -= prev;
+            self.count -= 1;
+        }
+        block.0 += height;
+        block.1 += 1;
+        self.sum += height;
+        self.count += 1;
+    }
+
+    fn splice(&mut self, index: usize, remove: usize, add: usize) {
+        if remove == 0 && index == self.rows.len() {
+            self.rows.resize(index + add, -1 as Coord);
+            self.blocks.resize(self.rows.len().div_ceil(HEIGHT_BLOCK), (0 as Coord, 0));
+            return;
+        }
+        self.rows.splice(index..index + remove, core::iter::repeat_n(-1 as Coord, add));
+        let first_block = index / HEIGHT_BLOCK;
+        for (sum, count) in self.blocks.drain(first_block..) {
+            self.sum -= sum;
+            self.count -= count;
+        }
+        for rows in self.rows[first_block * HEIGHT_BLOCK..].chunks(HEIGHT_BLOCK) {
+            let (sum, count) = rows
+                .iter()
+                .filter_map(|&entry| Self::measured(entry))
+                .fold((0 as Coord, 0), |(sum, count), height| (sum + height, count + 1));
+            self.blocks.push((sum, count));
+            self.sum += sum;
+            self.count += count;
+        }
+    }
+
+    fn mean(&self, fallback: Coord) -> Coord {
+        if let Some(estimate) = self.estimate.get() {
+            return estimate;
+        }
+        if self.count == 0 || self.sum <= 0 as Coord {
+            return fallback;
+        }
+        let needed = 4.min(self.rows.len());
+        if self.count < needed {
+            return self.sum / self.count as Coord;
+        }
+        // Sample non-first rows once enough rows are measured so row 0's temporary
+        // `lead` / intro padding does not lock in an inflated global row height.
+        let mut sample = [0 as Coord; 32];
+        let mut n = 0usize;
+        for (row, &entry) in self.rows.iter().enumerate() {
+            if row == 0 && self.count > 1 {
+                continue;
+            }
+            if let Some(height) = Self::measured(entry) {
+                sample[n] = height;
+                n += 1;
+                if n == sample.len() {
+                    break;
+                }
+            }
+        }
+        if n == 0 {
+            return self.sum / self.count as Coord;
+        }
+        sample[..n].sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+        let estimate = sample[n / 2];
+        self.estimate.set(Some(estimate));
+        estimate
+    }
+
+    fn total(&self, mean: Coord) -> Coord {
+        self.sum + (self.rows.len() - self.count) as Coord * mean
+    }
+
+    fn prefix(&self, end: usize, mean: Coord) -> Coord {
+        if end == self.rows.len() {
+            return self.total(mean);
+        }
+        let blocks = end / HEIGHT_BLOCK;
+        let mut result = 0 as Coord;
+        for &(sum, count) in &self.blocks[..blocks] {
+            result += sum + (HEIGHT_BLOCK - count) as Coord * mean;
+        }
+        for &height in &self.rows[blocks * HEIGHT_BLOCK..end] {
+            result += Self::measured(height).unwrap_or(mean);
+        }
+        result
+    }
+
+    fn row_at(&self, position: Coord, mean: Coord) -> (usize, Coord) {
+        let mut top = 0 as Coord;
+        for (block, &(sum, count)) in self.blocks.iter().enumerate() {
+            let start = block * HEIGHT_BLOCK;
+            let end = (start + HEIGHT_BLOCK).min(self.rows.len());
+            let bottom = top + sum + (end - start - count) as Coord * mean;
+            if position < bottom || end == self.rows.len() {
+                for (row, &height) in self.rows.iter().enumerate().take(end).skip(start) {
+                    let bottom = top + Self::measured(height).unwrap_or(mean);
+                    if position < bottom || row == self.rows.len() - 1 {
+                        return (row, top);
+                    }
+                    top = bottom;
+                }
+            }
+            top = bottom;
+        }
+        (0, 0 as Coord)
+    }
 }
 
 /// Yapfast: what `yapfast_anchor::hold` asks of a ListView's layout, and what the layout at the
@@ -209,6 +373,21 @@ trait RepeaterInstanceOps {
     /// Call `listview_layout` on the instance.
     /// Advances `*y` to the next item position. Returns item width.
     fn listview_layout(&self, instance_idx: usize, y: &mut Coord) -> Coord;
+
+    fn height_was_invalidated(&self, _row: usize) -> bool {
+        false
+    }
+
+    fn remember_height(&mut self, _row: usize, _height: Coord) {}
+
+    fn estimated_geometry(&self, offset: usize, rows: usize, mean: Coord) -> (Coord, Coord, Coord) {
+        (mean, offset as Coord * mean, rows as Coord * mean)
+    }
+
+    fn estimated_row(&self, position: Coord, rows: usize, mean: Coord) -> (usize, Coord) {
+        let row = ((position / mean.max(1 as Coord)).floor() as usize).min(rows - 1);
+        (row, row as Coord * mean)
+    }
 }
 
 /// More rows than this is presumably a bug (e.g. a division by zero) and would run out of memory
@@ -371,7 +550,7 @@ fn update_visible_instances(
     if yapfast.added.is_none()
         && scroll_to_row.is_none()
         && props.computes_content_height()
-        && content_y_value != state.previous_content_y
+        && content_y_value < state.previous_content_y
         && listview_height > 0 as Coord
         && yapfast.content_height > listview_height
         && content_y_value <= listview_height - yapfast.content_height + 0.5 as Coord
@@ -505,12 +684,18 @@ fn update_visible_instances(
         };
         (row, row_top)
     } else if first_item_y > -content_y_value + one_and_a_half_screen
-        || (props.computes_content_height() && last_item_bottom + element_height < -content_y_value)
+        || (props.computes_content_height()
+            && last_item_bottom + element_height < -content_y_value
+            && first_item_y
+                + (0..ops.len()).map(|i| ops.height(i).unwrap_or(element_height)).sum::<Coord>()
+                + element_height
+                < -content_y_value)
     {
         // Jumping more than 1.5 screens: random seek.
         ops.splice(0, ops.len(), 0);
-        state.offset = ((-content_y_value / element_height).floor() as usize).min(row_count - 1);
-        (state.offset, content_y_value + element_height * state.offset as Coord)
+        let (row, top) = ops.estimated_row(-content_y_value, row_count, element_height);
+        state.offset = row;
+        (row, content_y_value + top)
     } else if content_y_value < state.previous_content_y {
         // Scrolled down: find the new offset by walking existing instances.
         let mut it_y = first_item_y + content_y_value;
@@ -566,8 +751,13 @@ fn update_visible_instances(
                 break;
             }
             changed |= ops.ensure_updated(i, idx);
+            if ops.height_was_invalidated(idx) {
+                // A changed row may have new conditional items such as the fold button.
+                ops.yapfast_settled_height(i);
+            }
             let top = y;
             content_width_value = content_width_value.max(ops.listview_layout(i, &mut y));
+            ops.remember_height(idx, y - top);
             if target_row == Some(idx) {
                 target_span = Some((top, y));
             }
@@ -582,8 +772,13 @@ fn update_visible_instances(
             let i = ops.len();
             ops.splice(i, 0, 1);
             changed |= ops.ensure_updated(i, idx);
+            if ops.height_was_invalidated(idx) {
+                // A changed row may have new conditional items such as the fold button.
+                ops.yapfast_settled_height(i);
+            }
             let top = y;
             content_width_value = content_width_value.max(ops.listview_layout(i, &mut y));
+            ops.remember_height(idx, y - top);
             if target_row == Some(idx) {
                 target_span = Some((top, y));
             }
@@ -625,9 +820,9 @@ fn update_visible_instances(
         }
 
         // Recompute coordinates for the scrollbar.
-        state.cached_item_height = (y - new_offset_y) / ops.len() as Coord;
-        state.anchor_y = state.cached_item_height * state.offset as Coord;
-        yapfast.content_height = state.cached_item_height * row_count as Coord;
+        let mean = (y - new_offset_y) / ops.len() as Coord;
+        (state.cached_item_height, state.anchor_y, yapfast.content_height) =
+            ops.estimated_geometry(state.offset, row_count, mean);
         props.content_height_set(LogicalLength::new(yapfast.content_height));
         props.content_width_set(LogicalLength::new(content_width_value));
         let new_content_y = -state.anchor_y + new_offset_y;
@@ -723,12 +918,14 @@ fn yapfast_layout_end(
     let mut y = top;
     let mut content_width_value = listview_width.get();
     for i in 0..ops.len() {
+        let top = y;
         content_width_value = content_width_value.max(ops.listview_layout(i, &mut y));
+        ops.remember_height(state.offset + i, y - top);
     }
 
-    state.cached_item_height = (y - top) / ops.len() as Coord;
-    state.anchor_y = state.cached_item_height * state.offset as Coord;
-    yapfast.content_height = state.cached_item_height * row_count as Coord;
+    let mean = (y - top) / ops.len() as Coord;
+    (state.cached_item_height, state.anchor_y, yapfast.content_height) =
+        ops.estimated_geometry(state.offset, row_count, mean);
     props.content_height_set(LogicalLength::new(yapfast.content_height));
     props.content_width_set(LogicalLength::new(content_width_value));
     // Worked out as a timeline works out its end, `min(0px, height - content-height)`, so that
@@ -844,12 +1041,58 @@ impl RepeaterInstanceOps for RustRepeaterOps<'_> {
         *y = y_len.get();
         w.get()
     }
+
+    fn height_was_invalidated(&self, row: usize) -> bool {
+        self.inner.borrow().row_heights.as_ref().is_some_and(|heights| {
+            heights.rows.get(row).is_some_and(|height| *height <= -2 as Coord)
+        })
+    }
+
+    fn remember_height(&mut self, row: usize, height: Coord) {
+        if let Some(heights) = &mut self.inner.borrow_mut().row_heights
+            && row < heights.rows.len()
+        {
+            heights.measure(row, height.max(0 as Coord));
+        }
+    }
+
+    fn estimated_geometry(&self, offset: usize, rows: usize, mean: Coord) -> (Coord, Coord, Coord) {
+        let inner = self.inner.borrow();
+        match &inner.row_heights {
+            Some(heights) if heights.rows.len() == rows => {
+                let mean = heights.mean(mean);
+                (mean, heights.prefix(offset, mean), heights.total(mean))
+            }
+            _ => (mean, offset as Coord * mean, rows as Coord * mean),
+        }
+    }
+
+    fn estimated_row(&self, position: Coord, rows: usize, mean: Coord) -> (usize, Coord) {
+        let inner = self.inner.borrow();
+        match &inner.row_heights {
+            Some(heights) if heights.rows.len() == rows => {
+                heights.row_at(position, heights.mean(mean))
+            }
+            _ => {
+                let row = ((position / mean.max(1 as Coord)).floor() as usize).min(rows - 1);
+                (row, row as Coord * mean)
+            }
+        }
+    }
 }
 
 impl RepeaterInner {
     /// Implements [`ModelChangeListener::row_added`].
     /// Returns whether the instances changed.
     fn row_added(&mut self, mut index: usize, mut count: usize) -> bool {
+        if let Some(heights) = &mut self.row_heights {
+            if index <= heights.rows.len() && count <= MAX_EAGER_INSTANCE_COUNT - heights.rows.len()
+            {
+                heights.splice(index, 0, count);
+            } else {
+                self.row_heights = None;
+            }
+        }
         // Yapfast: the anchored row moves down with the rows that go in before it.
         if let Some(anchor) = &mut self.yapfast_hold.anchor
             && index <= anchor.row
@@ -898,6 +1141,13 @@ impl RepeaterInner {
     /// Implements [`ModelChangeListener::row_removed`].
     /// Returns whether the instances changed.
     fn row_removed(&mut self, mut index: usize, mut count: usize) -> bool {
+        if let Some(heights) = &mut self.row_heights {
+            if index <= heights.rows.len() && count <= heights.rows.len() - index {
+                heights.splice(index, count, 0);
+            } else {
+                self.row_heights = None;
+            }
+        }
         // Yapfast: the anchored row moves up with the rows removed before it, and the anchor ends
         // with the row.
         self.yapfast_hold.anchor = self.yapfast_hold.anchor.and_then(|mut anchor| {
@@ -970,6 +1220,11 @@ impl<T: RepeatedItemTree> ModelChangeListener for RepeaterTracker<T> {
     fn row_changed(self: Pin<&Self>, row: usize) {
         let mut inner = self.inner.borrow_mut();
         let inner = &mut *inner;
+        if let Some(heights) = &mut inner.row_heights
+            && row < heights.rows.len()
+        {
+            heights.invalidate(row);
+        }
         if let Some(c) = inner.instances.get_mut(row.wrapping_sub(inner.layout_state.offset)) {
             if !self.model.is_dirty() {
                 if let Some(comp) = c.1.as_ref() {
@@ -1001,6 +1256,7 @@ impl<T: RepeatedItemTree> ModelChangeListener for RepeaterTracker<T> {
         inner.instances.clear();
         // Yapfast: the rows the anchor counted are gone.
         inner.yapfast_hold = YapfastHold::default();
+        inner.row_heights = None;
     }
 }
 
@@ -1270,7 +1526,17 @@ impl<C: RepeatedItemTree + 'static> Repeater<C> {
 
         let data = self.data();
         let (mut layout_state, mut yapfast) = {
-            let inner = data.inner.borrow();
+            let mut inner = data.inner.borrow_mut();
+            if !props.computes_content_height()
+                || row_count == 0
+                || row_count > MAX_EAGER_INSTANCE_COUNT
+            {
+                inner.row_heights = None;
+            } else if inner.row_heights.as_ref().is_none_or(|heights| {
+                heights.width != listview_width || heights.rows.len() != row_count
+            }) {
+                inner.row_heights = Some(RowHeights::new(listview_width, row_count));
+            }
             (inner.layout_state.clone(), inner.yapfast_hold)
         };
         let mut scroll_to_row = data.inner.borrow_mut().scroll_to_row.take();

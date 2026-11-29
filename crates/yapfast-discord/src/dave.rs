@@ -35,6 +35,9 @@ pub struct Dave {
     pending: HashMap<u16, u16>,
     /// Who the voice server says is connected, which proposals must match.
     users: HashSet<u64>,
+    /// Set after applying a commit/welcome or executing a transition so video
+    /// receivers request a fresh keyframe for the new epoch.
+    needs_keyframe: bool,
     /// Why the last encrypted frame couldn't be read, for the stream's log.
     pub unreadable: Option<String>,
 }
@@ -48,8 +51,30 @@ impl Dave {
             version: 0,
             pending: HashMap::new(),
             users: HashSet::from([user_id]),
+            needs_keyframe: false,
             unreadable: None,
         }
+    }
+
+    pub fn protocol_version(&self) -> u16 {
+        self.version
+    }
+
+    /// Returns whether a recent DAVE transition or group join requires a fresh
+    /// video keyframe, clearing the flag.
+    pub fn take_keyframe_needed(&mut self) -> bool {
+        std::mem::take(&mut self.needs_keyframe)
+    }
+
+    /// Reinitialises the MLS session at the current protocol version and
+    /// produces a fresh key package when decryption gets stuck out of sync.
+    pub fn force_reinit(&mut self) -> Vec<Out> {
+        tracing::warn!(
+            version = self.version,
+            dave = self.status(),
+            "reinitialising DAVE session to recover decryption"
+        );
+        self.reinit()
     }
 
     /// Someone the voice server says is in the stream: a stream server
@@ -216,13 +241,48 @@ impl Dave {
                 );
                 vec![]
             }
-            Event::DavePrepareEpoch(event) if event.epoch == 1 => {
-                tracing::info!(
-                    version = event.protocol_version,
-                    "DAVE starts a new group; sending a new key package"
-                );
-                self.version = event.protocol_version;
-                self.reinit()
+            Event::DavePrepareEpoch(event) => {
+                if event.epoch == 1 {
+                    tracing::info!(
+                        version = event.protocol_version,
+                        "DAVE starts a new group; sending a new key package"
+                    );
+                    self.version = event.protocol_version;
+                    self.reinit()
+                } else {
+                    let current_epoch = self
+                        .session
+                        .as_ref()
+                        .and_then(DaveSession::epoch)
+                        .map(|epoch| epoch.as_u64());
+                    let version_changed = event.protocol_version != self.version;
+                    let session_unready = self
+                        .session
+                        .as_ref()
+                        .is_none_or(|session| !session.is_ready());
+                    let epoch_gap = current_epoch
+                        .is_some_and(|current| event.epoch > current.saturating_add(1));
+                    if version_changed || session_unready || epoch_gap {
+                        tracing::warn!(
+                            epoch = event.epoch,
+                            current_epoch,
+                            previous_version = self.version,
+                            version = event.protocol_version,
+                            session_unready,
+                            "DAVE prepare epoch diverged; reinitialising session"
+                        );
+                        self.version = event.protocol_version;
+                        self.reinit()
+                    } else {
+                        tracing::info!(
+                            epoch = event.epoch,
+                            current_epoch,
+                            version = event.protocol_version,
+                            "DAVE prepares a subsequent epoch"
+                        );
+                        vec![]
+                    }
+                }
             }
             Event::DaveMlsExternalSender(event) => {
                 if let Some(session) = self.session.as_mut()
@@ -336,6 +396,7 @@ impl Dave {
     /// After a commit or welcome: ready for the transition, or start over.
     fn joined(&mut self, transition_id: u16, result: Option<Result<(), String>>) -> Vec<Out> {
         if let Some(Ok(())) = result {
+            self.needs_keyframe = true;
             tracing::info!(
                 transition_id,
                 dave = self.status(),
@@ -412,6 +473,7 @@ impl Dave {
             return;
         };
         let old = std::mem::replace(&mut self.version, version);
+        self.needs_keyframe = true;
         // Upgraded from transport-only encryption: unencrypted frames pass
         // for libdave's transition expiry, 10 s, while senders switch. In
         // davey, as in libdave's decryptor, turning passthrough on ignores
@@ -803,5 +865,36 @@ mod tests {
         );
         dave.handle(Event::from(DaveExecuteTransition { transition_id: 5 }));
         assert_eq!(dave.version, 0);
+        assert!(
+            dave.take_keyframe_needed(),
+            "executing a DAVE transition must trigger a keyframe request"
+        );
+        assert!(!dave.take_keyframe_needed());
+    }
+
+    #[test]
+    fn prepare_epoch_beyond_one_reinits_on_divergence() {
+        let mut dave = Dave::new(1, 2);
+        dave.start(1);
+        // Session is not ready yet; epoch != 1 must reinit rather than drop silently.
+        let out = dave.handle(Event::from(
+            serenity_voice_model::payload::DavePrepareEpoch {
+                epoch: 2,
+                protocol_version: 1,
+            },
+        ));
+        assert!(
+            matches!(out.as_slice(), [Out::Binary(Event::DaveMlsKeyPackage(_))]),
+            "divergent prepare epoch must emit a fresh key package: {out:?}"
+        );
+        // Downgrade to version 0 via prepare epoch resets without emitting a key package.
+        let out = dave.handle(Event::from(
+            serenity_voice_model::payload::DavePrepareEpoch {
+                epoch: 3,
+                protocol_version: 0,
+            },
+        ));
+        assert!(out.is_empty());
+        assert_eq!(dave.protocol_version(), 0);
     }
 }

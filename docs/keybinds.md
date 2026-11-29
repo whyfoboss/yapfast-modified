@@ -81,29 +81,23 @@ included; Toggle VAD changes the Voice page's input mode.
 | X11 | XInput 2's raw key events on the root window, which come whatever window has the focus and leave the keys to it | Under Xvfb, with xdotool typing (`x11_hears_the_keys_whatever_has_the_focus`) |
 | Windows | A low-level keyboard hook (`WH_KEYBOARD_LL`), and a mouse hook (`WH_MOUSE_LL`) when Mouse 4 or 5 is bound, on a thread of their own, which see releases, unlike `RegisterHotKey`, and pass every event on | Keyboard under Wine 10.0 with `SendInput` (`the_hook_hears_the_keys_go_down_and_up`); scan codes and the mouse in unit tests; not on real Windows |
 
-On Windows the hook names a key as winit does, so it matches what the window
-recorded: a key with a scan code of 0, as keyboard software and remappers
-send, takes it from its virtual key in the focused window's keyboard layout
-(`MapVirtualKeyExW` with `MapVirtualKeyW` fallback), Right Shift stays normalized
-at `0x36` even when marked extended, and every code goes through winit's own
-mapping. Before this the hook missed such keys altogether, in other apps and in
-Yapfast. Windows' made-up Left Ctrl that AltGr sends holds nothing. When
-Yapfast's own window has focus, matched keybinds suppress conflicting UI
-shortcuts (`Ctrl+K`, `Ctrl+F`, `Alt+Left/Right`, zoom), Mouse 4/5 navigation
-for any bound action, `type_anywhere`, and `Space`/`Enter` activation on
-focused buttons so toggles fire once. Reopening from the tray updates the
-watcher's target window without dropping active keybinds.
+On Windows, the main window handles its own winit events in the foreground.
+The low-level hooks post background input to their message loop, where it is
+matched outside the hook callback. Both paths share one set of held keys,
+so repeats do not toggle twice, even when a key stays down as focus changes.
+Leaving window focus releases temporary microphone actions. On return,
+Windows key state reconciles any missed release. Reopening from the tray
+updates the watcher's target window without changing its saved keybinds.
 
-Windows may never send a key-up: the secure desktop (UAC, the lock screen)
-takes the keys, and Windows keeps input into a program run as administrator,
-such as some games, from the hook, as Discord warns of its own. So the hook
-checks with `GetAsyncKeyState`, by the virtual key the key last went down
-with: a held key that goes down again but reads up lost its key-up, the other
-keys of a combination are checked as its last key goes down, and while push to
-talk or push to mute holds, a timer checks every 250 ms and lets go of a key
-that's up. `YAPFAST_LOG=debug` logs a few key events that might be a bound key
-heard as another (a scan code of 0, or a bound key's virtual key with another
-scan code); other keys are never logged.
+The hook uses the same scan codes as winit. Keyboard software that supplies
+only a virtual key is mapped using the foreground keyboard layout. Windows'
+synthetic Left Ctrl for AltGr holds nothing. A matched shortcut can take
+priority over a built-in shortcut, a focused button, and Mouse 4/5 navigation.
+An unbound character still follows the ordinary typing path.
+
+While a global push-to-talk or push-to-mute binding is held, a 250 ms timer
+checks for a key-up Windows did not deliver, for example during a switch to
+the secure desktop. The timer stops when the binding is released.
 
 Where none of these works, as on a wlroots desktop such as Sway, which has no
 GlobalShortcuts, the window's own key events stand in, so keybinds work while

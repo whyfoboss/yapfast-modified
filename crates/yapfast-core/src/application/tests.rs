@@ -256,11 +256,12 @@ fn the_voice_panels_channel_line_opens_the_call_unless_it_shows() {
     let lounge = app.state.rooms.iter_mut().find(|room| room.id == "lounge");
     Arc::make_mut(lounge.unwrap()).network = Network::Discord;
     app.dispatch(Action::ShowVoiceChat(true));
-    assert!(
-        app.dispatch(Action::GoToCall).is_empty(),
-        "its chat is beside the same call"
-    );
     assert!(app.state.voice_chat);
+    app.dispatch(Action::GoToCall);
+    assert!(
+        !app.state.voice_chat,
+        "returning to the call from its voice text chat reveals the stage"
+    );
     // From another channel of the server.
     app.dispatch(Action::SelectRoom("games".into()));
     app.dispatch(Action::GoToCall);
@@ -274,6 +275,32 @@ fn the_voice_panels_channel_line_opens_the_call_unless_it_shows() {
     app.dispatch(Action::GoToCall);
     assert_eq!(app.state.dm_screen, None);
     assert_eq!(app.state.selected.as_deref(), Some("dm"));
+}
+
+#[test]
+fn stream_pip_return_from_voice_chat_shows_call_stage() {
+    let mut app = connected();
+    app.state.voice.room = Some("lounge".into());
+    app.state.voice.phase = voice::Phase::Connected;
+    let lounge = app.state.rooms.iter_mut().find(|room| room.id == "lounge");
+    Arc::make_mut(lounge.unwrap()).network = Network::Discord;
+
+    app.dispatch(Action::Navigate(Navigation::Server("friends".into())));
+    app.dispatch(Action::SelectRoom("lounge".into()));
+    app.dispatch(Action::ShowVoiceChat(true));
+    assert_eq!(app.state.selected.as_deref(), Some("lounge"));
+    assert!(app.state.voice_chat);
+
+    // Clicking the PiP runs open-conversation(voice-channel), which must clear voice_chat.
+    app.dispatch(Action::Open("lounge".into()));
+    assert_eq!(app.state.selected.as_deref(), Some("lounge"));
+    assert!(!app.state.voice_chat);
+
+    // Same for Action::GoToCall from voice text chat.
+    app.dispatch(Action::ShowVoiceChat(true));
+    assert!(app.state.voice_chat);
+    app.dispatch(Action::GoToCall);
+    assert!(!app.state.voice_chat);
 }
 
 #[test]
@@ -2947,7 +2974,12 @@ fn discord_channels_join_unless_locked_and_hidden_ones_show_on_request() {
     }));
     assert!(app.state.servers.iter().any(|server| server.discord));
     assert!(app.state.can_join_voice("discord:10:11"));
-    assert!(app.state.rooms.iter().any(|room| room.id == "discord:10:11" && room.name == "Lounge"));
+    assert!(
+        app.state
+            .rooms
+            .iter()
+            .any(|room| room.id == "discord:10:11" && room.name == "Lounge")
+    );
     assert!(
         !app.state
             .rooms
@@ -2963,7 +2995,12 @@ fn discord_channels_join_unless_locked_and_hidden_ones_show_on_request() {
             .any(|room| room.id == "discord:10:12" && room.locked && room.name == "Staff")
     );
     app.dispatch(Action::ShowHiddenChannels(false));
-    assert!(!app.state.rooms.iter().any(|room| room.id == "discord:10:12"));
+    assert!(
+        !app.state
+            .rooms
+            .iter()
+            .any(|room| room.id == "discord:10:12")
+    );
     assert!(!app.state.can_join_voice("discord:10:12"));
     assert!(
         app.dispatch(Action::RequestJoinVoice("discord:10:12".into()))
@@ -5690,6 +5727,53 @@ fn pictures_off_screen_go_once_many_have_arrived() {
 }
 
 #[test]
+fn trim_offscreen_pictures_bounds_offscreen_custom_emoji() {
+    let mut app = connected();
+    let shown_emoji = "https://cdn.discordapp.com/emojis/shown.png?size=64";
+    app.apply(Event::Timeline {
+        room: "dm".into(),
+        messages: timeline(vec![ChatMessage {
+            emoji: vec![chat::CustomEmoji {
+                picture: shown_emoji.into(),
+                text: ":shown:".into(),
+                id: "shown".into(),
+                animated: false,
+                usable: true,
+            }],
+            ..message("e:$ann", false)
+        }]),
+    });
+    let arrive = |app: &mut Application, url: String| {
+        app.requested_pictures.insert(url.clone());
+        app.apply(Event::Picture {
+            url,
+            picture: Arc::new(Picture {
+                width: 64,
+                height: 64,
+                rgba: chat::Pixels::new(64, 64, vec![1; 64 * 64 * 4]),
+                ..Default::default()
+            }),
+        });
+    };
+    arrive(&mut app, shown_emoji.into());
+    for index in 0..80 {
+        arrive(
+            &mut app,
+            format!("https://cdn.discordapp.com/emojis/off_{index}.png?size=64"),
+        );
+    }
+    app.trim_offscreen_pictures(true);
+    assert!(app.state.pictures.contains_key(shown_emoji));
+    assert!(
+        app.state.pictures.len() <= 65,
+        "at most 64 offscreen emoji plus the shown one should stay; kept {}",
+        app.state.pictures.len()
+    );
+    assert_eq!(app.emoji_pictures, app.state.pictures.len());
+    assert_eq!(app.pictures_kept, 0);
+}
+
+#[test]
 fn large_banners_trim_before_the_picture_count_limit() {
     const SHOWN: &str = "https://cdn.discordapp.com/banners/1/shown.png";
     let mut app = connected();
@@ -5735,6 +5819,82 @@ fn large_banners_trim_before_the_picture_count_limit() {
     assert!(
         !app.requested_pictures
             .contains("https://cdn.discordapp.com/banners/2/closed-0.png")
+    );
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn switching_servers_requests_and_retains_active_server_banner_while_evicting_previous() {
+    const BANNER_A: &str = "https://cdn.discordapp.com/banners/srv-a/a.png?size=600";
+    const BANNER_B: &str = "https://cdn.discordapp.com/banners/srv-b/b.png?size=600";
+    let asked = |effects: &[Effect], target: &str| {
+        effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Backend(Command::Discord(DiscordCommand::Pictures(urls)))
+                    if urls.iter().any(|url| url == target)
+            )
+        })
+    };
+
+    let mut app = connected();
+    app.state.servers = vec![
+        Arc::new(ChatServer {
+            id: "srv-a".into(),
+            name: "Server A".into(),
+            banner: Some(BANNER_A.into()),
+            ..Default::default()
+        }),
+        Arc::new(ChatServer {
+            id: "srv-b".into(),
+            name: "Server B".into(),
+            banner: Some(BANNER_B.into()),
+            ..Default::default()
+        }),
+    ];
+
+    let effects = app.dispatch(Action::Navigate(Navigation::Server("srv-a".into())));
+    assert!(
+        asked(&effects, BANNER_A),
+        "opening server A must request server A's banner"
+    );
+    app.apply(Event::Picture {
+        url: BANNER_A.into(),
+        picture: Arc::new(Picture {
+            width: 512,
+            height: 256,
+            rgba: chat::Pixels::new(512, 256, vec![1; 512 * 256 * 4]),
+            ..Default::default()
+        }),
+    });
+    app.trim_offscreen_pictures(true);
+    assert!(
+        app.state.pictures.contains_key(BANNER_A),
+        "active server A banner must stay protected during off-screen picture trims"
+    );
+
+    let effects_b = app.dispatch(Action::Navigate(Navigation::Server("srv-b".into())));
+    assert!(
+        asked(&effects_b, BANNER_B),
+        "switching directly from server A to server B must request server B's banner"
+    );
+    app.apply(Event::Picture {
+        url: BANNER_B.into(),
+        picture: Arc::new(Picture {
+            width: 512,
+            height: 256,
+            rgba: chat::Pixels::new(512, 256, vec![2; 512 * 256 * 4]),
+            ..Default::default()
+        }),
+    });
+    app.trim_offscreen_pictures(true);
+    assert!(
+        app.state.pictures.contains_key(BANNER_B),
+        "active server B banner must remain retained after trim"
+    );
+    assert!(
+        !app.state.pictures.contains_key(BANNER_A),
+        "inactive server A banner must be evicted after switching to server B"
     );
 }
 
@@ -5892,6 +6052,128 @@ fn profile_effects_are_kept_a_few_at_a_time_and_their_pictures_go_with_the_card(
     assert!(app.effect_pictures.is_empty());
 }
 
+#[cfg(feature = "discord")]
+#[test]
+fn close_profile_keeps_activity_feed_pictures() {
+    use yapfast_discord::{
+        activity::{Activity, Kind as ActivityKind},
+        activity_feed::{Entry as FeedEntry, Kind as FeedKind, Person as FeedPerson},
+    };
+    const SPOTIFY_LARGE: &str = "https://i.scdn.co/image/ab67616d0000b273deadbeef01";
+    const SPOTIFY_SMALL: &str = "https://i.scdn.co/image/ab67616d00004851deadbeef01";
+    const GAME_ICON: &str = "https://cdn.discordapp.com/app-icons/77/abc.png?size=160";
+    const AUTHOR_AVATAR: &str = "https://cdn.discordapp.com/avatars/55/avi.png?size=128";
+    const LIVE_THUMB: &str = "https://i.ytimg.com/vi/xyz123/default.jpg";
+    const PROFILE_BANNER: &str = "https://cdn.discordapp.com/banners/99/gone.png";
+
+    let mut app = connected();
+    app.apply(Event::Rooms(RoomIndex {
+        rooms: vec![preview_room("discord:10:11", "general", false, 0)],
+        servers: vec![ChatServer {
+            id: "discord:10".into(),
+            name: "Guild".into(),
+            channels: vec!["discord:10:11".into()],
+            discord: true,
+            ..Default::default()
+        }],
+    }));
+    app.dispatch(Action::Open("discord:10:11".into()));
+
+    app.state.activity_people = Some((
+        "discord:10:11".into(),
+        Arc::from([FeedPerson {
+            id: "55".into(),
+            name: "Alice".into(),
+            avatar: AUTHOR_AVATAR.into(),
+        }]),
+    ));
+    app.state.activity_feed = Arc::from([
+        FeedEntry {
+            author: "55".into(),
+            kind: FeedKind::Listened,
+            title: "Track".into(),
+            picture: Some(SPOTIFY_LARGE.into()),
+            live: true,
+            expires_ms: None,
+            at_ms: 1_000,
+            hours: None,
+            tracks: None,
+        },
+        FeedEntry {
+            author: "55".into(),
+            kind: FeedKind::Game,
+            title: "Factorio".into(),
+            picture: Some(GAME_ICON.into()),
+            live: false,
+            expires_ms: None,
+            at_ms: 900,
+            hours: Some(12),
+            tracks: None,
+        },
+    ]);
+    app.state.members = Some(Ok(vec![ChatMember {
+        activities: Arc::from([Activity {
+            kind: ActivityKind::Watching,
+            name: "YouTube".into(),
+            details: None,
+            state: None,
+            party: None,
+            application_id: None,
+            start: None,
+            end: None,
+            large_image: Some("https://i.ytimg.com/vi/xyz123/hqdefault.jpg".into()),
+            large_text: None,
+            small_image: None,
+            small_text: None,
+            url: None,
+            link: None,
+            emoji: None,
+        }]),
+        ..member("55", "Alice")
+    }]));
+
+    for (url, bytes) in [
+        (SPOTIFY_SMALL, 64 * 1024),
+        (GAME_ICON, 64 * 1024),
+        (AUTHOR_AVATAR, 64 * 1024),
+        (LIVE_THUMB, 64 * 1024),
+        (PROFILE_BANNER, 2 * 1024 * 1024),
+    ] {
+        app.requested_pictures.insert(url.into());
+        app.apply(Event::Picture {
+            url: url.into(),
+            picture: Arc::new(Picture {
+                width: 64,
+                height: (bytes / (64 * 4)) as u32,
+                rgba: chat::Pixels::new(64, (bytes / (64 * 4)) as u32, vec![1; bytes]),
+                ..Default::default()
+            }),
+        });
+    }
+
+    app.state.profile = Some(ProfileView {
+        profile: Profile {
+            id: "99".into(),
+            banner: Some(PROFILE_BANNER.into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    app.dispatch(Action::CloseProfile);
+    app.trim_offscreen_pictures(true);
+
+    for kept in [SPOTIFY_SMALL, GAME_ICON, AUTHOR_AVATAR, LIVE_THUMB] {
+        assert!(
+            app.state.pictures.contains_key(kept),
+            "Activity panel picture {kept} must stay cached after closing profile"
+        );
+    }
+    assert!(
+        !app.state.pictures.contains_key(PROFILE_BANNER),
+        "closed profile banner should still be evicted"
+    );
+}
+
 #[test]
 fn the_selected_dms_nameplate_stays_and_the_others_go() {
     let mut app = connected();
@@ -6002,10 +6284,17 @@ fn custom_emoji_kept_do_not_let_other_pictures_pile_up() {
     for index in 0..=KEPT_PICTURES {
         arrive(format!("{index}.png"));
     }
+    assert!(
+        app.state
+            .pictures
+            .keys()
+            .all(|url| url.contains("/emojis/")),
+        "only bounded custom emoji stay; other offscreen pictures went"
+    );
     assert_eq!(
         app.state.pictures.len(),
-        2 * KEPT_PICTURES,
-        "only the emoji stay"
+        64,
+        "offscreen custom emoji are bounded"
     );
 }
 
@@ -7109,7 +7398,10 @@ fn a_dm_search_loads_its_results_a_page_at_a_time() {
 
     assert!(matches!(
         app.dispatch(Action::SearchStartAt("55".into())).as_slice(),
-        [Effect::Backend(Command::Discord(DiscordCommand::Search { offset: 50, .. }))]
+        [Effect::Backend(Command::Discord(DiscordCommand::Search {
+            offset: 50,
+            ..
+        }))]
     ));
     app.apply(found(2, 50, Ok((55, page(50, 5)))));
     let search = app.state.search.as_ref().unwrap();
@@ -7645,7 +7937,9 @@ fn a_server_search_stays_open_in_its_channels_and_jumps_into_them() {
     assert!(!app.state.search_in_current_place());
     assert!(matches!(
         app.dispatch(Action::CloseSearch).as_slice(),
-        [Effect::Backend(Command::Discord(DiscordCommand::ClearSearch))]
+        [Effect::Backend(Command::Discord(
+            DiscordCommand::ClearSearch
+        ))]
     ));
     assert!(app.state.search.is_none());
 }
@@ -7659,10 +7953,7 @@ fn a_search_persists_across_chats_until_closed_or_invalidated() {
     assert_eq!(effects.len(), 1);
     assert_eq!(app.state.search_place().as_deref(), Some("discord:@me:30"));
     assert!(app.state.search_in_current_place());
-    assert_eq!(
-        app.state.search.as_ref().unwrap().place_label,
-        "DM: Annie"
-    );
+    assert_eq!(app.state.search.as_ref().unwrap().place_label, "DM: Annie");
 
     // Switching to another DM keeps the saved search, marked outside current scope.
     app.dispatch(Action::SelectRoom("discord:@me:31".into()));
@@ -7787,13 +8078,17 @@ fn search_images_in_unopened_channel_open_viewer_and_load_previews_lazily() {
         preview: Some(Arc::new(Picture::default())),
     });
     assert!(
-        app.state.search.as_ref().unwrap().results[0].message.attachments[0]
+        app.state.search.as_ref().unwrap().results[0]
+            .message
+            .attachments[0]
             .preview
             .is_some()
     );
     app.dispatch(Action::SearchViewport { start: 25, end: 32 });
     assert!(
-        app.state.search.as_ref().unwrap().results[0].message.attachments[0]
+        app.state.search.as_ref().unwrap().results[0]
+            .message
+            .attachments[0]
             .preview
             .is_none(),
         "far offscreen search preview must be evicted"
@@ -8572,10 +8867,46 @@ fn discord_channels_and_categories_are_made_changed_and_deleted_from_their_menus
             ChannelMute,
             ChannelNotifications,
             EditChannel,
+            CreateChannel,
+            CreateCategory,
             DeleteChannel,
             CopyId
         ]
     );
+
+    // From category "+" or right-click: creates text or voice inside that category,
+    // while creating a category always clears parent_id and stays a category.
+    app.dispatch(Action::NewChannel {
+        place: "discord:10:4".into(),
+        kind: ChannelKind::Text,
+    });
+    let cat_dialog = app.state.channel_dialog.clone().unwrap();
+    assert_eq!(
+        cat_dialog.ask,
+        ChannelAsk::Create {
+            parent: Some("discord:10:4".into())
+        }
+    );
+    assert_eq!(cat_dialog.kind, ChannelKind::Text);
+    assert!(matches!(
+        app.dispatch(Action::SaveChannel {
+            kind: ChannelKind::Voice,
+            settings: ChannelSettings { name: "Lounge".into(), ..Default::default() }
+        }).as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::CreateChannel {
+            server, kind: ChannelKind::Voice, parent: Some(parent), copy_of: None, settings
+        }))] if server == "discord:10" && parent == "discord:10:4" && settings.name == "Lounge"
+    ));
+    app.dispatch(Action::CloseChannelDialog);
+
+    app.dispatch(Action::NewChannel {
+        place: "discord:10:4".into(),
+        kind: ChannelKind::Category,
+    });
+    let nested_cat_dialog = app.state.channel_dialog.clone().unwrap();
+    assert_eq!(nested_cat_dialog.ask, ChannelAsk::Create { parent: None });
+    assert_eq!(nested_cat_dialog.kind, ChannelKind::Category);
+    app.dispatch(Action::CloseChannelDialog);
 
     // From the server: text or voice, outside any category.
     app.dispatch(Action::NewChannel {
@@ -12740,6 +13071,62 @@ fn recent_activity_is_asked_for_once_when_the_activity_tab_opens() {
 
 #[cfg(feature = "discord")]
 #[test]
+fn profile_recent_activity_pictures_are_requested_and_retained() {
+    const ICON_A: &str = "https://cdn.discordapp.com/app-icons/111/icon-a.png?size=128";
+    const ICON_B: &str = "discord-app-icon:222";
+    let mut app = full_profile_with_tabs(true);
+    app.dispatch(Action::OpenProfileTab(ProfileTab::Activity));
+    let effects = app.apply(Event::ProfileRecent {
+        user: "2".into(),
+        recent: vec![
+            chat::RecentActivity {
+                title: "Direct Icon Game".into(),
+                picture: Some(ICON_A.into()),
+                ..Default::default()
+            },
+            chat::RecentActivity {
+                title: "Deferred App Icon Game".into(),
+                picture: Some(ICON_B.into()),
+                ..Default::default()
+            },
+        ],
+    });
+    let requested = |url: &str| {
+        effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Backend(Command::Discord(DiscordCommand::Pictures(urls)))
+                    if urls.iter().any(|entry| entry == url)
+            )
+        })
+    };
+    assert!(
+        requested(ICON_A),
+        "recent activity icon URL must be requested"
+    );
+    assert!(
+        requested(ICON_B),
+        "synthetic discord-app-icon must be requested"
+    );
+
+    app.apply(Event::Picture {
+        url: ICON_A.into(),
+        picture: Arc::new(Picture {
+            width: 64,
+            height: 64,
+            rgba: chat::Pixels::new(64, 64, vec![1; 64 * 64 * 4]),
+            ..Default::default()
+        }),
+    });
+    app.trim_offscreen_pictures(true);
+    assert!(
+        app.state.pictures.contains_key(ICON_A),
+        "recent activity icons on open profile must survive off-screen trims"
+    );
+}
+
+#[cfg(feature = "discord")]
+#[test]
 fn a_profile_without_a_wishlist_has_an_empty_one() {
     let mut app = discord_server();
     app.dispatch(Action::EditProfile);
@@ -13483,7 +13870,10 @@ fn report_dialog_binds_target_protects_spoilers_and_requires_explicit_submit() {
     assert!(!report.preview.contains("hidden spoiler text"));
     assert!(report.preview.contains("(spoiler)"));
     assert_eq!(report.attachments_note, "1 attachment");
-    assert_eq!(report.message_link, "https://discord.com/channels/10/21/777");
+    assert_eq!(
+        report.message_link,
+        "https://discord.com/channels/10/21/777"
+    );
 
     app.apply(Event::ReportMessageMenu {
         request: menu_req,
@@ -13549,9 +13939,11 @@ fn report_dialog_binds_target_protects_spoilers_and_requires_explicit_submit() {
     // Explicit retry submits again and confirms without mutating chat messages.
     let retry_effects = app.dispatch(Action::SubmitReport);
     let retry_req = match retry_effects.as_slice() {
-        [Effect::Backend(Command::Discord(DiscordCommand::SubmitMessageReport { request, .. }))] => {
-            *request
-        }
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::SubmitMessageReport {
+                request, ..
+            })),
+        ] => *request,
         _ => panic!("expected retry SubmitMessageReport"),
     };
     app.apply(Event::MessageReported {
@@ -13689,7 +14081,9 @@ fn report_dialog_aside_target_and_invalidation_rules() {
 #[cfg(feature = "discord")]
 fn report_starter_message_protocol_guards_and_submit_close_lock() {
     use crate::chat::Delivery;
-    use crate::report::{ReportChild, ReportElement, ReportMenu, ReportNode, ReportOption, can_report_message};
+    use crate::report::{
+        ReportChild, ReportElement, ReportMenu, ReportNode, ReportOption, can_report_message,
+    };
     use std::collections::HashMap;
     use yapfast_discord::{
         marked::MarkedServer,
@@ -13844,8 +14238,14 @@ fn report_starter_message_protocol_guards_and_submit_close_lock() {
     let report = app.state.report.as_ref().unwrap();
     assert_eq!(report.room_id, "discord:10:30");
     assert_eq!(report.channel_id, "21", "starter reports parent channel");
-    assert_eq!(report.message_id, "999", "starter reports original message id");
-    assert_eq!(report.message_link, "https://discord.com/channels/10/21/999");
+    assert_eq!(
+        report.message_id, "999",
+        "starter reports original message id"
+    );
+    assert_eq!(
+        report.message_link,
+        "https://discord.com/channels/10/21/999"
+    );
     let tick0 = report.focus_tick;
     let menu_req = report.request_id;
 
@@ -13874,10 +14274,18 @@ fn report_starter_message_protocol_guards_and_submit_close_lock() {
 
     let submit_effects = app.dispatch(Action::SubmitReport);
     let submit_req = match submit_effects.as_slice() {
-        [Effect::Backend(Command::Discord(DiscordCommand::SubmitMessageReport { request, submission }))] => {
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::SubmitMessageReport {
+                request,
+                submission,
+            })),
+        ] => {
             assert_eq!(submission.channel_id, "21");
             assert_eq!(submission.message_id, "999");
-            assert_eq!(submission.elements.get("send_me"), Some(&vec!["v1".to_owned()]));
+            assert_eq!(
+                submission.elements.get("send_me"),
+                Some(&vec!["v1".to_owned()])
+            );
             assert!(
                 !submission.elements.contains_key("ignore_me"),
                 "should_submit_data: false element must be excluded"
@@ -13971,13 +14379,15 @@ fn search_here_re_runs_saved_search_with_bindings_in_new_scope() {
 
     let here_effects = app.dispatch(Action::SearchHere);
     let new_req = match here_effects.as_slice() {
-        [Effect::Backend(Command::Discord(DiscordCommand::Search {
-            place,
-            query,
-            bindings: b,
-            request,
-            offset,
-        }))] => {
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::Search {
+                place,
+                query,
+                bindings: b,
+                request,
+                offset,
+            })),
+        ] => {
             assert_eq!(place, "discord:20");
             assert_eq!(query, "from:bob hello");
             assert_eq!(b, &bindings);
@@ -14014,7 +14424,9 @@ fn fake_deafen_commands_emit_no_deafen_sounds() {
     let on_effects = app.dispatch(Action::Voice(voice::Command::FakeDeafen(true)));
     assert!(matches!(
         on_effects.as_slice(),
-        [Effect::Backend(Command::Voice(voice::Command::FakeDeafen(true)))]
+        [Effect::Backend(Command::Voice(voice::Command::FakeDeafen(
+            true
+        )))]
     ));
     assert!(
         !on_effects
@@ -14026,6 +14438,352 @@ fn fake_deafen_commands_emit_no_deafen_sounds() {
     let off_effects = app.dispatch(Action::Voice(voice::Command::FakeDeafen(false)));
     assert!(matches!(
         off_effects.as_slice(),
-        [Effect::Backend(Command::Voice(voice::Command::FakeDeafen(false)))]
+        [Effect::Backend(Command::Voice(voice::Command::FakeDeafen(
+            false
+        )))]
     ));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn fake_deafen_disable_plugin_during_in_flight_activation_rolls_back() {
+    let mut app = connected();
+    app.state.voice = voice::State {
+        phase: voice::Phase::Connected,
+        room: Some("discord:10:14".into()),
+        fake_deafen: false,
+        ..Default::default()
+    };
+
+    // Enable plugin and click Fake Deafen ON (confirmation has not arrived yet).
+    assert!(app.dispatch(Action::SetFakeDeafenPlugin(true)).is_empty());
+    let on = app.dispatch(Action::ToggleFakeDeafen);
+    assert!(matches!(
+        on.as_slice(),
+        [Effect::Backend(Command::Voice(voice::Command::FakeDeafen(
+            true
+        )))]
+    ));
+
+    // Immediately disable the plugin before Event::Voice arrives: must send FakeDeafen(false).
+    let disable = app.dispatch(Action::SetFakeDeafenPlugin(false));
+    assert!(matches!(
+        disable.as_slice(),
+        [Effect::Backend(Command::Voice(voice::Command::FakeDeafen(
+            false
+        )))]
+    ));
+
+    // Stale confirmation with fake_deafen=true arrives: core must emit rollback FakeDeafen(false).
+    let stale_confirm = app.apply(Event::Voice(voice::State {
+        phase: voice::Phase::Connected,
+        room: Some("discord:10:14".into()),
+        fake_deafen: true,
+        ..Default::default()
+    }));
+    assert!(stale_confirm.iter().any(|effect| matches!(
+        effect,
+        Effect::Backend(Command::Voice(voice::Command::FakeDeafen(false)))
+    )));
+
+    // Confirmation of rollback settles cleanly with no extra command.
+    let settled = app.apply(Event::Voice(voice::State {
+        phase: voice::Phase::Connected,
+        room: Some("discord:10:14".into()),
+        fake_deafen: false,
+        ..Default::default()
+    }));
+    assert!(!settled.iter().any(|effect| matches!(
+        effect,
+        Effect::Backend(Command::Voice(voice::Command::FakeDeafen(_)))
+    )));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn fake_deafen_rapid_toggles_alternate_before_voice_confirmation() {
+    let mut app = connected();
+    app.state.voice = voice::State {
+        phase: voice::Phase::Connected,
+        room: Some("discord:10:14".into()),
+        fake_deafen: false,
+        ..Default::default()
+    };
+    assert!(app.dispatch(Action::SetFakeDeafenPlugin(true)).is_empty());
+
+    // Two rapid clicks before any Event::Voice returns must send true then false.
+    let first = app.dispatch(Action::ToggleFakeDeafen);
+    assert!(matches!(
+        first.as_slice(),
+        [Effect::Backend(Command::Voice(voice::Command::FakeDeafen(
+            true
+        )))]
+    ));
+    let second = app.dispatch(Action::ToggleFakeDeafen);
+    assert!(matches!(
+        second.as_slice(),
+        [Effect::Backend(Command::Voice(voice::Command::FakeDeafen(
+            false
+        )))]
+    ));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn trim_offscreen_pictures_keeps_voice_decorations_and_animated_siblings() {
+    use std::sync::RwLock;
+    let mut app = connected();
+    let mut names = yapfast_discord::message::Names::default();
+    names.learn_user(&serde_json::json!({
+        "id": "42",
+        "username": "bob",
+        "avatar_decoration_data": {"sku_id": "77"},
+    }));
+    app.state.discord_names = Some(yapfast_discord::service::SharedNames::new(Arc::new(
+        RwLock::new(names),
+    )));
+    app.dispatch(Action::Navigate(Navigation::Server("friends".into())));
+    app.state.voice.room = Some("discord:10:14".into());
+    app.state.voice.phase = voice::Phase::Connected;
+    app.state.voice.participants = vec![voice::Participant {
+        id: "42".into(),
+        user: "Bob".into(),
+        local: false,
+        streaming: false,
+        video: None,
+        connected: true,
+        muted: false,
+        deafened: false,
+        speaking: false,
+        problem: None,
+        avatar: None,
+        color: None,
+        person: "42".into(),
+        server_muted: false,
+        server_deafened: false,
+    }];
+    let voice_room_base = (**app
+        .state
+        .rooms
+        .iter()
+        .find(|room| room.id == "lounge")
+        .unwrap())
+    .clone();
+    Arc::make_mut(&mut app.state.servers[0])
+        .channels
+        .push("discord:10:14".into());
+    app.state.rooms.push(Arc::new(ChatRoom {
+        id: "discord:10:14".into(),
+        name: "Voice".into(),
+        direct: false,
+        voice: true,
+        network: Network::Discord,
+        capabilities: Network::Discord.capabilities(),
+        people: vec![chat::VoicePerson {
+            id: "42".into(),
+            name: "Bob".into(),
+            avatar: None,
+            color: None,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            streaming: false,
+            video: false,
+            elsewhere: false,
+        }],
+        ..voice_room_base
+    }));
+    let still = "https://cdn.discordapp.com/media/v1/collectibles-shop/77/static";
+    let animated = "https://cdn.discordapp.com/media/v1/collectibles-shop/77/animated";
+    let preset_still = "https://cdn.discordapp.com/avatar-decoration-presets/a_spark.png?size=240&passthrough=false";
+    let preset_anim = "https://cdn.discordapp.com/avatar-decoration-presets/a_spark.png?size=240&passthrough=true";
+    // Keep a scoped room referencing the preset decoration in a chat avatar.
+    Arc::make_mut(
+        app.state
+            .rooms
+            .iter_mut()
+            .find(|r| r.id == "general")
+            .unwrap(),
+    )
+    .decoration = Some(Arc::from(preset_still));
+
+    let dummy = Arc::new(Picture {
+        width: 1,
+        height: 1,
+        ..Default::default()
+    });
+    for url in [
+        still,
+        animated,
+        preset_still,
+        preset_anim,
+        "https://cdn.discordapp.com/avatars/999/offscreen.png",
+    ] {
+        app.state.pictures.insert(url.into(), dummy.clone());
+    }
+    app.trim_offscreen_pictures(true);
+    assert!(app.state.pictures.contains_key(still));
+    assert!(app.state.pictures.contains_key(animated));
+    assert!(app.state.pictures.contains_key(preset_still));
+    assert!(app.state.pictures.contains_key(preset_anim));
+    assert!(
+        !app.state
+            .pictures
+            .contains_key("https://cdn.discordapp.com/avatars/999/offscreen.png")
+    );
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn clicking_non_streaming_voice_participant_opens_profile_with_presence_and_keeps_stage() {
+    use std::sync::RwLock;
+    let mut app = connected();
+    let mut names = yapfast_discord::message::Names::default();
+    names.learn_user(&serde_json::json!({
+        "id": "42",
+        "username": "bob",
+        "avatar_decoration_data": {"sku_id": "77"},
+    }));
+    app.state.discord_names = Some(yapfast_discord::service::SharedNames::new(Arc::new(
+        RwLock::new(names),
+    )));
+    let activities = yapfast_discord::activity::activities(&serde_json::json!([
+        {"type": 0, "name": "Hollow Knight"}
+    ]));
+    app.state.friends.push(chat::Friend {
+        id: "42".into(),
+        name: "Bob".into(),
+        nickname: None,
+        avatar: None,
+        presence: Some(chat::Presence::DoNotDisturb),
+        activity: Some("Playing Hollow Knight".into()),
+        activities: activities.clone(),
+    });
+    let room = "discord:10:14".to_string();
+    let voice_room_base = (**app
+        .state
+        .rooms
+        .iter()
+        .find(|room| room.id == "lounge")
+        .unwrap())
+    .clone();
+    app.state.rooms.push(Arc::new(ChatRoom {
+        id: room.clone(),
+        name: "Voice".into(),
+        direct: false,
+        voice: true,
+        network: Network::Discord,
+        capabilities: Network::Discord.capabilities(),
+        people: vec![chat::VoicePerson {
+            id: "42".into(),
+            name: "Bob".into(),
+            avatar: Some("https://cdn.discordapp.com/avatars/42/a.png".into()),
+            color: None,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            streaming: false,
+            video: false,
+            elsewhere: false,
+        }],
+        ..voice_room_base
+    }));
+    app.dispatch(Action::Navigate(Navigation::Server("friends".into())));
+    // Put the voice channel into scope in the server list.
+    Arc::make_mut(&mut app.state.servers[0])
+        .channels
+        .push(room.clone());
+    app.dispatch(Action::SelectRoom(room.clone()));
+    app.state.voice.room = Some(room.clone());
+    app.state.voice.phase = voice::Phase::Connected;
+    app.state.voice.participants = vec![voice::Participant {
+        id: "42".into(),
+        user: "Bob".into(),
+        local: false,
+        streaming: false,
+        video: None,
+        connected: true,
+        muted: false,
+        deafened: false,
+        speaking: false,
+        problem: None,
+        avatar: Some("https://cdn.discordapp.com/avatars/42/a.png".into()),
+        color: None,
+        person: "42".into(),
+        server_muted: false,
+        server_deafened: false,
+    }];
+    let still = "https://cdn.discordapp.com/media/v1/collectibles-shop/77/static";
+    app.state.pictures.insert(
+        still.into(),
+        Arc::new(Picture {
+            width: 1,
+            height: 1,
+            ..Default::default()
+        }),
+    );
+
+    let effects = app.dispatch(Action::ShowVoicePerson {
+        room: room.clone(),
+        user: "42".into(),
+    });
+    // Must stay on the stage and ask for Discord profile while preserving cached decoration & activities.
+    assert!(!app.state.voice_chat);
+    assert_eq!(app.state.selected.as_deref(), Some(room.as_str()));
+    assert!(app.state.pictures.contains_key(still));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::Backend(Command::Discord(DiscordCommand::Profile { user, .. })) if user == "42"
+    )));
+    let view = app
+        .state
+        .profile
+        .as_ref()
+        .expect("profile opens immediately");
+    assert_eq!(view.profile.id, "42");
+    assert_eq!(view.profile.presence, Some(chat::Presence::DoNotDisturb));
+    assert_eq!(
+        view.profile.activity.as_deref(),
+        Some("Playing Hollow Knight")
+    );
+    assert_eq!(view.profile.activities.len(), 1);
+    assert_eq!(view.profile.decoration.as_deref(), Some(still));
+
+    // When fetched Profile arrives with cached guild activities, fill_profile retains them,
+    // and subsequent live Event::Presence updates the open card immediately.
+    let fetched = Profile {
+        id: "42".into(),
+        name: "Bob".into(),
+        presence: Some(chat::Presence::Online),
+        activity: Some("Playing Celeste".into()),
+        activities: yapfast_discord::activity::activities(&serde_json::json!([
+            {"type": 0, "name": "Celeste"}
+        ])),
+        ..Default::default()
+    };
+    app.apply(Event::Profile {
+        user: "42".into(),
+        result: Ok(fetched),
+    });
+    let view = app.state.profile.as_ref().unwrap();
+    assert_eq!(view.profile.presence, Some(chat::Presence::Online));
+    assert_eq!(view.profile.activities[0].name.as_ref(), "Celeste");
+
+    app.apply(Event::Presence {
+        user: "42".into(),
+        presence: chat::Presence::Idle,
+        activity: Some("Listening to Spotify".into()),
+        activities: yapfast_discord::activity::activities(&serde_json::json!([
+            {"type": 2, "name": "Spotify"}
+        ])),
+    });
+    let view = app.state.profile.as_ref().unwrap();
+    assert_eq!(view.profile.presence, Some(chat::Presence::Idle));
+    assert_eq!(
+        view.profile.activity.as_deref(),
+        Some("Listening to Spotify")
+    );
+    assert_eq!(view.profile.activities[0].name.as_ref(), "Spotify");
 }

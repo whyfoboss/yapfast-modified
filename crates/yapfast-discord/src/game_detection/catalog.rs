@@ -23,7 +23,7 @@ const MAX_FILE: u64 = 32 * 1024 * 1024;
 pub(super) const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The most file names whose rules are kept. Few running programs have a
 /// name the list knows; past this many, the kept rules start over.
-const KEPT_NAMES: usize = 256;
+const KEPT_NAMES: usize = 64;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Game {
@@ -278,6 +278,7 @@ impl Catalog {
         let mut kept = self.kept.borrow_mut();
         if kept.len() + wanted.len() > KEPT_NAMES {
             kept.clear();
+            kept.shrink_to_fit();
         }
         for hash in wanted {
             let found = rules.remove(&hash).unwrap_or_default();

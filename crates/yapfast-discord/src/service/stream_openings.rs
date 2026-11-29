@@ -23,7 +23,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// The streams waiting for their server, by stream key.
 pub(super) struct StreamOpenings {
     waiting: HashMap<String, PendingStream>,
-    deadline: Pin<Box<Sleep>>,
+    next_deadline: Pin<Box<Sleep>>,
 }
 
 /// A stream started or watched, waiting for its server.
@@ -31,18 +31,25 @@ struct PendingStream {
     guild: String,
     reply: oneshot::Sender<Result<StreamServer>>,
     opening: Opening,
+    deadline: Instant,
 }
 
 impl StreamOpenings {
     pub(super) fn new() -> Self {
         Self {
             waiting: HashMap::new(),
-            deadline: Box::pin(tokio::time::sleep(OPEN_TIMEOUT)),
+            next_deadline: Box::pin(tokio::time::sleep(OPEN_TIMEOUT)),
         }
     }
 
     pub(super) fn waiting(&self) -> bool {
         !self.waiting.is_empty()
+    }
+
+    fn reschedule(&mut self) {
+        if let Some(earliest) = self.waiting.values().map(|pending| pending.deadline).min() {
+            self.next_deadline.as_mut().reset(earliest);
+        }
     }
 
     /// Starts sharing to the voice channel this account is in.
@@ -118,15 +125,27 @@ impl StreamOpenings {
         reply: oneshot::Sender<Result<StreamServer>>,
         replaced: &str,
     ) {
-        self.deadline.as_mut().reset(Instant::now() + OPEN_TIMEOUT);
+        self.wait_with_timeout(key, guild, reply, replaced, OPEN_TIMEOUT);
+    }
+
+    fn wait_with_timeout(
+        &mut self,
+        key: String,
+        guild: String,
+        reply: oneshot::Sender<Result<StreamServer>>,
+        replaced: &str,
+        timeout: Duration,
+    ) {
         let waiting = PendingStream {
             guild,
             reply,
             opening: Opening::default(),
+            deadline: Instant::now() + timeout,
         };
         if let Some(previous) = self.waiting.insert(key, waiting) {
             let _ = previous.reply.send(Err(anyhow!("{replaced}")));
         }
+        self.reschedule();
     }
 
     /// Ends this account's stream, or stops watching someone else's.
@@ -135,6 +154,7 @@ impl StreamOpenings {
             let _ = waiting
                 .reply
                 .send(Err(anyhow!("The stream was stopped before it started.")));
+            self.reschedule();
         }
         gateway.delete_stream(stream_key).await
     }
@@ -164,10 +184,12 @@ impl StreamOpenings {
                 _ => "The stream ended before it started.",
             };
             let _ = waiting.reply.send(Err(anyhow!(reason)));
+            self.reschedule();
             return;
         }
         waiting.opening.apply(key, &event.event, data);
         self.finish(tracker, key, waiting);
+        self.reschedule();
     }
 
     /// Answers the streams whose server Discord already named once this
@@ -179,6 +201,7 @@ impl StreamOpenings {
                 self.finish(tracker, &key, waiting);
             }
         }
+        self.reschedule();
     }
 
     /// Answers a stream once its server and this account's voice session are
@@ -195,10 +218,25 @@ impl StreamOpenings {
         }
     }
 
-    /// Gives up on every stream once Discord took too long to assign one.
+    /// Gives up only on streams whose own per-stream deadline has elapsed,
+    /// leaving other concurrent openings intact.
     pub(super) async fn timed_out(&mut self) {
-        self.deadline.as_mut().await;
-        self.fail("Discord didn't assign a stream server. Try again.");
+        self.next_deadline.as_mut().await;
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .waiting
+            .iter()
+            .filter(|(_, pending)| pending.deadline <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            if let Some(waiting) = self.waiting.remove(&key) {
+                let _ = waiting.reply.send(Err(anyhow!(
+                    "Discord didn't assign a stream server. Try again."
+                )));
+            }
+        }
+        self.reschedule();
     }
 
     pub(super) fn fail(&mut self, message: &str) {
@@ -250,6 +288,73 @@ mod tests {
             (server.session_id.as_str(), server.rtc_server_id.as_str()),
             ("s", "99")
         );
+        assert!(!openings.waiting());
+    }
+
+    #[tokio::test]
+    async fn timing_out_one_stream_does_not_fail_other_pending_streams() {
+        let ready = json!({
+            "user": {"id": "1", "username": "me"},
+            "guilds": [{"id": "10", "properties": {"name": "Test"}, "channels": [
+                {"id": "11", "name": "Lounge", "type": 2, "position": 0},
+            ]}],
+        });
+        let mut tracker = Tracker::from_ready("1".into(), &ready, Default::default());
+        tracker.apply(
+            &Event::VoiceStateUpdate,
+            &json!({"guild_id": "10", "user_id": "1", "channel_id": "11", "session_id": "s"}),
+        );
+
+        let mut openings = StreamOpenings::new();
+        let (reply_a, mut answer_a) = oneshot::channel();
+        let (reply_b, mut answer_b) = oneshot::channel();
+        let key_a = "guild:10:11:2";
+        let key_b = "guild:10:11:3";
+
+        openings.wait_with_timeout(
+            key_a.into(),
+            "10".into(),
+            reply_a,
+            "replaced",
+            Duration::from_millis(40),
+        );
+        openings.wait_with_timeout(
+            key_b.into(),
+            "10".into(),
+            reply_b,
+            "replaced",
+            Duration::from_secs(5),
+        );
+
+        openings.timed_out().await;
+
+        assert!(
+            answer_a.try_recv().expect("stream A timed out").is_err(),
+            "expired stream A must fail"
+        );
+        assert!(
+            answer_b.try_recv().is_err(),
+            "non-expired stream B must remain pending"
+        );
+        assert!(openings.waiting());
+
+        for (event, data) in [
+            (
+                Event::StreamCreate,
+                json!({"stream_key": key_b, "rtc_server_id": "88"}),
+            ),
+            (
+                Event::StreamServerUpdate,
+                json!({"stream_key": key_b, "token": "tb", "endpoint": "eb"}),
+            ),
+        ] {
+            openings.apply(&tracker, &Dispatch { event, data });
+        }
+        let server_b = answer_b
+            .try_recv()
+            .expect("stream B answered")
+            .expect("stream B opened cleanly");
+        assert_eq!(server_b.rtc_server_id, "88");
         assert!(!openings.waiting());
     }
 }

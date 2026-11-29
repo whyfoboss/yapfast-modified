@@ -1,4 +1,4 @@
-import { Theme, Tip, Middle } from "../theme.slint";
+import { Theme, ThemeStyle, Tip, Middle, Popup, AnimConfig, I18n } from "../theme.slint";
 
 // Use the existing move/resize/close callbacks, including close-to-tray.
 component CaptionButton inherits Rectangle {
@@ -25,6 +25,27 @@ component CaptionButton inherits Rectangle {
     }
 }
 
+component TrafficDot inherits Rectangle {
+    in property <color> dot-color;
+    in property <string> label;
+    callback clicked;
+    width: 12px; height: 12px; border-radius: 6px;
+    background: pointer.has-hover ? root.dot-color.darker(0.18) : root.dot-color;
+    border-width: focus.has-focus ? 1.5px : 0px;
+    border-color: Theme.text;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: focus;
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == "\n" || event.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
+        pointer := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
+    }
+}
+
 // A button in the bar's own row, before the window's: a 20px glyph on a 4px-rounded ground.
 component BarButton inherits Rectangle {
     in property <image> icon;
@@ -34,13 +55,24 @@ component BarButton inherits Rectangle {
     callback clicked;
     width: 28px; height: 24px; border-radius: 4px;
     background: !root.enabled ? transparent : root.active ? Theme.overlay.with-alpha(0.12) : pointer.has-hover || focus.has-focus ? Theme.overlay.with-alpha(0.08) : transparent;
+    animate background { duration: Theme.quick; }
+    transform-scale: Popup.hover-scale(root.enabled && pointer.has-hover);
+    animate transform-scale { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: AnimConfig.hover-style == 5 ? ease-out-back : ease-out-expo; }
     accessible-role: button;
     accessible-label: root.label;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     forward-focus: focus;
+    if Popup.hover-accent-sweep(true): Rectangle {
+        x: (parent.width - self.width) / 2; y: parent.height - 2px; height: 2px;
+        width: Popup.hover-accent-sweep(root.enabled && pointer.has-hover) ? parent.width - 8px : 0px;
+        border-radius: 1px; background: Theme.accent;
+        animate width { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+    }
     Image {
         source: root.icon; width: 16px; height: 16px;
+        transform-rotation: Popup.hover-spin(root.enabled && pointer.has-hover, 8deg);
+        animate transform-rotation { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
         colorize: !root.enabled ? Theme.faint : root.active || pointer.has-hover ? Theme.text : Theme.secondary;
     }
     focus := FocusScope {
@@ -84,7 +116,14 @@ export component WindowBar inherits Rectangle {
     callback minimize-window;
     callback maximize-window;
     callback close-window;
-    height: 32px; background: Theme.rail;
+    height: 32px;
+    background: ThemeStyle.header-style == 1 ? Theme.sunken
+        : ThemeStyle.header-style == 2 ? Theme.raised
+        : ThemeStyle.header-style == 3 ? Theme.edge : Theme.rail;
+    if ThemeStyle.fluent-elevation: Rectangle {
+        y: 0px; width: parent.width; height: 1px;
+        background: Theme.overlay.with-alpha(0.08);
+    }
     property <bool> armed;
     TouchArea {
         pointer-event(event) => {
@@ -103,33 +142,48 @@ export component WindowBar inherits Rectangle {
     HorizontalLayout {
         x: (parent.width - self.width) / 2; width: min(label.preferred-width + 26px, parent.width - 460px);
         height: parent.height; spacing: 8px;
-        Middle { width: 16px; Image { source: @image-url("../icons/message-circle.svg"); width: 16px; height: 16px; colorize: Theme.secondary; } }
+        Middle {
+            width: 16px;
+            Rectangle {
+                width: 16px; height: 16px;
+                Rectangle { x: 4.4px; y: 7px; width: 7.2px; height: 2px; background: Theme.on-accent; }
+                Image { source: @image-url("../icons/logo.svg"); width: 16px; height: 16px; colorize: Theme.accent; }
+            }
+        }
         label := Text {
-            text: root.place; font-size: 12px; font-weight: 600;
+            text: root.place; font-size: 12px; font-weight: ThemeStyle.spotify-dock ? 800 : 600;
             color: root.focused ? Theme.secondary : Theme.faint;
             vertical-alignment: center; overflow: elide;
         }
     }
     HorizontalLayout {
-        alignment: start; padding-left: 8px; spacing: 4px;
-        Middle { BarButton { icon: @image-url("../icons/arrow-left.svg"); label: "Back"; enabled: root.can-go-back; clicked => { root.go-back(); } } }
-        Middle { BarButton { icon: @image-url("../icons/arrow-right.svg"); label: "Forward"; enabled: root.can-go-forward; clicked => { root.go-forward(); } } }
+        alignment: start; padding-left: ThemeStyle.mac-window-controls ? 12px : 8px; spacing: ThemeStyle.mac-window-controls ? 6px : 4px;
+        if ThemeStyle.mac-window-controls: Middle {
+            HorizontalLayout {
+                spacing: 7px; padding-right: 6px;
+                TrafficDot { dot-color: #ff5f56; label: I18n.t("Close", "Закрыть"); clicked => { root.close-window(); } }
+                TrafficDot { dot-color: #ffbd2e; label: I18n.t("Minimize", "Свернуть"); clicked => { root.minimize-window(); } }
+                TrafficDot { dot-color: #27c93f; label: root.maximized ? I18n.t("Restore", "Восстановить") : I18n.t("Maximize", "Развернуть"); clicked => { root.maximize-window(); } }
+            }
+        }
+        Middle { BarButton { icon: @image-url("../icons/arrow-left.svg"); label: I18n.t("Back", "Назад"); enabled: root.can-go-back; clicked => { root.go-back(); } } }
+        Middle { BarButton { icon: @image-url("../icons/arrow-right.svg"); label: I18n.t("Forward", "Вперёд"); enabled: root.can-go-forward; clicked => { root.go-forward(); } } }
     }
     HorizontalLayout {
         alignment: end; spacing: 0px;
         if root.workspace: Middle {
             HorizontalLayout {
                 spacing: 4px; padding-right: 12px;
-                BarButton { icon: @image-url("../icons/inbox.svg"); label: "Inbox"; active: root.inbox-open; clicked => { root.toggle-inbox(); } }
-                BarButton { icon: @image-url("../icons/help-circle.svg"); label: "Help"; clicked => { root.open-help(); } }
+                BarButton { icon: @image-url("../icons/inbox.svg"); label: I18n.t("Inbox", "Почта"); active: root.inbox-open; clicked => { root.toggle-inbox(); } }
+                BarButton { icon: @image-url("../icons/help-circle.svg"); label: I18n.t("Help", "Справка"); clicked => { root.open-help(); } }
             }
         }
-        CaptionButton { icon: @image-url("../icons/minus.svg"); label: "Minimize"; clicked => { root.minimize-window(); } }
-        CaptionButton {
+        if !ThemeStyle.mac-window-controls: CaptionButton { icon: @image-url("../icons/minus.svg"); label: I18n.t("Minimize", "Свернуть"); clicked => { root.minimize-window(); } }
+        if !ThemeStyle.mac-window-controls: CaptionButton {
             icon: root.maximized ? @image-url("../icons/restore.svg") : @image-url("../icons/square.svg");
-            label: root.maximized ? "Restore" : "Maximize";
+            label: root.maximized ? I18n.t("Restore", "Восстановить") : I18n.t("Maximize", "Развернуть");
             clicked => { root.maximize-window(); }
         }
-        CaptionButton { icon: @image-url("../icons/x.svg"); label: "Close"; close: true; clicked => { root.close-window(); } }
+        if !ThemeStyle.mac-window-controls: CaptionButton { icon: @image-url("../icons/x.svg"); label: I18n.t("Close", "Закрыть"); close: true; clicked => { root.close-window(); } }
     }
 }

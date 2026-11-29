@@ -1,4 +1,4 @@
-import { Theme, Badges } from "theme.slint";
+import { Theme, Badges, I18n } from "theme.slint";
 import { ActionButton, TextField } from "controls.slint";
 
 // Marks something from Discord: its logo, white on blurple, on a ring of the
@@ -52,7 +52,7 @@ export component DiscordLinkPanel inherits VerticalLayout {
                     Image { source: @image-url("icons/triangle-alert.svg"); width: 18px; height: 18px; colorize: Theme.danger; }
                 }
                 Text {
-                    text: "Discord doesn't allow apps like Yapfast on personal accounts. Linking puts your account at some risk of being suspended.";
+                    text: I18n.t("Discord doesn't allow apps like Yapfast on personal accounts. Linking puts your account at some risk of being suspended.", "Discord не разрешает сторонние клиенты для личных аккаунтов. Привязка несёт риск блокировки.");
                     color: Theme.text; font-size: 14px; wrap: word-wrap; horizontal-stretch: 1;
                 }
             }
@@ -61,43 +61,43 @@ export component DiscordLinkPanel inherits VerticalLayout {
         HorizontalLayout {
             alignment: start; spacing: 8px;
             ActionButton {
-                text: root.phase == 4 && !root.token-open ? "Try again" : "Show the code"; primary: !root.token-open;
+                text: root.phase == 4 && !root.token-open ? I18n.t("Try again", "Повторить") : I18n.t("Show the code", "Показать QR-код"); primary: !root.token-open;
                 clicked => { root.begin(); }
             }
             if !root.token-open: ActionButton {
-                text: "Use a token";
+                text: I18n.t("Use a token", "Войти по токену");
                 clicked => { root.token-open = true; }
             }
         }
         if root.token-open: VerticalLayout {
             spacing: 8px;
-            Text { text: "TOKEN"; color: Theme.secondary; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+            Text { text: I18n.t("TOKEN", "ТОКЕН"); color: Theme.secondary; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
             HorizontalLayout {
                 spacing: 8px;
                 TextField {
-                    text <=> root.token; password: true; placeholder: "Discord token"; label: "Discord token";
+                    text <=> root.token; password: true; placeholder: I18n.t("Discord token", "Токен Discord"); label: I18n.t("Discord token", "Токен Discord");
                     init => { self.focus-input(); }
                     accepted => { root.link-token(root.token); }
                 }
-                ActionButton { text: "Link"; primary: true; enabled: root.token != ""; clicked => { root.link-token(root.token); } }
+                ActionButton { text: I18n.t("Link", "Привязать"); primary: true; enabled: root.token != ""; clicked => { root.link-token(root.token); } }
             }
             Text {
-                text: "Anyone with your token can use your account. Paste it only here, and never share it.";
+                text: I18n.t("Anyone with your token can use your account. Paste it only here, and never share it.", "Любой, кто получит ваш токен, сможет войти в аккаунт. Никому его не передавайте.");
                 color: Theme.secondary; font-size: 13px; wrap: word-wrap;
             }
         }
     }
-    if root.phase == 6: Text { text: "Checking the token..."; color: Theme.secondary; font-size: 15px; wrap: word-wrap; }
+    if root.phase == 6: Text { text: I18n.t("Checking the token...", "Проверка токена..."); color: Theme.secondary; font-size: 15px; wrap: word-wrap; }
     if root.phase == 5: VerticalLayout {
         spacing: 8px;
-        Text { text: "Solve the captcha in your browser"; color: Theme.text; font-size: 17px; font-weight: 700; wrap: word-wrap; }
+        Text { text: I18n.t("Solve the captcha in your browser", "Пройдите проверку в браузере"); color: Theme.text; font-size: 17px; font-weight: 700; wrap: word-wrap; }
         Text {
-            text: "Discord wants to check you're a person before it links your account. Yapfast opened the check in your browser; linking finishes once it's solved.";
+            text: I18n.t("Discord wants to check you're a person before it links your account. Yapfast opened the check in your browser; linking finishes once it's solved.", "Discord просит подтвердить, что вы человек. Yapfast открыл проверку в браузере — после её завершения вход продолжится.");
             color: Theme.secondary; font-size: 14px; wrap: word-wrap;
         }
         HorizontalLayout {
             alignment: start; padding-top: 8px;
-            ActionButton { text: "Open it again"; clicked => { root.reopen(); } }
+            ActionButton { text: I18n.t("Open it again", "Открыть ещё раз"); clicked => { root.reopen(); } }
         }
     }
     if root.phase >= 1 && root.phase <= 3: HorizontalLayout {
@@ -107,28 +107,28 @@ export component DiscordLinkPanel inherits VerticalLayout {
             background: root.phase == 2 ? #ffffff : Theme.sunken;
             if root.phase == 2: Image {
                 source: root.code; width: 176px; height: 176px; image-rendering: pixelated;
-                accessible-role: image; accessible-label: "QR code that links Discord";
+                accessible-role: image; accessible-label: I18n.t("QR code that links Discord", "QR-код для входа в Discord");
             }
-            if root.phase == 1: Text { text: "Getting a code..."; color: Theme.muted; font-size: 14px; }
+            if root.phase == 1: Text { text: I18n.t("Getting a code...", "Получение кода..."); color: Theme.muted; font-size: 14px; }
             if root.phase == 3: VerticalLayout {
                 alignment: center; spacing: 8px;
                 HorizontalLayout {
                     alignment: center;
                     Image { source: @image-url("icons/check.svg"); width: 40px; height: 40px; colorize: Theme.live; }
                 }
-                Text { text: "Scanned"; color: Theme.text; font-size: 15px; font-weight: 700; horizontal-alignment: center; }
+                Text { text: I18n.t("Scanned", "Отсканировано"); color: Theme.text; font-size: 15px; font-weight: 700; horizontal-alignment: center; }
             }
         }
         VerticalLayout {
             alignment: center; spacing: 8px; horizontal-stretch: 1;
             Text {
-                text: root.phase == 3 ? "Confirm on your phone" : "Scan it with the Discord app";
+                text: root.phase == 3 ? I18n.t("Confirm on your phone", "Подтвердите на телефоне") : I18n.t("Scan it with the Discord app", "Отсканируйте приложением Discord");
                 color: Theme.text; font-size: 17px; font-weight: 700; wrap: word-wrap;
             }
             Text {
                 text: root.phase == 3
-                    ? "Linking " + root.name + ". Tap Log in on your phone to finish."
-                    : "On your phone, open Discord, go to Settings, tap Scan QR Code, and point the camera here. A new code replaces this one after a couple of minutes.";
+                    ? I18n.t("Linking ", "Привязка ") + root.name + I18n.t(". Tap Log in on your phone to finish.", ". Нажмите «Войти» на телефоне для завершения.")
+                    : I18n.t("On your phone, open Discord, go to Settings, tap Scan QR Code, and point the camera here. A new code replaces this one after a couple of minutes.", "Откройте Discord на телефоне, перейдите в «Настройки» → «Сканировать QR-код» и наведите камеру сюда.");
                 color: Theme.secondary; font-size: 14px; wrap: word-wrap;
             }
         }

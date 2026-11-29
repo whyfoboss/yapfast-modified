@@ -1,14 +1,22 @@
 # UI fonts
 
-The default presentation uses DM Sans, an open-source
-alternative to Discord's custom gg sans. The unmodified variable TTF files
-`DMSans[opsz,wght].ttf` and `DMSans-Italic[opsz,wght].ttf` come from
-[Google Fonts](https://github.com/google/fonts/tree/5b35b7208dd4100571326fdf37f030b32a524232/ofl/dmsans)
-at commit `5b35b7208dd4100571326fdf37f030b32a524232`. They provide upright
-and italic faces with variable weights and optical sizes, and are embedded
-by Slint. The original copyright and license are preserved in
-[LICENSE-OFL-DMSans.txt](LICENSE-OFL-DMSans.txt), the SIL Open Font License 1.1.
-Binary packages include the license and this provenance note in `licenses/fonts/`.
+The default presentation uses Inter Variable (Inter 4.1), an open-source
+UI neo-grotesque with full Latin and Cyrillic coverage (248 Cyrillic glyphs in
+U+0400..U+04FF) so English and Russian render in one consistent typeface with
+identical weight ramp and metrics. The unmodified variable TTF files
+`InterVariable.ttf` and `InterVariable-Italic.ttf` come from the official
+[Inter](https://github.com/rsms/inter) 4.1 release (via nixpkgs' `inter` 4.1
+package). They provide upright and italic faces with variable weights and
+optical sizes, and are embedded by Slint. The original copyright and license
+are preserved in [LICENSE-OFL-Inter.txt](LICENSE-OFL-Inter.txt), the SIL Open
+Font License 1.1. Binary packages include the license and this provenance note
+in `licenses/fonts/`.
+
+The repository also retains DM Sans (`DMSans[opsz,wght].ttf`,
+`DMSans-Italic[opsz,wght].ttf`, [LICENSE-OFL-DMSans.txt](LICENSE-OFL-DMSans.txt))
+from [Google Fonts](https://github.com/google/fonts/tree/5b35b7208dd4100571326fdf37f030b32a524232/ofl/dmsans)
+at commit `5b35b7208dd4100571326fdf37f030b32a524232` (not embedded by default
+because it lacks Cyrillic glyphs).
 
 No proprietary font files are bundled: Discord's gg sans and Windows' fonts aren't
 here, and the display name fonts below are Discord's copies of fonts under the SIL

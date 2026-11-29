@@ -1,5 +1,5 @@
 import { Avatar, IconButton } from "controls.slint";
-import { Theme, Middle, Label } from "theme.slint";
+import { Theme, Middle, Label, I18n } from "theme.slint";
 import { ScrollView } from "scrollview.slint";
 import { TextBlock, TextBlocks } from "messages.slint";
 
@@ -30,7 +30,7 @@ export component EditHistoryCard inherits Rectangle {
     border-width: 1px;
     border-color: Theme.line;
     accessible-role: text;
-    accessible-label: root.entry.author + ", " + root.entry.when + ", " + root.entry.version-label + " version";
+    accessible-label: root.entry.author + ", " + root.entry.when + ", " + root.entry.version-label;
 
     pointer := TouchArea {
         content := HorizontalLayout {
@@ -71,9 +71,9 @@ export component EditHistoryCard inherits Rectangle {
                         border-radius: 4px;
                         background: root.entry.is-deleted
                             ? Theme.danger
-                            : root.entry.version-label == "Current"
+                            : root.entry.version-label == I18n.t("Current", "Текущая")
                                 ? Theme.raised
-                                : root.entry.version-label == "Original"
+                                : root.entry.version-label == I18n.t("Original", "Исходная")
                                     ? Theme.edge
                                     : Theme.sunken;
                         HorizontalLayout {
@@ -111,7 +111,7 @@ export component EditHistoryCard inherits Rectangle {
                 if root.entry.truncated: HorizontalLayout {
                     padding-top: 2px;
                     Text {
-                        text: "[Truncated: exceeded 2,000 characters memory limit]";
+                        text: I18n.t("[Truncated: exceeded 2,000 characters memory limit]", "[Сокращено: превышен лимит 2 000 символов в памяти]");
                         color: Theme.muted;
                         font-size: 11px;
                         font-italic: true;
@@ -130,7 +130,7 @@ export component EditHistoryPanel inherits Rectangle {
 
     background: Theme.sidebar;
     accessible-role: list;
-    accessible-label: "Edit history";
+    accessible-label: I18n.t("Edit history", "История правок");
 
     Rectangle { x: 0; width: 1px; background: Theme.edge; }
 
@@ -142,7 +142,7 @@ export component EditHistoryPanel inherits Rectangle {
                 padding-right: 10px;
                 spacing: 10px;
                 Text {
-                    text: root.heading != "" ? root.heading : "Edit History";
+                    text: root.heading != "" ? root.heading : I18n.t("Edit History", "История редактирования");
                     color: Theme.text;
                     font-size: 15px;
                     font-weight: 700;
@@ -153,7 +153,7 @@ export component EditHistoryPanel inherits Rectangle {
                 Middle {
                     IconButton {
                         icon: @image-url("icons/x.svg");
-                        label: "Close edit history";
+                        label: I18n.t("Close edit history", "Закрыть историю правок");
                         size: 28px;
                         glyph: 18px;
                         tip-side: 2;
@@ -165,7 +165,7 @@ export component EditHistoryPanel inherits Rectangle {
         }
         if root.entries.length == 0: HorizontalLayout {
             padding: 16px;
-            Label { text: "No previous versions recorded."; }
+            Label { text: I18n.t("No previous versions recorded.", "Предыдущие версии не сохранены."); }
         }
         ScrollView {
             vertical-stretch: 1;

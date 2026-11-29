@@ -26,8 +26,7 @@ use crate::{
     profile::{self, Badge, Profile},
     profile_effect,
     ready::{self, PRIVATE, Server},
-    report,
-    scheduled_event, search, server_settings,
+    report, scheduled_event, search, server_settings,
     settings::{self, CustomStatus},
     soundboard,
     stream::StreamServer,
@@ -318,6 +317,14 @@ const INDEX_NOT_READY: u64 = 110000;
 pub struct Snapshot {
     #[serde(skip)]
     pub status: Status,
+    /// Current Discord Gateway `session_id`, used by active voice calls to
+    /// distinguish a same-session resume from a fresh `READY` session.
+    #[serde(skip)]
+    pub gateway_session: Option<String>,
+    /// True only when [`Self::status`] entered a terminal [`Status::Offline`]
+    /// state (e.g. refused credentials or identify limit) that won't reconnect.
+    #[serde(skip)]
+    pub offline_fatal: bool,
     /// Bumped whenever persisted fields saved in `discord-account.json` change.
     #[serde(skip)]
     pub persistent_version: u64,
@@ -380,6 +387,9 @@ pub struct Snapshot {
     /// read it.
     #[serde(skip)]
     pub listed: Option<(String, u64)>,
+    /// Online members reported by the active channel's member-list groups.
+    #[serde(skip)]
+    pub listed_online: Option<(String, u64)>,
     /// The server channel or thread on screen, and a thread beside it, by
     /// id: a thread this account isn't in lists while it shows.
     #[serde(skip)]
@@ -412,9 +422,58 @@ impl std::fmt::Debug for SharedNames {
     }
 }
 
+/// What Discord says a user is doing and how they appear online.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KnownPresence {
+    pub presence: Presence,
+    pub activity: Option<String>,
+    pub activities: crate::activity::Activities,
+}
+
+const MAX_PRESENCE_CACHE: usize = 512;
+
+/// Bounded in-memory cache of recently seen Discord user presences (guild & DM).
+#[derive(Default)]
+pub(super) struct PresenceCache {
+    entries: HashMap<String, KnownPresence>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl PresenceCache {
+    pub(super) fn get(&self, user: &str) -> Option<&KnownPresence> {
+        self.entries.get(user)
+    }
+
+    pub(super) fn insert(&mut self, user: &str, presence: KnownPresence) {
+        if let Some(existing) = self.entries.get_mut(user) {
+            *existing = presence;
+            return;
+        }
+        while self.entries.len() >= MAX_PRESENCE_CACHE {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        let key = user.to_owned();
+        self.order.push_back(key.clone());
+        self.entries.insert(key, presence);
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// A message event from the gateway, for any channel.
 #[derive(Clone, Debug)]
 pub enum Live {
+    /// PRESENCE_UPDATE: someone's status or activities changed.
+    Presence {
+        user: String,
+        presence: KnownPresence,
+    },
     /// INTERACTION_CREATE: Discord passed this account's interaction to its
     /// app, which gave it `id`. A message that answers it names that id in
     /// its `interaction_metadata`.
@@ -602,6 +661,30 @@ pub enum Live {
     /// The account's favourite sounds, all of them in order, as another
     /// client or this one changed them.
     FavoriteSounds(Vec<String>),
+    /// The existing Gateway session resumed after a brief transport drop.
+    GatewayResumed,
+}
+
+impl Live {
+    /// Whether this event is a voice/stream/soundboard control event routed to
+    /// [`Discord::voice_live`] so high-volume `Presence` updates can never evict it.
+    pub(crate) fn is_voice_control(&self) -> bool {
+        matches!(
+            self,
+            Self::VoiceElsewhere { .. }
+                | Self::VoiceChannel { .. }
+                | Self::VoiceMoved { .. }
+                | Self::StreamMoved(_)
+                | Self::StreamUpdated { .. }
+                | Self::StreamEnded { .. }
+                | Self::SoundboardSounds { .. }
+                | Self::SoundboardSound(_)
+                | Self::SoundboardSoundDeleted { .. }
+                | Self::FavoriteSounds(_)
+                | Self::SoundPlayed(_)
+                | Self::GatewayResumed
+        )
+    }
 }
 
 /// What a call needs to open the voice connection Discord assigned.
@@ -634,6 +717,12 @@ enum Request {
         thread: Option<Value>,
         beside: bool,
     },
+    /// A channel or category created via REST HTTP, so the sidebar updates
+    /// immediately even before the gateway `CHANNEL_CREATE` arrives.
+    PutChannel {
+        guild: String,
+        channel: Value,
+    },
     /// The thread shown beside the channel on screen, or none.
     Beside {
         guild: String,
@@ -657,6 +746,12 @@ enum Request {
     View {
         guild: String,
         channel: Option<String>,
+    },
+    MemberRange {
+        guild: String,
+        channel: String,
+        start: usize,
+        end: usize,
     },
     /// Asks for these members' server profiles; with `reply`, says when
     /// they arrived.
@@ -698,6 +793,7 @@ enum Request {
     /// Sharing the game played changed in the settings.
     ShowGame(bool),
     MusicPlayback(Option<crate::own_activity::MusicPlayback>),
+    CustomActivity(Option<crate::own_activity::CustomPresence>),
     /// Nobody has used Yapfast since then, in Unix milliseconds, or someone
     /// is using it again; and whether it may show idle.
     Inactive(Option<u64>, bool),
@@ -754,8 +850,11 @@ pub struct Discord {
     requests: mpsc::UnboundedSender<Request>,
     snapshots: watch::Receiver<Arc<Snapshot>>,
     live: broadcast::Sender<Live>,
+    voice_live: broadcast::Sender<Live>,
     api: Arc<Api>,
     names: Arc<RwLock<Names>>,
+    /// Bounded cache of recently seen Discord user presences (guild & DM).
+    presences: Arc<RwLock<PresenceCache>>,
     /// Profiles fetched lately, oldest first.
     profiles: Arc<Mutex<Vec<Kept>>>,
     /// Where the Activity panel's feed last left off.
@@ -811,7 +910,8 @@ struct Kept {
     profile: Profile,
 }
 
-const LIVE_BACKLOG: usize = 256;
+const LIVE_BACKLOG: usize = 1024;
+const VOICE_LIVE_BACKLOG: usize = 256;
 /// Profiles are fetched again after this long; Discord limits how often.
 const PROFILE_AGE: Duration = Duration::from_secs(5 * 60);
 const PROFILES: usize = 32;
@@ -853,7 +953,13 @@ impl Discord {
         if crate::ready::channel_trace_enabled() {
             for server in &cached.servers {
                 for entry in server.text_channels().chain(server.voice_channels()) {
-                    crate::ready::trace_channel_label("cache", &entry.id, Some(&entry.name), None, None);
+                    crate::ready::trace_channel_label(
+                        "cache",
+                        &entry.id,
+                        Some(&entry.name),
+                        None,
+                        None,
+                    );
                 }
             }
         }
@@ -868,10 +974,12 @@ impl Discord {
             settings::Away::default(),
         );
         let names = Arc::new(RwLock::new(names));
+        let presences = Arc::new(RwLock::new(PresenceCache::default()));
         let mut cached = cached;
         cached.names = SharedNames::new(names.clone());
         let (snapshots, watcher) = watch::channel(Arc::new(cached));
         let (live, _) = broadcast::channel(LIVE_BACKLOG);
+        let (voice_live, _) = broadcast::channel(VOICE_LIVE_BACKLOG);
         let notes = Notes::default();
         // Sharing waits for READY unless an earlier session's settings said.
         let (show_game, shown) = watch::channel(watcher.borrow().show_game);
@@ -883,7 +991,9 @@ impl Discord {
             Shared {
                 snapshots,
                 live: live.clone(),
+                voice_live: voice_live.clone(),
                 names: names.clone(),
+                presences: presences.clone(),
                 notes: notes.clone(),
                 api: api.clone(),
                 lists: MemberLists::new(
@@ -895,6 +1005,7 @@ impl Discord {
                 presence,
                 activity,
                 music_playback: None,
+                custom_activity: None,
                 show_game,
                 inactive: None,
                 viewing: None,
@@ -906,8 +1017,10 @@ impl Discord {
             requests,
             snapshots: watcher,
             live,
+            voice_live,
             api,
             names,
+            presences,
             profiles: Arc::default(),
             feed_place: Arc::default(),
             notes,
@@ -930,6 +1043,12 @@ impl Discord {
     /// Message events for every channel, from now on.
     pub fn live(&self) -> broadcast::Receiver<Live> {
         self.live.subscribe()
+    }
+
+    /// Low-frequency voice, stream, and soundboard control events isolated from
+    /// high-volume presence updates so active calls never lag and drop control dispatches.
+    pub fn voice_live(&self) -> broadcast::Receiver<Live> {
+        self.voice_live.subscribe()
     }
 
     /// The apps' commands for a channel: its server's index, or the DM
@@ -995,6 +1114,16 @@ impl Discord {
         let _ = self.requests.send(Request::View {
             guild: guild.into(),
             channel: channel.map(str::to_owned),
+        });
+    }
+
+    /// Requests additional member-list row slices when scrolling past the first page.
+    pub fn member_range(&self, guild: &str, channel: &str, start: usize, end: usize) {
+        let _ = self.requests.send(Request::MemberRange {
+            guild: guild.into(),
+            channel: channel.into(),
+            start,
+            end,
         });
     }
 
@@ -2598,6 +2727,10 @@ impl Discord {
         let _ = self.requests.send(Request::MusicPlayback(playback));
     }
 
+    pub fn set_custom_activity(&self, custom: Option<crate::own_activity::CustomPresence>) {
+        let _ = self.requests.send(Request::CustomActivity(custom));
+    }
+
     /// Tells the session nobody has used Yapfast since `since`, in Unix
     /// milliseconds, or `None` once someone does. As in the web client, the
     /// session then goes AFK after the account's AFK timeout, so Discord
@@ -2772,7 +2905,112 @@ impl Discord {
 
     /// What someone did lately, for their full profile's Activity tab.
     pub async fn recent_activity(&self, user: &str) -> Result<Vec<profile::RecentEntry>> {
-        Ok(profile::recent_entries(&self.api.outbox(user).await?))
+        let mut entries = profile::recent_entries(&self.api.outbox(user).await?);
+        self.resolve_recent_icons(&mut entries).await;
+        Ok(entries)
+    }
+
+    async fn resolve_recent_icons(&self, entries: &mut [profile::RecentEntry]) {
+        let mut app_ids: Vec<String> = entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .picture
+                    .as_deref()
+                    .and_then(activity::icon_application)
+            })
+            .map(str::to_owned)
+            .collect();
+        if app_ids.is_empty() {
+            return;
+        }
+        app_ids.sort_unstable();
+        app_ids.dedup();
+
+        let missing: Vec<String> = {
+            let cache = self
+                .application_icons
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            app_ids
+                .into_iter()
+                .filter(|id| !cache.contains_key(id))
+                .collect()
+        };
+
+        if !missing.is_empty() {
+            let mut resolved: HashMap<String, Option<String>> = HashMap::new();
+            let mut public_ok = true;
+            let mut games_ok = true;
+            let missing_refs: Vec<&str> = missing.iter().map(String::as_str).collect();
+
+            for chunk in missing_refs.chunks(crate::widgets::GAMES_AT_ONCE) {
+                match self.api.public_applications(chunk).await {
+                    Ok(found) => {
+                        for item in found.as_array().into_iter().flatten() {
+                            if let Some(id) = item["id"].as_str()
+                                && let Some(url) = activity::icon_url(item)
+                            {
+                                resolved.insert(id.to_owned(), Some(url));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        public_ok = false;
+                        tracing::debug!(%error, "could not get recent activity applications");
+                    }
+                }
+            }
+
+            let still_missing: Vec<&str> = missing_refs
+                .iter()
+                .copied()
+                .filter(|id| !resolved.get(*id).is_some_and(Option::is_some))
+                .collect();
+            for chunk in still_missing.chunks(crate::widgets::GAMES_AT_ONCE) {
+                match self.api.games(chunk).await {
+                    Ok(answer) => {
+                        for game in crate::widgets::parse_games(&answer) {
+                            if let Some(url) = game.icon {
+                                resolved.insert(game.id, Some(url));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        games_ok = false;
+                        tracing::debug!(%error, "could not get recent activity games");
+                    }
+                }
+            }
+
+            let mut cache = self
+                .application_icons
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (id, url) in resolved {
+                cache.insert(id, url);
+            }
+            if public_ok && games_ok {
+                for id in missing {
+                    cache.entry(id).or_insert(None);
+                }
+            }
+        }
+
+        let cache = self
+            .application_icons
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in entries {
+            if let Some(id) = entry
+                .picture
+                .as_deref()
+                .and_then(activity::icon_application)
+                && let Some(cached) = cache.get(id)
+            {
+                entry.picture = cached.clone();
+            }
+        }
     }
 
     /// Names a board's games and applications. What Discord doesn't say
@@ -2793,6 +3031,36 @@ impl Discord {
             }
         }
         crate::widgets::name_games(widgets, &known);
+        let unresolved: Vec<String> = widgets
+            .iter()
+            .flat_map(|widget| &widget.games)
+            .filter(|game| game.icon.is_none() && game.id.bytes().all(|b| b.is_ascii_digit()))
+            .map(|game| game.id.clone())
+            .collect();
+        if !unresolved.is_empty() {
+            let unresolved_refs: Vec<&str> = unresolved.iter().map(String::as_str).collect();
+            for ids in unresolved_refs.chunks(crate::widgets::GAMES_AT_ONCE) {
+                if let Ok(answer) = self.api.public_applications(ids).await {
+                    let mut fallbacks = Vec::new();
+                    for app in answer.as_array().into_iter().flatten() {
+                        if let Some(id) = app["id"].as_str() {
+                            let icon = activity::icon_url(app);
+                            let name = app["name"].as_str().unwrap_or("Unknown game").to_owned();
+                            if icon.is_some() {
+                                fallbacks.push(crate::widgets::Game {
+                                    id: id.to_owned(),
+                                    name,
+                                    icon,
+                                });
+                            }
+                        }
+                    }
+                    if !fallbacks.is_empty() {
+                        crate::widgets::name_games(widgets, &fallbacks);
+                    }
+                }
+            }
+        }
         let applications: Vec<String> = widgets
             .iter()
             .filter_map(|widget| widget.application.clone())
@@ -3131,12 +3399,11 @@ impl Discord {
         copy_of: Option<&str>,
         settings: &ChannelSettings,
     ) -> Result<String> {
-        let mut body = json!({"name": settings.name, "type": kind, "permission_overwrites": []});
+        let mut body = json!({"name": settings.name, "type": kind});
         if let Some(source) = copy_of {
             let source = self.api.channel(source).await?;
             for key in [
                 "type",
-                "permission_overwrites",
                 "parent_id",
                 "topic",
                 "nsfw",
@@ -3149,19 +3416,37 @@ impl Discord {
                     body[key] = source[key].clone();
                 }
             }
+            if source["permission_overwrites"]
+                .as_array()
+                .is_some_and(|overwrites| !overwrites.is_empty())
+            {
+                body["permission_overwrites"] = source["permission_overwrites"].clone();
+            }
         } else if kind == 0 {
-            body["topic"] = json!(Some(settings.topic.as_str()).filter(|topic| !topic.is_empty()));
-            body["rate_limit_per_user"] = json!(settings.slowmode);
-            body["nsfw"] = json!(settings.nsfw);
+            let topic = settings.topic.trim();
+            if !topic.is_empty() {
+                body["topic"] = json!(topic);
+            }
+            if settings.slowmode > 0 {
+                body["rate_limit_per_user"] = json!(settings.slowmode);
+            }
+            if settings.nsfw {
+                body["nsfw"] = json!(true);
+            }
         }
-        if let Some(parent) = parent.filter(|_| copy_of.is_none()) {
+        if let Some(parent) = parent.filter(|_| copy_of.is_none() && kind != 4) {
             body["parent_id"] = json!(parent);
         }
         let made = self.api.create_channel(guild, &body).await?;
-        made["id"]
+        let id = made["id"]
             .as_str()
             .map(str::to_owned)
-            .ok_or_else(|| anyhow!("Discord made no channel."))
+            .ok_or_else(|| anyhow!("Discord made no channel."))?;
+        let _ = self.requests.send(Request::PutChannel {
+            guild: guild.to_owned(),
+            channel: made,
+        });
+        Ok(id)
     }
 
     /// Renames a channel or category, and for a text channel sets its
@@ -3723,7 +4008,7 @@ impl Discord {
             .context("the picture was lost while it was kept")
     }
 
-    /// The address of an application's icon, asked of Discord once.
+    /// The address of an application's or game's icon, asked of Discord once.
     async fn application_icon(&self, application: &str) -> Result<Option<String>> {
         let lock = || {
             self.application_icons
@@ -3733,14 +4018,41 @@ impl Discord {
         if let Some(known) = lock().get(application) {
             return Ok(known.clone());
         }
-        let found = self.api.public_applications(&[application]).await?;
-        let icon = found
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|found| found["id"] == application)
-            .and_then(activity::icon_url);
-        lock().insert(application.to_owned(), icon.clone());
+        let mut public_ok = false;
+        let mut icon = match self.api.public_applications(&[application]).await {
+            Ok(found) => {
+                public_ok = true;
+                found
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|found| found["id"] == application)
+                    .and_then(activity::icon_url)
+            }
+            Err(error) => {
+                tracing::debug!(%error, application, "public_applications icon lookup failed");
+                None
+            }
+        };
+        let mut games_ok = true;
+        if icon.is_none() {
+            games_ok = false;
+            match self.api.games(&[application]).await {
+                Ok(answer) => {
+                    games_ok = true;
+                    icon = crate::widgets::parse_games(&answer)
+                        .into_iter()
+                        .find(|game| game.id == application)
+                        .and_then(|game| game.icon);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, application, "games icon fallback failed");
+                }
+            }
+        }
+        if icon.is_some() || (public_ok && games_ok) {
+            lock().insert(application.to_owned(), icon.clone());
+        }
         Ok(icon)
     }
 
@@ -3803,6 +4115,15 @@ impl Discord {
     /// server or in DMs.
     pub fn decoration(&self, guild: Option<&str>, user: &str) -> Option<Arc<str>> {
         self.read_names().decoration(guild.and_then(server), user)
+    }
+
+    /// Last known online status and activities for `user`, from friends/DMs or guilds.
+    pub fn known_presence(&self, user: &str) -> Option<KnownPresence> {
+        self.presences
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(user)
+            .cloned()
     }
 
     /// The nameplate a user equips, in a server or in DMs.
@@ -4163,4 +4484,51 @@ fn overwrite_body(overwrite: &ready::Overwrite) -> Value {
         "allow": overwrite.allow.to_string(),
         "deny": overwrite.deny.to_string(),
     })
+}
+
+#[cfg(test)]
+mod voice_live_tests {
+    use super::*;
+
+    #[test]
+    fn presence_flood_does_not_lag_voice_control_channel() {
+        let (live, mut live_rx) = broadcast::channel(LIVE_BACKLOG);
+        let (voice_live, mut voice_rx) = broadcast::channel(VOICE_LIVE_BACKLOG);
+
+        let send = |event: Live| {
+            if event.is_voice_control() && voice_live.receiver_count() > 0 {
+                let _ = voice_live.send(event.clone());
+            }
+            let _ = live.send(event);
+        };
+
+        send(Live::StreamUpdated {
+            stream_key: "guild:1:2:3".into(),
+            viewers: vec!["4".into()],
+            paused: true,
+        });
+        for index in 0..(LIVE_BACKLOG * 2) {
+            send(Live::Presence {
+                user: format!("u{index}"),
+                presence: KnownPresence::default(),
+            });
+        }
+        send(Live::StreamEnded {
+            stream_key: "guild:1:2:3".into(),
+            reason: Some("server_migrating".into()),
+        });
+
+        assert!(
+            matches!(
+                live_rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Lagged(_))
+            ),
+            "main live channel should lag under heavy presence flood"
+        );
+        assert!(matches!(
+            voice_rx.try_recv(),
+            Ok(Live::StreamUpdated { paused: true, .. })
+        ));
+        assert!(matches!(voice_rx.try_recv(), Ok(Live::StreamEnded { .. })));
+    }
 }

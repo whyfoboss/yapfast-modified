@@ -47,6 +47,7 @@ use super::Format;
 use crate::voice::NAMED;
 
 /// A thread's place in MMCSS's "Pro Audio" task, given back as it ends.
+#[cfg_attr(not(feature = "discord"), allow(dead_code))]
 struct ProAudio(HANDLE);
 
 impl Drop for ProAudio {
@@ -57,9 +58,11 @@ impl Drop for ProAudio {
 }
 
 thread_local! {
+    #[cfg_attr(not(feature = "discord"), allow(dead_code))]
     static PRO_AUDIO: RefCell<Option<ProAudio>> = const { RefCell::new(None) };
 }
 
+#[cfg_attr(not(feature = "discord"), allow(dead_code))]
 pub fn raise_priority() {
     PRO_AUDIO.with_borrow_mut(|held| {
         if held.is_some() {
@@ -793,8 +796,8 @@ mod others {
                 channels: 2,
                 float: true,
             };
-            let exclude_client = activate(std::process::id(), false)
-                .expect("exclude loopback activates on Windows");
+            let exclude_client =
+                activate(std::process::id(), false).expect("exclude loopback activates on Windows");
             let exclude_stream = Stream::initialize(
                 exclude_client,
                 format,

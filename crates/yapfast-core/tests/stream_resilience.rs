@@ -34,8 +34,8 @@ struct DualStreamServer {
 
 impl DualStreamServer {
     fn start() -> Self {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../testing/fake_dual_stream_server.ts");
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testing/fake_dual_stream_server.ts");
         let mut child = Command::new("bun")
             .arg(&script)
             .stdout(Stdio::piped())

@@ -41,7 +41,8 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
 /// Shows `stats`, with the privacy code only while `others` are in the call
 /// to compare it with, as Discord's client does.
 fn show(link: &CallLink<'_>, stats: &LinkStats, others: bool) {
-    let milliseconds = |ping: u32| format!("{ping} ms");
+    let ms_unit = super::i18n::tr("ms", "мс");
+    let milliseconds = |ping: u32| format!("{ping} {ms_unit}");
     let last = stats.pings.last().map(|&ping| milliseconds(ping.into()));
     link.set_ping(last.unwrap_or_default().into());
     let average = average(&stats.pings).map(milliseconds);
@@ -62,7 +63,15 @@ fn show(link: &CallLink<'_>, stats: &LinkStats, others: bool) {
         link.set_encoder(encoder(&stream.engine).into());
         link.set_codec(stream.codec.as_str().into());
         link.set_picture(
-            format!("{}×{} at {} fps", stream.width, stream.height, stream.fps).into(),
+            format!(
+                "{}×{} {} {} {}",
+                stream.width,
+                stream.height,
+                super::i18n::tr("at", "при"),
+                stream.fps,
+                super::i18n::tr("fps", "к/с"),
+            )
+            .into(),
         );
         link.set_sent(rate(stream.sent_kbps).into());
         link.set_target(rate(stream.target_kbps).into());
@@ -81,23 +90,29 @@ fn encoder(engine: &str) -> String {
         .rsplit(", ")
         .next()
         .filter(|driver| !driver.is_empty());
+    let on_gpu = super::i18n::tr("on the GPU", "на GPU");
+    let on_cpu = super::i18n::tr("on the CPU", "на CPU");
     match name.rsplit_once('_') {
-        Some((_, "nvenc")) => "NVENC on the GPU".to_owned(),
-        Some((_, "amf")) => "AMF on the GPU".to_owned(),
+        Some((_, "nvenc")) => format!("NVENC {on_gpu}"),
+        Some((_, "amf")) => format!("AMF {on_gpu}"),
         Some((_, "vaapi")) => match driver {
-            Some(driver) => format!("VA-API on the GPU ({driver})"),
-            None => "VA-API on the GPU".to_owned(),
+            Some(driver) => format!("VA-API {on_gpu} ({driver})"),
+            None => format!("VA-API {on_gpu}"),
         },
-        _ => format!("{name} on the CPU"),
+        _ => format!("{name} {on_cpu}"),
     }
 }
 
 /// A bitrate as people read it: "3.8 Mbit/s", or "800 kbit/s" below one.
 fn rate(kbps: u32) -> String {
     if kbps >= 1000 {
-        format!("{:.1} Mbit/s", f64::from(kbps) / 1000.0)
+        format!(
+            "{:.1} {}",
+            f64::from(kbps) / 1000.0,
+            super::i18n::tr("Mbit/s", "Мбит/с")
+        )
     } else {
-        format!("{kbps} kbit/s")
+        format!("{kbps} {}", super::i18n::tr("kbit/s", "кбит/с"))
     }
 }
 

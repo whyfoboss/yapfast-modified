@@ -18,21 +18,47 @@ pub fn enabled() -> bool {
     platform::enabled()
 }
 
+/// Whether autostart is registered but disabled by Windows Task Manager / desktop config.
+pub fn disabled_by_system() -> bool {
+    platform::disabled_by_system()
+}
+
 /// Starts Yapfast at sign-in, or stops it.
 pub fn set(on: bool) -> std::io::Result<()> {
+    if on && is_ephemeral_run(std::env::args()) {
+        return Err(std::io::Error::other(
+            "Autostart cannot be changed during a preview or smoke-test run.",
+        ));
+    }
     match on {
         true => platform::write(&command()?),
         false => platform::remove(),
     }
 }
 
-/// Points an entry at this Yapfast, after its folder moved or an update.
+/// Points an entry at this Yapfast, after its folder moved or an update, unless
+/// this process was started for a test/isolated `--data-dir` or preview run.
 pub fn refresh() {
+    if !should_refresh_system_integrations(std::env::args()) {
+        return;
+    }
     if enabled()
         && let Err(error) = set(true)
     {
         tracing::warn!(%error, "could not update starting at sign-in");
     }
+}
+
+fn is_ephemeral_run(args: impl IntoIterator<Item = String>) -> bool {
+    args.into_iter()
+        .any(|arg| matches!(arg.as_str(), "--preview" | "--smoke-test"))
+}
+
+pub(crate) fn should_refresh_system_integrations(args: impl IntoIterator<Item = String>) -> bool {
+    !args.into_iter().any(|arg| {
+        matches!(arg.as_str(), "--data-dir" | "--preview" | "--smoke-test")
+            || arg.starts_with("--data-dir=")
+    })
 }
 
 /// What starts Yapfast in the tray, with the data folder this one uses.
@@ -119,6 +145,10 @@ mod linux {
 
     pub fn enabled() -> bool {
         config().is_some_and(|config| entry_enabled(&config))
+    }
+
+    pub fn disabled_by_system() -> bool {
+        config().is_some_and(|config| entry(&config).exists() && !entry_enabled(&config))
     }
 
     pub fn write(command: &[String]) -> std::io::Result<()> {
@@ -235,6 +265,13 @@ mod windows {
         let off = query(APPROVED, RRF_RT_REG_BINARY)
             .is_some_and(|approved| approved.first().is_some_and(|byte| byte & 1 == 1));
         run.is_some() && !off
+    }
+
+    pub fn disabled_by_system() -> bool {
+        let run = query(RUN, RRF_RT_REG_SZ);
+        let off = query(APPROVED, RRF_RT_REG_BINARY)
+            .is_some_and(|approved| approved.first().is_some_and(|byte| byte & 1 == 1));
+        run.is_some() && off
     }
 
     pub fn write(command: &[String]) -> io::Result<()> {
@@ -369,10 +406,13 @@ mod windows {
             };
             checked(status).unwrap();
             assert!(!enabled());
+            assert!(super::disabled_by_system());
             write(&["yapfast.exe".into()]).unwrap();
+            assert!(!super::disabled_by_system());
             assert!(enabled(), "turning it on here turns it on in Task Manager");
             remove().unwrap();
             assert!(!enabled());
+            assert!(!super::disabled_by_system());
             assert!(query(APPROVED, RRF_RT_REG_BINARY).is_none());
         }
     }
@@ -381,6 +421,10 @@ mod windows {
 #[cfg(not(any(target_os = "linux", windows)))]
 mod none {
     pub fn enabled() -> bool {
+        false
+    }
+
+    pub fn disabled_by_system() -> bool {
         false
     }
 
@@ -421,5 +465,39 @@ mod tests {
             windows_program(r"C:\A B\yapfast.exe"),
             r#""C:\A B\yapfast.exe""#
         );
+    }
+
+    #[test]
+    fn skips_refresh_when_launched_with_isolated_or_ephemeral_flags() {
+        assert!(super::should_refresh_system_integrations(vec![
+            "yapfast.exe".into(),
+            "--background".into(),
+        ]));
+        assert!(!super::should_refresh_system_integrations(vec![
+            "yapfast.exe".into(),
+            "--data-dir".into(),
+            "C:/temp".into(),
+        ]));
+        assert!(!super::should_refresh_system_integrations(vec![
+            "yapfast.exe".into(),
+            "--data-dir=C:/temp".into(),
+        ]));
+        assert!(!super::should_refresh_system_integrations(vec![
+            "yapfast.exe".into(),
+            "--preview".into(),
+        ]));
+        assert!(!super::should_refresh_system_integrations(vec![
+            "yapfast.exe".into(),
+            "--smoke-test".into(),
+        ]));
+        assert!(super::is_ephemeral_run(vec![
+            "yapfast.exe".into(),
+            "--preview".into(),
+        ]));
+        assert!(!super::is_ephemeral_run(vec![
+            "yapfast.exe".into(),
+            "--data-dir".into(),
+            "C:/temp".into(),
+        ]));
     }
 }

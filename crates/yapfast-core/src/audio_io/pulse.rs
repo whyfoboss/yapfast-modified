@@ -18,8 +18,10 @@ use crate::voice::NAMED;
 
 /// Real-time priority for Yapfast's audio threads: above every ordinary
 /// thread, and below PipeWire's own, which run at 88 or more.
+#[cfg_attr(not(feature = "discord"), allow(dead_code))]
 const REALTIME: i32 = 10;
 
+#[cfg_attr(not(feature = "discord"), allow(dead_code))]
 pub fn raise_priority() {
     let param = libc::sched_param {
         sched_priority: REALTIME,

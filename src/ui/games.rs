@@ -40,90 +40,26 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
     });
     let state = adapter.clone();
     let weak = window.as_weak();
-    window.on_save_game_executable(move |index, executable, name| {
-        let (executable, name) = (executable.trim(), name.trim());
-        if executable.is_empty()
-            || name.is_empty()
-            || executable.len() > 4096
-            || name.chars().count() > 128
-            || executable.chars().any(char::is_control)
-            || name.chars().any(char::is_control)
-        {
-            return false;
-        }
-        let mut adapter = state.borrow_mut();
-        let games = &mut adapter.layout.game_executables;
-        let editing = usize::try_from(index).ok().filter(|&i| i < games.len());
-        // Another entry for the same executable gives way to this one.
-        let same = games
-            .iter()
-            .position(|(other, _)| other == executable)
-            .filter(|&same| Some(same) != editing);
-        let entry = (executable.to_owned(), name.to_owned());
-        match (editing, same) {
-            (Some(index), same) => {
-                games[index] = entry;
-                if let Some(same) = same {
-                    games.remove(same);
-                }
-            }
-            (None, Some(same)) => games[same] = entry,
-            (None, None) => games.push(entry),
-        }
-        // Sync with rules and ActivityManager
-        let key = executable.to_lowercase();
-        adapter
-            .activity_manager
-            .set_rule(executable, true, 0, Some(name.to_owned()));
-        if let Some(rule) = adapter
-            .layout
-            .game_activity_rules
-            .iter_mut()
-            .find(|r| r.executable.to_lowercase() == key)
-        {
-            rule.name = name.to_owned();
-            rule.custom_name = Some(name.to_owned());
-        } else {
-            adapter
-                .layout
-                .game_activity_rules
-                .push(yapfast_core::activity::GameActivityRule {
-                    executable: executable.to_owned(),
-                    name: name.to_owned(),
-                    enabled: true,
-                    priority: 0,
-                    custom_name: Some(name.to_owned()),
-                });
-        }
-        changed(&mut adapter, weak.upgrade());
-        true
-    });
-    let state = adapter.clone();
-    let weak = window.as_weak();
-    window.on_remove_game_executable(move |index| {
-        let mut adapter = state.borrow_mut();
-        if let Ok(index) = usize::try_from(index)
-            && index < adapter.layout.game_executables.len()
-        {
-            let (exe, _) = adapter.layout.game_executables.remove(index);
-            let key = exe.to_lowercase();
-            adapter.activity_manager.remove_app(&key);
-            adapter
-                .layout
-                .game_activity_rules
-                .retain(|r| r.executable.to_lowercase() != key);
-            if adapter.layout.preferred_activity_id.as_deref() == Some(&key) {
-                adapter.layout.preferred_activity_id = None;
-            }
-            changed(&mut adapter, weak.upgrade());
-        }
-    });
-
-    let state = adapter.clone();
-    let weak = window.as_weak();
     window.on_toggle_app_activity(move |id, enabled| {
         if let Some(window) = weak.upgrade() {
             let mut adapter = state.borrow_mut();
+            if id.as_str() == yapfast_core::activity::CUSTOM_ACTIVITY_ID {
+                adapter.layout.custom_activity.enabled = enabled;
+                if enabled
+                    && adapter.layout.custom_activity.show_elapsed
+                    && adapter.layout.custom_activity.started_ms.is_none()
+                {
+                    adapter.layout.custom_activity.started_ms = Some(now_ms());
+                }
+                let custom = adapter
+                    .layout
+                    .custom_activity_plugin
+                    .then(|| adapter.layout.custom_activity.clone());
+                adapter.activity_manager.set_custom_activity(custom);
+                window.set_custom_activity_enabled(enabled);
+                changed(&mut adapter, Some(window));
+                return;
+            }
             let identity = adapter
                 .activity_manager
                 .rule_for(&id)
@@ -169,26 +105,34 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
 
     let state = adapter.clone();
     let weak = window.as_weak();
-    window.on_set_primary_app_activity(move |id| {
-        if let Some(window) = weak.upgrade() {
-            let mut adapter = state.borrow_mut();
-            let key = id.to_lowercase();
-            let next = if adapter.layout.preferred_activity_id.as_deref() == Some(&key) {
-                None
-            } else {
-                Some(key)
-            };
-            adapter.layout.preferred_activity_id = next.clone();
-            adapter.activity_manager.set_preferred_app(next);
-            adapter.layout.write(&adapter.root);
-            refresh_game_activity(&mut adapter, &window);
+    window.on_reorder_activity(move |from, to| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+            return;
+        };
+        let mut adapter = state.borrow_mut();
+        let visible = visible_priority_ids(&adapter);
+        if from >= visible.len() || to >= visible.len() || from == to {
+            return;
         }
+        let order = adapter.activity_manager.move_priority(from, to, &visible);
+        adapter.layout.activity_priority_order = order;
+        adapter.layout.preferred_activity_id = None;
+        adapter.layout.write(&adapter.root);
+        adapter.layout.apply_custom_games(&window);
+        refresh_game_activity(&mut adapter, &window);
+        adapter.refresh_own_activity(&window);
     });
 
     let state = adapter.clone();
     let weak = window.as_weak();
     window.on_remove_app_activity(move |id| {
         if let Some(window) = weak.upgrade() {
+            if id.as_str() == yapfast_core::activity::CUSTOM_ACTIVITY_ID {
+                return;
+            }
             let mut adapter = state.borrow_mut();
             let key = id.to_lowercase();
             adapter.activity_manager.remove_app(&key);
@@ -200,10 +144,108 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                 .layout
                 .game_executables
                 .retain(|(exe, _)| exe.to_lowercase() != key);
+            adapter
+                .layout
+                .activity_priority_order
+                .retain(|entry| entry != &key);
             if adapter.layout.preferred_activity_id.as_deref() == Some(&key) {
                 adapter.layout.preferred_activity_id = None;
             }
             changed(&mut adapter, Some(window));
+        }
+    });
+
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_save_custom_activity(
+        move |enabled,
+              kind,
+              name,
+              details,
+              state_text,
+              large_image,
+              large_text,
+              small_image,
+              small_text,
+              stream_url,
+              show_elapsed| {
+            let valid_short = |text: &str, max: usize| {
+                text.chars().count() <= max && !text.chars().any(char::is_control)
+            };
+            let (name, details, state_text) = (name.trim(), details.trim(), state_text.trim());
+            let (large_image, large_text) = (large_image.trim(), large_text.trim());
+            let (small_image, small_text) = (small_image.trim(), small_text.trim());
+            let stream_url = stream_url.trim();
+            let kind = yapfast_core::activity::CustomActivityKind::from_index(kind);
+            if name.is_empty()
+                || !valid_short(name, 128)
+                || !valid_short(details, 128)
+                || !valid_short(state_text, 128)
+                || !valid_short(large_text, 128)
+                || !valid_short(small_text, 128)
+                || !valid_short(large_image, 256)
+                || !valid_short(small_image, 256)
+                || (kind == yapfast_core::activity::CustomActivityKind::Streaming
+                    && !stream_url.is_empty()
+                    && (!stream_url.starts_with("https://") || !valid_short(stream_url, 512)))
+            {
+                return false;
+            }
+            let mut adapter = state.borrow_mut();
+            let prev = &adapter.layout.custom_activity;
+            let started_ms = if enabled && show_elapsed {
+                if prev.enabled && prev.show_elapsed {
+                    prev.started_ms.or_else(|| Some(now_ms()))
+                } else {
+                    Some(now_ms())
+                }
+            } else {
+                None
+            };
+            adapter.layout.custom_activity = yapfast_core::activity::CustomActivity {
+                enabled,
+                kind,
+                name: name.to_owned(),
+                details: details.to_owned(),
+                state: state_text.to_owned(),
+                large_image: large_image.to_owned(),
+                large_text: large_text.to_owned(),
+                small_image: small_image.to_owned(),
+                small_text: small_text.to_owned(),
+                stream_url: stream_url.to_owned(),
+                show_elapsed,
+                started_ms,
+            };
+            let active_custom = adapter
+                .layout
+                .custom_activity_plugin
+                .then(|| adapter.layout.custom_activity.clone());
+            adapter.activity_manager.set_custom_activity(active_custom);
+            if let Some(window) = weak.upgrade() {
+                adapter.layout.apply_custom_activity(&window);
+                changed(&mut adapter, Some(window));
+            } else {
+                adapter.layout.write(&adapter.root);
+            }
+            true
+        },
+    );
+
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_clear_custom_activity(move || {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.custom_activity = yapfast_core::activity::CustomActivity::default();
+        let active_custom = adapter
+            .layout
+            .custom_activity_plugin
+            .then(|| adapter.layout.custom_activity.clone());
+        adapter.activity_manager.set_custom_activity(active_custom);
+        if let Some(window) = weak.upgrade() {
+            adapter.layout.apply_custom_activity(&window);
+            changed(&mut adapter, Some(window));
+        } else {
+            adapter.layout.write(&adapter.root);
         }
     });
 
@@ -232,25 +274,120 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
         }
     });
 
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    let media = window.global::<yapfast_ui::MediaPlayer>();
+    media.on_format_position(|position| {
+        yapfast_core::activity::windows_smtc::format_media_time(position.max(0) as u64).into()
+    });
+    media.on_prev(move || {
+        use yapfast_core::activity::windows_smtc::SmtcCommand;
+        if let Some(controller) = state.borrow().media_controller.as_ref() {
+            controller.send(SmtcCommand::Previous);
+        }
+    });
+    let state = adapter.clone();
+    media.on_toggle(move || {
+        use yapfast_core::activity::windows_smtc::SmtcCommand;
+        if let Some(controller) = state.borrow().media_controller.as_ref() {
+            controller.send(SmtcCommand::TogglePlayPause);
+        }
+    });
+    let state = adapter.clone();
+    media.on_next(move || {
+        use yapfast_core::activity::windows_smtc::SmtcCommand;
+        if let Some(controller) = state.borrow().media_controller.as_ref() {
+            controller.send(SmtcCommand::Next);
+        }
+    });
+    let state = adapter.clone();
+    let seek_weak = weak.clone();
+    media.on_seek(move |ratio| {
+        use yapfast_core::activity::windows_smtc::{SmtcCommand, seek_position_ms};
+        let Some(window) = seek_weak.upgrade() else {
+            return;
+        };
+        let mut ad = state.borrow_mut();
+        let Some(track) = ad.activity_manager.raw_media() else {
+            return;
+        };
+        let Some(pos_ms) = seek_position_ms(track.duration_ms, ratio) else {
+            return;
+        };
+        let last_sample = ad
+            .pending_media_seek
+            .as_ref()
+            .map(|seek| seek.last_sample)
+            .unwrap_or((track.position_ms, track.position_updated_ms));
+        ad.activity_manager.seek_media(pos_ms, now_ms());
+        sync_media_player(&mut ad, &window);
+        if let Some(controller) = ad.media_controller.as_ref() {
+            controller.send(SmtcCommand::SeekMs(pos_ms));
+            ad.pending_media_seek = Some(PendingMediaSeek {
+                target: pos_ms,
+                last_sample,
+            });
+            let adapter = Rc::downgrade(&state);
+            let window = window.as_weak();
+            ad.media_seek_due.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(1_500),
+                move || {
+                    if let (Some(adapter), Some(window)) = (adapter.upgrade(), window.upgrade()) {
+                        let mut ad = adapter.borrow_mut();
+                        let pending = ad.pending_media_seek.take();
+                        if let Some((position_ms, stamp)) = pending.map(|seek| seek.last_sample)
+                            && let Some(track) = ad.activity_manager.active_media.as_mut()
+                        {
+                            track.position_ms = position_ms;
+                            track.position_updated_ms = stamp;
+                            refresh_game_activity(&mut ad, &window);
+                            ad.refresh_own_activity(&window);
+                        }
+                    }
+                },
+            );
+        }
+    });
+    let state = adapter.clone();
+    let tick_weak = weak.clone();
+    media.on_tick(move || {
+        if let Some(window) = tick_weak.upgrade() {
+            sync_media_player(&mut state.borrow_mut(), &window);
+        }
+    });
+
     #[cfg(all(windows, not(test)))]
     {
         let (tx, mut rx) = tokio::sync::watch::channel(None);
-        match yapfast_core::activity::windows_smtc::winrt::WindowsSmtcListener::start(tx) {
-            Ok(listener) => {
+        let started = {
+            let mut ad = adapter.borrow_mut();
+            let ad = &mut *ad;
+            ensure_listener_once(&mut ad.media_listener, &mut ad.media_controller, || {
+                yapfast_core::activity::windows_smtc::winrt::WindowsSmtcListener::start(tx)
+            })
+        };
+        match started {
+            Ok(true) => {
                 let weak_adapter = Rc::downgrade(adapter);
-                let weak_window = window.as_weak();
-                let _ = slint::spawn_local(async move {
-                    let _keep_alive = listener;
+                if let Ok(handle) = slint::spawn_local(async move {
                     while rx.changed().await.is_ok() {
                         let track = rx.borrow().clone();
-                        if let (Some(window), Some(adapter)) =
-                            (weak_window.upgrade(), weak_adapter.upgrade())
-                        {
-                            apply_media_update(&mut adapter.borrow_mut(), &window, track);
+                        let Some(adapter_rc) = weak_adapter.upgrade() else {
+                            break;
+                        };
+                        let mut ad = adapter_rc.borrow_mut();
+                        if let Some(window) = ad.window.upgrade() {
+                            apply_media_update(&mut ad, &window, track);
+                        } else {
+                            apply_media_update_headless(&mut ad, track);
                         }
                     }
-                });
+                }) {
+                    adapter.borrow_mut().media_task = Some(handle);
+                }
             }
+            Ok(false) => {}
             Err(error) => {
                 tracing::warn!(%error, "Windows SMTC media detection unavailable");
             }
@@ -258,6 +395,156 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
     }
 
     refresh_game_activity(&mut adapter.borrow_mut(), window);
+}
+
+#[cfg_attr(not(feature = "discord"), allow(clippy::needless_lifetimes))]
+fn player_source<'a>(
+    track: &'a yapfast_core::activity::MediaTrack,
+    #[cfg(feature = "discord")] rpc: Option<&'a yapfast_core::chat::Activity>,
+) -> Option<&'a str> {
+    use yapfast_core::activity::windows_smtc::is_trusted_music_source;
+
+    if let Some(source) = track
+        .source
+        .as_deref()
+        .filter(|source| is_trusted_music_source(source))
+    {
+        return Some(source);
+    }
+
+    #[cfg(feature = "discord")]
+    if let Some(rpc) = rpc.filter(|rpc| rpc.eligible_for_own_presence()) {
+        // Match the metadata before borrowing the source name from the RPC.
+        if music_playback(track, 0).matches(rpc) {
+            return Some(rpc.name.as_ref());
+        }
+    }
+
+    None
+}
+
+/// Synchronizes the music-only dock with the selected desktop session,
+/// converting track artwork only when the underlying `Arc<Picture>` pointer changes.
+pub(super) fn sync_media_player(adapter: &mut Adapter, window: &YapfastWindow) {
+    use yapfast_core::activity::windows_smtc::format_media_time;
+    let media = window.global::<yapfast_ui::MediaPlayer>();
+    let selected = window
+        .get_ui_theme_id()
+        .eq("spotify-discord")
+        .then(|| adapter.activity_manager.raw_media())
+        .flatten()
+        .and_then(|track| {
+            player_source(
+                track,
+                #[cfg(feature = "discord")]
+                adapter
+                    .app
+                    .state
+                    .discord_playing
+                    .as_ref()
+                    .and_then(|playing| playing.activity.as_deref()),
+            )
+            .map(|source| (track, source))
+        });
+    let Some((track, source)) = selected else {
+        if media.get_has_track() {
+            media.set_has_track(false);
+            media.set_title(SharedString::default());
+            media.set_artist(SharedString::default());
+            media.set_source(SharedString::default());
+            media.set_playing(false);
+            media.set_duration_ms(0);
+            media.set_position_ms(0);
+            media.set_elapsed_text("0:00".into());
+            media.set_duration_text("0:00".into());
+            media.set_progress(0.0);
+        }
+        if adapter.media_cover_source.take().is_some() {
+            media.set_cover(Default::default());
+        }
+        return;
+    };
+    let now = now_ms();
+    let live_pos = if track.is_playing {
+        let elapsed = track
+            .position_updated_ms
+            .map_or(0, |updated| now.saturating_sub(updated));
+        track
+            .position_ms
+            .saturating_add(elapsed)
+            .min(track.duration_ms.max(track.position_ms))
+    } else {
+        track.position_ms
+    };
+    let duration_ms = track.duration_ms;
+    let progress = if duration_ms > 0 {
+        (live_pos as f32 / duration_ms as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let duration_i32 = i32::try_from(duration_ms).unwrap_or(i32::MAX);
+    let pos_i32 = i32::try_from(live_pos).unwrap_or(i32::MAX);
+    let elapsed_text = format_media_time(live_pos);
+    let duration_text = format_media_time(duration_ms);
+    if !media.get_has_track() {
+        media.set_has_track(true);
+    }
+    if media.get_title().as_str() != track.title {
+        media.set_title(track.title.as_str().into());
+    }
+    if media.get_artist().as_str() != track.artist {
+        media.set_artist(track.artist.as_str().into());
+    }
+    if media.get_source().as_str() != source {
+        media.set_source(source.into());
+    }
+    if media.get_playing() != track.is_playing {
+        media.set_playing(track.is_playing);
+    }
+    if media.get_duration_ms() != duration_i32 {
+        media.set_duration_ms(duration_i32);
+    }
+    if media.get_position_ms() != pos_i32 {
+        media.set_position_ms(pos_i32);
+    }
+    if media.get_elapsed_text().as_str() != elapsed_text {
+        media.set_elapsed_text(elapsed_text.into());
+    }
+    if media.get_duration_text().as_str() != duration_text {
+        media.set_duration_text(duration_text.into());
+    }
+    if (media.get_progress() - progress).abs() > 0.001 {
+        media.set_progress(progress);
+    }
+    let same_cover = match (&adapter.media_cover_source, &track.thumbnail) {
+        (None, None) => true,
+        (Some(prev), Some(curr)) => prev.ptr_eq(&Arc::downgrade(curr)),
+        _ => false,
+    };
+    if !same_cover {
+        adapter.media_cover_source = track.thumbnail.as_ref().map(Arc::downgrade);
+        let cover = track
+            .thumbnail
+            .as_deref()
+            .map(super::pictures::picture)
+            .unwrap_or_default();
+        media.set_cover(cover);
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(super) struct PendingMediaSeek {
+    target: u64,
+    last_sample: (u64, Option<u64>),
+}
+
+#[cfg(any(windows, test))]
+fn same_media(
+    old: &yapfast_core::activity::MediaTrack,
+    new: &yapfast_core::activity::MediaTrack,
+) -> bool {
+    (&old.source, &old.title, &old.artist, &old.album)
+        == (&new.source, &new.title, &new.artist, &new.album)
 }
 
 /// Refreshes detected applications list, active scenario, and Rich Presence preview.
@@ -268,22 +555,48 @@ pub(super) fn apply_media_update(
     mut track: Option<yapfast_core::activity::MediaTrack>,
 ) {
     let now = now_ms();
+    let old = adapter.activity_manager.active_media.as_ref();
+    let same_track = old
+        .zip(track.as_ref())
+        .is_some_and(|(old, new)| same_media(old, new));
+    if !same_track {
+        let media = window.global::<yapfast_ui::MediaPlayer>();
+        media.set_track_generation(media.get_track_generation().wrapping_add(1));
+        adapter.pending_media_seek = None;
+        adapter.media_seek_due.stop();
+    }
     if let Some(track) = track.as_mut() {
-        let resumed_with_stale_stamp = adapter
-            .activity_manager
-            .active_media
-            .as_ref()
-            .is_some_and(|old| {
-                !old.is_playing
-                    && track.is_playing
-                    && old.title == track.title
-                    && track.position_updated_ms.is_some()
+        if let Some(seek) = adapter.pending_media_seek.as_mut() {
+            if track.position_ms.abs_diff(seek.target) <= 650 {
+                adapter.pending_media_seek = None;
+                adapter.media_seek_due.stop();
+            } else if let Some(old) = old {
+                seek.last_sample = (track.position_ms, track.position_updated_ms);
+                track.position_ms = old.position_ms;
+                track.position_updated_ms = old.position_updated_ms;
+            }
+        }
+        let resumed_with_stale_stamp =
+            adapter
+                .activity_manager
+                .active_media
+                .as_ref()
+                .is_some_and(|old| {
+                    !old.is_playing
+                        && track.is_playing
+                        && same_track
+                        && track.position_updated_ms.is_some()
+                        && track.position_updated_ms == old.position_updated_ms
+                });
+        let changed_with_old_stamp = !same_track
+            && old.is_some_and(|old| {
+                track.position_updated_ms.is_some()
                     && track.position_updated_ms == old.position_updated_ms
             });
-        if resumed_with_stale_stamp {
+        if resumed_with_stale_stamp || changed_with_old_stamp {
             track.position_updated_ms = Some(now);
         } else {
-            track.position_updated_ms.get_or_insert_with(|| now);
+            track.position_updated_ms.get_or_insert(now);
         }
     }
     adapter.activity_manager.set_media_track(track);
@@ -292,7 +605,36 @@ pub(super) fn apply_media_update(
     tracing::debug!(target: "yapfast_media", source = "smtc", ui_at_ms = now, "activity UI updated");
 }
 
+#[cfg(all(windows, not(test)))]
+fn apply_media_update_headless(
+    adapter: &mut Adapter,
+    mut track: Option<yapfast_core::activity::MediaTrack>,
+) {
+    let now = now_ms();
+    if let Some(track) = track.as_mut() {
+        track.position_updated_ms.get_or_insert(now);
+    }
+    adapter.activity_manager.set_media_track(track);
+    #[cfg(feature = "discord")]
+    {
+        publish_music_playback(adapter);
+        publish_custom_activity(adapter);
+    }
+}
+
 pub(super) fn refresh_game_activity(adapter: &mut Adapter, window: &YapfastWindow) {
+    refresh_game_activity_inner(adapter, window, true);
+}
+
+pub(super) fn refresh_game_activity_ui(adapter: &mut Adapter, window: &YapfastWindow) {
+    refresh_game_activity_inner(adapter, window, false);
+}
+
+fn refresh_game_activity_inner(
+    adapter: &mut Adapter,
+    window: &YapfastWindow,
+    sync_and_publish: bool,
+) {
     // If a Discord user is logged in, sync global sharing state from Discord cloud settings
     if adapter.app.state.discord_user.is_some() {
         adapter
@@ -331,35 +673,17 @@ pub(super) fn refresh_game_activity(adapter: &mut Adapter, window: &YapfastWindo
             });
     }
 
-    sync_live_game(adapter);
-    #[cfg(feature = "discord")]
-    publish_music_playback(adapter);
+    if sync_and_publish {
+        sync_live_game(adapter);
+        #[cfg(feature = "discord")]
+        publish_music_playback(adapter);
+        #[cfg(feature = "discord")]
+        publish_custom_activity(adapter);
+    }
 
-    // Populate detected app rows for Slint
-    let preferred = adapter.activity_manager.preferred_app_id.as_deref();
-    let app_rows: Vec<DetectedAppRow> = adapter
-        .activity_manager
-        .registered_apps
-        .values()
-        .filter(|app| {
-            adapter
-                .activity_manager
-                .rule_for(&app.id)
-                .is_none_or(|rule| app.running || app.id.eq_ignore_ascii_case(&rule.executable))
-        })
-        .map(|app| DetectedAppRow {
-            id: app.id.as_str().into(),
-            name: app.display_name.as_str().into(),
-            executable: app.id.as_str().into(),
-            running: app.running,
-            enabled: adapter
-                .activity_manager
-                .rule_for(&app.id)
-                .map_or(app.enabled, |rule| rule.enabled),
-            is_primary: preferred == Some(app.id.to_lowercase().as_str()),
-            priority: app.priority as i32,
-        })
-        .collect();
+    // Populate unified priority rows for Slint
+    sync_media_player(adapter, window);
+    let app_rows = build_priority_rows(adapter);
     if !window
         .get_detected_apps()
         .iter()
@@ -373,38 +697,64 @@ pub(super) fn refresh_game_activity(adapter: &mut Adapter, window: &YapfastWindo
     {
         let state = &adapter.app.state;
         let simulated = adapter.activity_manager.active_scenario.is_some();
-        let local = || local_activity_row(&adapter.activity_manager, state.discord_playing.as_ref(), now_ms());
+        let local = || {
+            local_activity_row(
+                &adapter.activity_manager,
+                state.discord_playing.as_ref(),
+                now_ms(),
+            )
+        };
         let (row, status) = if state.discord_linked && !simulated && state.discord_show_game {
             let preview = &state.discord_presence_preview;
-            let row = state.discord_online.then_some(preview.sent.as_deref()).flatten().map(profile::activity_row);
+            let row = state
+                .discord_online
+                .then_some(preview.sent.as_deref())
+                .flatten()
+                .map(profile::activity_row);
+            let custom_active = adapter
+                .layout
+                .custom_activity_plugin
+                .then_some(&adapter.layout.custom_activity)
+                .filter(|c| c.is_active())
+                .is_some_and(|c| {
+                    preview
+                        .sent
+                        .as_deref()
+                        .is_some_and(|sent| c.name.trim() == &*sent.name)
+                });
             let clear_pending = state.discord_online
-                && preview
-                    .sent
-                    .as_deref()
-                    .is_some_and(|sent| !adapter.activity_manager.activity_enabled(&sent.name));
-            let status = if preview.pending || clear_pending || (!state.discord_online && local().is_some()) {
-                "Update pending"
-            } else if row.is_some() {
-                "Sent to Discord"
-            } else {
-                ""
-            };
+                && preview.sent.as_deref().is_some_and(|sent| {
+                    !custom_active && !adapter.activity_manager.activity_enabled(&sent.name)
+                });
+            let status =
+                if preview.pending || clear_pending || (!state.discord_online && local().is_some())
+                {
+                    super::i18n::tr("Update pending", "Ожидается обновление")
+                } else if row.is_some() {
+                    super::i18n::tr("Sent to Discord", "Отправлено в Discord")
+                } else {
+                    ""
+                };
             (row, status)
         } else {
             let row = local();
             let status = if row.is_none() {
                 ""
             } else if simulated {
-                "SIMULATED SCENARIO (TEST/DEMO)"
+                super::i18n::tr("SIMULATED SCENARIO (TEST/DEMO)", "СИМУЛЯЦИЯ (ТЕСТ/ДЕМО)")
             } else if state.discord_linked {
-                "Local preview (sharing disabled)"
+                super::i18n::tr(
+                    "Local preview (sharing disabled)",
+                    "Локальный предпросмотр (показ отключён)",
+                )
             } else {
-                "Local preview"
+                super::i18n::tr("Local preview", "Локальный предпросмотр")
             };
             (row, status)
         };
         if let Some(row) = row {
-            if !window.get_has_game_activity_preview() || window.get_game_activity_preview() != row {
+            if !window.get_has_game_activity_preview() || window.get_game_activity_preview() != row
+            {
                 window.set_game_activity_preview(row);
                 window.set_has_game_activity_preview(true);
             }
@@ -416,18 +766,405 @@ pub(super) fn refresh_game_activity(adapter: &mut Adapter, window: &YapfastWindo
     }
 }
 
+fn visible_priority_ids_with_media(adapter: &Adapter, media_id: Option<&str>) -> Vec<String> {
+    adapter
+        .activity_manager
+        .ordered_priority_ids(adapter.layout.custom_activity_plugin)
+        .into_iter()
+        .filter(|id| {
+            if id == yapfast_core::activity::CUSTOM_ACTIVITY_ID {
+                return true;
+            }
+            if let Some(app) = adapter.activity_manager.registered_apps.get(id) {
+                return adapter
+                    .activity_manager
+                    .rule_for(&app.id)
+                    .is_none_or(|rule| {
+                        app.running || app.id.eq_ignore_ascii_case(&rule.executable)
+                    });
+            }
+            media_id == Some(id.as_str())
+        })
+        .collect()
+}
+
+fn visible_priority_ids(adapter: &Adapter) -> Vec<String> {
+    let media_id = adapter
+        .activity_manager
+        .raw_media()
+        .filter(|track| !track.requires_music_rpc)
+        .and_then(|_| adapter.activity_manager.media_priority_id());
+    visible_priority_ids_with_media(adapter, media_id.as_deref())
+}
+
+fn normalize_activity_token(text: &str) -> String {
+    let trimmed = text.trim();
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    stem.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub(super) fn redundant_subtitle(name: &str, subtitle: &str) -> bool {
+    let sub = subtitle.trim();
+    if sub.is_empty() {
+        return true;
+    }
+    let norm_name = normalize_activity_token(name);
+    let norm_sub = normalize_activity_token(sub);
+    !norm_name.is_empty() && norm_name == norm_sub
+}
+
+fn remote_icon_url(candidate: Option<&str>) -> SharedString {
+    candidate
+        .map(str::trim)
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .map(SharedString::from)
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn extract_exe_icon(id: &str, name: &str) -> Option<slint::Image> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
+        GetDIBits, GetObjectW, ReleaseDC,
+    };
+    use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, Option<slint::Image>>> = RefCell::new(HashMap::new());
+    }
+
+    let key = id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(cached) = CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return cached;
+    }
+
+    #[cfg(feature = "discord")]
+    let path: Option<PathBuf> = yapfast_discord::game_detection::executable_path(id)
+        .or_else(|| yapfast_discord::game_detection::executable_path(name));
+    #[cfg(not(feature = "discord"))]
+    let path: Option<PathBuf> = {
+        let _ = name;
+        let p = std::path::Path::new(id);
+        p.is_file().then(|| p.to_path_buf())
+    };
+
+    let image = path.and_then(|exe_path| {
+        use std::os::windows::ffi::OsStrExt;
+        struct IconGuard(windows_sys::Win32::UI::WindowsAndMessaging::HICON);
+        impl Drop for IconGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { DestroyIcon(self.0) };
+                }
+            }
+        }
+        struct ObjGuard(windows_sys::Win32::Graphics::Gdi::HGDIOBJ);
+        impl Drop for ObjGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { DeleteObject(self.0) };
+                }
+            }
+        }
+        struct DcGuard(windows_sys::Win32::Graphics::Gdi::HDC);
+        impl Drop for DcGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { ReleaseDC(std::ptr::null_mut(), self.0) };
+                }
+            }
+        }
+
+        let wide: Vec<u16> = exe_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+        let res = unsafe {
+            SHGetFileInfoW(
+                wide.as_ptr(),
+                0,
+                &mut sfi,
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            )
+        };
+        if res == 0 || sfi.hIcon.is_null() {
+            return None;
+        }
+        let icon = IconGuard(sfi.hIcon);
+        let mut info: ICONINFO = unsafe { std::mem::zeroed() };
+        if unsafe { GetIconInfo(icon.0, &mut info) } == 0 {
+            return None;
+        }
+        let color_bmp = ObjGuard(info.hbmColor as _);
+        let _mask_bmp = ObjGuard(info.hbmMask as _);
+        if color_bmp.0.is_null() {
+            return None;
+        }
+        let mut bmp: BITMAP = unsafe { std::mem::zeroed() };
+        if unsafe {
+            GetObjectW(
+                color_bmp.0,
+                std::mem::size_of::<BITMAP>() as i32,
+                &mut bmp as *mut _ as _,
+            )
+        } == 0
+            || bmp.bmWidth <= 0
+            || bmp.bmHeight <= 0
+            || bmp.bmWidth > 256
+            || bmp.bmHeight > 256
+        {
+            return None;
+        }
+        let (w, h) = (bmp.bmWidth as u32, bmp.bmHeight as u32);
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..unsafe { std::mem::zeroed() }
+            },
+            bmiColors: [unsafe { std::mem::zeroed() }; 1],
+        };
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let hdc = DcGuard(unsafe { GetDC(std::ptr::null_mut()) });
+        if hdc.0.is_null() {
+            return None;
+        }
+        let lines = unsafe {
+            GetDIBits(
+                hdc.0,
+                color_bmp.0 as _,
+                0,
+                h,
+                pixels.as_mut_ptr() as _,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if lines == 0 {
+            return None;
+        }
+        let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+        for px in pixels.chunks_exact_mut(4) {
+            let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+            px[3] = if has_alpha {
+                a
+            } else if r | g | b != 0 {
+                255
+            } else {
+                0
+            };
+        }
+        let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&pixels, w, h);
+        Some(slint::Image::from_rgba8(buffer))
+    });
+
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, image.clone());
+    });
+    image
+}
+
+#[cfg(not(windows))]
+fn extract_exe_icon(_id: &str, _name: &str) -> Option<slint::Image> {
+    None
+}
+
+fn build_priority_rows(adapter: &Adapter) -> Vec<DetectedAppRow> {
+    use yapfast_core::activity::CustomActivityKind;
+    let media_id = adapter
+        .activity_manager
+        .raw_media()
+        .filter(|track| !track.requires_music_rpc)
+        .and_then(|_| adapter.activity_manager.media_priority_id());
+    let visible = visible_priority_ids_with_media(adapter, media_id.as_deref());
+    let mut rows = Vec::with_capacity(visible.len());
+    for id in visible {
+        if id == yapfast_core::activity::CUSTOM_ACTIVITY_ID {
+            let custom = &adapter.layout.custom_activity;
+            let verb = match custom.kind {
+                CustomActivityKind::Playing => super::i18n::tr("Playing", "Играет"),
+                CustomActivityKind::Listening => super::i18n::tr("Listening", "Слушает"),
+                CustomActivityKind::Watching => super::i18n::tr("Watching", "Смотрит"),
+                CustomActivityKind::Competing => super::i18n::tr("Competing", "Соревнуется"),
+                CustomActivityKind::Streaming => super::i18n::tr("Streaming", "Стримит"),
+            };
+            let fallback_kind = match custom.kind {
+                CustomActivityKind::Listening => 1,
+                CustomActivityKind::Watching | CustomActivityKind::Streaming => 2,
+                CustomActivityKind::Competing => 3,
+                CustomActivityKind::Playing => 4,
+            };
+            let icon_url = remote_icon_url(Some(&custom.large_image));
+            rows.push(DetectedAppRow {
+                id: id.into(),
+                name: if custom.name.trim().is_empty() {
+                    super::i18n::tr("Custom Activity", "Пользовательская активность").into()
+                } else {
+                    custom.name.trim().into()
+                },
+                subtitle: format!(
+                    "{verb} · {}",
+                    super::i18n::tr("Custom Rich Presence", "Свой Rich Presence")
+                )
+                .into(),
+                kind: "CUSTOM".into(),
+                icon_url,
+                icon_image: Default::default(),
+                fallback_kind,
+                running: custom.is_active(),
+                enabled: custom.enabled,
+                removable: false,
+            });
+            continue;
+        }
+        if let Some(app) = adapter.activity_manager.registered_apps.get(&id) {
+            let is_media = media_id.as_deref() == Some(id.as_str());
+            let subtitle_raw =
+                if !is_media && app.details.as_deref().is_some_and(|d| !d.trim().is_empty()) {
+                    app.details.as_deref().unwrap_or_default()
+                } else {
+                    app.id.as_str()
+                };
+            let subtitle = if redundant_subtitle(&app.display_name, subtitle_raw) {
+                SharedString::default()
+            } else {
+                subtitle_raw.into()
+            };
+            let icon_url = {
+                let large = remote_icon_url(app.large_image.as_deref());
+                if !large.is_empty() {
+                    large
+                } else {
+                    remote_icon_url(app.icon_url.as_deref())
+                }
+            };
+            let icon_image = if icon_url.is_empty() && !is_media {
+                extract_exe_icon(&app.id, &app.display_name).unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            rows.push(DetectedAppRow {
+                id: app.id.as_str().into(),
+                name: app.display_name.as_str().into(),
+                subtitle,
+                kind: if is_media { "MEDIA" } else { "" }.into(),
+                icon_url,
+                icon_image,
+                fallback_kind: if is_media { 1 } else { 0 },
+                running: app.running,
+                enabled: adapter
+                    .activity_manager
+                    .rule_for(&app.id)
+                    .map_or(app.enabled, |rule| rule.enabled),
+                removable: true,
+            });
+            continue;
+        }
+        if let Some(track) = adapter
+            .activity_manager
+            .raw_media()
+            .filter(|_| media_id.as_deref() == Some(id.as_str()))
+        {
+            let title = track
+                .source
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&track.title);
+            let raw_sub = if track.artist.trim().is_empty() {
+                track.title.clone()
+            } else {
+                format!("{} - {}", track.title, track.artist)
+            };
+            let subtitle = if redundant_subtitle(title, &raw_sub) {
+                SharedString::default()
+            } else {
+                raw_sub.into()
+            };
+            let icon_url = remote_icon_url(track.thumbnail_url.as_deref());
+            let icon_image = track
+                .thumbnail
+                .as_deref()
+                .map(super::pictures::picture)
+                .unwrap_or_default();
+            rows.push(DetectedAppRow {
+                id: id.as_str().into(),
+                name: title.into(),
+                subtitle,
+                kind: "MEDIA".into(),
+                icon_url,
+                icon_image,
+                fallback_kind: 1,
+                running: track.is_playing,
+                enabled: adapter.activity_manager.activity_enabled(&id),
+                removable: false,
+            });
+        }
+    }
+    rows
+}
+
 pub(super) fn sync_live_game(adapter: &mut Adapter) {
     // Sync live playing application (e.g. from Discord RPC or local game detection)
+    let is_custom_echo = |playing: &yapfast_core::chat::Playing| {
+        #[cfg(feature = "discord")]
+        {
+            adapter
+                .published_custom_activity
+                .as_ref()
+                .is_some_and(|custom| custom.name.trim().eq_ignore_ascii_case(playing.name.trim()))
+        }
+        #[cfg(not(feature = "discord"))]
+        {
+            let _ = playing;
+            false
+        }
+    };
+    let eligible_activity = |activity: &yapfast_core::chat::Activity| -> bool {
+        #[cfg(feature = "discord")]
+        {
+            activity.eligible_for_own_presence()
+        }
+        #[cfg(not(feature = "discord"))]
+        {
+            let _ = activity;
+            false
+        }
+    };
     if let Some(playing) = adapter
         .app
         .state
         .discord_playing
         .as_ref()
         .filter(|playing| {
-            playing
-                .activity
-                .as_deref()
-                .is_none_or(|activity| activity.eligible_for_own_presence())
+            !is_custom_echo(playing) && playing.activity.as_deref().is_none_or(eligible_activity)
         })
     {
         let rule = adapter.activity_manager.rule_for(&playing.name);
@@ -450,6 +1187,29 @@ pub(super) fn sync_live_game(adapter: &mut Adapter) {
         }
         adapter.activity_manager.live_rpc_app_id = Some(key.clone());
 
+        #[cfg(feature = "discord")]
+        let (rpc_large, rpc_details, rpc_state) = {
+            let rpc_ref = playing.activity.as_deref();
+            (
+                rpc_ref
+                    .and_then(|activity| activity.large_image.as_deref())
+                    .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+                    .map(str::to_owned),
+                rpc_ref
+                    .and_then(|activity| activity.details.as_deref())
+                    .map(str::to_owned),
+                rpc_ref
+                    .and_then(|activity| activity.state.as_deref())
+                    .map(str::to_owned),
+            )
+        };
+        #[cfg(not(feature = "discord"))]
+        let (rpc_large, rpc_details, rpc_state): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None);
+
         adapter
             .activity_manager
             .registered_apps
@@ -460,19 +1220,29 @@ pub(super) fn sync_live_game(adapter: &mut Adapter) {
                 app.priority = rule_priority;
                 app.display_name.clone_from(&display_name);
                 app.started_ms = playing.started_ms.or(app.started_ms);
+                if rpc_large.is_some() {
+                    app.large_image.clone_from(&rpc_large);
+                    app.icon_url.clone_from(&rpc_large);
+                }
+                if rpc_details.is_some() {
+                    app.details.clone_from(&rpc_details);
+                }
+                if rpc_state.is_some() {
+                    app.state.clone_from(&rpc_state);
+                }
             })
             .or_insert_with(|| yapfast_core::activity::AppIdentity {
                 id: key,
                 display_name,
-                icon_url: Some("icons/play.svg".into()),
+                icon_url: rpc_large.clone(),
                 running: true,
                 enabled: rule_enabled,
                 priority: rule_priority,
                 started_ms: playing.started_ms,
-                details: None,
-                state: None,
+                details: rpc_details,
+                state: rpc_state,
                 party: None,
-                large_image: None,
+                large_image: rpc_large,
                 large_text: None,
                 small_image: None,
                 small_text: None,
@@ -490,17 +1260,63 @@ fn music_playback(
     now: u64,
 ) -> yapfast_discord::own_activity::MusicPlayback {
     yapfast_discord::own_activity::MusicPlayback {
-        soundcloud_source: track.source.as_deref().is_some_and(|source| source.eq_ignore_ascii_case("SoundCloud")),
+        soundcloud_source: track
+            .source
+            .as_deref()
+            .is_some_and(|source| source.eq_ignore_ascii_case("SoundCloud")),
         title: track.title.clone(),
         artist: track.artist.clone(),
         duration_ms: track.duration_ms,
-        position_ms: if track.is_playing { 0 } else { track.position_ms },
+        position_ms: if track.is_playing {
+            0
+        } else {
+            track.position_ms
+        },
         start_ms: track.is_playing.then(|| {
             track
                 .position_updated_ms
                 .unwrap_or(now)
                 .saturating_sub(track.position_ms)
         }),
+    }
+}
+
+#[cfg(feature = "discord")]
+pub(super) fn publish_custom_activity(adapter: &mut Adapter) {
+    let opt = |value: &str| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    let desired = (adapter.layout.custom_activity_plugin
+        && adapter.activity_manager.global_sharing_enabled)
+        .then_some(adapter.activity_manager.custom_activity.as_ref())
+        .flatten()
+        .filter(|custom| custom.is_active())
+        .map(|custom| yapfast_discord::own_activity::CustomPresence {
+            kind: custom.kind.discord_type(),
+            name: custom.name.trim().to_owned(),
+            details: opt(&custom.details),
+            state: opt(&custom.state),
+            large_image: opt(&custom.large_image),
+            large_text: opt(&custom.large_text),
+            small_image: opt(&custom.small_image),
+            small_text: opt(&custom.small_text),
+            stream_url: custom.valid_stream_url().map(str::to_owned),
+            start_ms: custom
+                .show_elapsed
+                .then(|| custom.started_ms.unwrap_or_else(now_ms)),
+            supersedes_detected: adapter.activity_manager.custom_outranks_detected(),
+        });
+    if desired != adapter.published_custom_activity
+        && adapter.app.state.discord_online
+        && let Some(backend) = &adapter.backend
+        && backend
+            .send(Command::Discord(
+                yapfast_core::chat::DiscordCommand::CustomActivity(desired.clone().map(Box::new)),
+            ))
+            .is_ok()
+    {
+        adapter.published_custom_activity = desired;
     }
 }
 
@@ -557,16 +1373,52 @@ pub(super) fn own_activity_rows(
             return ModelRc::default();
         }
         let preview = &state.discord_presence_preview;
+        let now = now_ms();
         let rows: Vec<ActivityRow> = if let Some(sent) = preview.sent.as_deref() {
             let mut row = profile::activity_row(sent);
-            if preview.pending || !manager.activity_enabled(&sent.name) {
-                row.heading = format!("{} · UPDATE PENDING", row.heading).into();
+            if row.artwork.size().width == 0
+                && (sent.kind == yapfast_core::chat::ActivityKind::Listening
+                    || sent.name.eq_ignore_ascii_case("SoundCloud"))
+            {
+                let has_loaded_remote = sent
+                    .large_image
+                    .as_deref()
+                    .filter(|url| !url.starts_with("discord-app-icon:"))
+                    .is_some_and(|url| state.pictures.contains_key(url));
+                if !has_loaded_remote
+                    && let Some(track) = matching_track(manager, sent, now).or_else(|| {
+                        manager.enabled_media().filter(|track| {
+                            sent.details.as_deref().is_some_and(|details| {
+                                details.eq_ignore_ascii_case(track.title.trim())
+                            })
+                        })
+                    })
+                    && let Some(art) = track.thumbnail.as_deref()
+                {
+                    row.artwork = super::pictures::picture(art);
+                }
+            }
+            let custom_active = manager
+                .custom_activity
+                .as_ref()
+                .is_some_and(|c| c.is_active() && c.name.trim() == &*sent.name);
+            if preview.pending || (!custom_active && !manager.activity_enabled(&sent.name)) {
+                row.heading = format!(
+                    "{} · {}",
+                    row.heading,
+                    super::i18n::tr("UPDATE PENDING", "ОЖИДАЕТ ОБНОВЛЕНИЯ")
+                )
+                .into();
             }
             vec![row]
         } else if preview.pending {
             vec![ActivityRow {
-                heading: "UPDATE PENDING".into(),
-                name: "Updating Discord activity…".into(),
+                heading: super::i18n::tr("UPDATE PENDING", "ОЖИДАЕТ ОБНОВЛЕНИЯ").into(),
+                name: super::i18n::tr(
+                    "Updating Discord activity…",
+                    "Обновление активности Discord…",
+                )
+                .into(),
                 media: true,
                 ..Default::default()
             }]
@@ -630,7 +1482,10 @@ pub(super) fn local_activity_row(
             media_row(track, Some(rpc), now)
         } else if rpc.name.eq_ignore_ascii_case("SoundCloud")
             && let Some(track) = manager.enabled_media().filter(|track| {
-                track.source.as_deref().is_some_and(|source| source.eq_ignore_ascii_case("SoundCloud"))
+                track
+                    .source
+                    .as_deref()
+                    .is_some_and(|source| source.eq_ignore_ascii_case("SoundCloud"))
                     && !track.title.trim().is_empty()
             })
         {
@@ -690,14 +1545,18 @@ fn media_row(
         profile::activity_row(&media)
     };
     clear_builtin_art(&mut row);
-    if track.source.as_deref().is_some_and(|source| source.eq_ignore_ascii_case("SoundCloud")) {
-        row.heading = "LISTENING TO SOUNDCLOUD".into();
+    if track
+        .source
+        .as_deref()
+        .is_some_and(|source| source.eq_ignore_ascii_case("SoundCloud"))
+    {
+        row.heading = super::i18n::tr("LISTENING TO SOUNDCLOUD", "СЛУШАЕТ SOUNDCLOUD").into();
     }
     if let Some(art) = track.thumbnail.as_deref() {
         row.artwork = super::pictures::picture(art);
     }
     if !track.is_playing {
-        row.heading = "PAUSED".into();
+        row.heading = super::i18n::tr("PAUSED", "НА ПАУЗЕ").into();
         row.paused = true;
         row.paused_position = (track.position_ms / 1000).min(i32::MAX as u64) as i32;
     }
@@ -716,6 +1575,43 @@ fn clear_builtin_art(row: &mut ActivityRow) {
 }
 
 #[cfg(all(test, feature = "discord"))]
+#[cfg(feature = "discord")]
+#[test]
+fn dock_accepts_only_music_sessions_with_matching_identity() {
+    use yapfast_core::activity::windows_smtc::{MediaSessionState, PlaybackType};
+    let mut smtc = MediaSessionState::new();
+    smtc.on_session_changed("msedgewebview2.exe".into());
+    smtc.on_media_properties_changed("Song".into(), "Artist".into(), String::new());
+    smtc.playback_type = PlaybackType::Music;
+    let track = smtc.to_media_track().unwrap();
+    let activity = |name: &str, title: &str| {
+        yapfast_discord::activity::activities(&serde_json::json!([{
+            "type": 2, "name": name, "details": title, "state": "Artist"
+        }]))[0]
+            .clone()
+    };
+    assert_eq!(player_source(&track, None), None);
+    assert_eq!(
+        player_source(&track, Some(&activity("YouTube", "Song"))),
+        None
+    );
+    assert_eq!(
+        player_source(&track, Some(&activity("SoundCloud", "Previous"))),
+        None
+    );
+    assert_eq!(
+        player_source(&track, Some(&activity("SoundCloud", "Song"))),
+        Some("SoundCloud")
+    );
+
+    smtc.on_session_changed("soundcloud-rs.exe".into());
+    smtc.on_media_properties_changed("Song".into(), "Artist".into(), String::new());
+    let paused = smtc.to_media_track().unwrap();
+    assert!(!paused.is_playing);
+    assert_eq!(player_source(&paused, None), Some("SoundCloud"));
+}
+
+#[cfg(feature = "discord")]
 #[test]
 fn soundcloud_matches_browser_metadata_and_holds_the_smtc_position() {
     use yapfast_core::activity::{ActivityManager, AppIdentity, MediaTrack};
@@ -780,7 +1676,7 @@ fn soundcloud_matches_browser_metadata_and_holds_the_smtc_position() {
     );
 }
 
-/// Saves the custom games and shows them, and detection takes them.
+/// Saves updated activity rules or custom activity state and refreshes UI preview and presence.
 fn changed(adapter: &mut Adapter, window: Option<YapfastWindow>) {
     adapter.layout.write(&adapter.root);
     if let Some(window) = window {
@@ -798,14 +1694,74 @@ pub(super) fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+#[cfg(any(windows, test))]
+fn ensure_listener_once<L, C, E>(
+    slot: &mut Option<L>,
+    controller_slot: &mut Option<C>,
+    start: impl FnOnce() -> Result<(L, C), E>,
+) -> Result<bool, E> {
+    if slot.is_some() {
+        return Ok(false);
+    }
+    let (listener, controller) = start()?;
+    *slot = Some(listener);
+    *controller_slot = Some(controller);
+    Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn smtc_listener_rebinds_without_leaking_and_drops_cleanly() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct MockListener(Arc<AtomicUsize>);
+    impl Drop for MockListener {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let live = Arc::new(AtomicUsize::new(0));
+    let mut slot: Option<MockListener> = None;
+    let mut controller: Option<()> = None;
+
+    // Repeated window re-creations (e.g. closing to tray and reopening) must keep one live listener.
+    for cycle in 0..5 {
+        let started = ensure_listener_once(&mut slot, &mut controller, || -> Result<_, ()> {
+            live.fetch_add(1, Ordering::SeqCst);
+            Ok((MockListener(live.clone()), ()))
+        })
+        .unwrap();
+        assert_eq!(started, cycle == 0);
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+    }
+
+    // Dropping the adapter releases the single listener cleanly.
+    drop(slot);
+    let _ = controller;
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
 /// How long a game has run, as the account's menu says after "Playing for".
 pub(super) fn played_for(elapsed_ms: u64) -> String {
     let minutes = elapsed_ms / 60_000;
     let (hours, minutes) = (minutes / 60, minutes % 60);
-    match (hours, minutes) {
-        (0, 0) => "less than a minute".into(),
-        (0, minutes) => format!("{minutes} min"),
-        (hours, 0) => format!("{hours} hr"),
-        (hours, minutes) => format!("{hours} hr {minutes} min"),
+    if super::i18n::is_ru() {
+        match (hours, minutes) {
+            (0, 0) => "меньше минуты".into(),
+            (0, minutes) => format!("{minutes} мин"),
+            (hours, 0) => format!("{hours} ч"),
+            (hours, minutes) => format!("{hours} ч {minutes} мин"),
+        }
+    } else {
+        match (hours, minutes) {
+            (0, 0) => "less than a minute".into(),
+            (0, minutes) => format!("{minutes} min"),
+            (hours, 0) => format!("{hours} hr"),
+            (hours, minutes) => format!("{hours} hr {minutes} min"),
+        }
     }
 }

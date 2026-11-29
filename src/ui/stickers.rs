@@ -292,7 +292,11 @@ impl Adapter {
                 if picker.query.trim().is_empty() {
                     String::new()
                 } else {
-                    "No stickers match your search.".into()
+                    super::i18n::tr(
+                        "No stickers match your search.",
+                        "По вашему запросу стикеры не найдены.",
+                    )
+                    .into()
                 }
             })
         } else {

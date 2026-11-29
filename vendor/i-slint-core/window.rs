@@ -1062,8 +1062,18 @@ impl WindowInner {
         }
 
         let pressed_event = matches!(event, MouseEvent::Pressed { .. });
+        let left_press =
+            matches!(event, MouseEvent::Pressed { button: PointerEventButton::Left, .. });
         let released_event = matches!(event, MouseEvent::Released { .. });
         let had_delay = mouse_input_state.has_delayed_event();
+        let had_popup_before_press = !self
+            .parent_window_adapter()
+            .as_ref()
+            .map_or_else(|| self.active_popups.borrow().is_empty(), |parent| {
+                WindowInner::from_pub(parent.window()).active_popups.borrow().is_empty()
+            });
+        let focused_before =
+            (left_press && !had_popup_before_press).then(|| self.focus_item.borrow().upgrade()).flatten();
 
         let last_top_item = mouse_input_state.top_item_including_delayed();
         if released_event {
@@ -1241,6 +1251,26 @@ impl WindowInner {
             );
             released.cursor = MouseCursorInner::BuiltIn(cursor);
             mouse_input_state = released;
+        }
+
+        if left_press && !had_popup_before_press {
+            let focused_now = self.focus_item.borrow().upgrade();
+            let hit_text_input = mouse_input_state
+                .top_item_including_delayed()
+                .is_some_and(|item| item.downcast::<crate::items::TextInput>().is_some());
+            if !hit_text_input
+                && let Some(focused) = focused_before
+                    .filter(|item| item.downcast::<crate::items::TextInput>().is_some())
+                && focused_now.as_ref() == Some(&focused)
+            {
+                self.set_focus_item(&focused, false, FocusReason::PointerClick);
+            }
+            let now_is_text_input = self
+                .focus_item
+                .borrow()
+                .upgrade()
+                .is_some_and(|item| item.downcast::<crate::items::TextInput>().is_some());
+            crate::yapfast_typing::on_pointer_click(hit_text_input || now_is_text_input);
         }
 
         if last_top_item != mouse_input_state.top_item_including_delayed() {
@@ -1739,6 +1769,9 @@ impl WindowInner {
     ) -> crate::input::FocusEventResult {
         match item {
             Some(item) => {
+                if item.downcast::<crate::items::TextInput>().is_some() {
+                    crate::yapfast_typing::on_text_input_focused();
+                }
                 *self.focus_item.borrow_mut() = item.downgrade();
                 let result = item.borrow().as_ref().focus_event(
                     &FocusEvent::FocusIn(reason),
@@ -2881,6 +2914,19 @@ impl WindowInner {
     /// Returns the upgraded window adapter
     pub fn window_adapter(&self) -> Rc<dyn WindowAdapter> {
         self.window_adapter_weak.upgrade().unwrap()
+    }
+
+    /// Releases cached CPU and GPU rendering resources for this window without
+    /// destroying the window itself.
+    pub fn purge_caches(&self) {
+        if let Some(window_adapter) = self.window_adapter_weak.upgrade() {
+            window_adapter.renderer().purge_caches();
+        }
+        #[cfg(any(
+            feature = "image-decoders",
+            all(target_arch = "wasm32", not(target_os = "emscripten"), feature = "std")
+        ))]
+        crate::graphics::image::cache::purge();
     }
 
     /// Private access to the WindowInner for a given window.

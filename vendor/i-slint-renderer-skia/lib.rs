@@ -40,6 +40,17 @@ mod cached_image;
 std::thread_local! {
     /// Yapfast: set by [`yapfast_let_go_of_caches`].
     static YAPFAST_LET_GO: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static LAST_SCRATCH_CLEANUP: core::cell::Cell<Option<std::time::Instant>> =
+        const { core::cell::Cell::new(None) };
+}
+
+static SKIA_CACHE_LIMITS: std::sync::Once = std::sync::Once::new();
+
+fn configure_skia_global_caches() {
+    SKIA_CACHE_LIMITS.call_once(|| {
+        skia_safe::graphics::set_resource_cache_total_bytes_limit(16 * 1024 * 1024);
+        skia_safe::graphics::set_font_cache_limit(6 * 1024 * 1024);
+    });
 }
 
 /// Yapfast: the next frame drawn starts by letting go of everything Skia keeps
@@ -48,6 +59,7 @@ std::thread_local! {
 /// closes, whose copies would otherwise stay until the caches fill.
 pub fn yapfast_let_go_of_caches() {
     YAPFAST_LET_GO.set(true);
+    skia_safe::graphics::purge_all_caches();
 }
 mod font_cache;
 mod itemrenderer;
@@ -507,6 +519,7 @@ impl SkiaRenderer {
         surface_factory: SurfaceFactoryFn,
         partial_rendering_state: Option<PartialRenderingState>,
     ) -> Self {
+        configure_skia_global_caches();
         Self {
             maybe_window_adapter: Default::default(),
             rendering_notifier: Default::default(),
@@ -835,7 +848,25 @@ impl SkiaRenderer {
         if YAPFAST_LET_GO.replace(false) {
             skia_safe::graphics::purge_resource_cache();
             if let Some(context) = gr_context.as_deref_mut() {
+                context.perform_deferred_cleanup(
+                    std::time::Duration::ZERO,
+                    Some(skia_safe::gpu::PurgeResourceOptions::AllResources),
+                );
+                context.purge_unlocked_resources(skia_safe::gpu::PurgeResourceOptions::AllResources);
                 context.free_gpu_resources();
+            }
+            LAST_SCRATCH_CLEANUP.set(Some(std::time::Instant::now()));
+        } else if let Some(context) = gr_context.as_deref_mut() {
+            let now = std::time::Instant::now();
+            let due = LAST_SCRATCH_CLEANUP
+                .get()
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= std::time::Duration::from_secs(15));
+            if due {
+                context.perform_deferred_cleanup(
+                    std::time::Duration::from_secs(15),
+                    Some(skia_safe::gpu::PurgeResourceOptions::ScratchResourcesOnly),
+                );
+                LAST_SCRATCH_CLEANUP.set(Some(now));
             }
         }
 
@@ -1106,6 +1137,22 @@ impl i_slint_core::renderer::RendererSealed for SkiaRenderer {
         }
 
         Ok(())
+    }
+
+    fn purge_caches(&self) {
+        self.clear_graphics_caches();
+        if let Some(partial_rendering_state) = self.partial_rendering_state() {
+            partial_rendering_state.clear_cache();
+        }
+        if let Ok(guard) = self.surface.try_borrow()
+            && let Some(surface) = guard.as_ref()
+        {
+            surface.free_gpu_resources();
+        }
+        crate::font_cache::FONT_CACHE.with_borrow_mut(crate::font_cache::FontCache::clear);
+        skia_safe::graphics::purge_all_caches();
+        YAPFAST_LET_GO.set(false);
+        LAST_SCRATCH_CLEANUP.set(Some(std::time::Instant::now()));
     }
 
     fn set_window_adapter(&self, window_adapter: &Rc<dyn WindowAdapter>) {

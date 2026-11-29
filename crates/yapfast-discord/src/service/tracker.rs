@@ -90,6 +90,14 @@ struct Known {
     activities: Activities,
 }
 
+pub(super) fn parse_known(data: &Value) -> super::KnownPresence {
+    super::KnownPresence {
+        presence: Presence::parse(data),
+        activity: member_list::activity(&data["activities"]),
+        activities: activity::activities(&data["activities"]),
+    }
+}
+
 struct VoiceEntry {
     channel: String,
     /// The voice session, which a stream connection reuses.
@@ -141,6 +149,8 @@ pub(super) struct Tracker {
     /// What friends and DM people are doing: whether they're around, the
     /// line under their name, and their activities in full.
     presences: HashMap<String, Known>,
+    /// Bounded cache of guild and private presences shared with [`super::Discord`].
+    guild_presences: Arc<RwLock<super::PresenceCache>>,
     /// The account's friends, by user id.
     friends: Vec<String>,
     /// Those this account blocked, by user id.
@@ -214,6 +224,7 @@ impl Tracker {
             unreads: Unreads::from_ready(ready),
             private: Vec::new(),
             presences: HashMap::new(),
+            guild_presences: Default::default(),
             friends: Vec::new(),
             blocked: Vec::new(),
             ignored: Vec::new(),
@@ -329,6 +340,16 @@ impl Tracker {
         }
     }
 
+    /// Learns of a newly created or fetched channel/category from its REST object.
+    pub(super) fn put_channel(&mut self, guild: &str, channel: &Value) -> bool {
+        let Some(server) = self.server_mut(guild) else {
+            return false;
+        };
+        server.put_channel(channel);
+        self.mark_persistent();
+        true
+    }
+
     /// Puts a server's channels and categories where `placements` say,
     /// giving where they were.
     pub(super) fn place(
@@ -385,6 +406,7 @@ impl Tracker {
                     .flatten()
                 {
                     let user = presence["user_id"].as_str();
+                    self.cache_presence(user, presence);
                     if user.is_some_and(|user| self.in_private(user)) {
                         self.presence(user, presence);
                     }
@@ -454,8 +476,11 @@ impl Tracker {
                     self.mark_persistent();
                     return true;
                 }
-                for state in data["voice_states"].as_array().into_iter().flatten() {
-                    self.voice_state(&server.id, state);
+                if let Some(states) = data["voice_states"].as_array() {
+                    self.voice.retain(|(guild, _), _| guild != &server.id);
+                    for state in states {
+                        self.voice_state(&server.id, state);
+                    }
                 }
                 for member in data["members"].as_array().into_iter().flatten() {
                     self.learn_member(&server.id, member);
@@ -640,8 +665,8 @@ impl Tracker {
                     }
                 } else {
                     self.servers.retain(|server| server.id != id);
+                    self.voice.retain(|(guild, _), _| guild != id);
                 }
-                self.voice.retain(|(guild, _), _| guild != id);
                 self.mark_persistent();
                 true
             }
@@ -692,6 +717,7 @@ impl Tracker {
             // member list takes servers' presences too.
             Event::PresenceUpdate => {
                 let user = data["user"]["id"].as_str();
+                self.cache_presence(user, data);
                 if !data["guild_id"].is_null() && !user.is_some_and(|user| self.in_private(user)) {
                     return false;
                 }
@@ -709,11 +735,12 @@ impl Tracker {
                         .map(|item| &item["member"])
                     {
                         let user = member["user"]["id"].as_str();
-                        if member["presence"].is_object()
-                            && user.is_some_and(|user| self.in_private(user))
-                        {
-                            changed |= self.presence(user, &member["presence"])
-                                && self.shows_presence(user);
+                        if member["presence"].is_object() {
+                            self.cache_presence(user, &member["presence"]);
+                            if user.is_some_and(|user| self.in_private(user)) {
+                                changed |= self.presence(user, &member["presence"])
+                                    && self.shows_presence(user);
+                            }
                         }
                     }
                 }
@@ -1193,15 +1220,50 @@ impl Tracker {
         true
     }
 
+    pub(super) fn share_presences(&mut self, cache: Arc<RwLock<super::PresenceCache>>) {
+        {
+            let mut guard = cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (user, known) in &self.presences {
+                guard.insert(
+                    user,
+                    super::KnownPresence {
+                        presence: known.presence,
+                        activity: known.activity.clone(),
+                        activities: known.activities.clone(),
+                    },
+                );
+            }
+        }
+        self.guild_presences = cache;
+    }
+
+    fn cache_presence(&self, user: Option<&str>, data: &Value) {
+        let Some(user) = user else {
+            return;
+        };
+        let known = parse_known(data);
+        self.guild_presences
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(user, known);
+    }
+
     /// Learns someone's presence; returns whether it changed.
     fn presence(&mut self, user: Option<&str>, data: &Value) -> bool {
         let Some(user) = user else {
             return false;
         };
+        let known = parse_known(data);
+        self.guild_presences
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(user, known.clone());
         let presence = Known {
-            presence: Presence::parse(data),
-            activity: member_list::activity(&data["activities"]),
-            activities: activity::activities(&data["activities"]),
+            presence: known.presence,
+            activity: known.activity,
+            activities: known.activities,
         };
         self.presences.insert(user.to_owned(), presence.clone()) != Some(presence)
     }
@@ -1948,6 +2010,8 @@ impl Tracker {
         self.kept = kept;
         Snapshot {
             status: Status::Online,
+            gateway_session: self.session.clone(),
+            offline_fatal: false,
             persistent_version: self.persistent_version,
             user_id: Some(self.me.clone()),
             account: names.user_name(&self.me).map(|name| Account {
@@ -1983,6 +2047,7 @@ impl Tracker {
             friend_requests: people.friend_requests,
             voice,
             listed: None,
+            listed_online: None,
             viewing: self.viewing.iter().chain(&self.beside).cloned().collect(),
             names: super::SharedNames::new(self.names.clone()),
         }
@@ -2002,12 +2067,14 @@ mod tests {
             "id": "12", "guild_id": "10", "type": 0, "name": "Staff",
             "permission_overwrites": [{"id": "10", "type": 0, "allow": "0", "deny": "1024"}]
         });
-        let ready = |locked: &Value| json!({
-            "user": {"id": "1"},
-            "guilds": [{"id": "10", "name": "Test", "owner_id": "9",
-                "roles": [{"id": "10", "permissions": "3072"}],
-                "channels": [visible, locked]}]
-        });
+        let ready = |locked: &Value| {
+            json!({
+                "user": {"id": "1"},
+                "guilds": [{"id": "10", "name": "Test", "owner_id": "9",
+                    "roles": [{"id": "10", "permissions": "3072"}],
+                    "channels": [visible, locked]}]
+            })
+        };
         let mut tracker = Tracker::from_ready("1".into(), &ready(&locked), Default::default());
         let check = |snapshot: &Snapshot, expected: &str, access| {
             let server = &snapshot.servers[0];
@@ -2015,7 +2082,10 @@ mod tests {
             let control = channels.find(|entry| entry.id == "11").unwrap();
             assert_eq!(control.name, "General");
             assert_eq!(control.marks.access, ready::Access::Join);
-            let entry = server.text_channels().find(|entry| entry.id == "12").unwrap();
+            let entry = server
+                .text_channels()
+                .find(|entry| entry.id == "12")
+                .unwrap();
             assert_eq!(entry.name, expected);
             assert_eq!(entry.marks.access, access);
         };
@@ -2026,8 +2096,8 @@ mod tests {
         assert!(tracker.apply(&Event::ChannelUpdate, &locked));
         check(&tracker.snapshot(), "___hidden___", ready::Access::Hidden);
 
-        let restarted = Tracker::from_ready("1".into(), &ready(&locked), Default::default())
-            .snapshot();
+        let restarted =
+            Tracker::from_ready("1".into(), &ready(&locked), Default::default()).snapshot();
         check(&restarted, "___hidden___", ready::Access::Hidden);
         let cached: Snapshot =
             serde_json::from_value(serde_json::to_value(&restarted).unwrap()).unwrap();
@@ -2180,6 +2250,67 @@ mod tests {
         // Without `unavailable`, this account left the server.
         tracker.apply(&Event::GuildDelete, &json!({"id": "10"}));
         assert_eq!(listed(&mut tracker), [("Other".into(), false, 1)]);
+    }
+
+    #[test]
+    fn unavailable_guild_delete_preserves_voice_states_until_guild_create() {
+        let ready = json!({
+            "user": {"id": "1", "username": "me"},
+            "guilds": [{
+                "id": "10",
+                "properties": {"name": "Test"},
+                "channels": [{"id": "11", "name": "Lounge", "type": 2, "position": 0}],
+            }],
+        });
+        let mut tracker = Tracker::from_ready("1".into(), &ready, Default::default());
+        tracker.apply(
+            &Event::VoiceStateUpdate,
+            &json!({"guild_id": "10", "user_id": "1", "channel_id": "11", "session_id": "s1"}),
+        );
+        tracker.apply(
+            &Event::VoiceStateUpdate,
+            &json!({
+                "guild_id": "10",
+                "user_id": "2",
+                "channel_id": "11",
+                "session_id": "s2",
+                "self_stream": true,
+            }),
+        );
+        assert_eq!(tracker.snapshot().voice["11"].len(), 2);
+
+        // Transient shard outage keeps active voice and streaming states intact.
+        tracker.apply(
+            &Event::GuildDelete,
+            &json!({"id": "10", "unavailable": true}),
+        );
+        let voice_during_outage = tracker.snapshot().voice;
+        assert_eq!(voice_during_outage["11"].len(), 2);
+        assert!(
+            voice_during_outage["11"]
+                .iter()
+                .any(|member| member.user_id == "2" && member.streaming)
+        );
+
+        // Guild recovery replaces stale voice states with the fresh snapshot.
+        tracker.apply(
+            &Event::GuildCreate,
+            &json!({
+                "id": "10",
+                "properties": {"name": "Test"},
+                "channels": [{"id": "11", "name": "Lounge", "type": 2, "position": 0}],
+                "voice_states": [
+                    {"user_id": "1", "channel_id": "11", "session_id": "s1"},
+                ],
+            }),
+        );
+        let voice_after_recovery = tracker.snapshot().voice;
+        assert_eq!(voice_after_recovery["11"].len(), 1);
+        assert_eq!(voice_after_recovery["11"][0].user_id, "1");
+
+        // Leaving/kicking from the guild (without unavailable: true) removes voice states.
+        tracker.apply(&Event::GuildDelete, &json!({"id": "10"}));
+        assert!(!tracker.snapshot().voice.contains_key("11"));
     }
 
     #[test]
@@ -3502,5 +3633,47 @@ mod tests {
             tracker.snapshot().persistent_version > initial,
             "unread state updates must bump persistent_version"
         );
+    }
+
+    #[test]
+    fn guild_presence_cache_tracks_non_private_members_within_bound() {
+        let ready = json!({
+            "user": {"id": "1"},
+            "guilds": [{
+                "id": "10",
+                "properties": {"name": "One"},
+                "channels": [{"id": "11", "name": "Lounge", "type": 2, "position": 0}],
+                "members": [{"user": {"id": "3", "username": "eve"}, "roles": []}],
+            }],
+        });
+        let cache = Arc::new(RwLock::new(super::super::PresenceCache::default()));
+        let mut tracker = Tracker::from_ready("1".into(), &ready, Default::default());
+        tracker.share_presences(cache.clone());
+
+        tracker.apply(
+            &Event::PresenceUpdate,
+            &json!({
+                "guild_id": "10",
+                "user": {"id": "3"},
+                "status": "dnd",
+                "activities": [{"type": 0, "name": "Hollow Knight"}],
+            }),
+        );
+        // Friend/DM presence map stays untouched for non-private users,
+        // while the shared bounded cache captures their live guild presence.
+        assert!(!tracker.presences.contains_key("3"));
+        let known = cache.read().unwrap().get("3").cloned().unwrap();
+        assert_eq!(known.presence, Presence::DoNotDisturb);
+        assert_eq!(known.activity.as_deref(), Some("Playing Hollow Knight"));
+        assert_eq!(known.activities.len(), 1);
+
+        // Cache never exceeds MAX_PRESENCE_CACHE even across thousands of users.
+        for id in 0..(super::super::MAX_PRESENCE_CACHE + 64) {
+            cache
+                .write()
+                .unwrap()
+                .insert(&format!("u{id}"), super::super::KnownPresence::default());
+        }
+        assert!(cache.read().unwrap().len() <= super::super::MAX_PRESENCE_CACHE);
     }
 }

@@ -145,7 +145,10 @@ pub fn resolve_report_ids<'a>(
         return Some((
             target.0.as_str(),
             target.1.as_str(),
-            format!("https://discord.com/channels/{guild}/{}/{}", target.0, target.1),
+            format!(
+                "https://discord.com/channels/{guild}/{}/{}",
+                target.0, target.1
+            ),
         ));
     }
     let message_id = discord_message_id(&message.item)?;

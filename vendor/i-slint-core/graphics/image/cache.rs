@@ -182,6 +182,11 @@ pub fn replace_cached_image(key: ImageCacheKey, value: ImageInner) {
         IMAGE_CACHE.with(|global_cache| global_cache.borrow_mut().0.put_with_weight(key, value));
 }
 
+/// Clears all decoded images held in the process-wide image cache.
+pub fn purge() {
+    IMAGE_CACHE.with(|global_cache| global_cache.borrow_mut().0.clear());
+}
+
 #[cfg(all(test, feature = "image-decoders"))]
 mod tests {
     use crate::graphics::Rgba8Pixel;

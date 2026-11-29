@@ -10,6 +10,19 @@ use core::cell::{Cell, RefCell};
 std::thread_local! {
     static HOOK: RefCell<Option<Box<dyn Fn(&str) -> bool>>> = const { RefCell::new(None) };
     static DELIVERING: Cell<bool> = const { Cell::new(false) };
+    static CLICKED_AWAY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Records whether the user's pointer click landed inside a `TextInput` or on a non-input area.
+/// Clicking away suppresses unclaimed keystrokes from pulling focus back into the composer until
+/// a text input receives focus again.
+pub(crate) fn on_pointer_click(hit_text_input: bool) {
+    CLICKED_AWAY.set(!hit_text_input);
+}
+
+/// Clears the click-away typing suppression once a `TextInput` receives focus.
+pub(crate) fn on_text_input_focused() {
+    CLICKED_AWAY.set(false);
 }
 
 /// Sets what's given a key no item took. It returns whether it took it: for text, Backspace and
@@ -39,6 +52,9 @@ pub(crate) fn offer(text: &str, nothing_focused: bool) -> Offer {
         || only(key_codes::Delete)
         || (!text.is_empty()
             && text.chars().all(|c| !c.is_control() && !('\u{E000}'..='\u{F8FF}').contains(&c)));
+    if !only(key_codes::Escape) && CLICKED_AWAY.get() {
+        return Offer::Declined;
+    }
     if !(done_there || edits) || !HOOK.with(|slot| slot.borrow().as_ref().is_some_and(|hook| hook(text))) {
         return Offer::Declined;
     }

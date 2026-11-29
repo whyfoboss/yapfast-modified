@@ -3,8 +3,8 @@ import { SettingsNavigation } from "yapfast/settings-nav.slint";
 import { ClientStyle } from "yapfast/style.slint";
 import { ComboBox } from "std-widgets.slint";
 import { ScrollView } from "scrollview.slint";
-import { Theme, Middle, Label, Tip, Popup, Looks } from "theme.slint";
-import { ActionButton, IconButton, Avatar, SensitivitySlider, VolumeSlider, TextField, StatusText, AccountLook } from "controls.slint";
+import { Theme, ThemeStyle, AnimConfig, Middle, Label, Tip, Popup, Looks, I18n } from "theme.slint";
+import { ActionButton, IconButton, Avatar, SensitivitySlider, VolumeSlider, TextField, StatusText, AccountLook, PictureStore } from "controls.slint";
 import { DiscordLinkPanel } from "discord.slint";
 import { ChannelRow } from "rail.slint";
 import { Soundboard, SoundRow } from "voice.slint";
@@ -13,11 +13,11 @@ import { ActivityCard, ActivityRow } from "people.slint";
 // Settings: a section's title, a group's heading, a switch with what it does, and
 // a row of exclusive choices with the current one raised.
 export component SettingsTitle inherits Text {
-    color: Theme.text; font-size: ClientStyle.enabled ? 24px : 20px; font-weight: 700;
+    color: Theme.text; font-size: ClientStyle.enabled ? 24px : 20px; font-weight: ThemeStyle.spotify-dock ? 800 : 700;
 }
 
 export component SettingsHeading inherits Text {
-    color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px;
+    color: ThemeStyle.accent-headings ? Theme.accent : Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px;
 }
 
 // A marigold switch, with its label beside it and what it does below. A click on
@@ -33,6 +33,7 @@ export component SettingsSwitch inherits Rectangle {
     /// says it was flipped, so a binding to it stays.
     in property <bool> controlled;
     callback toggled(bool);
+    out property <length> title-height: row.height;
     height: column.preferred-height;
     function toggle() {
         if root.enabled {
@@ -138,7 +139,7 @@ export component Choices inherits Rectangle {
             background: index == root.current ? Theme.active : choice.has-hover ? Theme.hover : transparent;
             animate background { duration: Theme.quick; }
             accessible-role: button;
-            accessible-label: index == root.current ? option + ", chosen" : option;
+            accessible-label: index == root.current ? option + I18n.t(", chosen", ", выбрано") : option;
             accessible-action-default => { if !root.controlled { root.current = index; } root.chosen(index); }
             Text {
                 text: option; font-size: 14px;
@@ -192,17 +193,17 @@ export component UnsavedBar inherits Rectangle {
         // profile editor's middle column.
         Middle {
             Text {
-                text: "Careful — you have unsaved changes!"; font-size: 14px; font-weight: 600; wrap: word-wrap;
+                text: I18n.t("Careful — you have unsaved changes!", "Осторожно — у вас есть несохранённые изменения!"); font-size: 14px; font-weight: 600; wrap: word-wrap;
                 color: root.red ? Theme.on-danger : Theme.text;
             }
         }
         Rectangle { horizontal-stretch: 1; }
         ActionButton {
-            text: "Reset"; ghost: true; enabled: root.may-reset && !root.saving;
+            text: I18n.t("Reset", "Сбросить"); ghost: true; enabled: root.may-reset && !root.saving;
             clicked => { root.undo(); }
         }
         ActionButton {
-            text: root.saving ? "Saving..." : "Save Changes"; primary: true;
+            text: root.saving ? I18n.t("Saving...", "Сохранение...") : I18n.t("Save Changes", "Сохранить изменения"); primary: true;
             enabled: root.may-save && !root.saving;
             clicked => { root.save(); }
         }
@@ -219,7 +220,7 @@ export struct SettingsRow { heading: bool, text: string, icon: image, id: int, d
 export component SettingsFrame inherits Rectangle {
     in property <[SettingsRow]> rows;
     in property <int> selected;
-    in property <string> label: "Settings";
+    in property <string> label: I18n.t("Settings", "Настройки");
     /// Only the user-settings shell opts in. Server and channel editors keep
     /// their inherited layout and content-bar coordinates.
     in property <bool> discord-layout;
@@ -289,11 +290,11 @@ export component SettingsFrame inherits Rectangle {
             content := Rectangle {
                 horizontal-stretch: 2; min-width: root.discord-layout ? 320px : 440px;
                 if root.discord-layout: Rectangle {
-                    y: 0px; height: 48px; background: Theme.panel;
+                    y: 0px; height: 48px; background: ThemeStyle.github-headers ? Theme.raised : Theme.panel;
                     HorizontalLayout {
                         padding-left: 16px; padding-right: 8px;
                         Text { text: root.page-title; color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
-                        Middle { IconButton { icon: @image-url("icons/x.svg"); label: "Close " + root.label; size: 32px; glyph: 18px; clicked => { root.close(); } } }
+                        Middle { IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close ", "Закрыть ") + root.label; size: 32px; glyph: 18px; clicked => { root.close(); } } }
                     }
                     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
                 }
@@ -318,7 +319,7 @@ export component SettingsFrame inherits Rectangle {
                     HorizontalLayout {
                         alignment: center;
                         IconButton {
-                            icon: @image-url("icons/x.svg"); label: "Close " + root.label; size: 36px; glyph: 18px; radius: 18px;
+                            icon: @image-url("icons/x.svg"); label: I18n.t("Close ", "Закрыть ") + root.label; size: 36px; glyph: 18px; radius: 18px;
                             fill: Theme.raised; clicked => { root.close(); }
                         }
                     }
@@ -339,15 +340,25 @@ export component SettingsCard inherits Rectangle {
     Rectangle { background: #000000b3; opacity: root.motion; }
     TouchArea { clicked => { root.close(); } }
     Rectangle {
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
         width: min(ClientStyle.settings-width, root.width - root.margin);
         height: min(ClientStyle.settings-height, root.height - root.margin);
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
-        border-radius: 12px; border-width: 1px; border-color: Theme.edge;
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
+        border-radius: ThemeStyle.card-radius; border-width: ThemeStyle.border-width; border-color: Theme.edge;
         // The shadow shows once the card is open: a card this large costs
         // a blurred image as large to draw again each frame it grows.
-        drop-shadow-blur: 24px; drop-shadow-color: root.motion == 1 ? #00000080 : transparent; drop-shadow-offset-y: 8px;
+        drop-shadow-blur: Popup.shadow-blur(24px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000080, root.motion >= 0.999);
+        drop-shadow-offset-y: 8px;
         Rectangle {
-            border-radius: 12px; clip: true;
+            border-radius: ThemeStyle.card-radius; clip: true;
+            if ThemeStyle.fluent-elevation: Rectangle {
+                y: 0px; width: parent.width; height: 1px; z: 5;
+                background: Theme.overlay.with-alpha(0.08);
+            }
             @children
         }
     }
@@ -373,33 +384,33 @@ export component SettingsScreen inherits Rectangle {
     callback refresh-devices;
     callback refresh-game-activity;
     property <[SettingsRow]> with-discord: [
-        { heading: true, text: "SETTINGS" },
-        { text: "My account", icon: @image-url("icons/user.svg"), id: 0 },
-        { text: "Appearance", icon: @image-url("icons/palette.svg"), id: 7 },
-        { text: "Voice & video", icon: @image-url("icons/headphones.svg"), id: 1 },
-        { text: "Keybinds", icon: @image-url("icons/keyboard.svg"), id: 10 },
-        { text: "Messages", icon: @image-url("icons/message-circle.svg"), id: 2 },
-        { text: "Notifications", icon: @image-url("icons/bell.svg"), id: 3 },
-        { text: "Sounds", icon: @image-url("icons/volume-2.svg"), id: 5 },
-        { text: "Plugins", icon: @image-url("icons/puzzle.svg"), id: 9 },
+        { heading: true, text: I18n.t("SETTINGS", "НАСТРОЙКИ") },
+        { text: I18n.t("My account", "Моя учётная запись"), icon: @image-url("icons/user.svg"), id: 0 },
+        { text: I18n.t("Appearance", "Внешний вид"), icon: @image-url("icons/palette.svg"), id: 7 },
+        { text: I18n.t("Voice & video", "Голос и видео"), icon: @image-url("icons/headphones.svg"), id: 1 },
+        { text: I18n.t("Keybinds", "Горячие клавиши"), icon: @image-url("icons/keyboard.svg"), id: 10 },
+        { text: I18n.t("Messages", "Сообщения"), icon: @image-url("icons/message-circle.svg"), id: 2 },
+        { text: I18n.t("Notifications", "Уведомления"), icon: @image-url("icons/bell.svg"), id: 3 },
+        { text: I18n.t("Sounds", "Звуки"), icon: @image-url("icons/volume-2.svg"), id: 5 },
+        { text: I18n.t("Plugins", "Плагины"), icon: @image-url("icons/puzzle.svg"), id: 9 },
         { text: "Discord", icon: @image-url("icons/discord.svg"), id: 4 },
-        { text: "Game activity", icon: @image-url("icons/play.svg"), id: 8 },
-        { text: "Advanced", icon: @image-url("icons/settings.svg"), id: 6 },
-        { text: "About", icon: @image-url("icons/help-circle.svg"), id: 11 },
+        { text: I18n.t("Game activity", "Игровая активность"), icon: @image-url("icons/play.svg"), id: 8 },
+        { text: I18n.t("Advanced", "Расширенные"), icon: @image-url("icons/settings.svg"), id: 6 },
+        { text: I18n.t("About", "О программе"), icon: @image-url("icons/help-circle.svg"), id: 11 },
     ];
     property <[SettingsRow]> without-discord: [
-        { heading: true, text: "SETTINGS" },
-        { text: "My account", icon: @image-url("icons/user.svg"), id: 0 },
-        { text: "Appearance", icon: @image-url("icons/palette.svg"), id: 7 },
-        { text: "Voice & video", icon: @image-url("icons/headphones.svg"), id: 1 },
-        { text: "Keybinds", icon: @image-url("icons/keyboard.svg"), id: 10 },
-        { text: "Messages", icon: @image-url("icons/message-circle.svg"), id: 2 },
-        { text: "Notifications", icon: @image-url("icons/bell.svg"), id: 3 },
-        { text: "Sounds", icon: @image-url("icons/volume-2.svg"), id: 5 },
-        { text: "Plugins", icon: @image-url("icons/puzzle.svg"), id: 9 },
-        { text: "Game activity", icon: @image-url("icons/play.svg"), id: 8 },
-        { text: "Advanced", icon: @image-url("icons/settings.svg"), id: 6 },
-        { text: "About", icon: @image-url("icons/help-circle.svg"), id: 11 },
+        { heading: true, text: I18n.t("SETTINGS", "НАСТРОЙКИ") },
+        { text: I18n.t("My account", "Моя учётная запись"), icon: @image-url("icons/user.svg"), id: 0 },
+        { text: I18n.t("Appearance", "Внешний вид"), icon: @image-url("icons/palette.svg"), id: 7 },
+        { text: I18n.t("Voice & video", "Голос и видео"), icon: @image-url("icons/headphones.svg"), id: 1 },
+        { text: I18n.t("Keybinds", "Горячие клавиши"), icon: @image-url("icons/keyboard.svg"), id: 10 },
+        { text: I18n.t("Messages", "Сообщения"), icon: @image-url("icons/message-circle.svg"), id: 2 },
+        { text: I18n.t("Notifications", "Уведомления"), icon: @image-url("icons/bell.svg"), id: 3 },
+        { text: I18n.t("Sounds", "Звуки"), icon: @image-url("icons/volume-2.svg"), id: 5 },
+        { text: I18n.t("Plugins", "Плагины"), icon: @image-url("icons/puzzle.svg"), id: 9 },
+        { text: I18n.t("Game activity", "Игровая активность"), icon: @image-url("icons/play.svg"), id: 8 },
+        { text: I18n.t("Advanced", "Расширенные"), icon: @image-url("icons/settings.svg"), id: 6 },
+        { text: I18n.t("About", "О программе"), icon: @image-url("icons/help-circle.svg"), id: 11 },
     ];
     SettingsCard {
         motion: root.motion;
@@ -407,12 +418,12 @@ export component SettingsScreen inherits Rectangle {
         close => { root.close(); }
         SettingsFrame {
             discord-layout: ClientStyle.enabled;
-            page-title: root.settings-section == 0 ? "My Account" : root.settings-section == 1 ? "Voice & Video"
-                : root.settings-section == 2 ? "Messages" : root.settings-section == 3 ? "Notifications"
-                : root.settings-section == 4 ? "Discord" : root.settings-section == 5 ? "Sounds"
-                : root.settings-section == 6 ? "Advanced" : root.settings-section == 7 ? "Appearance"
-                : root.settings-section == 9 ? "Plugins" : root.settings-section == 10 ? "Keybinds"
-                : root.settings-section == 11 ? "About" : "Game Activity";
+            page-title: root.settings-section == 0 ? I18n.t("My Account", "Моя учётная запись") : root.settings-section == 1 ? I18n.t("Voice & Video", "Голос и видео")
+                : root.settings-section == 2 ? I18n.t("Messages", "Сообщения") : root.settings-section == 3 ? I18n.t("Notifications", "Уведомления")
+                : root.settings-section == 4 ? "Discord" : root.settings-section == 5 ? I18n.t("Sounds", "Звуки")
+                : root.settings-section == 6 ? I18n.t("Advanced", "Расширенные") : root.settings-section == 7 ? I18n.t("Appearance", "Внешний вид")
+                : root.settings-section == 9 ? I18n.t("Plugins", "Плагины") : root.settings-section == 10 ? I18n.t("Keybinds", "Горячие клавиши")
+                : root.settings-section == 11 ? I18n.t("About", "О программе") : I18n.t("Game Activity", "Игровая активность");
             account-name: root.account-name; account-initial: root.account-initial;
             account-tint: root.account-tint; account-picture: root.account-picture;
             with-discord: root.discord-build && !root.preview;
@@ -450,7 +461,7 @@ export component AccountSettings inherits VerticalLayout {
     callback edit-profile;
     callback sign-out;
     spacing: 16px;
-    SettingsTitle { text: "My account"; }
+    SettingsTitle { text: I18n.t("My account", "Моя учётная запись"); }
     Rectangle {
         background: Theme.sidebar; border-radius: 8px;
         HorizontalLayout {
@@ -467,19 +478,19 @@ export component AccountSettings inherits VerticalLayout {
     HorizontalLayout {
         spacing: 8px;
         if !root.preview && !root.online: ActionButton {
-            text: "Reconnect"; icon: @image-url("icons/refresh-cw.svg"); enabled: !root.busy;
+            text: I18n.t("Reconnect", "Переподключиться"); icon: @image-url("icons/refresh-cw.svg"); enabled: !root.busy;
             clicked => { root.retry-sync(); }
         }
         if root.discord-linked: ActionButton {
-            text: "Edit profile"; icon: @image-url("icons/user-pen.svg");
+            text: I18n.t("Edit profile", "Редактировать профиль"); icon: @image-url("icons/user-pen.svg");
             clicked => { root.edit-profile(); }
         }
         if root.discord-linked: ActionButton {
-            text: root.has-custom-status ? "Change custom status" : "Set a custom status"; icon: @image-url("icons/smile-plus.svg");
+            text: root.has-custom-status ? I18n.t("Change custom status", "Изменить свой статус") : I18n.t("Set a custom status", "Задать свой статус"); icon: @image-url("icons/smile-plus.svg");
             clicked => { root.set-custom-status(); }
         }
         ActionButton {
-            text: root.preview ? "Back to sign in" : "Sign out"; icon: @image-url("icons/log-out.svg");
+            text: root.preview ? I18n.t("Back to sign in", "Назад ко входу") : I18n.t("Sign out", "Выйти"); icon: @image-url("icons/log-out.svg");
             danger: !root.preview; enabled: !root.busy && !root.sending;
             clicked => { root.sign-out(); }
         }
@@ -503,17 +514,17 @@ component KeyRecorder inherits HorizontalLayout {
         border-width: root.recording ? 2px : 0px; border-color: Theme.accent;
         accessible-role: text;
         accessible-label: root.label;
-        accessible-value: root.recording ? root.recorded-keys : root.keys != "" ? root.keys : "No keybind set";
+        accessible-value: root.recording ? root.recorded-keys : root.keys != "" ? root.keys : I18n.t("No keybind set", "Клавиша не задана");
         Text {
             x: 12px; width: parent.width - 24px; overflow: elide; font-size: 14px;
-            text: root.recording ? (root.recorded-keys != "" ? root.recorded-keys : "Press a key...")
-                : root.keys != "" ? root.keys : "No keybind set";
+            text: root.recording ? (root.recorded-keys != "" ? root.recorded-keys : I18n.t("Press a key...", "Нажмите клавишу..."))
+                : root.keys != "" ? root.keys : I18n.t("No keybind set", "Клавиша не задана");
             color: root.keys != "" && !root.recording ? Theme.text : Theme.muted;
             font-weight: root.keys != "" && !root.recording ? 600 : 400;
         }
     }
     ActionButton {
-        text: root.recording ? "Stop recording" : root.keys == "" ? "Record keybind" : "Edit keybind";
+        text: root.recording ? I18n.t("Stop recording", "Остановить запись") : root.keys == "" ? I18n.t("Record keybind", "Записать клавишу") : I18n.t("Edit keybind", "Изменить клавишу");
         danger: root.recording;
         clicked => { root.record(!root.recording); }
     }
@@ -540,13 +551,13 @@ export component KeybindSettings inherits VerticalLayout {
     spacing: 16px;
     HorizontalLayout {
         spacing: 16px;
-        SettingsTitle { text: "Keybinds"; horizontal-stretch: 1; }
-        Middle { ActionButton { text: "Add a Keybind"; clicked => { root.add(); } } }
+        SettingsTitle { text: I18n.t("Keybinds", "Горячие клавиши"); horizontal-stretch: 1; }
+        Middle { ActionButton { text: I18n.t("Add a Keybind", "Добавить клавишу"); clicked => { root.add(); } } }
     }
-    Label { text: root.note != "" ? root.note : "Keybinds mute, deafen or talk from any app. Add one, choose what it does, and record its keys."; }
+    Label { text: root.note != "" ? root.note : I18n.t("Keybinds mute, deafen or talk from any app. Add one, choose what it does, and record its keys.", "Горячие клавиши выключают микрофон или звук из любого приложения. Добавьте комбинацию, выберите действие и запишите клавиши."); }
     for row[index] in root.rows: Rectangle {
         border-radius: 8px; background: Theme.sunken;
-        accessible-role: groupbox; accessible-label: "Keybind " + (index + 1);
+        accessible-role: groupbox; accessible-label: I18n.t("Keybind ", "Комбинация ") + (index + 1);
         VerticalLayout {
             padding: 16px; spacing: 12px;
             HorizontalLayout {
@@ -554,18 +565,18 @@ export component KeybindSettings inherits VerticalLayout {
                 VerticalLayout {
                     // As wide as the longest action, so rows line up.
                     width: 220px; spacing: 8px; alignment: start;
-                    SettingsHeading { text: "ACTION"; }
+                    SettingsHeading { text: I18n.t("ACTION", "ДЕЙСТВИЕ"); }
                     Picker {
-                        model: ["Unassigned", "Push to Talk (Normal)", "Push to Mute", "Toggle Mute", "Toggle Deafen", "Toggle VAD"];
-                        chosen: row.action; accessible-label: "Action";
+                        model: I18n.ru ? ["Не назначено", "Нажать для разговора", "Нажать для мута", "Перекл. микрофон", "Перекл. звук", "Перекл. активацию голосом"] : ["Unassigned", "Push to Talk (Normal)", "Push to Mute", "Toggle Mute", "Toggle Deafen", "Toggle VAD"];
+                        chosen: row.action; accessible-label: I18n.t("Action", "Действие");
                         selected => { root.action-chosen(index, self.current-index); }
                     }
                 }
                 VerticalLayout {
                     spacing: 8px; horizontal-stretch: 1; alignment: start;
-                    SettingsHeading { text: "KEYBIND"; }
+                    SettingsHeading { text: I18n.t("KEYBIND", "КЛАВИША"); }
                     KeyRecorder {
-                        label: "Keybind"; keys: row.keys; box-width: 180px;
+                        label: I18n.t("Keybind", "Горячая клавиша"); keys: row.keys; box-width: 180px;
                         recording: root.recording == index; recorded-keys: root.recorded-keys;
                         record(on) => { root.record(index, on); }
                     }
@@ -573,7 +584,7 @@ export component KeybindSettings inherits VerticalLayout {
                 VerticalLayout {
                     alignment: start;
                     IconButton {
-                        icon: @image-url("icons/x.svg"); label: "Remove Keybind"; size: 32px; glyph: 16px;
+                        icon: @image-url("icons/x.svg"); label: I18n.t("Remove Keybind", "Удалить клавишу"); size: 32px; glyph: 16px;
                         clicked => { root.remove(index); }
                     }
                 }
@@ -660,7 +671,7 @@ export component VoiceSettings inherits VerticalLayout {
     /// Starts or stops recording the push-to-talk keybind.
     callback record-talk-key(bool);
     spacing: 16px;
-    SettingsTitle { text: "Voice & video"; }
+    SettingsTitle { text: I18n.t("Voice & video", "Голос и видео"); }
     // Each row's two columns take half the width each, whatever is in them:
     // a column starts at its least width and stretches from there, so none
     // has one.
@@ -668,54 +679,54 @@ export component VoiceSettings inherits VerticalLayout {
         spacing: 16px;
         VerticalLayout {
             spacing: 8px; horizontal-stretch: 1; min-width: 0; preferred-width: 0;
-            SettingsHeading { text: "MICROPHONE"; }
-            ComboBox { model: root.microphones; current-index <=> root.microphone-index; enabled: root.microphones.length > 0; accessible-label: "Microphone device"; selected => { root.select-microphone(self.current-index); } }
+            SettingsHeading { text: I18n.t("MICROPHONE", "МИКРОФОН"); }
+            ComboBox { model: root.microphones; current-index <=> root.microphone-index; enabled: root.microphones.length > 0; accessible-label: I18n.t("Microphone device", "Микрофон"); selected => { root.select-microphone(self.current-index); } }
             VolumeSlider {
-                label: "Microphone volume"; value <=> root.microphone-volume;
+                label: I18n.t("Microphone volume", "Громкость микрофона"); value <=> root.microphone-volume;
                 changed => { root.call-volumes-changed(); }
                 committed => { root.preferences-changed(); }
             }
         }
         VerticalLayout {
             spacing: 8px; horizontal-stretch: 1; min-width: 0; preferred-width: 0;
-            SettingsHeading { text: "SPEAKERS"; }
-            ComboBox { model: root.speakers; current-index <=> root.speaker-index; enabled: root.speakers.length > 0; accessible-label: "Speaker device"; selected => { root.select-speaker(self.current-index); } }
+            SettingsHeading { text: I18n.t("SPEAKERS", "ДИНАМИКИ"); }
+            ComboBox { model: root.speakers; current-index <=> root.speaker-index; enabled: root.speakers.length > 0; accessible-label: I18n.t("Speaker device", "Устройство вывода"); selected => { root.select-speaker(self.current-index); } }
             VolumeSlider {
-                label: "Speaker volume"; value <=> root.speaker-volume;
+                label: I18n.t("Speaker volume", "Громкость динамиков"); value <=> root.speaker-volume;
                 changed => { root.call-volumes-changed(); }
                 committed => { root.preferences-changed(); }
             }
         }
     }
-    if root.microphones.length == 0 && root.speakers.length == 0: Label { text: "No audio devices found. Connect one, then refresh."; }
+    if root.microphones.length == 0 && root.speakers.length == 0: Label { text: I18n.t("No audio devices found. Connect one, then refresh.", "Аудиоустройства не найдены. Подключите устройство и обновите список."); }
     HorizontalLayout {
         spacing: 16px;
         VerticalLayout {
             spacing: 8px; horizontal-stretch: 1; min-width: 0; preferred-width: 0; alignment: start;
-            SettingsHeading { text: "CAMERA"; }
-            ComboBox { model: root.cameras; current-index <=> root.camera-index; enabled: root.cameras.length > 0; accessible-label: "Camera device"; selected => { root.select-camera(self.current-index); } }
-            if root.cameras.length == 0: Label { text: "No camera found. Connect one, then refresh."; }
+            SettingsHeading { text: I18n.t("CAMERA", "КАМЕРА"); }
+            ComboBox { model: root.cameras; current-index <=> root.camera-index; enabled: root.cameras.length > 0; accessible-label: I18n.t("Camera device", "Камера"); selected => { root.select-camera(self.current-index); } }
+            if root.cameras.length == 0: Label { text: I18n.t("No camera found. Connect one, then refresh.", "Камера не найдена. Подключите её и обновите список."); }
         }
         VerticalLayout {
             spacing: 8px; horizontal-stretch: 1; min-width: 0; preferred-width: 0;
-            SettingsHeading { text: "PREVIEW"; }
+            SettingsHeading { text: I18n.t("PREVIEW", "ПРЕДПРОСМОТР"); }
             Rectangle {
                 height: self.width * 9 / 16; border-radius: 8px; background: #000000; clip: true;
-                accessible-role: image; accessible-label: root.camera-testing ? "Your camera" : "Camera preview, off";
+                accessible-role: image; accessible-label: root.camera-testing ? I18n.t("Your camera", "Ваша камера") : I18n.t("Camera preview, off", "Предпросмотр камеры (выкл.)");
                 if root.camera-testing: Image { width: parent.width; height: parent.height; source: root.camera-preview; image-fit: contain; }
                 // Black in every theme, as a camera's picture.
                 if !root.camera-testing || root.camera-preview.width == 0: VerticalLayout {
                     alignment: center; spacing: 10px; padding: 12px;
                     Image { height: 30px; source: @image-url("icons/video.svg"); image-fit: contain; colorize: #b5b8c1; }
                     Text {
-                        text: root.camera-note != "" ? root.camera-note : root.camera-testing ? "Starting your camera..." : "Your camera is off.";
+                        text: root.camera-note != "" ? root.camera-note : root.camera-testing ? I18n.t("Starting your camera...", "Запуск камеры...") : I18n.t("Your camera is off.", "Камера выключена.");
                         color: #b5b8c1; font-size: 14px; horizontal-alignment: center; wrap: word-wrap;
                     }
                 }
             }
             HorizontalLayout {
                 ActionButton {
-                    text: root.camera-testing ? "Stop video" : "Test video"; small: true; enabled: root.cameras.length > 0;
+                    text: root.camera-testing ? I18n.t("Stop video", "Выключить видео") : I18n.t("Test video", "Проверить камеру"); small: true; enabled: root.cameras.length > 0;
                     clicked => { root.camera-testing = !root.camera-testing; }
                 }
                 Rectangle { horizontal-stretch: 1; }
@@ -723,91 +734,92 @@ export component VoiceSettings inherits VerticalLayout {
         }
     }
     HorizontalLayout {
-        ActionButton { text: "Refresh devices"; icon: @image-url("icons/refresh-cw.svg"); ghost: true; small: true; clicked => { root.refresh-devices(); } }
+        ActionButton { text: I18n.t("Refresh devices", "Обновить устройства"); icon: @image-url("icons/refresh-cw.svg"); ghost: true; small: true; clicked => { root.refresh-devices(); } }
         Rectangle { horizontal-stretch: 1; }
     }
     Rectangle { height: 1px; background: Theme.line; }
     SettingsSwitch {
-        text: "Turn on your microphone when you join a call";
-        description: "Otherwise you join muted, and unmute when you're ready.";
+        text: I18n.t("Turn on your microphone when you join a call", "Включать микрофон при входе в звонок");
+        description: I18n.t("Otherwise you join muted, and unmute when you're ready.", "Иначе вы будете входить с выключенным микрофоном.");
         checked <=> root.unmute-on-join;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
-        text: "Even out your voice";
-        description: "Keeps your voice steady as you lean towards the microphone or away from it. Whispers and shouts still come through as they are.";
+        text: I18n.t("Even out your voice", "Выравнивать громкость голоса");
+        description: I18n.t("Keeps your voice steady as you lean towards the microphone or away from it. Whispers and shouts still come through as they are.", "Автоматически выравнивает уровень, если вы приближаетесь или отодвигаетесь от микрофона.");
         checked <=> root.level-voice;
         toggled => { root.preferences-changed(); }
     }
     if root.discord: VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "NOISE SUPPRESSION IN DISCORD CALLS"; }
+        SettingsHeading { text: I18n.t("NOISE SUPPRESSION IN DISCORD CALLS", "ШУМОПОДАВЛЕНИЕ В ЗВОНКАХ DISCORD"); }
         Choices {
-            label: "Noise suppression in Discord calls"; options: ["DeepFilterNet", "RNNoise", "Off"];
+            label: I18n.t("Noise suppression in Discord calls", "Шумоподавление в звонках Discord"); options: I18n.ru ? ["DeepFilterNet", "RNNoise", "Выкл."] : ["DeepFilterNet", "RNNoise", "Off"];
             current <=> root.noise-suppression;
             chosen => { root.preferences-changed(); }
         }
-        Label { text: "DeepFilterNet also takes out typing and other sudden noise. RNNoise uses less processing. Off sends your microphone as it is, for a quiet room. A call going on switches straight away."; }
+        Label { text: I18n.t("DeepFilterNet also takes out typing and other sudden noise. RNNoise uses less processing. Off sends your microphone as it is, for a quiet room. A call going on switches straight away.", "DeepFilterNet убирает даже стук клавиш и резкие шумы. RNNoise меньше нагружает процессор. «Выкл.» передаёт чистый сигнал с микрофона. В активном звонке режим меняется сразу."); }
     }
     if root.discord && root.noise-suppression != 2: VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "NOISE SUPPRESSION STRENGTH"; }
+        SettingsHeading { text: I18n.t("NOISE SUPPRESSION STRENGTH", "СИЛА ШУМОПОДАВЛЕНИЯ"); }
         Choices {
-            label: "Noise suppression strength"; options: ["Full", "Medium", "Light"];
+            label: I18n.t("Noise suppression strength", "Сила шумоподавления"); options: I18n.ru ? ["Максимум", "Средняя", "Слабая"] : ["Full", "Medium", "Light"];
             current <=> root.noise-strength;
             chosen => { root.preferences-changed(); }
         }
-        Label { text: "Full takes out the most noise, but can cut off giggles and breathy laughs. Medium and Light leave a little of the room's sound in, which can sound more natural, and let a little more noise through."; }
+        Label { text: I18n.t("Full takes out the most noise, but can cut off giggles and breathy laughs. Medium and Light leave a little of the room's sound in, which can sound more natural, and let a little more noise through.", "«Максимум» глушит больше всего шума, но может приглушать тихий смех. «Средняя» и «Слабая» звучат естественнее, оставляя немного фона комнаты."); }
     }
     if root.discord: VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "SOUNDBOARD VOLUME"; }
+        SettingsHeading { text: I18n.t("SOUNDBOARD VOLUME", "ГРОМКОСТЬ ЗВУКОВОЙ ПАНЕЛИ"); }
         VolumeSlider {
-            label: "Soundboard volume"; value <=> root.soundboard-volume; maximum: 100;
+            label: I18n.t("Soundboard volume", "Громкость звуковой панели"); value <=> root.soundboard-volume; maximum: 100;
             committed(value) => { root.soundboard-volume-committed(value); }
         }
-        Label { text: "How loud soundboard sounds play in Discord calls, yours and everyone else's. Discord keeps it for all your devices."; }
+        Label { text: I18n.t("How loud soundboard sounds play in Discord calls, yours and everyone else's. Discord keeps it for all your devices.", "Громкость звуков звуковой панели в звонках Discord — ваших и чужих. Настройка синхронизируется с аккаунтом Discord."); }
     }
     if root.discord: VerticalLayout {
         spacing: 8px;
         init => { root.entrance-sounds-wanted(); }
-        SettingsHeading { text: "ENTRANCE SOUNDS"; }
+        SettingsHeading { text: I18n.t("ENTRANCE SOUNDS", "ЗВУКИ ПРИ ВХОДЕ"); }
         HorizontalLayout {
             spacing: 8px;
             Picker {
                 width: 200px; model: root.entrance-servers; chosen: root.entrance-server;
-                accessible-label: "Entrance sound for";
+                accessible-label: I18n.t("Entrance sound for", "Звук входа для");
                 selected => { root.entrance-server = self.current-index; root.entrance-server-chosen(self.current-index); }
             }
             Rectangle {
                 horizontal-stretch: 1; min-width: 0; height: 36px; border-radius: 8px; background: Theme.sunken;
-                accessible-role: text; accessible-label: "Entrance sound";
-                accessible-value: root.entrance-sound != "" ? root.entrance-sound : "None";
+                accessible-role: text; accessible-label: I18n.t("Entrance sound", "Звук входа");
+                accessible-value: root.entrance-sound != "" ? root.entrance-sound : I18n.t("None", "Нет");
                 Text {
                     x: 12px; width: parent.width - 24px; overflow: elide; font-size: 14px;
-                    text: root.entrance-sound != "" ? root.entrance-sound : "None";
+                    text: root.entrance-sound != "" ? root.entrance-sound : I18n.t("None", "Нет");
                     color: root.entrance-sound != "" ? Theme.text : Theme.muted;
                 }
             }
             choose := ActionButton {
-                text: "Choose"; enabled: root.nitro;
+                text: I18n.t("Choose", "Выбрать"); enabled: root.nitro;
                 clicked => { chooser.show(); }
             }
             if root.entrance-sound != "": ActionButton {
-                text: "Remove"; ghost: true;
+                text: I18n.t("Remove", "Убрать"); ghost: true;
                 clicked => { root.choose-entrance-sound(""); }
             }
         }
         Label {
-            text: root.nitro ? "Plays to everyone in a voice channel or DM call as you join it, outside stage channels. A server's own comes before the one for all servers."
-                : "Entrance sounds play to everyone as you join a voice channel. They need Nitro.";
+            text: root.nitro ? I18n.t("Plays to everyone in a voice channel or DM call as you join it, outside stage channels. A server's own comes before the one for all servers.", "Проигрывается для всех участников при входе в голосовой канал или звонок (кроме трибун). Настройка сервера имеет приоритет.")
+                : I18n.t("Entrance sounds play to everyone as you join a voice channel. They need Nitro.", "Звуки при входе проигрываются всем в голосовом канале. Требуется Nitro.");
         }
         chooser := PopupWindow {
             x: choose.x + choose.width - self.width; y: choose.y + choose.height + 6px;
             width: board.width; height: board.height;
             close-policy: PopupClosePolicy.close-on-click-outside;
             board := Soundboard {
-                title: "Choose an entrance sound"; extras: false; verb: "Choose";
+                y: self.slide;
+                title: I18n.t("Choose an entrance sound", "Выберите звук входа"); extras: false; verb: I18n.t("Choose", "Выбрать");
                 rows: root.entrance-rows; emoji-font: root.emoji-font;
                 play(id) => { root.choose-entrance-sound(id); chooser.close(); }
                 close => { chooser.close(); }
@@ -815,61 +827,82 @@ export component VoiceSettings inherits VerticalLayout {
         }
     }
     if root.discord: SettingsSwitch {
-        text: "Take out your room's echo in Discord calls";
-        description: "For a bare or echoey room that makes your voice sound far away. Uses a little more processing, and your voice goes out 10 ms later.";
+        text: I18n.t("Take out your room's echo in Discord calls", "Подавлять эхо комнаты в звонках Discord");
+        description: I18n.t("For a bare or echoey room that makes your voice sound far away. Uses a little more processing, and your voice goes out 10 ms later.", "Для помещений с эхом. Незначительно повышает нагрузку на процессор и добавляет 10 мс задержки.");
         checked <=> root.dereverb;
         toggled => { root.preferences-changed(); }
     }
     VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "INPUT MODE"; }
+        SettingsHeading { text: I18n.t("INPUT MODE", "РЕЖИМ ВВОДА"); }
         Choices {
-            label: "Input mode"; options: ["Voice activity", "Push to talk"];
+            label: I18n.t("Input mode", "Режим ввода"); options: I18n.ru ? ["Активация по голосу", "Режим рации"] : ["Voice activity", "Push to talk"];
             current <=> root.input-mode;
             chosen => { root.preferences-changed(); }
         }
         Label {
-            text: root.input-mode == 0 ? "Yapfast sends your voice when it hears you speak."
-                : "Yapfast sends your microphone only while you hold a key.";
+            text: root.input-mode == 0 ? I18n.t("Yapfast sends your voice when it hears you speak.", "Yapfast передаёт звук, когда слышит вашу речь.")
+                : I18n.t("Yapfast sends your microphone only while you hold a key.", "Yapfast включает микрофон только пока вы удерживаете клавишу.");
         }
     }
     if root.input-mode == 1: VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "PUSH TO TALK KEYBIND"; }
+        SettingsHeading { text: I18n.t("PUSH TO TALK KEYBIND", "КЛАВИША РАЦИИ"); }
         KeyRecorder {
-            label: "Push to talk keybind"; keys: root.talk-key;
+            label: I18n.t("Push to talk keybind", "Клавиша режима рации"); keys: root.talk-key;
             recording: root.talk-recording; recorded-keys: root.recorded-keys;
             record(on) => { root.record-talk-key(on); }
         }
         Label {
-            text: root.talk-recording ? "Press the keys to hold while you talk, then let go. Escape stops without changing it."
-                : root.talk-key == "" ? "Push to talk is on, but no keybind is set, so your microphone sends nothing."
+            text: root.talk-recording ? I18n.t("Press the keys to hold while you talk, then let go. Escape stops without changing it.", "Нажмите клавиши для удержания во время речи и отпустите. Escape отменит запись.")
+                : root.talk-key == "" ? I18n.t("Push to talk is on, but no keybind is set, so your microphone sends nothing.", "Режим рации включён, но клавиша не задана — микрофон ничего не передаёт.")
                 : root.talk-note;
         }
     }
     if root.input-mode == 1: VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "PUSH TO TALK RELEASE DELAY"; }
+        SettingsHeading { text: I18n.t("PUSH TO TALK RELEASE DELAY", "ЗАДЕРЖКА ОТПУСКАНИЯ РАЦИИ"); }
         VolumeSlider {
-            label: "Push to talk release delay"; value <=> root.talk-delay; maximum: 2000; step: 10; full-mark: false;
-            shown: self.value >= 1000 ? (self.value / 1000).to-fixed(2) + " s" : self.value + " ms";
+            label: I18n.t("Push to talk release delay", "Задержка отпускания рации"); value <=> root.talk-delay; maximum: 2000; step: 10; full-mark: false;
+            shown: self.value >= 1000 ? (self.value / 1000).to-fixed(2) + I18n.t(" s", " с") : self.value + I18n.t(" ms", " мс");
             committed => { root.preferences-changed(); }
         }
-        Label { text: "How long your microphone keeps sending after you let go of the key, so the end of a word isn't cut off."; }
+        Label { text: I18n.t("How long your microphone keeps sending after you let go of the key, so the end of a word isn't cut off.", "Как долго микрофон продолжает передачу после отпускания клавиши, чтобы не обрезать конец фразы."); }
     }
     if root.discord && root.input-mode == 0: VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "INPUT SENSITIVITY IN DISCORD CALLS"; }
+        SettingsHeading { text: I18n.t("INPUT SENSITIVITY IN DISCORD CALLS", "ЧУВСТВИТЕЛЬНОСТЬ ВВОДА В DISCORD"); }
         SensitivitySlider {
-            label: "Input sensitivity"; value <=> root.sensitivity;
+            label: I18n.t("Input sensitivity", "Чувствительность ввода"); value <=> root.sensitivity;
             level: root.gate-level; sending: root.gate-sending;
             committed => { root.preferences-changed(); }
         }
         Label {
             text: root.gate-meter-note != "" ? root.gate-meter-note
-                : "Yapfast sends your voice when it's louder than the handle, and other sounds when they're 18 dB louder still. The bar is your microphone after noise suppression and at its volume, as Yapfast hears it to decide.";
+                : I18n.t("Yapfast sends your voice when it's louder than the handle, and other sounds when they're 18 dB louder still. The bar is your microphone after noise suppression and at its volume, as Yapfast hears it to decide.", "Yapfast передаёт речь, когда она громче порога, а посторонние звуки — когда они ещё на 18 дБ громче. Шкала показывает сигнал микрофона после шумоподавления.");
         }
     }
+}
+
+/// A custom visual/layout theme in Appearance's `CUSTOM THEMES` grid.
+export struct UiThemeCard {
+    id: string,
+    name: string,
+    tagline: string,
+    style-kind: int,
+    rail: color,
+    sidebar: color,
+    chat: color,
+    raised: color,
+    accent: color,
+    text: color,
+    muted: color,
+    panel-gap: length,
+    panel-radius: length,
+    button-radius: length,
+    border-width: length,
+    left-bar: bool,
+    avatar-round: bool,
 }
 
 /// A theme as Appearance offers it: its name, and the colours of its preview.
@@ -896,6 +929,198 @@ export struct ThemeColour {
     wrong: bool,
 }
 
+// A custom UI theme card showing structural geometry (gaps, radius, borders,
+// channel indicator strips, avatar silhouette) alongside its signature palette.
+component UiThemeTile inherits Rectangle {
+    in property <UiThemeCard> card;
+    in property <bool> current;
+    callback choose();
+    border-radius: 10px;
+    border-width: root.current || focus.has-focus ? 2px : 1px;
+    border-color: root.current || focus.has-focus ? Theme.accent : ThemeStyle.accent-headings && pointer.has-hover ? Theme.accent : pointer.has-hover ? Theme.faint : Theme.line;
+    background: pointer.has-hover ? Theme.hover : transparent;
+    animate background, border-color { duration: Theme.quick; }
+    preview := Rectangle {
+        property <length> g: min(4px, root.card.panel-gap * 0.65);
+        property <length> r: root.card.panel-radius > 0px ? min(6px, max(2px, root.card.panel-radius * 0.45)) : 0px;
+        property <length> bw: root.card.border-width > 0px ? 1px : 0px;
+        property <color> rim: root.card.muted.with-alpha(0.35);
+        x: 8px + Popup.hover-shift(pointer.has-hover) * 0.4;
+        y: 8px + Popup.hover-lift(pointer.has-hover);
+        width: parent.width - 16px; height: 80px;
+        border-radius: 6px; clip: true;
+        background: self.g > 0px ? root.card.rail.darker(0.4) : root.card.chat;
+        transform-scale: Popup.hover-row-scale(pointer.has-hover);
+        animate x, y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+        animate transform-scale { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: AnimConfig.hover-style == 5 ? ease-out-back : ease-out-expo; }
+        if Popup.hover-accent-sweep(true): Rectangle {
+            x: (parent.width - self.width) / 2; y: parent.height - 2px; height: 2px; z: 5;
+            width: Popup.hover-accent-sweep(pointer.has-hover) ? parent.width - 12px : 0px;
+            border-radius: 1px; background: Theme.accent;
+            animate width { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+        }
+        // Rail island or docked strip.
+        rail-box := Rectangle {
+            x: preview.g; y: preview.g;
+            width: 15px; height: parent.height - 2 * preview.g;
+            background: root.card.rail; border-radius: preview.r;
+            border-width: preview.bw; border-color: preview.rim;
+            // Midnight macOS traffic-light dots.
+            if root.card.style-kind == 4: HorizontalLayout {
+                x: 2px; y: 3px; height: 4px; spacing: 1.5px; alignment: start;
+                Rectangle { width: 3px; height: 3px; border-radius: 1.5px; background: #ff5f56; }
+                Rectangle { width: 3px; height: 3px; border-radius: 1.5px; background: #ffbd2e; }
+                Rectangle { width: 3px; height: 3px; border-radius: 1.5px; background: #27c93f; }
+            }
+            for index in 3: Rectangle {
+                x: 3px;
+                y: (root.card.style-kind == 4 ? 11px : 6px) + index * 13px;
+                width: 9px; height: 9px;
+                border-radius: root.card.style-kind == 5 ? 0px : root.card.style-kind == 3 ? 4.5px : index == 0 ? 3px : 4.5px;
+                background: index == 0 ? root.card.accent : root.card.raised;
+                border-width: root.card.style-kind == 5 ? 1px : 0px;
+                border-color: root.card.accent;
+            }
+        }
+        // Sidebar card or docked column with distinct indicator styling.
+        side-box := Rectangle {
+            x: preview.g * 2 + rail-box.width; y: preview.g;
+            width: 40px; height: parent.height - 2 * preview.g;
+            background: root.card.sidebar; border-radius: preview.r;
+            border-width: preview.bw; border-color: preview.rim;
+            // System24 embedded TUI header bar inside sidebar.
+            if root.card.style-kind == 5: Rectangle {
+                x: 0px; y: 0px; width: parent.width; height: 8px;
+                background: root.card.rail;
+                Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: preview.rim; }
+                Rectangle { x: 3px; y: 2.5px; width: 16px; height: 2px; background: root.card.accent; }
+            }
+            for index in 4: Rectangle {
+                x: 4px; y: (root.card.style-kind == 5 ? 11px : 7px) + index * 11px; width: 32px; height: 8px;
+                border-radius: root.card.button-radius >= 12px ? 4px : root.card.button-radius == 0px ? 0px : 2px;
+                background: index == 1 ? root.card.raised : transparent;
+                // Dark+ IDE accent category bar.
+                if index == 0 && root.card.style-kind == 1: Rectangle {
+                    x: 3px; y: 2px; width: 14px; height: 3px;
+                    background: root.card.accent;
+                }
+                // DiscordNight full-height sharp accent stripe, or Midnight dot, or left bar.
+                if index == 1 && root.card.style-kind == 2: Rectangle {
+                    x: 0px; y: 0px; width: 2px; height: parent.height;
+                    background: root.card.accent;
+                }
+                if index == 1 && root.card.style-kind == 4: Rectangle {
+                    x: 2px; y: 2.5px; width: 3px; height: 3px; border-radius: 1.5px;
+                    background: root.card.accent;
+                }
+                if index == 1 && root.card.style-kind != 2 && root.card.style-kind != 4 && root.card.left-bar: Rectangle {
+                    x: 0px; y: 1px; width: 2px; height: 6px;
+                    background: root.card.accent;
+                }
+                if !(index == 0 && root.card.style-kind == 1): Rectangle {
+                    x: root.card.style-kind == 4 ? 7px : root.card.left-bar ? 5px : 3px; y: 2px; height: 4px;
+                    border-radius: root.card.button-radius == 0px ? 0px : 2px;
+                    width: index == 1 ? 21px : 16px + mod(index, 2) * 5px;
+                    background: index == 1 ? root.card.text : root.card.muted;
+                }
+            }
+            // Spotify Discord elevated Now Playing dock at sidebar bottom.
+            if root.card.style-kind == 3: Rectangle {
+                x: 3px; y: parent.height - 14px; width: parent.width - 6px; height: 11px;
+                border-radius: 3px; background: root.card.raised;
+                border-width: 1px; border-color: preview.rim;
+                if root.card.style-kind == 3: Rectangle { x: 0px; y: 0px; width: parent.width; height: 1.5px; background: root.card.accent; }
+                Rectangle { x: 3px; y: 3px; width: 6px; height: 6px; border-radius: 3px; background: root.card.accent; }
+                Rectangle { x: 11px; y: 4.5px; width: 16px; height: 2.5px; border-radius: 1px; background: root.card.text; }
+            }
+        }
+        // Main chat surface card with square or rounded avatars and theme signature chrome.
+        chat-box := Rectangle {
+            x: preview.g * 3 + rail-box.width + side-box.width; y: preview.g;
+            width: max(40px, parent.width - self.x - preview.g);
+            height: parent.height - 2 * preview.g;
+            background: root.card.chat; border-radius: preview.r;
+            border-width: preview.bw; border-color: preview.rim;
+            // System24 aligned TUI title bar inside chat card.
+            if root.card.style-kind == 5: Rectangle {
+                x: 0px; y: 0px; width: parent.width; height: 8px;
+                background: root.card.rail;
+                Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: preview.rim; }
+                Rectangle { x: 4px; y: 2.5px; width: 22px; height: 2px; background: root.card.accent; }
+            }
+            // DiscordNight monolith header accent bar.
+            if root.card.style-kind == 2: Rectangle {
+                x: 0px; y: 9px; width: parent.width; height: 1.5px;
+                background: root.card.accent;
+            }
+            for index in 2: Rectangle {
+                x: 6px;
+                y: (root.card.style-kind == 5 || root.card.style-kind == 2 ? 14px : 7px) + index * 19px;
+                width: parent.width - 12px; height: 14px;
+                Rectangle {
+                    x: 0px; y: 1px; width: 10px; height: 10px;
+                    border-radius: 5px;
+                    background: index == 0 ? root.card.accent : root.card.muted;
+                }
+                Rectangle { x: 14px; y: 1px; width: min(parent.width - 16px, index == 0 ? 22px : 16px); height: 4px; border-radius: preview.bw > 0px && root.card.button-radius == 0px ? 0px : 2px; background: root.card.text; }
+                // Dark+ IDE bordered code snippet box or normal message body line.
+                if !(index == 1 && root.card.style-kind == 1): Rectangle {
+                    x: 14px; y: 8px;
+                    width: min(parent.width - 16px, index == 0 ? 48px : 36px); height: 3px;
+                    border-radius: preview.bw > 0px && root.card.button-radius == 0px ? 0px : 1.5px;
+                    background: root.card.muted;
+                }
+                if index == 1 && root.card.style-kind == 1: Rectangle {
+                    x: 14px; y: 7px; width: min(parent.width - 16px, 42px); height: 6px;
+                    border-radius: 1.5px; background: root.card.raised;
+                    border-width: 1px; border-color: root.card.accent.with-alpha(0.6);
+                }
+            }
+            Rectangle {
+                x: 6px; y: parent.height - 16px; width: parent.width - 12px; height: 11px;
+                border-radius: root.card.button-radius >= 12px || root.card.style-kind == 4 ? 5.5px : min(4px, root.card.button-radius);
+                background: root.card.raised;
+                border-width: preview.bw;
+                border-color: preview.rim;
+                Rectangle {
+                    x: parent.width - 11px; y: 2px; width: 7px; height: 7px;
+                    border-radius: root.card.button-radius >= 12px || root.card.style-kind == 4 ? 3.5px : min(2px, root.card.button-radius);
+                    background: root.card.accent;
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        x: 10px; y: preview.y + preview.height + 6px; width: parent.width - 20px; height: 32px; spacing: 6px;
+        VerticalLayout {
+            alignment: center; spacing: 1px; horizontal-stretch: 1;
+            Text {
+                text: root.card.name; color: root.current ? Theme.text : Theme.secondary; font-size: 13px;
+                font-weight: root.current ? 700 : 600; overflow: elide;
+            }
+            Text {
+                text: root.card.tagline; color: Theme.muted; font-size: 11px; overflow: elide;
+            }
+        }
+        if root.current: Middle {
+            Image { width: 16px; height: 16px; source: @image-url("icons/check.svg"); colorize: Theme.accent; image-fit: contain; }
+        }
+    }
+    focus := FocusScope {
+        accessible-role: button;
+        accessible-label: root.current ? root.card.name + I18n.t(" UI theme, chosen", " — тема интерфейса, выбрана") : root.card.name + I18n.t(" UI theme", " — тема интерфейса");
+        accessible-action-default => { root.choose(); }
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" { root.choose(); return accept; }
+            return reject;
+        }
+        pointer := TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.choose(); }
+        }
+    }
+}
+
 // A theme to choose: a small window drawn in its own colours, with its name
 // below. The current one has an accent ring and a check; the person's own
 // themes have a pencil that edits them.
@@ -906,12 +1131,23 @@ component ThemeTile inherits Rectangle {
     callback edit();
     border-radius: 10px;
     border-width: root.current || focus.has-focus ? 2px : 1px;
-    border-color: root.current || focus.has-focus ? Theme.accent : pointer.has-hover ? Theme.faint : Theme.line;
+    border-color: root.current || focus.has-focus ? Theme.accent : ThemeStyle.accent-headings && pointer.has-hover ? Theme.accent : pointer.has-hover ? Theme.faint : Theme.line;
     background: pointer.has-hover ? Theme.hover : transparent;
     animate background, border-color { duration: Theme.quick; }
     preview := Rectangle {
-        x: 8px; y: 8px; width: parent.width - 16px; height: 78px;
+        x: 8px + Popup.hover-shift(pointer.has-hover) * 0.4;
+        y: 8px + Popup.hover-lift(pointer.has-hover);
+        width: parent.width - 16px; height: 78px;
         border-radius: 6px; clip: true; background: root.card.chat;
+        transform-scale: Popup.hover-row-scale(pointer.has-hover);
+        animate x, y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+        animate transform-scale { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: AnimConfig.hover-style == 5 ? ease-out-back : ease-out-expo; }
+        if Popup.hover-accent-sweep(true): Rectangle {
+            x: (parent.width - self.width) / 2; y: parent.height - 2px; height: 2px; z: 5;
+            width: Popup.hover-accent-sweep(pointer.has-hover) ? parent.width - 12px : 0px;
+            border-radius: 1px; background: Theme.accent;
+            animate width { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+        }
         // The rail with three servers, the first selected.
         Rectangle {
             x: 0px; width: 16px; background: root.card.rail;
@@ -954,7 +1190,7 @@ component ThemeTile inherits Rectangle {
     }
     focus := FocusScope {
         accessible-role: button;
-        accessible-label: root.current ? root.card.name + ", chosen" : root.card.name;
+        accessible-label: root.current ? root.card.name + I18n.t(", chosen", ", выбрана") : root.card.name;
         accessible-action-default => { root.choose(); }
         key-pressed(event) => {
             if event.text == " " || event.text == "\n" { root.choose(); return accept; }
@@ -967,7 +1203,7 @@ component ThemeTile inherits Rectangle {
     }
     if root.card.custom: IconButton {
         x: parent.width - 8px - self.width; y: preview.y + preview.height + 6px; height: 24px;
-        icon: @image-url("icons/pencil.svg"); label: "Edit " + root.card.name; size: 24px; glyph: 14px;
+        icon: @image-url("icons/pencil.svg"); label: I18n.t("Edit ", "Редактировать ") + root.card.name; size: 24px; glyph: 14px;
         clicked => { root.edit(); }
     }
 }
@@ -987,7 +1223,7 @@ component ThemeColourRow inherits HorizontalLayout {
     VerticalLayout {
         alignment: center; horizontal-stretch: 1;
         Text { text: root.colour.name; color: Theme.text; font-size: 14px; overflow: elide; }
-        if root.colour.wrong: Text { text: "Not a colour"; color: Theme.danger; font-size: 12px; overflow: elide; }
+        if root.colour.wrong: Text { text: I18n.t("Not a colour", "Некорректный цвет"); color: Theme.danger; font-size: 12px; overflow: elide; }
     }
     Middle {
         TextField {
@@ -1006,6 +1242,9 @@ component ThemeColourRow inherits HorizontalLayout {
 export component AppearanceSettings inherits VerticalLayout {
     callback preferences-changed();
     in-out property <bool> show-nameplates;
+    in-out property <int> language: 0;
+    in property <[UiThemeCard]> ui-themes;
+    in property <string> ui-theme-id: "default";
     in property <[ThemeCard]> themes;
     in property <string> theme-id;
     /// The editor, while it's open: the colours, the name, whether the theme
@@ -1019,6 +1258,7 @@ export component AppearanceSettings inherits VerticalLayout {
     in property <[string]> starts;
     in property <int> start-index;
     in property <bool> can-save;
+    callback choose-ui-theme(string);
     callback choose-theme(string);
     callback new-theme();
     callback edit-theme(string);
@@ -1034,13 +1274,36 @@ export component AppearanceSettings inherits VerticalLayout {
     in property <bool> title-bar-choice;
     callback title-bar-toggled();
     spacing: 16px;
-    SettingsTitle { text: "Appearance"; }
+    SettingsTitle { text: I18n.t("Appearance", "Внешний вид"); }
+    if !root.editor: VerticalLayout {
+        spacing: 10px;
+        SettingsHeading { text: I18n.t("CUSTOM THEMES", "ТЕМЫ ИНТЕРФЕЙСА"); }
+        Text {
+            text: I18n.t("Visual themes change window layout, fonts, buttons, avatars and indicators. Selecting one applies its signature palette, which you can customize below.", "Темы оформления меняют компоновку окна, шрифты, кнопки, аватары и индикаторы. Выбор темы также применяет её фирменную палитру, которую можно настроить ниже.");
+            color: Theme.muted; font-size: 13px; wrap: word-wrap;
+        }
+        Rectangle {
+            property <length> gap: 12px;
+            property <int> columns: max(1, floor((self.width + self.gap) / (164px + self.gap)));
+            property <length> card-width: (self.width - (self.columns - 1) * self.gap) / self.columns;
+            property <length> card-height: 132px;
+            height: ceil(root.ui-themes.length / self.columns) * (self.card-height + self.gap) - self.gap;
+            accessible-role: list; accessible-label: I18n.t("Custom UI themes", "Темы интерфейса");
+            for card[index] in root.ui-themes: UiThemeTile {
+                x: mod(index, parent.columns) * (parent.card-width + parent.gap);
+                y: floor(index / parent.columns) * (parent.card-height + parent.gap);
+                width: parent.card-width; height: parent.card-height;
+                card: card; current: card.id == root.ui-theme-id;
+                choose => { root.choose-ui-theme(card.id); }
+            }
+        }
+    }
     if !root.editor: VerticalLayout {
         spacing: 8px;
         HorizontalLayout {
-            SettingsHeading { text: "THEME"; vertical-alignment: center; horizontal-stretch: 1; }
+            SettingsHeading { text: I18n.t("COLOUR PALETTE", "ЦВЕТОВАЯ ПАЛИТРА"); vertical-alignment: center; horizontal-stretch: 1; }
             ActionButton {
-                text: "New theme"; small: true; icon: @image-url("icons/circle-plus.svg");
+                text: I18n.t("New theme", "Новая палитра"); small: true; icon: @image-url("icons/circle-plus.svg");
                 clicked => { root.new-theme(); }
             }
         }
@@ -1051,7 +1314,7 @@ export component AppearanceSettings inherits VerticalLayout {
             property <length> card-width: (self.width - (self.columns - 1) * self.gap) / self.columns;
             property <length> card-height: 124px;
             height: ceil(root.themes.length / self.columns) * (self.card-height + self.gap) - self.gap;
-            accessible-role: list; accessible-label: "Themes";
+            accessible-role: list; accessible-label: I18n.t("Colour palettes", "Цветовые палитры");
             for card[index] in root.themes: ThemeTile {
                 x: mod(index, parent.columns) * (parent.card-width + parent.gap);
                 y: floor(index / parent.columns) * (parent.card-height + parent.gap);
@@ -1063,53 +1326,63 @@ export component AppearanceSettings inherits VerticalLayout {
         }
     }
     if !root.editor && root.title-bar-choice: SettingsSwitch {
-        text: "Use the system title bar";
-        description: "Your desktop draws the window's title bar and buttons, as on its other windows. Off, Yapfast draws its own.";
+        text: I18n.t("Use the system title bar", "Системный заголовок окна");
+        description: I18n.t("Your desktop draws the window's title bar and buttons, as on its other windows. Off, Yapfast draws its own.", "Использовать стандартную рамку и кнопки окна ОС вместо собственной.");
         checked <=> root.system-title-bar;
         toggled => { root.title-bar-toggled(); }
     }
     if !root.editor: VerticalLayout {
+        spacing: 8px;
+        SettingsHeading { text: I18n.t("LANGUAGE", "ЯЗЫК"); }
+        Choices {
+            label: I18n.t("Language", "Язык");
+            options: ["English", "Русский"];
+            current <=> root.language;
+            chosen => { root.preferences-changed(); }
+        }
+    }
+    if !root.editor: VerticalLayout {
         spacing: 12px;
-        SettingsHeading { text: "PROFILES"; }
+        SettingsHeading { text: I18n.t("PROFILES", "ПРОФИЛИ"); }
         SettingsSwitch {
-            text: "Play profile effects";
-            description: "The animations some people put over their profile cards.";
+            text: I18n.t("Play profile effects", "Эффекты профилей");
+            description: I18n.t("The animations some people put over their profile cards.", "Анимации поверх карточек профиля.");
             checked <=> Looks.profile-effects;
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
-            text: "Show avatar decorations";
-            description: "The pictures around people's avatars.";
+            text: I18n.t("Show avatar decorations", "Украшения аватаров");
+            description: I18n.t("The pictures around people's avatars.", "Декоративные рамки вокруг аватаров пользователей.");
             checked <=> Looks.decorations;
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
-            text: "Show nameplates";
-            description: "The pictures Discord members equip behind their rows in the member list and on your account card.";
+            text: I18n.t("Show nameplates", "Показывать плашки профиля");
+            description: I18n.t("The pictures Discord members equip behind their rows in the member list and on your account card.", "Фоновые баннеры строк участников в списке и на карточке аккаунта.");
             checked <=> root.show-nameplates;
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
-            text: "Animate decorations and nameplates";
-            description: "They play when pointed at, as in Discord. Off, they hold still.";
+            text: I18n.t("Animate decorations and nameplates", "Анимировать украшения и плашки");
+            description: I18n.t("They play when pointed at, as in Discord. Off, they hold still.", "Воспроизводятся при наведении курсора. При выключении остаются статичными.");
             checked <=> Looks.moving;
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
-            text: "Show name styles";
-            description: "The fonts and colours people give their display names.";
+            text: I18n.t("Show name styles", "Стили отображаемых имён");
+            description: I18n.t("The fonts and colours people give their display names.", "Шрифты и цвета, которые пользователи задают своим именам.");
             checked <=> Looks.name-styles;
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
-            text: "Show server tags";
-            description: "The tag and its badge beside people's names.";
+            text: I18n.t("Show server tags", "Показывать теги серверов");
+            description: I18n.t("The tag and its badge beside people's names.", "Тег и значок гильдии рядом с именем пользователя.");
             checked <=> Looks.server-tags;
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
-            text: "Show profile frames";
-            description: "The frames some people put around their profile cards.";
+            text: I18n.t("Show profile frames", "Показывать рамки профиля");
+            description: I18n.t("The frames some people put around their profile cards.", "Декоративные рамки вокруг карточек профиля.");
             checked <=> Looks.profile-frames;
             toggled => { root.preferences-changed(); }
         }
@@ -1119,33 +1392,33 @@ export component AppearanceSettings inherits VerticalLayout {
         spacing: 16px;
         VerticalLayout {
             spacing: 8px;
-            SettingsHeading { text: root.editing-saved ? "EDIT THEME" : "NEW THEME"; }
+            SettingsHeading { text: root.editing-saved ? I18n.t("EDIT THEME", "РЕДАКТИРОВАНИЕ ТЕМЫ") : I18n.t("NEW THEME", "НОВАЯ ТЕМА"); }
             HorizontalLayout {
                 spacing: 8px;
                 TextField {
-                    text <=> root.theme-name; placeholder: "Name"; label: "Theme name"; min-height: 36px; text-size: 15px;
+                    text <=> root.theme-name; placeholder: I18n.t("Name", "Название"); label: I18n.t("Theme name", "Название темы"); min-height: 36px; text-size: 15px;
                     accepted => { root.save-theme(); }
                 }
-                ActionButton { text: "Save"; primary: true; enabled: root.can-save; clicked => { root.save-theme(); } }
-                ActionButton { text: "Cancel"; clicked => { root.cancel-theme(); } }
+                ActionButton { text: I18n.t("Save", "Сохранить"); primary: true; enabled: root.can-save; clicked => { root.save-theme(); } }
+                ActionButton { text: I18n.t("Cancel", "Отмена"); clicked => { root.cancel-theme(); } }
             }
         }
         if !root.editing-saved: VerticalLayout {
             spacing: 8px;
-            SettingsHeading { text: "START FROM"; }
+            SettingsHeading { text: I18n.t("START FROM", "ВЗЯТЬ ЗА ОСНОВУ"); }
             ComboBox {
-                model: root.starts; current-index: root.start-index; accessible-label: "Start from";
+                model: root.starts; current-index: root.start-index; accessible-label: I18n.t("Start from", "Базовая палитра");
                 selected => { root.start-chosen(self.current-index); }
             }
         }
         SettingsSwitch {
-            text: "Dark"; description: "Drop-down lists and scroll bars draw dark to match.";
+            text: I18n.t("Dark", "Тёмная тема"); description: I18n.t("Drop-down lists and scroll bars draw dark to match.", "Системные списки и полосы прокрутки отображаются в тёмном стиле.");
             checked <=> root.theme-dark; toggled(dark) => { root.dark-toggled(dark); }
         }
         VerticalLayout {
             spacing: 8px;
-            SettingsHeading { text: "COLOURS"; }
-            Label { text: "Each as #rgb, #rrggbb or #rrggbbaa. The window shows a change as you type it."; }
+            SettingsHeading { text: I18n.t("COLOURS", "ЦВЕТА"); }
+            Label { text: I18n.t("Each as #rgb, #rrggbb or #rrggbbaa. The window shows a change as you type it.", "Формат #rgb, #rrggbb или #rrggbbaa. Изменения применяются по мере ввода."); }
             // Two columns when they fit, read down.
             Rectangle {
                 property <int> columns: self.width >= 520px ? 2 : 1;
@@ -1154,7 +1427,7 @@ export component AppearanceSettings inherits VerticalLayout {
                 property <length> cell-width: (self.width - (self.columns - 1) * self.gap) / self.columns;
                 property <int> rows: ceil(root.colours.length / self.columns);
                 height: self.rows * self.row-height;
-                accessible-role: list; accessible-label: "Colours";
+                accessible-role: list; accessible-label: I18n.t("Colours", "Цвета");
                 for row[index] in root.colours: ThemeColourRow {
                     x: floor(index / parent.rows) * (parent.cell-width + parent.gap);
                     y: mod(index, parent.rows) * parent.row-height;
@@ -1167,7 +1440,7 @@ export component AppearanceSettings inherits VerticalLayout {
         if root.editing-saved: HorizontalLayout {
             alignment: start;
             ActionButton {
-                text: form.confirming ? "Delete it for good" : "Delete theme"; danger: true; small: true;
+                text: form.confirming ? I18n.t("Delete it for good", "Удалить навсегда") : I18n.t("Delete theme", "Удалить тему"); danger: true; small: true;
                 icon: @image-url("icons/trash-2.svg");
                 clicked => {
                     if form.confirming { root.delete-theme(); } else { form.confirming = true; }
@@ -1198,11 +1471,11 @@ export component MessageSettings inherits VerticalLayout {
     in property <bool> discord;
     callback preferences-changed;
     spacing: 16px;
-    SettingsTitle { text: "Messages"; }
+    SettingsTitle { text: I18n.t("Messages", "Сообщения"); }
     // A message as the chosen text size and clock show it.
     Rectangle {
         border-radius: 8px; border-width: 1px; border-color: Theme.line;
-        accessible-role: groupbox; accessible-label: "Preview";
+        accessible-role: groupbox; accessible-label: I18n.t("Preview", "Предпросмотр");
         HorizontalLayout {
             padding: 16px; spacing: 16px;
             VerticalLayout { alignment: start; Avatar { initial: "S"; tint: #c0679a; } }
@@ -1210,81 +1483,81 @@ export component MessageSettings inherits VerticalLayout {
                 spacing: 3px; horizontal-stretch: 1;
                 HorizontalLayout {
                     spacing: 8px;
-                    Text { text: "Sam"; color: Theme.text; font-size: root.message-font-size; font-weight: 700; }
+                    Text { text: I18n.t("Sam", "Сэм"); color: Theme.text; font-size: root.message-font-size; font-weight: 700; }
                     Text { text: (root.twelve-hour-clock ? "9:41" : "21:41") + (root.clock-seconds ? ":05" : "") + (root.twelve-hour-clock ? " PM" : ""); color: Theme.muted; font-size: root.message-font-size - 3px; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; }
                 }
-                Text { text: "Thinking co-op after nine, if people are up for it."; color: Theme.text; font-size: root.message-font-size; wrap: word-wrap; }
+                Text { text: I18n.t("Thinking co-op after nine, if people are up for it.", "Думаю поиграть в кооп после девяти, если кто-нибудь захочет."); color: Theme.text; font-size: root.message-font-size; wrap: word-wrap; }
             }
         }
     }
     VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "TEXT SIZE"; }
+        SettingsHeading { text: I18n.t("TEXT SIZE", "РАЗМЕР ТЕКСТА"); }
         Choices {
-            label: "Text size"; options: ["Small", "Default", "Large"];
+            label: I18n.t("Text size", "Размер текста"); options: I18n.ru ? ["Мелкий", "Обычный", "Крупный"] : ["Small", "Default", "Large"];
             current <=> root.text-size;
             chosen => { root.preferences-changed(); }
         }
     }
     VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "CLOCK"; }
+        SettingsHeading { text: I18n.t("CLOCK", "ФОРМАТ ВРЕМЕНИ"); }
         Choices {
-            label: "Clock"; options: ["24-hour", "12-hour"];
+            label: I18n.t("Clock", "Часы"); options: I18n.ru ? ["24-часовой", "12-часовой"] : ["24-hour", "12-hour"];
             current: root.twelve-hour-clock ? 1 : 0;
             chosen(index) => { root.twelve-hour-clock = index == 1; root.preferences-changed(); }
         }
         SettingsSwitch {
-            text: "Show seconds";
-            description: "Message times show them, as 21:41:05.";
+            text: I18n.t("Show seconds", "Показывать секунды");
+            description: I18n.t("Message times show them, as 21:41:05.", "Отображать секунды во времени сообщений, например 21:41:05.");
             checked <=> root.clock-seconds;
             toggled => { root.preferences-changed(); }
         }
-        SettingsHeading { text: "DATE FORMAT"; }
+        SettingsHeading { text: I18n.t("DATE FORMAT", "ФОРМАТ ДАТЫ"); }
         Choices {
-            label: "DATE FORMAT"; options: ["Day/Month/Year", "Month/Day/Year", "Year-Month-Day"];
+            label: I18n.t("DATE FORMAT", "ФОРМАТ ДАТЫ"); options: I18n.ru ? ["День/Месяц/Год", "Месяц/День/Год", "Год-Месяц-День"] : ["Day/Month/Year", "Month/Day/Year", "Year-Month-Day"];
             current: root.date-format >= 0 ? root.date-format : root.twelve-hour-clock ? 1 : 0;
             chosen(index) => { root.date-format = index; root.preferences-changed(); }
         }
     }
     VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "PLAY GIFS, EMOJI AND STICKERS"; }
+        SettingsHeading { text: I18n.t("PLAY GIFS, EMOJI AND STICKERS", "АНИМАЦИЯ GIF, ЭМОДЗИ И СТИКЕРОВ"); }
         Choices {
-            label: "Play GIFs, emoji and stickers"; options: ["While Yapfast is focused", "Always", "Never"];
+            label: I18n.t("Play GIFs, emoji and stickers", "Воспроизведение GIF, эмодзи и стикеров"); options: I18n.ru ? ["Когда окно активно", "Всегда", "Никогда"] : ["While Yapfast is focused", "Always", "Never"];
             current <=> root.animate;
             chosen => { root.preferences-changed(); }
         }
     }
     Rectangle { height: 1px; background: Theme.line; }
     SettingsSwitch {
-        text: "Show link previews";
-        description: "Cards for links, videos and bots under messages. Linked pictures still show.";
+        text: I18n.t("Show link previews", "Предпросмотр ссылок");
+        description: I18n.t("Cards for links, videos and bots under messages. Linked pictures still show.", "Карточки ссылок, видео и ботов под сообщениями. Картинки по ссылкам остаются видны.");
         checked <=> root.link-previews;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
-        text: "Collapse long messages";
-        description: "Long messages and code show their first lines, with Show more to see the rest.";
+        text: I18n.t("Collapse long messages", "Сворачивать длинные сообщения");
+        description: I18n.t("Long messages and code show their first lines, with Show more to see the rest.", "Длинные тексты и код показывают первые строки с кнопкой «Показать полностью».");
         checked <=> root.collapse-long;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
-        text: "Show boost gems";
-        description: "A gem by the name of each member boosting their Discord server, in the member list.";
+        text: I18n.t("Show boost gems", "Значки буста сервера");
+        description: I18n.t("A gem by the name of each member boosting their Discord server, in the member list.", "Кристалл рядом с именем бустеров в списке участников.");
         checked <=> root.boost-gems;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
-        text: "Mention people you reply to";
-        description: "They get notified of your reply. Switch it for one reply with @ On on the reply bar.";
+        text: I18n.t("Mention people you reply to", "Упоминать при ответе");
+        description: I18n.t("They get notified of your reply. Switch it for one reply with @ On on the reply bar.", "Автор исходного сообщения получит уведомление. Можно переключать отдельно для каждого ответа.");
         checked <=> root.reply-ping;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
-        text: "Remove tracking from links you send";
-        description: "Takes out tags like utm_source and fbclid, and share ids from YouTube, Spotify and X. The links still go to the same page.";
+        text: I18n.t("Remove tracking from links you send", "Очищать метки отслеживания в ссылках");
+        description: I18n.t("Takes out tags like utm_source and fbclid, and share ids from YouTube, Spotify and X. The links still go to the same page.", "Удаляет utm_source, fbclid и параметры шеринга YouTube, Spotify и X перед отправкой.");
         checked <=> root.strip-tracking;
         toggled => { root.preferences-changed(); }
     }
@@ -1300,26 +1573,26 @@ export component NotificationSettings inherits VerticalLayout {
     in property <bool> discord;
     callback preferences-changed;
     spacing: 16px;
-    SettingsTitle { text: "Notifications"; }
+    SettingsTitle { text: I18n.t("Notifications", "Уведомления"); }
     SettingsSwitch {
-        text: "Show desktop notifications";
-        description: "For new messages while Yapfast isn't in front. "
-            + (root.matrix && root.discord ? "Each Discord server's notification settings and your Matrix notification rules decide"
-                : root.matrix ? "Your Matrix notification rules decide" : "Each Discord server's notification settings decide")
-            + " which: usually DMs and mentions. Clicking one opens the conversation.";
+        text: I18n.t("Show desktop notifications", "Системные уведомления");
+        description: I18n.t("For new messages while Yapfast isn't in front. ", "Для новых сообщений, когда окно Yapfast не в фокусе. ")
+            + (root.matrix && root.discord ? I18n.t("Each Discord server's notification settings and your Matrix notification rules decide", "Какие именно (обычно ЛС и упоминания), определяют настройки серверов Discord и правила Matrix")
+                : root.matrix ? I18n.t("Your Matrix notification rules decide", "Какие именно (обычно ЛС и упоминания), определяют правила уведомлений Matrix") : I18n.t("Each Discord server's notification settings decide", "Какие именно (обычно ЛС и упоминания), определяют настройки уведомлений серверов Discord"))
+            + I18n.t(" which: usually DMs and mentions. Clicking one opens the conversation.", ". Клик по уведомлению открывает беседу.");
         checked <=> root.notifications;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
-        text: "Show what messages say";
-        description: "Off shows only who wrote and where, for a screen others can see.";
+        text: I18n.t("Show what messages say", "Показывать текст сообщений");
+        description: I18n.t("Off shows only who wrote and where, for a screen others can see.", "Если выключено, в уведомлении видны только автор и канал.");
         checked <=> root.notification-text;
         enabled: root.notifications;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
-        text: "Flash the taskbar";
-        description: "For a message that notifies while Yapfast isn't in front. The window's title counts mentions and DMs waiting either way.";
+        text: I18n.t("Flash the taskbar", "Мигать иконкой на панели задач");
+        description: I18n.t("For a message that notifies while Yapfast isn't in front. The window's title counts mentions and DMs waiting either way.", "При новом уведомлении, когда окно неактивно. Счётчик в заголовке работает в любом случае.");
         checked <=> root.flash-taskbar;
         toggled => { root.preferences-changed(); }
     }
@@ -1339,28 +1612,28 @@ export component SoundSettings inherits VerticalLayout {
     callback each-changed(int, int);
     /// Plays a sound by its index in `names`, as it's set.
     callback play(int);
-    property <[string]> names: ["Someone joins the call", "Someone leaves the call", "Muting", "Unmuting", "Deafening", "Undeafening", "A message", "A mention", "Someone starts watching a stream", "Someone stops watching a stream", "Someone starts streaming", "Someone stops streaming"];
+    property <[string]> names: I18n.ru ? ["Кто-то входит в звонок", "Кто-то выходит из звонка", "Выключение микрофона", "Включение микрофона", "Выключение звука", "Включение звука", "Новое сообщение", "Упоминание", "Кто-то начал смотреть стрим", "Кто-то перестал смотреть стрим", "Кто-то запустил стрим", "Кто-то остановил стрим"] : ["Someone joins the call", "Someone leaves the call", "Muting", "Unmuting", "Deafening", "Undeafening", "A message", "A mention", "Someone starts watching a stream", "Someone stops watching a stream", "Someone starts streaming", "Someone stops streaming"];
     spacing: 16px;
-    SettingsTitle { text: "Sounds"; }
-    Label { text: "Yapfast plays these as you and others join and leave a call, as you mute and deafen, as others start and stop streaming, as they start and stop watching your stream or the one you watch, and for messages that notify, except in the conversation in front of you. They play on the speakers chosen for calls."; }
+    SettingsTitle { text: I18n.t("Sounds", "Звуки"); }
+    Label { text: I18n.t("Yapfast plays these as you and others join and leave a call, as you mute and deafen, as others start and stop streaming, as they start and stop watching your stream or the one you watch, and for messages that notify, except in the conversation in front of you. They play on the speakers chosen for calls.", "Звуки событий звонка, стримов и уведомлений (кроме открытого сейчас чата). Проигрываются через выбранные в настройках звонков динамики."); }
     VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "SOUND SET"; }
+        SettingsHeading { text: I18n.t("SOUND SET", "НАБОР ЗВУКОВ"); }
         Choices {
-            label: "Sound set"; options: ["New Kalimba", "Felt piano", "Soft marimba", "Mellow Rhodes", "Glow", "Flute"];
+            label: I18n.t("Sound set", "Набор звуков"); options: I18n.ru ? ["Калимба", "Мягкое пианино", "Маримба", "Родес-пиано", "Сияние", "Флейта"] : ["New Kalimba", "Felt piano", "Soft marimba", "Mellow Rhodes", "Glow", "Flute"];
             max-width: 520px;
             current <=> root.sound-set;
             chosen => { root.preferences-changed(); root.play(0); }
         }
     }
     VolumeSlider {
-        label: "Volume"; maximum: 200;
+        label: I18n.t("Volume", "Громкость"); maximum: 200;
         value <=> root.volume;
         committed => { root.preferences-changed(); root.play(6); }
     }
     SettingsSwitch {
-        text: "Adjust each sound";
-        description: "Set how loud each one is, as a share of the volume above. 0% turns a sound off.";
+        text: I18n.t("Adjust each sound", "Громкость каждого звука");
+        description: I18n.t("Set how loud each one is, as a share of the volume above. 0% turns a sound off.", "Отдельная настройка в процентах от общей громкости. 0% отключает звук.");
         checked <=> root.adjust-each;
         toggled => { root.preferences-changed(); }
     }
@@ -1372,7 +1645,7 @@ export component SoundSettings inherits VerticalLayout {
                 label: name; maximum: 100; value: root.each[index]; horizontal-stretch: 1;
                 committed(value) => { root.each-changed(index, value); root.play(index); }
             }
-            Middle { IconButton { icon: @image-url("icons/play.svg"); label: "Play " + name; clicked => { root.play(index); } } }
+            Middle { IconButton { icon: @image-url("icons/play.svg"); label: I18n.t("Play ", "Прослушать: ") + name; clicked => { root.play(index); } } }
         }
     }
 }
@@ -1391,70 +1664,76 @@ export component AdvancedSettings inherits VerticalLayout {
     in-out property <bool> developer-mode;
     in-out property <bool> start-on-sign-in;
     in property <bool> autostart-available;
+    in property <string> autostart-note;
     in-out property <bool> discord-links;
     in property <bool> discord-links-available;
     callback preferences-changed;
     callback restart;
     spacing: 16px;
-    SettingsTitle { text: "Advanced"; }
+    SettingsTitle { text: I18n.t("Advanced", "Расширенные"); }
 
     if root.autostart-available: SettingsSwitch {
-        text: "Start when you sign in";
-        description: "Yapfast starts in the system tray when you sign in to your computer, so messages and calls reach you.";
+        text: I18n.t("Start when you sign in", "Запускать при входе в систему");
+        description: I18n.t("Yapfast starts in the system tray when you sign in to your computer, so messages and calls reach you.", "Yapfast запускается свёрнутым в системный трей при входе в систему.");
         checked <=> root.start-on-sign-in;
         toggled => { root.preferences-changed(); }
     }
+    if root.autostart-available && root.autostart-note != "": Label {
+        text: root.autostart-note;
+        font-size: 12px;
+        color: Theme.loud;
+    }
     if root.discord-links-available: SettingsSwitch {
-        text: "Open Discord links in Yapfast";
-        description: "discord:// links from other apps and shortcuts open here instead of Discord. Turning it off gives them back to the app that had them.";
+        text: I18n.t("Open Discord links in Yapfast", "Открывать ссылки Discord в Yapfast");
+        description: I18n.t("discord:// links from other apps and shortcuts open here instead of Discord. Turning it off gives them back to the app that had them.", "Перехватывать ссылки discord:// из других приложений. Выключение вернёт обработчик по умолчанию.");
         checked <=> root.discord-links;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
-        text: "Close to tray";
+        text: I18n.t("Close to tray", "Сворачивать в трей при закрытии");
         description: root.tray-available
-            ? "Closing the window keeps Yapfast running in the system tray, with any call. Quit from the tray icon's menu."
-            : "No system tray is running, so closing the window quits Yapfast.";
+            ? I18n.t("Closing the window keeps Yapfast running in the system tray, with any call. Quit from the tray icon's menu.", "При закрытии окна Yapfast остаётся работать в трее вместе со звонком. Полный выход — через меню в трее.")
+            : I18n.t("No system tray is running, so closing the window quits Yapfast.", "Системный трей недоступен, поэтому закрытие окна завершает программу.");
         checked <=> root.close-to-tray;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
-        text: "Allow multiple windows";
-        description: "Starting Yapfast while it runs opens another Yapfast, with its own window and tray icon. Off, it brings the open window forward.";
+        text: I18n.t("Allow multiple windows", "Разрешить несколько окон");
+        description: I18n.t("Starting Yapfast while it runs opens another Yapfast, with its own window and tray icon. Off, it brings the open window forward.", "Повторный запуск открывает отдельное окно вместо активации текущего.");
         checked <=> root.multiple-windows;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
-        text: "Render with the GPU";
-        description: "Hardware acceleration. Off, Yapfast draws on the processor, which uses about half the memory.";
+        text: I18n.t("Render with the GPU", "Аппаратное ускорение (GPU)");
+        description: I18n.t("Hardware acceleration. Off, Yapfast draws on the processor, which uses about half the memory.", "Отрисовка на видеокарте. При выключении используется процессор (примерно вдвое меньше ОЗУ).");
         checked <=> root.gpu-rendering;
         toggled => { root.preferences-changed(); }
     }
     if root.gpu-rendering != root.gpu-running: HorizontalLayout {
         spacing: 12px;
         Label {
-            text: "Yapfast switches to " + (root.gpu-rendering ? "the GPU" : "the processor") + " when it restarts. Restarting leaves any call.";
+            text: I18n.t("Yapfast switches to ", "После перезапуска отрисовка переключится на ") + (root.gpu-rendering ? I18n.t("the GPU", "видеокарту (GPU)") : I18n.t("the processor", "процессор (CPU)")) + I18n.t(" when it restarts. Restarting leaves any call.", ". Перезапуск прервёт активный звонок.");
             vertical-alignment: center; horizontal-stretch: 1;
         }
         ActionButton {
-            text: "Restart Yapfast"; icon: @image-url("icons/refresh-cw.svg");
+            text: I18n.t("Restart Yapfast", "Перезапустить Yapfast"); icon: @image-url("icons/refresh-cw.svg");
             clicked => { root.restart(); }
         }
     }
     SettingsSwitch {
-        text: "Encode streams with the GPU";
-        description: "Screen sharing uses the graphics card's video encoder, which takes almost no processor time and looks better at low bitrates. Off, or without one, Yapfast encodes on the processor.";
+        text: I18n.t("Encode streams with the GPU", "Кодировать трансляции на GPU");
+        description: I18n.t("Screen sharing uses the graphics card's video encoder, which takes almost no processor time and looks better at low bitrates. Off, or without one, Yapfast encodes on the processor.", "Демонстрация экрана использует аппаратный кодер видеокарты с минимальной нагрузкой на CPU.");
         checked <=> root.gpu-encoding;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
-        text: "Developer Mode";
-        description: "Menus offer Copy ID for servers, channels and people, which helps when you write apps that use the Discord API.";
+        text: I18n.t("Developer Mode", "Режим разработчика");
+        description: I18n.t("Menus offer Copy ID for servers, channels and people, which helps when you write apps that use the Discord API.", "Добавляет пункт «Копировать ID» в контекстные меню серверов, каналов, сообщений и пользователей.");
         checked <=> root.developer-mode;
         toggled => { root.preferences-changed(); }
     }
     Label {
-        text: "Icons from Solar by 480 Design (CC BY 4.0), many of them adapted, and from Lucide (ISC).";
+        text: I18n.t("Icons from Solar by 480 Design (CC BY 4.0), many of them adapted, and from Lucide (ISC).", "Иконки: Solar от 480 Design (CC BY 4.0, с доработками) и Lucide (ISC).");
         font-size: 12px; color: Theme.faint;
     }
 }
@@ -1471,7 +1750,7 @@ export component DiscordLinkSettings inherits VerticalLayout {
     callback open-discord-captcha;
     spacing: 16px;
     SettingsTitle { text: "Discord"; }
-    Label { text: "Link your Discord account to see its servers and DMs in Yapfast, and join its calls. The login stays on this computer, in the system's credential store."; }
+    Label { text: I18n.t("Link your Discord account to see its servers and DMs in Yapfast, and join its calls. The login stays on this computer, in the system's credential store.", "Привяжите аккаунт Discord, чтобы видеть серверы, личные сообщения и заходить в звонки. Данные входа хранятся локально в хранилище учётных данных системы."); }
     DiscordLinkPanel {
         phase: root.link-phase; code: root.link-code; name: root.link-name; note: root.link-note;
         begin => { root.link-discord(); }
@@ -1480,73 +1759,133 @@ export component DiscordLinkSettings inherits VerticalLayout {
     }
 }
 
-// A detected game's local name and executable.
-export struct GameExecutable { executable: string, text: string }
-
-/// A detected or configured application for activity sharing.
+/// A detected game, media source, or custom activity entry in priority order.
 export struct DetectedAppRow {
     id: string,
     name: string,
-    executable: string,
+    subtitle: string,
+    kind: string,
+    icon-url: string,
+    icon-image: image,
+    /// `0` Game, `1` Music, `2` Watch/Stream, `3` Competing, `4` Custom.
+    fallback-kind: int,
     running: bool,
     enabled: bool,
-    is-primary: bool,
-    priority: int,
+    removable: bool,
 }
 
-// Settings: detected games, per-app toggles, deterministic preview and Rich Presence.
+component ActivityRowIcon inherits Rectangle {
+    in property <string> icon-url;
+    in property <image> icon-image;
+    in property <int> fallback-kind;
+    in property <bool> running;
+    in property <color> ring: Theme.raised;
+    property <image> loaded: root.icon-url != "" ? PictureStore.picture(root.icon-url, PictureStore.revision) : @image-url("");
+    function request() {
+        if root.icon-url != "" && root.icon-image.width == 0 && root.loaded.width == 0 {
+            PictureStore.request(root.icon-url);
+        }
+    }
+    init => { root.request(); }
+    changed icon-url => { root.request(); }
+    changed loaded => { root.request(); }
+    width: 36px; height: 36px;
+    Rectangle {
+        x: 0px; y: 2px; width: 32px; height: 32px;
+        border-radius: 6px; clip: true;
+        background: Theme.sunken;
+        if root.icon-image.width > 0: Image {
+            source: root.icon-image; width: 32px; height: 32px; image-fit: cover;
+        }
+        if root.icon-image.width == 0 && root.loaded.width > 0: Image {
+            source: root.loaded; width: 32px; height: 32px; image-fit: cover;
+        }
+        if root.icon-image.width == 0 && root.loaded.width == 0: Image {
+            source: root.fallback-kind == 1 ? @image-url("icons/music.svg")
+                : root.fallback-kind == 2 ? @image-url("icons/tv.svg")
+                : root.fallback-kind == 3 ? @image-url("icons/trophy.svg")
+                : root.fallback-kind == 4 ? @image-url("icons/pen.svg")
+                : @image-url("icons/gamepad.svg");
+            width: 18px; height: 18px; image-fit: contain;
+            colorize: root.running ? Theme.accent : Theme.muted;
+        }
+    }
+    // Live status dot at bottom-right of the activity icon.
+    Rectangle {
+        x: 24px; y: 24px; width: 12px; height: 12px; border-radius: 6px;
+        background: root.ring;
+        Rectangle {
+            x: 2px; y: 2px; width: 8px; height: 8px; border-radius: 4px;
+            background: root.running ? Theme.live : Theme.muted;
+        }
+    }
+}
+
+// Settings: unified activity priority, preview, and optional Custom Activity builder.
 export component GameActivitySettings inherits VerticalLayout {
     /// The Discord account shares the game it plays, as its settings say.
     in property <bool> shown;
     in property <bool> linked;
     in property <bool> preview;
-    in property <[GameExecutable]> executables;
     in property <[DetectedAppRow]> detected-apps;
     in property <ActivityRow> preview-activity;
     in property <bool> has-preview-activity;
-    in property <string> preview-status: "ACTIVE (LOCAL)";
+    in property <string> preview-status: I18n.t("ACTIVE (LOCAL)", "АКТИВНО (ЛОКАЛЬНО)");
     in property <int> active-scenario: 0;
 
-    callback toggled(bool);
-    callback save(int, string, string) -> bool;
-    callback remove(int);
-    callback toggle-app(string, bool);
-    callback set-primary-app(string);
-    callback remove-app(string);
-    callback select-scenario(int);
+    in property <bool> custom-activity-plugin;
+    in-out property <bool> custom-activity-enabled;
+    in-out property <int> custom-activity-kind;
+    in-out property <string> custom-activity-name;
+    in-out property <string> custom-activity-details;
+    in-out property <string> custom-activity-state;
+    in-out property <string> custom-activity-large-image;
+    in-out property <string> custom-activity-large-text;
+    in-out property <string> custom-activity-small-image;
+    in-out property <string> custom-activity-small-text;
+    in-out property <string> custom-activity-stream-url;
+    in-out property <bool> custom-activity-elapsed;
 
-    private property <string> executable-draft;
-    private property <string> text-draft;
-    private property <bool> invalid-game;
-    private property <int> editing-game: -1;
+    callback toggled(bool);
+    callback toggle-app(string, bool);
+    callback remove-app(string);
+    callback reorder-activity(int, int);
+    callback select-scenario(int);
+    callback save-custom-activity(bool, int, string, string, string, string, string, string, string, string, bool) -> bool;
+    callback clear-custom-activity();
+
+    private property <int> drag-from: -1;
+    private property <int> drag-insert: -1;
+    private property <length> drag-pointer-y: 0px;
+    private property <bool> invalid-custom;
 
     spacing: 16px;
-    SettingsTitle { text: "Game activity"; }
+    SettingsTitle { text: I18n.t("Game activity", "Игровая активность"); }
     SettingsSwitch {
-        text: "Share the game you play";
-        description: "Yapfast looks for games among the programs running, and on Linux takes the Rich Presence games send. Your Discord account keeps this setting, so it's the same in Discord's apps.";
+        text: I18n.t("Share the game you play", "Показывать текущую игру");
+        description: I18n.t("Yapfast looks for games among the programs running, and takes the Rich Presence games send. Your Discord account keeps this setting, so it's the same in Discord's apps.", "Yapfast определяет запущенные игры и принимает Rich Presence. Настройка синхронизируется с аккаунтом Discord.");
         checked: root.shown;
         controlled: true;
         enabled: root.linked || root.preview;
-        locked-tip: root.linked || root.preview ? "" : "Link a Discord account first.";
+        locked-tip: root.linked || root.preview ? "" : I18n.t("Link a Discord account first.", "Сначала привяжите аккаунт Discord.");
         toggled(shown) => { root.toggled(shown); }
     }
 
-    SettingsHeading { text: "RICH PRESENCE PREVIEW"; }
+    SettingsHeading { text: I18n.t("RICH PRESENCE PREVIEW", "ПРЕДПРОСМОТР СТАТУСА АКТИВНОСТИ"); }
     if !root.shown: Rectangle {
         background: Theme.raised;
-        border-radius: 8px;
+        border-radius: min(8px, ThemeStyle.card-radius);
         HorizontalLayout {
             padding: 12px; spacing: 8px;
             Middle {
                 Image { source: @image-url("icons/triangle-alert.svg"); width: 16px; height: 16px; colorize: Theme.secondary; }
             }
-            Text { text: "Activity sharing is paused because 'Share the game you play' is turned off."; color: Theme.muted; font-size: 13px; vertical-alignment: center; }
+            Text { text: I18n.t("Activity sharing is paused because 'Share the game you play' is turned off.", "Показ активности приостановлен, так как опция «Показывать текущую игру» выключена."); color: Theme.muted; font-size: 13px; vertical-alignment: center; }
         }
     }
     if root.shown && root.has-preview-activity: Rectangle {
         background: Theme.raised;
-        border-radius: 8px;
+        border-radius: min(8px, ThemeStyle.card-radius);
         VerticalLayout {
             padding: 12px; spacing: 10px;
             HorizontalLayout {
@@ -1554,7 +1893,7 @@ export component GameActivitySettings inherits VerticalLayout {
                 Middle {
                     Rectangle {
                         width: 8px; height: 8px; border-radius: 4px;
-                        background: root.preview-status == "Sent to Discord" ? #43b581 : #f0b232;
+                        background: root.preview-status == I18n.t("Sent to Discord", "Отправлено в Discord") ? #43b581 : #f0b232;
                     }
                 }
                 Text { text: root.preview-status; color: Theme.muted; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; }
@@ -1568,141 +1907,327 @@ export component GameActivitySettings inherits VerticalLayout {
     }
     if root.shown && !root.has-preview-activity: Rectangle {
         background: Theme.raised;
-        border-radius: 8px;
+        border-radius: min(8px, ThemeStyle.card-radius);
         HorizontalLayout {
             padding: 12px; spacing: 8px;
-            if root.preview-status == "Update pending": Middle {
+            if root.preview-status == I18n.t("Update pending", "Ожидается обновление"): Middle {
                 Rectangle {
                     width: 8px; height: 8px; border-radius: 4px;
                     background: #f0b232;
                 }
             }
-            Text { text: root.preview-status == "Update pending" ? root.preview-status : "No game or media activity currently active."; color: Theme.muted; font-size: 13px; vertical-alignment: center; }
+            Text { text: root.preview-status == I18n.t("Update pending", "Ожидается обновление") ? root.preview-status : I18n.t("No game or media activity currently active.", "Сейчас нет активной игры или медиа."); color: Theme.muted; font-size: 13px; vertical-alignment: center; }
         }
     }
 
     if root.preview: VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "PREVIEW TEST SCENARIOS"; }
-        Label { text: "Select a deterministic scenario to preview Rich Presence states, or Live Auto for real system detection."; }
+        SettingsHeading { text: I18n.t("PREVIEW TEST SCENARIOS", "ТЕСТОВЫЕ СЦЕНАРИИ ПРЕДПРОСМОТРА"); }
+        Label { text: I18n.t("Select a deterministic scenario to preview Rich Presence states, or Live Auto for real system detection.", "Выберите сценарий предпросмотра Rich Presence или «Авто» для реального определения."); }
         VerticalLayout {
             spacing: 6px;
             HorizontalLayout {
                 spacing: 6px;
-                ActionButton { text: "Live Auto"; small: true; primary: root.active-scenario == 0; clicked => { root.select-scenario(0); } }
+                ActionButton { text: I18n.t("Live Auto", "Авто"); small: true; primary: root.active-scenario == 0; clicked => { root.select-scenario(0); } }
                 ActionButton { text: "1: Minecraft"; small: true; primary: root.active-scenario == 1; clicked => { root.select-scenario(1); } }
-                ActionButton { text: "2: 3 Games"; small: true; primary: root.active-scenario == 2; clicked => { root.select-scenario(2); } }
-                ActionButton { text: "3: Selective"; small: true; primary: root.active-scenario == 3; clicked => { root.select-scenario(3); } }
-                ActionButton { text: "4: Disabled"; small: true; primary: root.active-scenario == 4; clicked => { root.select-scenario(4); } }
+                ActionButton { text: I18n.t("2: 3 Games", "2: 3 игры"); small: true; primary: root.active-scenario == 2; clicked => { root.select-scenario(2); } }
+                ActionButton { text: I18n.t("3: Selective", "3: Выборочно"); small: true; primary: root.active-scenario == 3; clicked => { root.select-scenario(3); } }
+                ActionButton { text: I18n.t("4: Disabled", "4: Выкл."); small: true; primary: root.active-scenario == 4; clicked => { root.select-scenario(4); } }
                 Rectangle { horizontal-stretch: 1; }
             }
             HorizontalLayout {
                 spacing: 6px;
-                ActionButton { text: "5: Music Play"; small: true; primary: root.active-scenario == 5; clicked => { root.select-scenario(5); } }
-                ActionButton { text: "6: Music Pause"; small: true; primary: root.active-scenario == 6; clicked => { root.select-scenario(6); } }
-                ActionButton { text: "7: Game + Music"; small: true; primary: root.active-scenario == 7; clicked => { root.select-scenario(7); } }
-                ActionButton { text: "8: Party 2/5"; small: true; primary: root.active-scenario == 8; clicked => { root.select-scenario(8); } }
-                ActionButton { text: "9: Missing Art"; small: true; primary: root.active-scenario == 9; clicked => { root.select-scenario(9); } }
-                ActionButton { text: "10: None"; small: true; primary: root.active-scenario == 10; clicked => { root.select-scenario(10); } }
+                ActionButton { text: I18n.t("5: Music Play", "5: Музыка"); small: true; primary: root.active-scenario == 5; clicked => { root.select-scenario(5); } }
+                ActionButton { text: I18n.t("6: Music Pause", "6: Пауза"); small: true; primary: root.active-scenario == 6; clicked => { root.select-scenario(6); } }
+                ActionButton { text: I18n.t("7: Game + Music", "7: Игра + Музыка"); small: true; primary: root.active-scenario == 7; clicked => { root.select-scenario(7); } }
+                ActionButton { text: I18n.t("8: Party 2/5", "8: Группа 2/5"); small: true; primary: root.active-scenario == 8; clicked => { root.select-scenario(8); } }
+                ActionButton { text: I18n.t("9: Missing Art", "9: Без обложки"); small: true; primary: root.active-scenario == 9; clicked => { root.select-scenario(9); } }
+                ActionButton { text: I18n.t("10: None", "10: Пусто"); small: true; primary: root.active-scenario == 10; clicked => { root.select-scenario(10); } }
                 Rectangle { horizontal-stretch: 1; }
             }
         }
     }
 
-    SettingsHeading { text: "DETECTED APPLICATIONS"; }
-    Label { text: "Choose which games share your activity. When multiple games run, Yapfast shows your primary game or highest priority."; }
+    SettingsHeading { text: I18n.t("ACTIVITY PRIORITY", "ПРИОРИТЕТ АКТИВНОСТИ"); }
+    Label { text: I18n.t("Drag with the grip handle or use the move buttons to order which running game, media session, or custom activity shows first.", "Перетащите или используйте кнопки вверх/вниз, чтобы задать порядок отображения игр, медиа и своей активности."); }
     if root.detected-apps.length == 0: Rectangle {
         background: Theme.raised;
-        border-radius: 6px;
+        border-radius: min(6px, ThemeStyle.card-radius);
         HorizontalLayout {
             padding: 12px;
-            Text { text: "No games currently detected. Launch a game or add a custom executable below."; color: Theme.muted; font-size: 13px; }
+            Text { text: I18n.t("No games or media activities detected right now.", "Запущенные игры и медиасессии не обнаружены."); color: Theme.muted; font-size: 13px; }
         }
     }
-    for app in root.detected-apps: Rectangle {
-        background: Theme.raised;
-        border-radius: 6px;
-        HorizontalLayout {
-            padding: 10px; spacing: 12px;
-            Middle {
-                Rectangle {
-                    width: 8px; height: 8px; border-radius: 4px;
-                    background: app.running ? #43b581 : Theme.muted;
-                }
-            }
-            VerticalLayout {
-                spacing: 2px;
-                horizontal-stretch: 1;
-                alignment: center;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: app.name; color: Theme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; }
-                    if app.is-primary: Rectangle {
-                        background: #5865f2; border-radius: 3px; height: 16px;
-                        HorizontalLayout {
-                            padding-left: 5px; padding-right: 5px;
-                            Text { text: "PRIMARY"; color: #ffffff; font-size: 9px; font-weight: 700; vertical-alignment: center; }
+    if root.detected-apps.length > 0: priority-list := Rectangle {
+        height: root.detected-apps.length * 68px - 6px;
+        for app[index] in root.detected-apps: Rectangle {
+            x: 0px; y: index * 68px; width: parent.width; height: 62px;
+            background: Theme.raised;
+            opacity: root.drag-from == index ? 0.35 : 1.0;
+            border-radius: min(6px, ThemeStyle.card-radius);
+            border-width: ThemeStyle.border-width > 0px ? 1px : 0px;
+            border-color: Theme.line;
+            HorizontalLayout {
+                padding-left: 8px; padding-right: 10px; spacing: 10px;
+                Middle {
+                    Rectangle {
+                        width: 24px; height: 36px; border-radius: 4px;
+                        background: grip-touch.has-hover || root.drag-from == index ? Theme.hover : transparent;
+                        accessible-role: button;
+                        accessible-label: I18n.t("Drag ", "Перетащить ") + app.name + I18n.t(" to reorder", " для изменения порядка");
+                        Image {
+                            source: @image-url("icons/grip-vertical.svg"); width: 16px; height: 16px;
+                            colorize: root.drag-from == index || grip-touch.has-hover ? Theme.text : Theme.muted;
+                        }
+                        grip-touch := TouchArea {
+                            mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+                            pointer-event(event) => {
+                                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                                    root.drag-from = index;
+                                    root.drag-insert = index;
+                                    root.drag-pointer-y = index * 68px + 31px;
+                                } else if event.kind == PointerEventKind.move && self.pressed && root.drag-from == index {
+                                    root.drag-pointer-y = max(0px, min(priority-list.height, self.absolute-position.y + self.mouse-y - priority-list.absolute-position.y));
+                                    root.drag-insert = max(0, min(root.detected-apps.length, round(root.drag-pointer-y / 68px)));
+                                } else if event.kind == PointerEventKind.up && root.drag-from == index {
+                                    let insert = root.drag-insert;
+                                    root.drag-from = -1;
+                                    root.drag-insert = -1;
+                                    let target = insert > index ? insert - 1 : insert;
+                                    if target >= 0 && target < root.detected-apps.length && target != index {
+                                        root.reorder-activity(index, target);
+                                    }
+                                } else if event.kind == PointerEventKind.cancel && root.drag-from == index {
+                                    root.drag-from = -1;
+                                    root.drag-insert = -1;
+                                }
+                            }
                         }
                     }
                 }
-                Text { text: app.executable; color: Theme.muted; font-size: 12px; }
-            }
-            if !app.is-primary: Middle {
-                ActionButton {
-                    text: "Make Primary";
-                    small: true;
-                    ghost: true;
-                    clicked => { root.set-primary-app(app.id); }
+                Middle {
+                    ActivityRowIcon {
+                        icon-url: app.icon-url;
+                        icon-image: app.icon-image;
+                        fallback-kind: app.fallback-kind;
+                        running: app.running;
+                        ring: Theme.raised;
+                    }
                 }
-            }
-            Middle {
-                app-touch := TouchArea {
-                    width: 44px; height: 24px;
-                    mouse-cursor: pointer;
-                    clicked => { root.toggle-app(app.id, !app.enabled); }
-                    SettingsToggle {
-                        checked: app.enabled;
-                        enabled: true;
-                        hovered: app-touch.has-hover;
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 6px; alignment: start;
+                        Text { text: app.name; color: Theme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                        if app.kind != "": Middle {
+                            Rectangle {
+                                background: app.kind == "CUSTOM" ? Theme.accent-soft : Theme.sunken;
+                                border-radius: 3px; height: 16px;
+                                HorizontalLayout {
+                                    padding-left: 5px; padding-right: 5px;
+                                    Text {
+                                        text: app.kind == "CUSTOM" ? I18n.t("CUSTOM", "СВОЯ") : app.kind == "MEDIA" ? I18n.t("MEDIA", "МЕДИА") : app.kind;
+                                        color: app.kind == "CUSTOM" ? Theme.accent : Theme.muted;
+                                        font-size: 9px; font-weight: 700; vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if app.subtitle != "": Text { text: app.subtitle; color: Theme.muted; font-size: 12px; overflow: elide; }
+                }
+                if root.detected-apps.length > 1: Middle {
+                    horizontal-stretch: 0;
+                    HorizontalLayout {
+                        spacing: 2px;
+                        IconButton {
+                            icon: @image-url("icons/scroll-up.svg");
+                            label: I18n.t("Move ", "Поднять ") + app.name + I18n.t(" up", " выше");
+                            size: 24px; glyph: 14px;
+                            enabled: index > 0;
+                            clicked => { root.reorder-activity(index, index - 1); }
+                        }
+                        IconButton {
+                            icon: @image-url("icons/scroll-down.svg");
+                            label: I18n.t("Move ", "Опустить ") + app.name + I18n.t(" down", " ниже");
+                            size: 24px; glyph: 14px;
+                            enabled: index + 1 < root.detected-apps.length;
+                            clicked => { root.reorder-activity(index, index + 1); }
+                        }
+                    }
+                }
+                Middle {
+                    horizontal-stretch: 0;
+                    app-touch := TouchArea {
+                        width: 44px; height: 24px;
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-app(app.id, !app.enabled); }
+                        SettingsToggle {
+                            checked: app.enabled;
+                            enabled: true;
+                            hovered: app-touch.has-hover;
+                        }
+                    }
+                }
+                if app.removable: Middle {
+                    horizontal-stretch: 0;
+                    ActionButton {
+                        horizontal-stretch: 0;
+                        text: I18n.t("Remove", "Удалить");
+                        small: true;
+                        danger: true;
+                        clicked => { root.remove-app(app.id); }
                     }
                 }
             }
-            Middle {
-                ActionButton {
-                    text: "Remove";
-                    small: true;
-                    danger: true;
-                    clicked => { root.remove-app(app.id); }
+        }
+        // Accent insertion line between target slots during drag.
+        if root.drag-from >= 0 && root.drag-insert >= 0 && root.drag-insert != root.drag-from && root.drag-insert != root.drag-from + 1: Rectangle {
+            x: 4px;
+            y: clamp(root.drag-insert * 68px - 4px, 0px, priority-list.height - 2px);
+            width: parent.width - 8px;
+            height: 2px;
+            border-radius: 1px;
+            background: Theme.accent;
+            z: 20;
+        }
+        // Floating ghost preview following the pointer, styled like voice drag preview.
+        if root.drag-from >= 0 && root.drag-from < root.detected-apps.length: Rectangle {
+            property <DetectedAppRow> dragged: root.detected-apps[root.drag-from];
+            x: 0px;
+            y: clamp(root.drag-pointer-y - 31px, 0px, max(0px, priority-list.height - 62px));
+            width: parent.width;
+            height: 62px;
+            opacity: 0.85;
+            border-radius: min(6px, ThemeStyle.card-radius);
+            background: Theme.menu;
+            border-width: 1.5px;
+            border-color: Theme.accent;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000099;
+            z: 30;
+            HorizontalLayout {
+                padding-left: 8px; padding-right: 14px; spacing: 10px;
+                Middle {
+                    Image {
+                        source: @image-url("icons/grip-vertical.svg"); width: 16px; height: 16px;
+                        colorize: Theme.accent;
+                    }
+                }
+                Middle {
+                    ActivityRowIcon {
+                        icon-url: dragged.icon-url;
+                        icon-image: dragged.icon-image;
+                        fallback-kind: dragged.fallback-kind;
+                        running: dragged.running;
+                        ring: Theme.menu;
+                    }
+                }
+                VerticalLayout {
+                    spacing: 2px; horizontal-stretch: 1; alignment: center;
+                    Text { text: dragged.name; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                    if dragged.subtitle != "": Text { text: dragged.subtitle; color: Theme.muted; font-size: 12px; overflow: elide; }
                 }
             }
         }
     }
 
-    SettingsHeading { text: "CUSTOM GAMES"; }
-    Label { text: "Name a game by its executable, a file name or a full path, and what to show after Playing. These come before the games Yapfast knows, but a game's Rich Presence comes first."; }
-    for game[index] in root.executables: VerticalLayout {
-        spacing: 4px;
-        HorizontalLayout {
-            spacing: 8px;
-            Text { text: game.text; color: Theme.text; font-size: 15px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-            ActionButton { text: "Edit"; small: true; clicked => { root.editing-game = index; root.executable-draft = game.executable; root.text-draft = game.text; root.invalid-game = false; } }
-            ActionButton { text: "Remove"; small: true; clicked => { root.editing-game = -1; root.executable-draft = ""; root.text-draft = ""; root.remove(index); } }
-        }
-        Text { text: game.executable; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
-    }
-    TextField { text <=> root.executable-draft; label: "Game executable"; placeholder: "Executable name or full path"; }
-    TextField { text <=> root.text-draft; label: "Game activity text"; placeholder: "Text after Playing (up to 128 characters)"; }
-    if root.invalid-game: Label { text: "Enter an executable and a name of up to 128 characters, without line breaks."; }
-    HorizontalLayout {
-        ActionButton {
-            text: root.editing-game < 0 ? "Add game" : "Save game"; enabled: root.executable-draft != "" && root.text-draft != "";
-            clicked => {
-                root.invalid-game = !root.save(root.editing-game, root.executable-draft, root.text-draft);
-                if !root.invalid-game { root.editing-game = -1; root.executable-draft = ""; root.text-draft = ""; }
+    if root.custom-activity-plugin: VerticalLayout {
+        spacing: 12px;
+        Rectangle { height: 1px; background: Theme.line; }
+        SettingsHeading { text: I18n.t("CUSTOM ACTIVITY", "СВОЯ АКТИВНОСТЬ"); }
+        SettingsSwitch {
+            text: I18n.t("Enable custom activity", "Включить свою активность");
+            description: I18n.t("Include this custom Rich Presence in Activity Priority and send it to Discord when active.", "Добавляет пользовательский Rich Presence в список приоритета и отправляет его в Discord.");
+            checked <=> root.custom-activity-enabled;
+            toggled(on) => {
+                root.invalid-custom = !root.save-custom-activity(
+                    on,
+                    root.custom-activity-kind,
+                    root.custom-activity-name,
+                    root.custom-activity-details,
+                    root.custom-activity-state,
+                    root.custom-activity-large-image,
+                    root.custom-activity-large-text,
+                    root.custom-activity-small-image,
+                    root.custom-activity-small-text,
+                    root.custom-activity-stream-url,
+                    root.custom-activity-elapsed,
+                );
             }
         }
-        if root.editing-game >= 0: ActionButton { text: "Cancel"; clicked => { root.editing-game = -1; root.executable-draft = ""; root.text-draft = ""; root.invalid-game = false; } }
-        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout {
+            spacing: 4px;
+            Text { text: I18n.t("Activity type", "Тип активности"); color: Theme.text; font-size: 13px; font-weight: 600; }
+            Choices {
+                label: I18n.t("Activity type", "Тип активности");
+                max-width: 520px;
+                options: I18n.ru ? ["Играет", "Слушает", "Смотрит", "Соревнуется", "Стримит"] : ["Playing", "Listening", "Watching", "Competing", "Streaming"];
+                current <=> root.custom-activity-kind;
+            }
+        }
+        TextField { text <=> root.custom-activity-name; label: I18n.t("Activity name", "Название активности"); placeholder: I18n.t("e.g. Cyberpunk 2077, Lofi Radio, Rust", "например, Cyberpunk 2077, Lofi Radio, Rust"); }
+        HorizontalLayout {
+            spacing: 8px;
+            TextField { text <=> root.custom-activity-details; label: I18n.t("Details", "Подробности"); placeholder: I18n.t("Details line (optional)", "Первая строка (необязательно)"); }
+            TextField { text <=> root.custom-activity-state; label: I18n.t("State", "Состояние"); placeholder: I18n.t("State line (optional)", "Вторая строка (необязательно)"); }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            TextField { text <=> root.custom-activity-large-image; label: I18n.t("Large image", "Большая картинка"); placeholder: I18n.t("Large image URL or asset key", "URL или ключ ресурса большой картинки"); }
+            TextField { text <=> root.custom-activity-large-text; label: I18n.t("Large image text", "Подпись большой картинки"); placeholder: I18n.t("Large image tooltip", "Подсказка при наведении"); }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            TextField { text <=> root.custom-activity-small-image; label: I18n.t("Small image", "Малая картинка"); placeholder: I18n.t("Small image URL or asset key", "URL или ключ ресурса малой картинки"); }
+            TextField { text <=> root.custom-activity-small-text; label: I18n.t("Small image text", "Подпись малой картинки"); placeholder: I18n.t("Small image tooltip", "Подсказка при наведении"); }
+        }
+        if root.custom-activity-kind == 4: TextField {
+            text <=> root.custom-activity-stream-url; label: I18n.t("Stream URL", "Ссылка на стрим"); placeholder: "https://twitch.tv/channel";
+        }
+        SettingsSwitch {
+            text: I18n.t("Show elapsed time", "Показывать прошедшее время");
+            description: I18n.t("Counts elapsed time from when this custom activity is activated.", "Отсчитывает время с момента включения этой активности.");
+            checked <=> root.custom-activity-elapsed;
+        }
+        if root.invalid-custom: Label {
+            text: I18n.t("Enter a name (up to 128 characters, no line breaks) and a valid https:// Stream URL if Streaming.", "Введите название (до 128 символов, без переносов) и корректный https:// URL для стрима.");
+            color: Theme.danger;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton {
+                text: I18n.t("Apply custom activity", "Применить активность");
+                primary: true;
+                enabled: root.custom-activity-name != "";
+                clicked => {
+                    root.invalid-custom = !root.save-custom-activity(
+                        root.custom-activity-enabled,
+                        root.custom-activity-kind,
+                        root.custom-activity-name,
+                        root.custom-activity-details,
+                        root.custom-activity-state,
+                        root.custom-activity-large-image,
+                        root.custom-activity-large-text,
+                        root.custom-activity-small-image,
+                        root.custom-activity-small-text,
+                        root.custom-activity-stream-url,
+                        root.custom-activity-elapsed,
+                    );
+                }
+            }
+            ActionButton {
+                text: I18n.t("Clear", "Очистить");
+                ghost: true;
+                clicked => {
+                    root.invalid-custom = false;
+                    root.clear-custom-activity();
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
     }
 }
 
@@ -1729,27 +2254,27 @@ export component DiscordSettings inherits VerticalLayout {
     SettingsTitle { text: "Discord"; }
     if root.matrix-build: HorizontalLayout {
         spacing: 12px;
-        Label { text: "Unlinking signs Yapfast out of Discord on this computer."; vertical-alignment: center; horizontal-stretch: 1; }
+        Label { text: I18n.t("Unlinking signs Yapfast out of Discord on this computer.", "Отвязка выполнит выход из аккаунта Discord на этом компьютере."); vertical-alignment: center; horizontal-stretch: 1; }
         ActionButton {
-            text: "Unlink Discord"; icon: @image-url("icons/log-out.svg"); danger: true;
+            text: I18n.t("Unlink Discord", "Отвязать Discord"); icon: @image-url("icons/log-out.svg"); danger: true;
             clicked => { root.unlink-discord(); }
         }
     }
     SettingsSwitch {
-        text: "Mark messages read on Discord";
-        description: "Channels you read in Yapfast show as read in the Discord apps too.";
+        text: I18n.t("Mark messages read on Discord", "Отмечать прочитанным в Discord");
+        description: I18n.t("Channels you read in Yapfast show as read in the Discord apps too.", "Каналы, прочитанные в Yapfast, будут отмечаться прочитанными во всех клиентах Discord.");
         checked: root.sync-discord-reads;
         toggled(sync) => { root.sync-discord-reads-toggled(sync); }
     }
     SettingsSwitch {
-        text: "Show me as idle when I'm away";
-        description: "After 10 minutes without using Yapfast, as in Discord. Either way, your phone gets notifications while you're away.";
+        text: I18n.t("Show me as idle when I'm away", "Ставить статус «Не активен» при бездействии");
+        description: I18n.t("After 10 minutes without using Yapfast, as in Discord. Either way, your phone gets notifications while you're away.", "Через 10 минут бездействия, как в официальном Discord.");
         checked: root.show-idle;
         toggled(shown) => { root.show-idle-toggled(shown); }
     }
     SettingsSwitch {
-        text: "Hide messages from people you blocked";
-        description: "Leaves them out entirely, rather than showing a line you can open.";
+        text: I18n.t("Hide messages from people you blocked", "Скрывать сообщения заблокированных пользователей");
+        description: I18n.t("Leaves them out entirely, rather than showing a line you can open.", "Полностью убирает их вместо свёрнутой строки.");
         checked: root.hide-blocked;
         toggled(hide) => { root.hide-blocked-toggled(hide); }
     }
@@ -1766,8 +2291,8 @@ export component DiscordSettings inherits VerticalLayout {
             }
             VerticalLayout {
                 alignment: center; spacing: 2px;
-                Text { text: "Blocked accounts"; color: Theme.text; font-size: 16px; font-weight: 600; }
-                Text { text: root.blocked.length + (root.blocked.length == 1 ? " account" : " accounts"); color: Theme.secondary; font-size: 14px; }
+                Text { text: I18n.t("Blocked accounts", "Заблокированные аккаунты"); color: Theme.text; font-size: 16px; font-weight: 600; }
+                Text { text: root.blocked.length + " " + I18n.plural(root.blocked.length, "account", "accounts", "аккаунт", "аккаунта", "аккаунтов"); color: Theme.secondary; font-size: 14px; }
             }
         }
         VerticalLayout {
@@ -1785,7 +2310,7 @@ export component DiscordSettings inherits VerticalLayout {
                     }
                     Middle {
                         ActionButton {
-                            text: "Unblock"; small: true; label: "Unblock " + person.name;
+                            text: I18n.t("Unblock", "Разблокировать"); small: true; label: I18n.t("Unblock ", "Разблокировать ") + person.name;
                             clicked => { root.unblock(person.id); }
                         }
                     }
@@ -1795,10 +2320,26 @@ export component DiscordSettings inherits VerticalLayout {
         if root.blocked.length > root.blocked-shown: HorizontalLayout {
             alignment: start;
             ActionButton {
-                text: "See " + (root.blocked.length - root.blocked-shown) + " more"; ghost: true; small: true;
+                text: I18n.t("See ", "Показать ещё ") + (root.blocked.length - root.blocked-shown) + I18n.t(" more", ""); ghost: true; small: true;
                 clicked => { root.blocked-shown += 5; }
             }
         }
+    }
+}
+
+component MotionOption inherits VerticalLayout {
+    in property <string> text;
+    in property <string> description;
+    in property <[string]> options;
+    in property <int> current;
+    callback chosen(int);
+    spacing: 4px;
+    Text { text: root.text; color: Theme.text; font-size: 14px; font-weight: 600; }
+    Label { text: root.description; }
+    Choices {
+        label: root.text; controlled: true; max-width: 620px;
+        options: root.options; current: root.current;
+        chosen(choice) => { root.chosen(choice); }
     }
 }
 
@@ -1813,26 +2354,528 @@ export component PluginsSettings inherits VerticalLayout {
     callback clear-logger;
     in property <bool> show-hidden-channels;
     callback show-hidden-channels-toggled(bool);
+    in property <bool> custom-activity-plugin;
+    callback custom-activity-plugin-toggled(bool);
+    in property <bool> member-count-plugin;
+    callback member-count-plugin-toggled(bool);
     in property <bool> fake-deafen-plugin;
     callback fake-deafen-plugin-toggled(bool);
+    in property <bool> gpu-running: true;
+    callback open-advanced;
     callback preferences-changed;
     private property <bool> confirm-clear-logger: false;
 
     spacing: 16px;
-    SettingsTitle { text: "Plugins"; }
+    SettingsTitle { text: I18n.t("Plugins", "Плагины"); }
 
-    // 1. Better Animations
-    SettingsSwitch {
-        text: "Better Animations";
-        description: "Smooth transitions, animated menus, popups, tooltips, and hover motion.";
-        checked <=> Looks.better-animations;
-        toggled => { root.preferences-changed(); }
+    // 1. Better Animations (collapsible details chevron, persisted in AnimConfig.settings-expanded)
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            alignment: start;
+            Rectangle {
+                width: 32px; height: anim-switch.title-height; border-radius: ThemeStyle.button-radius;
+                background: anim-chevron-touch.has-hover ? Theme.hover : transparent;
+                accessible-role: button;
+                accessible-label: AnimConfig.settings-expanded ? I18n.t("Collapse Better Animations options", "Свернуть настройки Better Animations") : I18n.t("Expand Better Animations options", "Развернуть настройки Better Animations");
+                accessible-expandable: true;
+                accessible-expanded: AnimConfig.settings-expanded;
+                accessible-action-default => {
+                    AnimConfig.settings-expanded = !AnimConfig.settings-expanded;
+                    root.preferences-changed();
+                }
+                Image {
+                    source: @image-url("icons/chevron-down.svg");
+                    width: 18px; height: 18px; image-fit: contain;
+                    colorize: anim-chevron-touch.has-hover ? Theme.text : Theme.secondary;
+                    transform-rotation: AnimConfig.settings-expanded ? 0deg : -90deg;
+                    animate transform-rotation { duration: AnimConfig.hover-enter; easing: ease-out; }
+                }
+                anim-chevron-touch := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => {
+                        AnimConfig.settings-expanded = !AnimConfig.settings-expanded;
+                        root.preferences-changed();
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            anim-switch := SettingsSwitch {
+                text: "Better Animations";
+                description: I18n.t("Smooth transitions, animated menus, popups, tooltips, and hover motion.", "Плавные переходы, анимация меню, всплывающих окон, подсказок и наведения.");
+                checked <=> Looks.better-animations;
+                toggled => { root.preferences-changed(); }
+            }
+        }
+    }
+    if Looks.better-animations && AnimConfig.settings-expanded: VerticalLayout {
+        padding-left: 16px; padding-bottom: 4px; spacing: 14px;
+        anim-stage := Rectangle {
+            accessible-role: groupbox;
+            accessible-label: I18n.t("Better Animations Live Preview", "Предпросмотр Better Animations");
+            property <bool> stage-alt: false;
+            property <bool> switch-horiz: false;
+            property <int> ov-kind: 0; // 0=Tooltip, 1=Menu, 2=Sidebar, 3=Message
+            property <int> last-category: 0; // 0=all, 1=switch, 2=modal, 3=ov
+            property <bool> replaying-switch: false;
+            property <bool> replaying-modal: false;
+            property <bool> replaying-ov: false;
+            property <float> pulse-switch: self.replaying-switch ? 0.0 : 1.0;
+            property <float> pulse-modal: self.replaying-modal ? 0.0 : 1.0;
+            property <float> pulse-ov: self.replaying-ov ? 0.0 : 1.0;
+            property <int> sw-preset: self.switch-horiz ? AnimConfig.workspace-style : AnimConfig.switch-style;
+            property <duration> sw-dur: AnimConfig.enter(!self.switch-horiz && self.sw-preset == 2 ? 340ms : 220ms, self.sw-preset);
+            property <duration> md-dur: AnimConfig.enter(240ms, AnimConfig.modal-style);
+            property <duration> ov-dur: self.ov-kind == 0 ? Popup.tooltip-enter
+                : self.ov-kind == 1 ? Popup.menu-enter
+                : self.ov-kind == 2 ? AnimConfig.enter(190ms, AnimConfig.sidebar-style)
+                : AnimConfig.enter(170ms, AnimConfig.message-style);
+            animate pulse-switch {
+                duration: self.replaying-switch ? 0ms : self.sw-dur;
+                easing: AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo;
+            }
+            animate pulse-modal {
+                duration: self.replaying-modal ? 0ms : self.md-dur;
+                easing: AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo;
+            }
+            animate pulse-ov {
+                duration: self.replaying-ov ? 0ms : self.ov-dur;
+                easing: self.ov-kind == 1 && Popup.staged-menu ? linear
+                    : (self.ov-kind == 0 && (AnimConfig.tooltip-style == 2 || AnimConfig.tooltip-style == 3)) || AnimConfig.easing-choice == 2
+                    ? cubic-bezier(0.34, 1.45, 0.64, 1.0)
+                    : AnimConfig.easing-choice == 1 ? ease-out-quart
+                    : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo;
+            }
+            Timer {
+                interval: 16ms;
+                running: anim-stage.replaying-switch || anim-stage.replaying-modal || anim-stage.replaying-ov;
+                triggered => {
+                    if anim-stage.replaying-switch {
+                        anim-stage.replaying-switch = false;
+                        anim-stage.stage-alt = !anim-stage.stage-alt;
+                    }
+                    if anim-stage.replaying-modal {
+                        anim-stage.replaying-modal = false;
+                    }
+                    if anim-stage.replaying-ov {
+                        anim-stage.replaying-ov = false;
+                    }
+                }
+            }
+            border-radius: min(10px, ThemeStyle.card-radius);
+            background: Theme.sunken;
+            border-width: max(1px, ThemeStyle.border-width);
+            border-color: Theme.line;
+            VerticalLayout {
+                padding: 12px; spacing: 10px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center; horizontal-stretch: 1; spacing: 1px;
+                        Text { text: I18n.t("Live Preview", "Предпросмотр в реальном времени"); color: Theme.text; font-size: 13px; font-weight: 700; }
+                        Text { text: I18n.t("Click Replay or choose a preset below to preview its specific transition.", "Нажмите «Повтор» или выберите пресет ниже для проверки перехода."); color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                    }
+                    Middle {
+                        ActionButton {
+                            text: I18n.t("Replay", "Повтор"); small: true; primary: true;
+                            icon: @image-url("icons/refresh-cw.svg");
+                            clicked => {
+                                anim-stage.replaying-switch = true;
+                                anim-stage.replaying-modal = true;
+                                anim-stage.replaying-ov = true;
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px; height: 84px;
+                    // 1. Workspace / Channel switch stage
+                    sw-frame := Rectangle {
+                        horizontal-stretch: 1; min-width: 0px; border-radius: 6px; background: Theme.panel;
+                        border-width: 1px; border-color: Theme.line; clip: true;
+                        property <int> preset: anim-stage.sw-preset;
+                        property <bool> iris: (anim-stage.switch-horiz ? self.preset == 2 : self.preset == 3) && anim-stage.pulse-switch < 0.999;
+                        property <bool> cube: !anim-stage.switch-horiz && self.preset == 2 && anim-stage.pulse-switch < 0.999;
+                        property <bool> whip: anim-stage.switch-horiz ? self.preset == 3 : self.preset == 4;
+                        property <float> sw-sx: sw-frame.cube
+                            ? (1.0 - 0.025 * (1.0 - anim-stage.pulse-switch))
+                            : (1.0 - (1.0 - Popup.nav-scale-x(self.preset, anim-stage.switch-horiz)) * (1.0 - anim-stage.pulse-switch));
+                        property <float> sw-sy: sw-frame.cube
+                            ? 1.0
+                            : (1.0 - (1.0 - Popup.nav-scale-y(self.preset, anim-stage.switch-horiz)) * (1.0 - anim-stage.pulse-switch));
+                        Rectangle {
+                            x: sw-frame.iris ? (parent.width - self.width) / 2 : 0px;
+                            y: sw-frame.iris ? (parent.height - self.height) / 2 : 0px;
+                            width: sw-frame.iris ? max(16px, parent.width * (0.35 + 0.65 * anim-stage.pulse-switch)) : parent.width;
+                            height: sw-frame.iris ? max(16px, parent.height * (0.35 + 0.65 * anim-stage.pulse-switch)) : parent.height;
+                            border-radius: sw-frame.iris ? (1.0 - anim-stage.pulse-switch) * 18px : 0px;
+                            clip: sw-frame.iris || (sw-frame.preset != 0 && anim-stage.pulse-switch < 0.999);
+                            Rectangle {
+                                x: -parent.x + (anim-stage.switch-horiz && (sw-frame.preset == 1 || sw-frame.whip)
+                                    ? (1.0 - anim-stage.pulse-switch) * (sw-frame.whip ? 36px : 22px) : 0px);
+                                y: -parent.y + (sw-frame.cube ? sw-frame.height * (1.0 - anim-stage.pulse-switch)
+                                    : !anim-stage.switch-horiz && (sw-frame.preset == 1 || sw-frame.whip)
+                                    ? (1.0 - anim-stage.pulse-switch) * (sw-frame.whip ? 36px : 20px) : 0px);
+                                width: sw-frame.width; height: sw-frame.height;
+                                opacity: sw-frame.cube ? 1.0 : (Popup.fade && sw-frame.preset != 0 ? (0.2 + 0.8 * anim-stage.pulse-switch) : 1.0);
+                                transform-scale-x: sw-frame.sw-sx;
+                                transform-scale-y: sw-frame.sw-sy;
+                                transform-rotation: Popup.nav-rotation(sw-frame.preset, anim-stage.switch-horiz) * (1.0 - anim-stage.pulse-switch);
+                                transform-origin: {
+                                    x: self.width / 2,
+                                    y: sw-frame.cube ? self.height : self.height / 2
+                                };
+                                VerticalLayout {
+                                    padding: 8px; spacing: 4px; alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        Middle { Image { source: @image-url("icons/hash.svg"); width: 12px; height: 12px; colorize: Theme.accent; } }
+                                        Text { text: anim-stage.stage-alt ? "design-system" : "general"; color: Theme.text; font-size: 12px; font-weight: 700; overflow: elide; }
+                                    }
+                                    Rectangle { height: 6px; width: 78%; border-radius: 3px; background: Theme.raised; }
+                                    Rectangle { height: 6px; width: 54%; border-radius: 3px; background: Theme.active; }
+                                }
+                                if !Popup.fade && (sw-frame.preset == 1 || sw-frame.whip) && anim-stage.pulse-switch < 0.999: Rectangle {
+                                    background: Theme.panel.with-alpha((1.0 - anim-stage.pulse-switch) * 0.82);
+                                }
+                                if sw-frame.cube: Rectangle {
+                                    property <float> shade: clamp((1.0 - anim-stage.pulse-switch) * 0.62, 0.0, 0.62);
+                                    background: @linear-gradient(0deg, #00000000 0%, rgba(0, 0, 0, self.shade) 100%);
+                                }
+                            }
+                            if sw-frame.cube: Rectangle {
+                                x: 0px; y: -sw-frame.height * anim-stage.pulse-switch;
+                                width: sw-frame.width; height: sw-frame.height; z: 3;
+                                background: Theme.panel;
+                                transform-scale-x: 1.0 - 0.025 * anim-stage.pulse-switch;
+                                transform-origin: { x: self.width / 2, y: 0px };
+                                VerticalLayout {
+                                    padding: 8px; spacing: 4px; alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        Middle { Image { source: @image-url("icons/hash.svg"); width: 12px; height: 12px; colorize: Theme.muted; } }
+                                        Text { text: anim-stage.stage-alt ? "general" : "design-system"; color: Theme.secondary; font-size: 12px; font-weight: 700; overflow: elide; }
+                                    }
+                                    Rectangle { height: 6px; width: 68%; border-radius: 3px; background: Theme.raised; }
+                                    Rectangle { height: 6px; width: 46%; border-radius: 3px; background: Theme.active; }
+                                }
+                                Rectangle {
+                                    property <float> shade: clamp(anim-stage.pulse-switch * 0.62, 0.0, 0.62);
+                                    background: @linear-gradient(180deg, #00000000 35%, rgba(0, 0, 0, self.shade) 100%);
+                                }
+                            }
+                            if sw-frame.cube: Rectangle {
+                                x: 0px;
+                                y: max(0px, min(parent.height - 2px, parent.height * (1.0 - anim-stage.pulse-switch) - 1px));
+                                width: parent.width; height: 2px; z: 5;
+                                background: Theme.line.with-alpha(clamp(4.0 * anim-stage.pulse-switch * (1.0 - anim-stage.pulse-switch), 0.0, 0.70));
+                            }
+                        }
+                        TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { anim-stage.replaying-switch = true; } }
+                    }
+                    // 2. Modal / Overlay card stage
+                    md-frame := Rectangle {
+                        horizontal-stretch: 1; min-width: 0px; border-radius: 6px; background: Theme.panel;
+                        border-width: 1px; border-color: Theme.line; clip: true;
+                        Rectangle {
+                            width: md-frame.width - 16px; height: md-frame.height - 20px;
+                            x: 8px;
+                            y: 10px + Popup.lift(anim-stage.pulse-modal) * 0.35;
+                            border-radius: min(6px, ThemeStyle.card-radius);
+                            background: Theme.raised; border-width: 1px; border-color: Theme.accent.with-alpha(0.45);
+                            opacity: Popup.opacity(anim-stage.pulse-modal);
+                            transform-scale-x: Popup.modal-scale-x(anim-stage.pulse-modal);
+                            transform-scale-y: Popup.modal-scale-y(anim-stage.pulse-modal);
+                            transform-rotation: Popup.modal-rotation(anim-stage.pulse-modal);
+                            transform-origin: {
+                                x: AnimConfig.modal-style == 2 ? 0px : self.width / 2,
+                                y: AnimConfig.modal-style == 3 ? 0px : self.height / 2
+                            };
+                            VerticalLayout {
+                                padding: 6px; spacing: 4px; alignment: center;
+                                Text { text: I18n.t("Modal Preview", "Окно"); color: Theme.text; font-size: 11px; font-weight: 700; horizontal-alignment: center; overflow: elide; }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle { height: 5px; width: 52px; border-radius: 2.5px; background: Theme.accent.with-alpha(0.45); }
+                                }
+                            }
+                        }
+                        TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { anim-stage.replaying-modal = true; } }
+                    }
+                    // 3. Tooltip / Menu / Panel / Message compact stage
+                    ov-frame := Rectangle {
+                        horizontal-stretch: 1; min-width: 0px; border-radius: 6px; background: Theme.panel;
+                        border-width: 1px; border-color: Theme.line; clip: true;
+                        property <float> rem: 1.0 - anim-stage.pulse-ov;
+                        if anim-stage.ov-kind == 0: tip-demo := Rectangle {
+                            property <int> tp: AnimConfig.tooltip-style;
+                            property <length> full-w: min(parent.width - 16px, 84px);
+                            x: (parent.width - self.full-w) / 2;
+                            y: (parent.height - self.height) / 2 + ov-frame.rem * (self.tp == 3 ? 4px : self.tp == 4 ? 10px : self.tp == 2 ? 6px : 0px);
+                            width: self.tp == 1 ? max(8px, self.full-w * anim-stage.pulse-ov) : self.full-w;
+                            height: 26px; border-radius: ThemeStyle.tooltip-radius; background: Theme.tooltip;
+                            clip: self.tp == 1 && ov-frame.rem > 0.001;
+                            opacity: self.tp == 0 ? 1.0 : self.tp == 1 ? min(1.0, anim-stage.pulse-ov * 1.35) : self.tp == 2 ? clamp(anim-stage.pulse-ov * 1.25, 0.0, 1.0) : clamp(1.0 - ov-frame.rem, 0.0, 1.0);
+                            transform-rotation: self.tp == 3 ? ov-frame.rem * 14deg : 0deg;
+                            transform-scale: self.tp == 2 ? (0.45 + 0.55 * anim-stage.pulse-ov) : 1.0 - ov-frame.rem * (self.tp == 3 ? 0.08 : self.tp == 4 ? 0.04 : 0.0);
+                            transform-origin: { x: self.width / 2, y: self.height };
+                            if tip-demo.tp == 1 && ov-frame.rem > 0.001: Rectangle {
+                                x: max(0px, parent.width - 2px); y: 4px; width: 2px; height: parent.height - 8px; background: Theme.accent; z: 2;
+                            }
+                            Text { x: 0px; width: tip-demo.full-w; text: I18n.t("Tooltip", "Подсказка"); color: Theme.text; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        if anim-stage.ov-kind == 1: Rectangle {
+                            width: min(parent.width - 16px, 92px); height: 52px;
+                            x: (parent.width - self.width) / 2 + Popup.menu-x-offset(anim-stage.pulse-ov, false);
+                            y: (parent.height - self.height) / 2 + Popup.menu-offset(anim-stage.pulse-ov) * 0.5;
+                            border-radius: 6px; background: Theme.raised; border-width: 1px; border-color: Theme.line;
+                            opacity: Popup.menu-surface-opacity(anim-stage.pulse-ov);
+                            transform-scale-x: Popup.menu-scale-x(anim-stage.pulse-ov);
+                            transform-scale-y: Popup.menu-scale-y(anim-stage.pulse-ov);
+                            transform-rotation: Popup.menu-rotation(anim-stage.pulse-ov, false);
+                            transform-origin: {
+                                x: (AnimConfig.menu-style == 2 || AnimConfig.menu-style == 3) ? 0px : self.width / 2,
+                                y: (AnimConfig.menu-style == 1 || AnimConfig.menu-style == 2 || AnimConfig.menu-style == 3) ? 0px : self.height / 2
+                            };
+                            VerticalLayout {
+                                padding: 6px; spacing: 4px; alignment: center;
+                                for index in 3: Rectangle {
+                                    height: 9px; width: 88%; border-radius: 3px;
+                                    background: Theme.active.transparentize(1.0 - Popup.chunk-opacity(Popup.menu-phase(anim-stage.pulse-ov, index / 2.0, false, 0)));
+                                    Rectangle {
+                                        x: 4px; y: 2px; width: 5px; height: 5px; border-radius: 1.5px; background: Theme.accent;
+                                        opacity: Popup.chunk-opacity(Popup.menu-phase(anim-stage.pulse-ov, index / 2.0, false, 2));
+                                    }
+                                    Rectangle {
+                                        x: 13px; y: 3px; width: parent.width * 0.54 - index * 5px; height: 3px; border-radius: 1.5px; background: Theme.secondary;
+                                        opacity: Popup.chunk-opacity(Popup.menu-phase(anim-stage.pulse-ov, index / 2.0, false, 1));
+                                    }
+                                }
+                            }
+                        }
+                        if anim-stage.ov-kind == 2: Rectangle {
+                            x: parent.width - self.width - 6px + (AnimConfig.sidebar-style == 1 ? ov-frame.rem * 28px : 0px);
+                            y: 8px;
+                            width: AnimConfig.sidebar-style == 2 ? max(4px, (parent.width * 0.56) * anim-stage.pulse-ov) : parent.width * 0.56;
+                            height: parent.height - 16px;
+                            border-radius: 4px; background: Theme.raised; border-width: 1px; border-color: Theme.line;
+                            opacity: Popup.fade ? anim-stage.pulse-ov : 1.0;
+                            transform-scale-x: AnimConfig.sidebar-style == 3 ? (0.30 + 0.70 * anim-stage.pulse-ov) : 1.0;
+                            transform-scale-y: AnimConfig.sidebar-style == 3 ? (0.96 + 0.04 * anim-stage.pulse-ov) : 1.0;
+                            transform-origin: { x: self.width, y: self.height / 2 };
+                            VerticalLayout {
+                                padding: 6px; spacing: 4px; alignment: center;
+                                Text { text: I18n.t("Panel", "Панель"); color: Theme.text; font-size: 10px; font-weight: 700; overflow: elide; }
+                                Rectangle { height: 5px; width: 80%; border-radius: 2.5px; background: Theme.active; }
+                            }
+                        }
+                        if anim-stage.ov-kind == 3: Rectangle {
+                            x: 10px + ov-frame.rem * (AnimConfig.message-style == 3 ? -18px : 0px);
+                            y: (parent.height - self.height) / 2 + ov-frame.rem * (AnimConfig.message-style == 1 ? 16px : AnimConfig.message-style == 2 ? 18px : AnimConfig.message-style == 3 ? 6px : 0px);
+                            width: parent.width - 20px; height: 34px;
+                            border-radius: 5px; background: Theme.raised;
+                            opacity: anim-stage.pulse-ov;
+                            transform-scale-x: 1.0;
+                            transform-scale-y: AnimConfig.message-style == 2 ? (0.3 + 0.7 * anim-stage.pulse-ov) : 1.0;
+                            transform-origin: { x: self.width / 2, y: 0px };
+                            HorizontalLayout {
+                                padding: 6px; spacing: 6px;
+                                Middle { Rectangle { width: 14px; height: 14px; border-radius: 7px; background: Theme.accent; } }
+                                VerticalLayout {
+                                    alignment: center; spacing: 3px; horizontal-stretch: 1;
+                                    Rectangle { height: 4px; width: 42%; border-radius: 2px; background: Theme.text; }
+                                    Rectangle { height: 4px; width: 86%; border-radius: 2px; background: Theme.muted; }
+                                }
+                            }
+                        }
+                        TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { anim-stage.replaying-ov = true; } }
+                    }
+                    // 4. Hover & Settings spin sandbox
+                    Rectangle {
+                        horizontal-stretch: 1; min-width: 0px; border-radius: 6px; background: Theme.panel;
+                        border-width: 1px; border-color: Theme.line;
+                        HorizontalLayout {
+                            padding: 6px; spacing: 6px; alignment: center;
+                            Middle {
+                                ActionButton {
+                                    text: I18n.t("Hover", "Наведи"); small: true;
+                                }
+                            }
+                            Middle {
+                                IconButton {
+                                    icon: @image-url("icons/settings.svg");
+                                    label: I18n.t("Preview spin", "Вращение при наведении"); size: 30px; glyph: 17px;
+                                    hover-spin: 35deg;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        MotionOption {
+            text: I18n.t("Tooltips", "Подсказки");
+            description: I18n.t("Server names, Settings and other button hints.", "Названия серверов, настроек и подсказки кнопок.");
+            options: I18n.ru ? ["Выкл.", "Разворот лентой", "Точечное раскрытие", "Маятник", "Скольжение"] : ["Off", "Ribbon Unroll", "Point Bloom", "Pendulum", "Slip"];
+            current: AnimConfig.tooltip-style;
+            chosen(choice) => {
+                AnimConfig.tooltip-style = choice;
+                root.preferences-changed();
+                anim-stage.ov-kind = 0;
+                anim-stage.last-category = 3;
+                anim-stage.replaying-ov = true;
+            }
+        }
+        MotionOption {
+            text: I18n.t("Server & DM Switch", "Переключение серверов и ЛС");
+            description: I18n.t("Moving between servers and the direct messages workspace.", "Переход между серверами и личными сообщениями.");
+            options: I18n.ru ? ["Выкл.", "Сдвиг", "Портал / Ирис", "Щелчок"] : ["Off", "Slide", "Iris / Portal", "Whip-Flip"];
+            current: AnimConfig.workspace-style;
+            chosen(choice) => {
+                AnimConfig.workspace-style = choice;
+                root.preferences-changed();
+                anim-stage.switch-horiz = true;
+                anim-stage.last-category = 1;
+                anim-stage.replaying-switch = true;
+            }
+        }
+        MotionOption {
+            text: I18n.t("Channel Switch", "Переключение каналов");
+            description: I18n.t("Moving between conversations inside a workspace.", "Переход между каналами и диалогами.");
+            options: I18n.ru ? ["Выкл.", "Сдвиг", "Поворот куба", "Портал / Ирис", "Щелчок"] : ["Off", "Slide", "Cube Turn", "Iris / Portal", "Whip-Flip"];
+            current: AnimConfig.switch-style;
+            chosen(choice) => {
+                AnimConfig.switch-style = choice;
+                root.preferences-changed();
+                anim-stage.switch-horiz = false;
+                anim-stage.last-category = 1;
+                anim-stage.replaying-switch = true;
+            }
+        }
+        MotionOption {
+            text: I18n.t("Modals & Settings", "Окна и настройки");
+            description: I18n.t("Settings, profiles and dialogs over the conversation.", "Открытие настроек, профилей и диалогов.");
+            options: I18n.ru ? ["Выкл.", "Масштаб", "Переворот", "Раскрытие шторки", "Вылет", "Поп-ирис"] : ["Off", "Scale", "Card Flip", "Shutter Unfold", "Out-of-bounds", "Iris Pop"];
+            current: AnimConfig.modal-style;
+            chosen(choice) => {
+                AnimConfig.modal-style = choice;
+                root.preferences-changed();
+                anim-stage.last-category = 2;
+                anim-stage.replaying-modal = true;
+            }
+        }
+        MotionOption {
+            text: I18n.t("Menus & Popovers", "Меню и поповеры");
+            description: I18n.t("Context menus and attached popovers.", "Контекстные меню и прикреплённые панели.");
+            options: I18n.ru ? ["Выкл.", "Аккордеон", "Веер", "Точечное раскрытие", "Скольжение", "Сборка слоёв"] : ["Off", "Accordion", "Fan / Pivot", "Point Bloom", "Slip", "Layer Build"];
+            current: AnimConfig.menu-style;
+            chosen(choice) => {
+                AnimConfig.menu-style = choice;
+                root.preferences-changed();
+                anim-stage.ov-kind = 1;
+                anim-stage.last-category = 3;
+                anim-stage.replaying-ov = true;
+            }
+        }
+        MotionOption {
+            text: I18n.t("Sidebars & Panels", "Боковые панели");
+            description: I18n.t("Opening members, threads, and the docked profile.", "Панели участников, веток и профиля.");
+            options: I18n.ru ? ["Выкл.", "Выезд", "Аккордеон", "Грань куба"] : ["Off", "Drawer Slide", "Accordion", "Cube Edge"];
+            current: AnimConfig.sidebar-style;
+            chosen(choice) => {
+                AnimConfig.sidebar-style = choice;
+                root.preferences-changed();
+                anim-stage.ov-kind = 2;
+                anim-stage.last-category = 3;
+                anim-stage.replaying-ov = true;
+            }
+        }
+        MotionOption {
+            text: I18n.t("Messages", "Сообщения");
+            description: I18n.t("New messages as they arrive at the end of the timeline.", "Появление новых сообщений в ленте.");
+            options: I18n.ru ? ["Выкл.", "Выезд снизу", "Поп-аккордеон", "Сдвиг"] : ["Off", "Slip Up", "Accordion Pop", "Slide In"];
+            current: AnimConfig.message-style;
+            chosen(choice) => {
+                AnimConfig.message-style = choice;
+                root.preferences-changed();
+                anim-stage.ov-kind = 3;
+                anim-stage.last-category = 3;
+                anim-stage.replaying-ov = true;
+            }
+        }
+        MotionOption {
+            text: I18n.t("Hover & Buttons", "Наведение и кнопки");
+            description: I18n.t("Motion on server tiles, list rows and buttons.", "Анимации при наведении на плитки, списки и кнопки.");
+            options: I18n.ru ? ["Выкл.", "Лёгкая", "Подъём", "Толчок", "Блик акцента", "Вращение"] : ["Off", "Subtle", "Lift", "Nudge", "Accent Sweep", "Pop / Spin"];
+            current: AnimConfig.hover-style;
+            chosen(choice) => { AnimConfig.hover-style = choice; root.preferences-changed(); }
+        }
+        MotionOption {
+            text: I18n.t("Easing curve", "Кривая сглаживания");
+            description: I18n.t("How the motion accelerates and settles.", "Характер ускорения и остановки анимации.");
+            options: I18n.ru ? ["Expo Out", "Quart Out", "Пружина", "Плавная"] : ["Expo Out", "Quart Out", "Spring / Back", "Smooth"];
+            current: AnimConfig.easing-choice;
+            chosen(choice) => {
+                AnimConfig.easing-choice = choice;
+                root.preferences-changed();
+                if anim-stage.last-category == 0 || anim-stage.last-category == 1 { anim-stage.replaying-switch = true; }
+                if anim-stage.last-category == 0 || anim-stage.last-category == 2 { anim-stage.replaying-modal = true; }
+                if anim-stage.last-category == 0 || anim-stage.last-category == 3 { anim-stage.replaying-ov = true; }
+            }
+        }
+        MotionOption {
+            text: I18n.t("Duration", "Длительность");
+            description: I18n.t("How long each transition takes.", "Скорость выполнения каждого перехода.");
+            options: I18n.ru ? ["Быстрая", "Обычная", "Спокойная", "Хлёсткая", "Медленная"] : ["Fast", "Normal", "Relaxed", "Snappy", "Slow"];
+            current: AnimConfig.speed;
+            chosen(choice) => {
+                AnimConfig.speed = choice;
+                root.preferences-changed();
+                if anim-stage.last-category == 0 || anim-stage.last-category == 1 { anim-stage.replaying-switch = true; }
+                if anim-stage.last-category == 0 || anim-stage.last-category == 2 { anim-stage.replaying-modal = true; }
+                if anim-stage.last-category == 0 || anim-stage.last-category == 3 { anim-stage.replaying-ov = true; }
+            }
+        }
+        SettingsSwitch {
+            text: I18n.t("High-FPS / Ultra-Smooth Animations", "Высокий FPS / плавные анимации");
+            description: I18n.t("Run animated profile effects, GIFs, emoji and motion timers at 60–100 FPS (off by default to save CPU and GPU).", "Таймеры эффектов профиля, GIF и эмодзи на 60–100 FPS (по умолчанию выключено для экономии CPU/GPU).");
+            checked <=> AnimConfig.high-fps;
+            toggled => { root.preferences-changed(); }
+        }
+        if !root.gpu-running: Rectangle {
+            border-radius: ThemeStyle.button-radius;
+            background: Theme.accent-soft;
+            border-width: max(1px, ThemeStyle.border-width);
+            border-color: Theme.accent.with-alpha(0.35);
+            HorizontalLayout {
+                padding: 10px; padding-left: 12px; padding-right: 12px; spacing: 10px;
+                Middle {
+                    Image { source: @image-url("icons/triangle-alert.svg"); width: 16px; height: 16px; colorize: Theme.accent; }
+                }
+                Middle {
+                    horizontal-stretch: 1;
+                    Text {
+                        text: I18n.t("GPU rendering is currently off in Advanced — turn it on for 60+ FPS hardware-accelerated animations.", "Аппаратный рендер на GPU сейчас отключён в разделе «Расширенные» — включите его для 60+ FPS анимаций.");
+                        color: Theme.text; font-size: 13px; wrap: word-wrap;
+                    }
+                }
+                Middle {
+                    ActionButton {
+                        text: I18n.t("Open Advanced", "Открыть «Расширенные»");
+                        small: true;
+                        clicked => { root.open-advanced(); }
+                    }
+                }
+            }
+        }
     }
 
     // 2. Read All Notifications Button
     SettingsSwitch {
         text: "Read All Notifications Button";
-        description: "Show a compact read all button in the server rail to quickly clear all server notifications.";
+        description: I18n.t("Show a compact read all button in the server rail to quickly clear all server notifications.", "Добавляет компактную кнопку «прочитано» в панель серверов для быстрого сброса уведомлений.");
         checked <=> root.read-all-notifications-button;
         toggled => { root.preferences-changed(); }
     }
@@ -1840,7 +2883,7 @@ export component PluginsSettings inherits VerticalLayout {
     // 3. Role Colours Everywhere
     SettingsSwitch {
         text: "Role colours everywhere";
-        description: "Use each member's highest role colour for their name in servers: messages, member lists, mentions, replies, search, voice and profiles.";
+        description: I18n.t("Use each member's highest role colour for their name in servers: messages, member lists, mentions, replies, search, voice and profiles.", "Использовать цвет высшей роли участника для имён на серверах: в сообщениях, списке участников, поиске, звонках и профилях.");
         checked: root.role-colors-everywhere;
         toggled(on) => { root.role-colors-everywhere-toggled(on); }
     }
@@ -1848,21 +2891,21 @@ export component PluginsSettings inherits VerticalLayout {
     // 4. Message Logger
     SettingsSwitch {
         text: "Message logger";
-        description: "Retain deleted messages in subtle red and keep up to five previous versions of edited messages in memory. No message contents are ever written to disk.";
+        description: I18n.t("Retain deleted messages in subtle red and keep up to five previous versions of edited messages in memory. No message contents are ever written to disk.", "Сохраняет удалённые сообщения (с красной подсветкой) и до пяти версий отредактированных сообщений только в памяти.");
         checked: root.message-logger;
         toggled(on) => { root.message-logger-toggled(on); }
     }
     if root.message-logger: HorizontalLayout {
         padding-left: 16px; padding-bottom: 4px; spacing: 8px; alignment: start;
         if !root.confirm-clear-logger: ActionButton {
-            text: "Clear Log";
+            text: I18n.t("Clear Log", "Очистить журнал");
             small: true;
             clicked => { root.confirm-clear-logger = true; }
         }
         if root.confirm-clear-logger: HorizontalLayout {
             spacing: 8px;
             ActionButton {
-                text: "Confirm Clear";
+                text: I18n.t("Confirm Clear", "Подтвердить очистку");
                 danger: true;
                 small: true;
                 clicked => {
@@ -1871,7 +2914,7 @@ export component PluginsSettings inherits VerticalLayout {
                 }
             }
             ActionButton {
-                text: "Cancel";
+                text: I18n.t("Cancel", "Отмена");
                 ghost: true;
                 small: true;
                 clicked => { root.confirm-clear-logger = false; }
@@ -1882,7 +2925,7 @@ export component PluginsSettings inherits VerticalLayout {
     // 5. Show Hidden Channels
     SettingsSwitch {
         text: "Show Hidden Channels";
-        description: "Show channels you do not have permission to view as locked channels.";
+        description: I18n.t("Show channels you do not have permission to view as locked channels.", "Показывать скрытые каналы без доступа как заблокированные.");
         checked: root.show-hidden-channels;
         toggled(shown) => { root.show-hidden-channels-toggled(shown); }
     }
@@ -1890,19 +2933,121 @@ export component PluginsSettings inherits VerticalLayout {
     // 6. Don't Show When You're Typing
     SettingsSwitch {
         text: "Don't Show When You're Typing";
-        description: "Prevent Discord from showing \"typing...\" to others while you write. Others still show here when they type.";
+        description: I18n.t("Prevent Discord from showing \"typing...\" to others while you write. Others still show here when they type.", "Не отправлять Discord индикатор «печатает...» при наборе сообщения.");
         checked <=> root.dont-show-typing;
         toggled => { root.preferences-changed(); }
     }
 
-    Rectangle { height: 1px; background: Theme.line; }
-    SettingsHeading { text: "Experimental"; }
+    // 7. Custom Activity
+    SettingsSwitch {
+        text: "Custom Activity";
+        description: I18n.t("Build a custom Rich Presence activity (Playing, Listening, Watching, Competing, or Streaming) and order its priority in Game activity.", "Создаёт пользовательский Rich Presence («Играет», «Слушает», «Смотрит», «Соревнуется», «Стримит») и управляет его приоритетом.");
+        checked: root.custom-activity-plugin;
+        controlled: true;
+        toggled(on) => { root.custom-activity-plugin-toggled(on); }
+    }
 
-    // 7. Fake Deafen (Experimental)
+    // 8. Server Member Count
+    SettingsSwitch {
+        text: "Server Member Count";
+        description: I18n.t("Shows the online and total member counts cleanly at the top of the server member list.", "Показывает количество участников в сети и всего участников вверху списка участников сервера.");
+        checked: root.member-count-plugin;
+        controlled: true;
+        toggled(on) => { root.member-count-plugin-toggled(on); }
+    }
+
+    Rectangle { height: 1px; background: Theme.line; }
+    SettingsHeading { text: I18n.t("Experimental", "Экспериментальные"); }
+
+    // 9. Fake Deafen (Experimental)
     SettingsSwitch {
         text: "Fake Deafen";
-        description: "Experimental. Adds a Fake Deafen toggle to Discord call controls that shows you as deafened to everyone while keeping your audio and microphone active.";
+        description: I18n.t("Experimental. Adds a Fake Deafen toggle to Discord call controls that shows you as deafened to everyone while keeping your audio and microphone active.", "Экспериментальный плагин. Добавляет кнопку ложного заглушения в звонках: остальные видят вас с выкл. звуком и микрофоном, но вы слышите и говорите.");
         checked: root.fake-deafen-plugin;
+        controlled: true;
         toggled(on) => { root.fake-deafen-plugin-toggled(on); }
+    }
+}
+
+// Settings: version info and GitHub Releases updater (`whyfoboss/yapfast-modified`).
+export component AboutSettings inherits VerticalLayout {
+    in property <string> build-version;
+    in property <bool> auto-update;
+    in property <bool> update-checking;
+    in property <bool> update-downloading;
+    in property <bool> update-available;
+    in property <string> update-latest-version;
+    in property <string> update-status;
+    in property <string> update-notes;
+    in property <string> update-error;
+    callback auto-update-toggled(bool);
+    callback check-for-updates;
+    callback install-update;
+
+    spacing: 16px;
+    SettingsTitle { text: I18n.t("About", "О программе"); }
+
+    Rectangle {
+        border-radius: ThemeStyle.card-radius;
+        border-width: max(1px, ThemeStyle.border-width);
+        border-color: Theme.line;
+        background: Theme.raised;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 6px;
+            Text { text: "Yapfast " + root.build-version; color: Theme.text; font-size: 18px; font-weight: 700; }
+            Label { text: I18n.t("Native Discord and Matrix client built with Rust, Slint, and Skia.", "Нативный клиент Discord и Matrix на Rust, Slint и Skia."); color: Theme.secondary; font-size: 13px; }
+            Label { text: I18n.t("Updates: github.com/whyfoboss/yapfast-modified", "Обновления: github.com/whyfoboss/yapfast-modified"); color: Theme.muted; font-size: 12px; }
+        }
+    }
+
+    SettingsSwitch {
+        text: I18n.t("Automatically check for updates", "Автоматически проверять обновления");
+        description: I18n.t("Checks GitHub Releases on startup in the background. Updates never download or restart Yapfast without your click.", "Проверяет GitHub Releases при запуске в фоне. Установка начинается только по вашему нажатию.");
+        checked: root.auto-update;
+        controlled: true;
+        toggled(on) => { root.auto-update-toggled(on); }
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        ActionButton {
+            text: root.update-checking ? I18n.t("Checking...", "Проверка...") : I18n.t("Check for updates", "Проверить обновления");
+            icon: @image-url("icons/refresh-cw.svg");
+            enabled: !root.update-checking && !root.update-downloading;
+            clicked => { root.check-for-updates(); }
+        }
+        if root.update-available: ActionButton {
+            primary: true;
+            text: root.update-downloading
+                ? I18n.t("Downloading...", "Загрузка...")
+                : I18n.t("Update to v", "Обновить до v") + root.update-latest-version + I18n.t(" and restart", " и перезапустить");
+            enabled: !root.update-downloading && !root.update-checking;
+            clicked => { root.install-update(); }
+        }
+    }
+
+    if root.update-status != "": Label {
+        text: root.update-status;
+        color: root.update-available ? Theme.live : Theme.secondary;
+        font-size: 13px;
+    }
+    if root.update-error != "": Label {
+        text: root.update-error;
+        color: Theme.danger-text;
+        font-size: 13px;
+    }
+    if root.update-notes != "": Rectangle {
+        border-radius: ThemeStyle.button-radius;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.sunken;
+        VerticalLayout {
+            padding: 12px;
+            spacing: 4px;
+            Text { text: I18n.t("Release notes", "Список изменений"); color: Theme.text; font-size: 13px; font-weight: 600; }
+            Label { text: root.update-notes; color: Theme.secondary; font-size: 12px; }
+        }
     }
 }

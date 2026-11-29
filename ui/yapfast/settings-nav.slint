@@ -1,4 +1,4 @@
-import { Theme, Middle } from "../theme.slint";
+import { Theme, ThemeStyle, Middle, I18n } from "../theme.slint";
 import { Avatar, TextField } from "../controls.slint";
 import { ChannelRow } from "../rail.slint";
 import { ScrollView } from "../scrollview.slint";
@@ -27,15 +27,15 @@ export component SettingsNavigation inherits Rectangle {
             Middle { Avatar { size: 48px; initial: root.account-initial; tint: root.account-tint; picture: root.account-picture; } }
             VerticalLayout {
                 alignment: center; spacing: 4px;
-                Text { text: root.account-name; color: Theme.text; font-size: 15px; font-weight: 700; overflow: elide; }
+                Text { text: root.account-name; color: Theme.text; font-size: 15px; font-weight: ThemeStyle.spotify-dock ? 800 : 700; overflow: elide; }
                 if root.may-edit-profile: Rectangle {
-                    height: 20px; accessible-role: button; accessible-label: "Edit Profile";
+                    height: 20px; accessible-role: button; accessible-label: I18n.t("Edit Profile", "Редактировать профиль");
                     accessible-action-default => { root.edit-profile(); }
                     forward-focus: edit-focus;
                     border-width: edit-focus.has-focus ? 2px : 0px; border-color: Theme.accent;
                     HorizontalLayout {
                         alignment: start; spacing: 4px;
-                        Text { text: "Edit Profile"; color: edit-touch.has-hover ? Theme.text : Theme.muted; font-size: 13px; vertical-alignment: center; }
+                        Text { text: I18n.t("Edit Profile", "Редактировать профиль"); color: edit-touch.has-hover ? Theme.text : Theme.muted; font-size: 13px; vertical-alignment: center; }
                         Image { source: @image-url("../icons/pencil.svg"); width: 12px; image-fit: contain; colorize: Theme.muted; }
                     }
                     edit-focus := FocusScope {
@@ -50,33 +50,34 @@ export component SettingsNavigation inherits Rectangle {
         }
         HorizontalLayout {
             padding-left: 16px; padding-right: 16px; height: 40px;
-            TextField { text <=> root.query; placeholder: "Search settings"; label: "Search settings"; text-size: 14px; fill: Theme.sidebar; }
+            TextField { text <=> root.query; placeholder: I18n.t("Search settings", "Поиск по настройкам"); label: I18n.t("Search settings", "Поиск по настройкам"); text-size: 14px; fill: Theme.sidebar; }
         }
         ScrollView {
             content-height: entries.preferred-height;
             entries := VerticalLayout {
                 padding-left: 16px; padding-right: 16px; padding-bottom: 16px; spacing: 0px; alignment: start;
                 for entry in [
-                    { heading: true, text: "Account", id: -1 },
-                    { text: "My Account", icon: @image-url("../icons/user.svg"), id: 0 },
-                    { heading: true, text: "Experience", id: -1 },
-                    { text: "Voice & Video", icon: @image-url("../icons/mic.svg"), id: 1 },
-                    { text: "Messages", icon: @image-url("../icons/message-circle.svg"), id: 2 },
-                    { text: "Notifications", icon: @image-url("../icons/bell.svg"), id: 3 },
-                    { text: "Sounds", icon: @image-url("../icons/volume-2.svg"), id: 5 },
-                    { text: "Appearance", icon: @image-url("../icons/palette.svg"), id: 7 },
-                    { heading: true, text: "App Settings", id: -1 },
-                    { text: "Plugins", icon: @image-url("../icons/puzzle.svg"), id: 9 },
+                    { heading: true, text: I18n.t("Account", "Учётная запись"), id: -1 },
+                    { text: I18n.t("My Account", "Моя учётная запись"), icon: @image-url("../icons/user.svg"), id: 0 },
+                    { heading: true, text: I18n.t("Experience", "Интерфейс и связь"), id: -1 },
+                    { text: I18n.t("Voice & Video", "Голос и видео"), icon: @image-url("../icons/mic.svg"), id: 1 },
+                    { text: I18n.t("Messages", "Сообщения"), icon: @image-url("../icons/message-circle.svg"), id: 2 },
+                    { text: I18n.t("Notifications", "Уведомления"), icon: @image-url("../icons/bell.svg"), id: 3 },
+                    { text: I18n.t("Sounds", "Звуки"), icon: @image-url("../icons/volume-2.svg"), id: 5 },
+                    { text: I18n.t("Appearance", "Внешний вид"), icon: @image-url("../icons/palette.svg"), id: 7 },
+                    { heading: true, text: I18n.t("App Settings", "Приложение"), id: -1 },
+                    { text: I18n.t("Plugins", "Плагины"), icon: @image-url("../icons/puzzle.svg"), id: 9 },
                     { text: "Discord", icon: @image-url("../icons/discord.svg"), id: 4 },
-                    { text: "Game Activity", icon: @image-url("../icons/play.svg"), id: 8 },
-                    { text: "Keybinds", icon: @image-url("../icons/keyboard.svg"), id: 10 },
-                    { text: "Advanced", icon: @image-url("../icons/settings.svg"), id: 6 },
-                    { text: "About", icon: @image-url("../icons/help-circle.svg"), id: 11 },
+                    { text: I18n.t("Game Activity", "Игровая активность"), icon: @image-url("../icons/play.svg"), id: 8 },
+                    { text: I18n.t("Keybinds", "Горячие клавиши"), icon: @image-url("../icons/keyboard.svg"), id: 10 },
+                    { text: I18n.t("Advanced", "Расширенные"), icon: @image-url("../icons/settings.svg"), id: 6 },
+                    { text: I18n.t("About", "О программе"), icon: @image-url("../icons/help-circle.svg"), id: 11 },
                 ]: VerticalLayout {
                     if entry.heading && root.query == "": VerticalLayout {
-                        padding-top: entry.text == "Account" ? 0px : 16px;
-                        height: entry.text == "Account" ? 24px : 40px;
-                        Text { x: 8px; text: entry.text; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                        padding-left: 8px;
+                        padding-top: entry.text == I18n.t("Account", "Учётная запись") ? 0px : 16px;
+                        height: entry.text == I18n.t("Account", "Учётная запись") ? 24px : 40px;
+                        Text { text: entry.text; color: ThemeStyle.accent-headings ? Theme.accent : Theme.muted; font-size: 12px; font-weight: 600; vertical-alignment: center; }
                     }
                     if !entry.heading && root.matches(entry.text) && (root.with-discord || entry.id != 4): ChannelRow {
                         height: 40px; text: entry.text; icon: entry.icon;

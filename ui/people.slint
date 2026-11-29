@@ -1,6 +1,6 @@
 import { ClientStyle } from "yapfast/style.slint";
 import { ScrollView, ListView } from "scrollview.slint";
-import { Theme, Middle, Label, Tip, BadgeTip, Popup, Looks } from "theme.slint";
+import { Theme, ThemeStyle, TuiHeaderBar, Middle, Label, Tip, BadgeTip, Popup, Looks, I18n } from "theme.slint";
 import { ActionButton, IconButton, Avatar, Nameplate, StatusText, StyledName, NameStyleRow, EffectLayer, ProfileEffect, PictureStore, Picture, Motion, TextField, ServerTagChip, TipIcon } from "controls.slint";
 import { StatusDot } from "rail.slint";
 import { BotTag } from "messages.slint";
@@ -76,7 +76,7 @@ component ActivityPicture inherits Rectangle {
     changed url => { root.request(); }
     changed picture => { root.request(); }
     width: root.size; height: root.size;
-    border-radius: root.size / 6; clip: true;
+    border-radius: ThemeStyle.activity-radius == 0px ? 0px : min(root.size / 6, ThemeStyle.activity-radius); clip: true;
     background: Theme.raised;
     accessible-role: image;
     accessible-label: root.label;
@@ -115,21 +115,103 @@ export component MemberPanel inherits Rectangle {
     in property <string> selected;
     /// A gem by each server booster's name; on unless turned off.
     in property <bool> boost-gems: true;
+    /// Active room id so changing channels resets the member scroll offset.
+    in property <string> room-id;
+    /// Built-in Server Member Count plugin: online + total summary at top of roster.
+    in property <bool> show-member-count;
+    in property <int> member-total;
+    in property <int> member-online;
+    /// Notifies core of the visible `[top, bottom]` row indices as the list scrolls.
+    callback viewport-changed(int, int);
     /// A member was clicked: their id, and where their row is in the window.
     callback open-profile(string, length);
     /// A member was right-clicked: their id, and where in the window.
     callback open-member-menu(string, length, length);
-    // Discord's member list sits on the conversation's ground, a faint line on its left.
-    background: ClientStyle.enabled ? Theme.chat : Theme.sidebar;
+    // Discord's member list sits on the conversation's ground, a faint line on its left;
+    // island-panel custom themes frame it as an independent rounded/bordered island.
+    property <bool> island: ThemeStyle.panel-gap > 0px || ThemeStyle.panel-radius > 0px;
+    background: root.island || ThemeStyle.night-chrome ? Theme.sidebar : ClientStyle.enabled ? Theme.chat : Theme.sidebar;
+    border-radius: root.island ? ThemeStyle.panel-radius : 0px;
+    border-width: root.island ? ThemeStyle.panel-border-width : 0px;
+    border-color: Theme.outline;
+    clip: root.island;
     accessible-role: list;
-    accessible-label: "Members";
-    if ClientStyle.enabled: Rectangle { x: 0px; width: 1px; background: Theme.outline-chat; }
+    accessible-label: I18n.t("Members", "Участники");
+    changed room-id => { member-list.content-y = 0px; }
+    if ClientStyle.enabled && ThemeStyle.show-dividers && !root.island: Rectangle { x: 0px; width: 1px; background: Theme.outline-chat; }
     Timer {
         interval: 60s;
-        running: root.activity-rows.length > 0;
+        running: root.activity-rows.length > 0 && !Motion.surface-paused;
         triggered => { root.activity-clock(); }
     }
     VerticalLayout {
+        if root.island && !ThemeStyle.full-width-header: Rectangle {
+            height: ThemeStyle.header-height > 0px ? ThemeStyle.header-height : ClientStyle.header-height;
+            background: ThemeStyle.header-style == 1 ? Theme.sunken
+                : ThemeStyle.header-style == 2 ? Theme.raised
+                : ThemeStyle.header-style == 3 ? Theme.sidebar : transparent;
+            if ThemeStyle.tui-chrome: TuiHeaderBar {
+                x: 0px; y: 0px; width: parent.width; z: 2;
+                label: I18n.t("> ROSTER", "> СПИСОК"); meta: "[" + root.rows.length + "]";
+            }
+            HorizontalLayout {
+                y: ThemeStyle.tui-chrome ? 18px : 0px;
+                height: ThemeStyle.tui-chrome ? max(0px, parent.height - 18px) : parent.height;
+                padding-left: 16px; padding-right: 16px; spacing: 8px;
+                Text {
+                    text: I18n.t("Members", "Участники");
+                    color: ThemeStyle.accent-headings ? Theme.accent : Theme.text;
+                    font-family: ThemeStyle.font-family;
+                    font-size: ThemeStyle.tui-chrome ? 13px : 15px; font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.show-member-count && root.member-total > 0: Middle {
+                    Rectangle {
+                        height: 22px;
+                        border-radius: ThemeStyle.button-radius;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        background: Theme.sunken;
+                        HorizontalLayout {
+                            padding-left: 8px; padding-right: 8px; spacing: 5px;
+                            Middle { Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.live; } }
+                            Text {
+                                text: root.member-online + " / " + root.member-total;
+                                color: Theme.secondary; font-size: 11px; font-weight: 600; vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+            if ThemeStyle.show-dividers || ThemeStyle.panel-border-width > 0px: Rectangle {
+                y: parent.height - 1px; height: 1px;
+                background: ClientStyle.enabled ? Theme.outline-chat : Theme.edge;
+            }
+        }
+        if !(root.island && !ThemeStyle.full-width-header) && root.show-member-count && root.member-total > 0: VerticalLayout {
+            padding-left: 8px; padding-right: 8px; padding-top: 8px; padding-bottom: 2px;
+            Rectangle {
+                height: 34px;
+                border-radius: ThemeStyle.activity-radius == 0px ? ThemeStyle.button-radius : ThemeStyle.activity-radius;
+                border-width: max(1px, ThemeStyle.border-width);
+                border-color: Theme.line;
+                background: ThemeStyle.night-chrome ? Theme.sunken : Theme.raised.with-alpha(0.65);
+                HorizontalLayout {
+                    padding-left: 10px; padding-right: 10px; spacing: 8px;
+                    Middle { Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.live; } }
+                    Text {
+                        text: root.member-online + I18n.t(" online", " в сети");
+                        color: Theme.text; font-size: 12px; font-weight: 600; vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: root.member-total + " " + I18n.plural(root.member-total, "member", "members", "участник", "участника", "участников");
+                        color: Theme.muted; font-size: 12px; font-weight: 600; vertical-alignment: center;
+                    }
+                }
+            }
+        }
         if root.activity-rows.length > 0: VerticalLayout {
             padding-left: 8px; padding-right: 8px; padding-top: 8px; padding-bottom: 4px; spacing: 0px;
             activity-header := Rectangle {
@@ -147,7 +229,7 @@ export component MemberPanel inherits Rectangle {
                 height: 32px; border-radius: 4px;
                 background: activity-head.has-hover ? Theme.overlay.with-alpha(0.06) : transparent;
                 accessible-role: button;
-                accessible-label: "Activity, " + root.activity-rows.length + (root.activity-hidden ? ", show cards" : root.activity-open ? ", collapse" : ", expand");
+                accessible-label: I18n.t("Activity, ", "Активность, ") + root.activity-rows.length + (root.activity-hidden ? I18n.t(", show cards", ", показать карточки") : root.activity-open ? I18n.t(", collapse", ", свернуть") : I18n.t(", expand", ", развернуть"));
                 accessible-action-default => { self.toggled(); }
                 activity-head := TouchArea {
                     enabled: activity-header.opens; mouse-cursor: activity-header.opens ? MouseCursor.pointer : MouseCursor.default;
@@ -155,14 +237,14 @@ export component MemberPanel inherits Rectangle {
                 }
                 HorizontalLayout {
                     padding-left: 8px; padding-right: 8px; spacing: 4px;
-                    Text { text: "Activity \u{2014} " + root.activity-rows.length; color: Theme.muted; font-size: 14px; font-weight: 500; vertical-alignment: center; }
+                    Text { text: I18n.t("Activity", "Активность") + " \u{2014} " + root.activity-rows.length; color: Theme.muted; font-size: 14px; font-weight: 500; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; }
                     Middle {
                         Rectangle {
                             width: 20px; height: 20px; border-radius: 4px;
                             background: hide-touch.has-hover ? Theme.overlay.with-alpha(0.12) : transparent;
                             accessible-role: button;
-                            accessible-label: root.activity-hidden ? "Show Activity Cards" : "Hide Activity Cards";
+                            accessible-label: root.activity-hidden ? I18n.t("Show Activity Cards", "Показать карточки активности") : I18n.t("Hide Activity Cards", "Скрыть карточки активности");
                             accessible-action-default => {
                                 root.activity-hidden = !root.activity-hidden;
                                 root.activity-hidden-toggled(root.activity-hidden);
@@ -196,11 +278,13 @@ export component MemberPanel inherits Rectangle {
                 height: !root.activity-hidden && (root.activity-open || index < 3) ? 76px : 0px;
                 if !root.activity-hidden && (root.activity-open || index < 3): Rectangle {
                     y: 0px; height: 68px;
-                    border-radius: 8px; border-width: 1px;
+                    border-radius: ThemeStyle.activity-radius; border-width: ThemeStyle.border-width;
                     border-color: Theme.line;
-                    background: activity-touch.has-hover ? Theme.overlay.with-alpha(0.12) : Theme.overlay.with-alpha(0.06);
+                    background: ThemeStyle.night-chrome
+                        ? (activity-touch.has-hover ? Theme.hover : Theme.sunken)
+                        : (activity-touch.has-hover ? Theme.overlay.with-alpha(0.12) : Theme.overlay.with-alpha(0.06));
                     accessible-role: button;
-                    accessible-label: row.name + ", " + row.game + ", " + row.since + ", show profile";
+                    accessible-label: row.name + ", " + row.game + ", " + row.since + I18n.t(", show profile", ", открыть профиль");
                     accessible-action-default => { root.open-profile(row.id, self.absolute-position.y); }
                     HorizontalLayout {
                         padding: 8px; spacing: 8px;
@@ -239,24 +323,68 @@ export component MemberPanel inherits Rectangle {
         }
         if root.note != "": HorizontalLayout { padding: 16px; Label { text: root.note; } }
         // A list view makes only the rows in sight, which matters in large servers.
-        ListView {
+        member-list := ListView {
             vertical-stretch: 1;
+            scrolled => {
+                let total = max(1, root.rows.length);
+                let ch = max(1px, self.content-height);
+                let top-px = max(0px, -self.content-y);
+                let bot-px = max(top-px, top-px + self.visible-height);
+                let top = clamp(floor((top-px / ch) * total), 0, total - 1);
+                let bottom = clamp(ceil((bot-px / ch) * total), top, total - 1);
+                root.viewport-changed(top, bottom);
+            }
             for member[index] in root.rows: VerticalLayout {
                 padding-left: 8px; padding-right: 8px;
                 padding-top: index == 0 ? 8px : 0px;
                 padding-bottom: index == root.rows.length - 1 ? 12px : 2px;
                 spacing: 2px;
-                // Discord's group heading: 14px medium in the channel grey, 20px above and 4px below.
-                if member.heading != "": HorizontalLayout {
+                // Discord's group heading: clean natural-case heading;
+                // DiscordNight uses a centered heading with a full-width role-colored underline.
+                if member.heading != "" && ThemeStyle.night-chrome: VerticalLayout {
+                    padding-left: 8px; padding-right: 8px; padding-top: 16px; padding-bottom: 4px; spacing: 4px;
+                    HorizontalLayout {
+                        alignment: center; spacing: 6px;
+                        if member.group-icon != "": Middle { RoleIcon { url: member.group-icon; size: 18px; } }
+                        Text {
+                            text: member.heading;
+                            accessible-label: member.heading;
+                            color: member.has-color ? member.color : member.presence == "offline" ? Theme.muted : Theme.secondary;
+                            font-family: ThemeStyle.font-family;
+                            font-size: 12px; font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Rectangle {
+                        height: 1.5px; border-radius: 1px;
+                        background: member.has-color ? member.color : member.presence == "offline" ? Theme.line : Theme.accent;
+                    }
+                }
+                if member.heading != "" && !ThemeStyle.night-chrome: HorizontalLayout {
                     padding-left: 8px; padding-top: 20px; padding-bottom: 4px; height: 42px; spacing: 8px;
                     if member.group-icon != "": Middle { RoleIcon { url: member.group-icon; size: 20px; } }
-                    Text { text: member.heading; color: #81828a; font-size: 14px; font-weight: 500; vertical-alignment: center; }
+                    Text {
+                        text: ThemeStyle.tui-chrome ? "> " + member.heading.to-uppercase() : member.heading;
+                        accessible-label: member.heading;
+                        color: ThemeStyle.accent-headings ? Theme.link : ThemeStyle.tui-chrome ? Theme.accent : Theme.muted;
+                        font-family: ThemeStyle.tui-chrome ? "Consolas" : ThemeStyle.font-family;
+                        font-size: ThemeStyle.tui-chrome ? 11px : 12px;
+                        font-weight: ThemeStyle.tui-chrome ? 700 : 600;
+                        letter-spacing: ThemeStyle.tui-chrome ? 0.5px : 0px;
+                        vertical-alignment: center;
+                    }
                 }
                 member-row := Rectangle {
-                  property <length> hover-shift: (Looks.better-animations && member-pointer.has-hover) ? 6px : 0px;
+                  property <length> hover-shift: Popup.hover-shift(member-pointer.has-hover);
                   animate hover-shift { duration: member-pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out; }
-                  height: 42px; border-radius: 8px;
-                  background: member.id == root.selected ? #97979f33 : member-pointer.has-hover ? #97979f1f : transparent;
+                  height: 42px; border-radius: ThemeStyle.tui-chrome ? 0px : 8px;
+                  background: member.id == root.selected ? Theme.active : member-pointer.has-hover ? Theme.hover : transparent;
+                  if Popup.hover-accent-sweep(true): Rectangle {
+                      x: 0px; y: (parent.height - self.height) / 2; width: 3px;
+                      height: Popup.hover-accent-sweep(member-pointer.has-hover) ? parent.height - 10px : 0px;
+                      border-radius: 1.5px; background: Theme.accent;
+                      animate height { duration: member-pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+                  }
                   if member.nameplate-url != "": Nameplate {
                       radius: 8px; picture-url: member.nameplate-url; palette: Theme.dark ? member.nameplate-color : member.nameplate-light;
                       hovered: member-pointer.has-hover; selected: member.id == root.selected;
@@ -266,7 +394,7 @@ export component MemberPanel inherits Rectangle {
                       opacity: member.presence == "offline" ? 0.5 : 1;
                   }
                   accessible-role: button;
-                  accessible-label: member.name + ", " + member.id + ", show profile";
+                  accessible-label: member.name + ", " + member.id + I18n.t(", show profile", ", открыть профиль");
                   accessible-action-default => { root.open-profile(member.id, self.absolute-position.y); }
                   member-pointer := TouchArea {
                     mouse-cursor: MouseCursor.pointer;
@@ -311,7 +439,7 @@ export component MemberPanel inherits Rectangle {
                                 Image {
                                     source: @image-url("icons/crown.svg"); width: 14px; height: 14px; image-fit: contain;
                                     colorize: #f0b232; opacity: member.presence == "offline" ? 0.5 : 1;
-                                    accessible-role: image; accessible-label: "Server Owner";
+                                    accessible-role: image; accessible-label: I18n.t("Server Owner", "Владелец сервера");
                                 }
                             }
                             // Discord's boosting pink, the same in every theme, as in
@@ -325,7 +453,7 @@ export component MemberPanel inherits Rectangle {
                             if member.timed-out: Image {
                                 source: @image-url("icons/clock.svg"); width: 14px; image-fit: contain;
                                 colorize: Theme.danger;
-                                accessible-role: image; accessible-label: "Timed out";
+                                accessible-role: image; accessible-label: I18n.t("Timed out", "Тайм-аут");
                             }
                         }
                         if member.activity != "" || member.activity-emoji != "": StatusText {
@@ -478,7 +606,7 @@ export struct ProfileData {
 
 // A picture on the Board or Wishlist tab, asked for as it shows. What has none,
 // as Nitro has none, shows its name's first letter.
-component ShowcasePicture inherits Rectangle {
+export component ShowcasePicture inherits Rectangle {
     in property <string> url;
     in property <string> label;
     in property <string> initial;
@@ -496,7 +624,7 @@ component ShowcasePicture inherits Rectangle {
     accessible-role: image;
     accessible-label: root.label;
     Image { source: root.picture; width: parent.width; height: parent.height; image-fit: contain; }
-    if root.url == "": Text {
+    if root.picture.width == 0: Text {
         text: root.initial; color: Theme.muted; font-size: root.initial-size; font-weight: 700;
         horizontal-alignment: center; vertical-alignment: center;
     }
@@ -523,7 +651,7 @@ export component BoardCard inherits Rectangle {
                 if game.comment != "": Text { text: game.comment; color: Theme.secondary; font-size: 12px; wrap: word-wrap; }
             }
         }
-        if root.widget.elsewhere: Text { text: "This one only shows in Discord for now."; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+        if root.widget.elsewhere: Text { text: I18n.t("This one only shows in Discord for now.", "Пока отображается только в Discord."); color: Theme.muted; font-size: 12px; wrap: word-wrap; }
     }
 }
 
@@ -550,7 +678,11 @@ export component ProfileTitle inherits Text {
 }
 
 export component ProfileHeading inherits Text {
-    color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px;
+    color: ThemeStyle.night-chrome || ThemeStyle.tui-chrome ? Theme.accent : Theme.muted;
+    font-family: ThemeStyle.tui-chrome ? "Consolas" : ThemeStyle.font-family;
+    font-size: ThemeStyle.tui-chrome ? 11px : 12px;
+    font-weight: ThemeStyle.tui-chrome ? 700 : 600;
+    letter-spacing: ThemeStyle.tui-chrome ? 0.6px : 0px;
 }
 
 export global ProfileTheme {
@@ -581,14 +713,14 @@ export component MemberSince inherits HorizontalLayout {
     spacing: 8px; alignment: start;
     if root.created != "": HorizontalLayout {
         spacing: 8px;
-        accessible-role: text; accessible-label: "On Discord since " + root.created;
+        accessible-role: text; accessible-label: I18n.t("On Discord since ", "В Discord с ") + root.created;
         Middle { Image { source: @image-url("icons/discord.svg"); width: 16px; height: 16px; colorize: root.ink; } }
         Text { text: root.created; color: root.ink; font-size: root.font-size; vertical-alignment: center; }
     }
     if root.created != "" && root.joined != "": Text { text: "\u{2022}"; color: root.ink; font-size: root.font-size; vertical-alignment: center; }
     if root.joined != "": HorizontalLayout {
         spacing: 8px;
-        accessible-role: text; accessible-label: "In " + root.server-name + " since " + root.joined;
+        accessible-role: text; accessible-label: I18n.t("In ", "На сервере ") + root.server-name + I18n.t(" since ", " с ") + root.joined;
         Middle {
             Rectangle {
                 width: 16px; height: 16px; border-radius: 4px; clip: true;
@@ -704,10 +836,12 @@ export component BadgeTipCard inherits Rectangle {
     width: 200px;
     height: card.preferred-height;
     background: Theme.tooltip;
-    border-radius: 8px;
+    border-radius: ThemeStyle.badge-tip-radius;
     border-width: 1px;
     border-color: #97979f1f;
-    drop-shadow-blur: 24px; drop-shadow-color: #0000003d; drop-shadow-offset-y: 12px;
+    drop-shadow-blur: Popup.shadow-blur(24px, root.shown);
+    drop-shadow-color: Popup.shadow-color(#0000003d, root.shown);
+    drop-shadow-offset-y: 12px;
     // The caret under it, pointing at the badge.
     Path {
         x: root.caret-x - 8px; y: root.caret-below ? parent.height - 1px : -8px;
@@ -752,9 +886,9 @@ component ActivityTime inherits Rectangle {
     }
 }
 
-export component ActivityCard inherits VerticalLayout {
+export component ActivityCard inherits Rectangle {
     in property <ActivityRow> activity;
-    in property <image> fallback;
+    in property <image> fallback: root.activity.media ? @image-url("icons/music.svg") : @image-url("icons/gamepad.svg");
     callback open-link(string);
     property <bool> timed: root.activity.start > 0 || root.activity.end > 0;
     // A song, with its start and end, shows how far it's got on a bar.
@@ -768,82 +902,111 @@ export component ActivityCard inherits VerticalLayout {
         let rest = Math.mod(seconds, 60);
         (hours > 0 ? hours + ":" + (minutes < 10 ? "0" : "") : "") + minutes + ":" + (rest < 10 ? "0" : "") + rest
     }
-    spacing: 8px;
-    ProfileHeading { text: root.activity.heading; }
-    HorizontalLayout {
-        spacing: 12px;
-        if root.activity.large-url != "" || root.activity.artwork.width > 0 || root.fallback.width > 0: Rectangle {
-            width: 64px; height: 64px;
-            ActivityPicture { size: 64px; url: root.activity.large-url; label: root.activity.large-text; artwork: root.activity.artwork; fallback: root.fallback; }
-            if root.activity.small-url != "": Rectangle {
-                x: 44px; y: 44px; width: 26px; height: 26px; border-radius: 13px; background: Theme.sidebar;
-                Rectangle {
-                    width: 22px; height: 22px; border-radius: 11px; clip: true;
-                    ActivityPicture { size: 22px; border-radius: 11px; url: root.activity.small-url; label: root.activity.small-text; }
+    background: ThemeStyle.spotify-dock ? Theme.raised : transparent;
+    border-radius: ThemeStyle.spotify-dock ? ThemeStyle.activity-radius : 0px;
+    border-width: 0px;
+    border-color: Theme.outline;
+    VerticalLayout {
+        padding: ThemeStyle.spotify-dock ? 10px : 0px;
+        spacing: 8px;
+        if ThemeStyle.github-headers: Rectangle {
+            height: 24px; border-radius: 4px; background: Theme.raised;
+            border-width: 1px; border-color: Theme.line;
+            HorizontalLayout {
+                padding-left: 8px; padding-right: 8px;
+                Text { text: root.activity.heading; color: Theme.muted; font-size: 12px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+            }
+        }
+        if ThemeStyle.spotify-dock && !ThemeStyle.github-headers: HorizontalLayout {
+            alignment: start;
+            Rectangle {
+                height: 20px; border-radius: 10px; background: Theme.accent-soft;
+                HorizontalLayout {
+                    padding-left: 8px; padding-right: 8px;
+                    Text { text: root.activity.heading; color: Theme.accent; font-size: 11px; font-weight: 800; vertical-alignment: center; }
                 }
             }
         }
-        VerticalLayout {
-            alignment: center; spacing: 2px; horizontal-stretch: 1;
-            if root.activity.link == "": StatusText { text: root.activity.name; emoji-url: root.activity.name-emoji; color: Theme.text; font-size: 14px; font-weight: 700; }
-            // A song's title opens its page, as in Discord.
-            if root.activity.link != "": HorizontalLayout {
-                alignment: start;
-                Text {
-                    text: root.activity.name; color: title-pointer.has-hover ? Theme.link : Theme.text;
-                    font-size: 14px; font-weight: 700; overflow: elide;
-                    accessible-role: button;
-                    accessible-label: "Open " + root.activity.name;
-                    accessible-action-default => { root.open-link(root.activity.link); }
-                    title-pointer := TouchArea {
-                        mouse-cursor: MouseCursor.pointer;
-                        clicked => { root.open-link(root.activity.link); }
+        if !ThemeStyle.github-headers && !ThemeStyle.spotify-dock: ProfileHeading { text: root.activity.heading; }
+        HorizontalLayout {
+            spacing: 12px;
+            if root.activity.large-url != "" || root.activity.artwork.width > 0 || root.fallback.width > 0: Rectangle {
+                property <length> cover: ThemeStyle.spotify-dock ? 72px : 64px;
+                width: self.cover; height: self.cover;
+                ActivityPicture { size: parent.cover; url: root.activity.large-url; label: root.activity.large-text; artwork: root.activity.artwork; fallback: root.fallback; }
+                if root.activity.small-url != "": Rectangle {
+                    x: parent.width - 20px; y: parent.height - 20px; width: 26px; height: 26px; border-radius: 13px; background: ThemeStyle.spotify-dock ? Theme.raised : Theme.sidebar;
+                    Rectangle {
+                        width: 22px; height: 22px; border-radius: 11px; clip: true;
+                        ActivityPicture { size: 22px; border-radius: 11px; url: root.activity.small-url; label: root.activity.small-text; }
                     }
                 }
             }
-            if root.activity.details != "": Text { text: root.activity.details; color: Theme.secondary; font-size: 13px; overflow: elide; }
-            if root.activity.state != "": Text { text: root.activity.state; color: Theme.secondary; font-size: 13px; overflow: elide; }
-            if root.timed && !root.bar: ActivityTime {
-                text: root.activity.paused ? root.clock(root.activity.paused-position) + " elapsed" : root.activity.start > 0
-                    ? root.clock(max(0, ActivityClock.now - root.activity.start)) + " elapsed"
-                    : root.clock(max(0, root.activity.end - ActivityClock.now)) + " left";
+            VerticalLayout {
+                alignment: center; spacing: 2px; horizontal-stretch: 1;
+                if root.activity.link == "": StatusText { text: root.activity.name; emoji-url: root.activity.name-emoji; color: Theme.text; font-size: 14px; font-weight: 700; }
+                // A song's title opens its page, as in Discord.
+                if root.activity.link != "": HorizontalLayout {
+                    alignment: start;
+                    Text {
+                        text: root.activity.name; color: title-pointer.has-hover ? Theme.link : Theme.text;
+                        font-size: 14px; font-weight: 700; overflow: elide;
+                        accessible-role: button;
+                        accessible-label: I18n.t("Open ", "Открыть ") + root.activity.name;
+                        accessible-action-default => { root.open-link(root.activity.link); }
+                        title-pointer := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.open-link(root.activity.link); }
+                        }
+                    }
+                }
+                if root.activity.details != "": Text { text: root.activity.details; color: Theme.secondary; font-size: 13px; overflow: elide; }
+                if root.activity.state != "": Text { text: root.activity.state; color: Theme.secondary; font-size: 13px; overflow: elide; }
+                if root.timed && !root.bar: ActivityTime {
+                    text: root.activity.paused ? root.clock(root.activity.paused-position) + I18n.t(" elapsed", " прошло") : root.activity.start > 0
+                        ? root.clock(max(0, ActivityClock.now - root.activity.start)) + I18n.t(" elapsed", " прошло")
+                        : root.clock(max(0, root.activity.end - ActivityClock.now)) + I18n.t(" left", " осталось");
+                }
             }
         }
-    }
-    if root.bar: VerticalLayout {
-        spacing: 4px;
-        Rectangle {
-            height: 4px; border-radius: 2px; background: Theme.raised;
+        if root.bar: VerticalLayout {
+            spacing: 4px;
             Rectangle {
-                x: 0px; width: parent.width * root.played / max(1, root.length);
-                border-radius: 2px; background: Theme.text;
+                height: 4px; border-radius: 2px; background: ThemeStyle.spotify-dock ? Theme.line : Theme.raised;
+                Rectangle {
+                    x: 0px; width: parent.width * root.played / max(1, root.length);
+                    border-radius: 2px; background: ThemeStyle.spotify-dock ? Theme.accent : Theme.text;
+                }
+            }
+            HorizontalLayout {
+                ActivityTime { text: root.clock(root.played); }
+                Text { text: root.clock(root.length); color: Theme.muted; font-size: 12px; horizontal-alignment: right; }
             }
         }
-        HorizontalLayout {
-            ActivityTime { text: root.clock(root.played); }
-            Text { text: root.clock(root.length); color: Theme.muted; font-size: 12px; horizontal-alignment: right; }
+        if root.activity.url != "": HorizontalLayout {
+            alignment: start;
+            ActionButton { text: I18n.t("Watch stream", "Смотреть стрим"); small: true; clicked => { root.open-link(root.activity.url); } }
         }
-    }
-    if root.activity.url != "": HorizontalLayout {
-        alignment: start;
-        ActionButton { text: "Watch stream"; small: true; clicked => { root.open-link(root.activity.url); } }
     }
 }
 
 // A server a profile lists as mutual, as a card: what it is, and a way in.
 export component ServerCard inherits Rectangle {
     in property <ProfileServerRow> server;
+    in property <bool> shadow-settled: true;
     callback open;
     height: body.preferred-height;
     background: Theme.sidebar;
-    border-radius: 12px; border-width: 1px; border-color: Theme.edge;
-    drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
+    border-radius: ThemeStyle.card-radius; border-width: 1px; border-color: Theme.edge;
+    drop-shadow-blur: Popup.shadow-blur(24px, root.shadow-settled);
+    drop-shadow-color: Popup.shadow-color(#00000080, root.shadow-settled);
+    drop-shadow-offset-y: 8px;
     accessible-role: groupbox;
     accessible-label: root.server.name;
     // Clicks on the card stay on it, instead of closing it.
     TouchArea { }
     Rectangle {
-        border-radius: 12px; clip: true;
+        border-radius: ThemeStyle.card-radius; clip: true;
         body := VerticalLayout {
             padding-bottom: 16px; spacing: 0px;
             // The banner, with the icon hanging over its lower edge.
@@ -853,6 +1016,9 @@ export component ServerCard inherits Rectangle {
                     y: 0px; height: 90px; background: Theme.raised;
                     if root.server.banner.width > 0: Image {
                         width: parent.width; height: parent.height; source: root.server.banner; image-fit: cover;
+                    }
+                    if ThemeStyle.github-headers: Rectangle {
+                        y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.line;
                     }
                 }
                 Rectangle {
@@ -889,10 +1055,10 @@ export component ServerCard inherits Rectangle {
                 }
                 if root.server.nick != "": VerticalLayout {
                     spacing: 4px;
-                    ProfileHeading { text: "THEIR NICKNAME"; }
+                    ProfileHeading { text: I18n.t("THEIR NICKNAME", "НИКНЕЙМ НА СЕРВЕРЕ"); }
                     Text { text: root.server.nick; color: Theme.text; font-size: 14px; overflow: elide; }
                 }
-                ActionButton { text: "Go to server"; primary: true; clicked => { root.open(); } }
+                ActionButton { text: I18n.t("Go to server", "Перейти на сервер"); primary: true; clicked => { root.open(); } }
             }
         }
     }
@@ -1005,10 +1171,15 @@ component ProfileFrameLayer {
 }
 
 export component ProfileCard inherits Rectangle {
+    in property <float> build: 1.0;
+    pure function part(position: float, layer: int) -> float {
+        Popup.chunk-opacity(Popup.menu-phase(root.build, position, false, layer))
+    }
     in property <ProfileData> data;
     in property <bool> large;
     in property <bool> separate-tabs;
     in property <bool> docked;
+    in property <bool> shadow-settled: true;
     /// A preview of one's own, as the server profile editor shows it, which
     /// opens nothing.
     in property <bool> preview;
@@ -1037,19 +1208,22 @@ export component ProfileCard inherits Rectangle {
     callback edit-profile;
     callback tab-opened(int);
     property <int> tab;
+    property <bool> badges-expanded: false;
     property <string> tab-person: root.data.id;
     changed tab-person => {
         root.tab = 0;
+        root.badges-expanded = false;
         if root.large && !root.separate-tabs && root.tab-person != "" { root.tab-opened(0); }
     }
-    property <length> banner-height: root.separate-tabs ? 140px : root.large ? 210px : root.docked ? 120px : 105px;
+    property <length> banner-height: root.separate-tabs ? 140px : root.large ? 210px : root.docked ? 120px : ThemeStyle.night-chrome ? 76px : 105px;
     property <length> avatar-size: root.separate-tabs ? 104px : root.large ? 120px : 80px;
     property <length> pad: root.separate-tabs ? 20px : root.large ? 24px : 16px;
     // A profile theme, as Discord draws it: the card's gradient runs from
     // the first colour to the second under a black wash, flat down to the
     // banner's end, inside a 2px border that is the same two colours at
-    // full strength.
-    property <bool> themed: root.data.has-theme;
+    // full strength. DiscordNight suppresses Nitro gradient washes for a matte #161616 card.
+    property <bool> night-card: ThemeStyle.night-chrome && !root.large && !root.docked;
+    property <bool> themed: root.data.has-theme && !ThemeStyle.night-chrome;
     property <color> plain-ground: Theme.sidebar;
     property <color> theme-start: root.data.theme-primary.mix(#000000, 0.4);
     property <color> theme-end: root.data.theme-secondary.mix(#000000, 0.4);
@@ -1065,10 +1239,14 @@ export component ProfileCard inherits Rectangle {
     out property <length> natural-height: min(body.preferred-height, root.limit);
     height: root.natural-height;
     background: root.themed ? @linear-gradient(180deg, root.data.theme-primary 0%, root.data.theme-secondary 100%) : root.plain-ground;
-    border-radius: root.docked ? 0px : 12px; border-width: root.themed || root.docked ? 0px : 1px; border-color: Theme.edge;
-    drop-shadow-blur: root.docked || root.separate-tabs ? 0px : 24px; drop-shadow-color: root.docked ? transparent : #00000080; drop-shadow-offset-y: root.docked ? 0px : 8px;
+    border-radius: root.docked ? 0px : ThemeStyle.night-chrome ? 4px : ThemeStyle.card-radius;
+    border-width: ThemeStyle.tui-chrome && !root.docked ? 1px : 0px;
+    border-color: ThemeStyle.night-chrome ? Theme.line : Theme.edge;
+    drop-shadow-blur: root.docked || root.separate-tabs ? 0px : Popup.shadow-blur(24px, root.shadow-settled);
+    drop-shadow-color: root.docked || root.separate-tabs ? transparent : Popup.shadow-color(#00000080, root.shadow-settled);
+    drop-shadow-offset-y: root.docked ? 0px : 8px;
     accessible-role: groupbox;
-    accessible-label: root.data.name + "'s profile";
+    accessible-label: I18n.t(root.data.name + "'s profile", "Профиль " + root.data.name);
     // As Discord's stylesheet: the frame reaches 12px past each side of a card,
     // 16px past the full profile's, and its staples hang 77 and 53 parts in 332
     // of its width above and below, whatever the frame. The DM's panel and the
@@ -1111,7 +1289,11 @@ export component ProfileCard inherits Rectangle {
         Rectangle {
             x: root.themed ? 2px : 0px; y: root.themed ? 2px : 0px;
             width: parent.width - (root.themed ? 4px : 0px); height: parent.height - (root.themed ? 4px : 0px);
-            border-radius: (root.docked ? 0px : 12px) - (root.themed ? 2px : 0px); clip: true;
+            border-radius: max(0px, (root.docked ? 0px : ThemeStyle.night-chrome ? 4px : ThemeStyle.card-radius) - (root.themed ? 2px : 0px)); clip: true;
+            if ThemeStyle.fluent-elevation && !root.docked: Rectangle {
+                y: 0px; width: parent.width; height: 1px; z: 5;
+                background: Theme.overlay.with-alpha(0.08);
+            }
             if root.themed: Rectangle {
                 background: @linear-gradient(180deg, root.theme-start 0%, root.theme-start root.banner-height / parent.height * 100%, root.theme-end 100%);
             }
@@ -1122,21 +1304,57 @@ export component ProfileCard inherits Rectangle {
                 content-height: body.preferred-height;
                 content-width: self.visible-width;
                 body := VerticalLayout {
-                    padding-bottom: root.pad; spacing: 0px;
-                    // The banner, with the avatar hanging over its lower edge.
-                    Rectangle {
-                        height: root.banner-height + root.avatar-size / 2 + 8px;
+                    padding-bottom: root.night-card ? 0px : root.pad; spacing: 0px;
+                    // Compact DiscordNight popover header: clean banner block with centered avatar, bottom presence line.
+                    if root.night-card: Rectangle {
+                        height: 112px;
+                        clip: true;
                         Rectangle {
-                            y: 0px; height: root.banner-height;
-                            background: root.data.has-accent ? root.data.accent : root.themed ? root.data.theme-primary : Theme.raised;
+                            opacity: root.part(0.0, 2);
+                            background: root.data.has-accent ? root.data.accent : root.data.tint;
                             if root.data.banner.width > 0: Picture {
                                 width: parent.width; height: parent.height; image-fit: cover;
                                 still: root.data.banner; frames: root.banner-frames; delays: root.banner-delays;
                             }
+                        }
+                        Avatar {
+                            opacity: root.part(0.12, 2);
+                            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                            size: 76px; initial: root.data.initial; tint: root.data.tint; picture: root.data.picture;
+                            decoration-url: root.data.decoration-url; animate: true;
+                        }
+                        Rectangle {
+                            y: parent.height - 3px; width: parent.width; height: 3px;
+                            background: root.data.presence == "online" || root.data.presence == "mobile" ? Theme.live
+                                : root.data.presence == "idle" ? Theme.loud
+                                : root.data.presence == "dnd" ? Theme.danger : Theme.line;
+                        }
+                        if !root.preview: TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            accessible-role: button;
+                            accessible-label: I18n.t("View full profile", "Открыть полный профиль");
+                            accessible-action-default => { root.enlarge(); }
+                            clicked => { root.enlarge(); }
+                        }
+                    }
+                    // The banner, with the avatar hanging over its lower edge.
+                    if !root.night-card: Rectangle {
+                        height: root.banner-height + root.avatar-size / 2 + 8px;
+                        Rectangle {
+                            opacity: root.part(0.0, 2);
+                            y: 0px; height: root.banner-height;
+                            background: root.data.has-accent ? root.data.accent : root.themed ? root.data.theme-primary : ThemeStyle.night-chrome ? Theme.accent : Theme.raised;
+                            if root.data.banner.width > 0: Picture {
+                                width: parent.width; height: parent.height; image-fit: cover;
+                                still: root.data.banner; frames: root.banner-frames; delays: root.banner-delays;
+                            }
+                            if ThemeStyle.github-headers || ThemeStyle.night-chrome: Rectangle {
+                                y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.line;
+                            }
                             if !root.large && !root.preview: TouchArea {
                                 mouse-cursor: MouseCursor.pointer;
                                 accessible-role: button;
-                                accessible-label: "View full profile";
+                                accessible-label: I18n.t("View full profile", "Открыть полный профиль");
                                 accessible-action-default => { root.enlarge(); }
                                 clicked => { root.enlarge(); }
                             }
@@ -1174,14 +1392,17 @@ export component ProfileCard inherits Rectangle {
                         }
                         // The card's.
                         if root.has-thought && !root.large: Rectangle {
+                            opacity: root.part(0.23, 1);
                             x: root.pad + root.avatar-size + 2px; y: root.banner-height - 16px; width: 7px; height: 7px; border-radius: 3.5px;
                             background: root.bubble; border-color: root.bubble-edge; border-width: 1px;
                         }
                         if root.has-thought && !root.large: Rectangle {
+                            opacity: root.part(0.23, 1);
                             x: root.pad + root.avatar-size + 11px; y: root.banner-height - 9px; width: 11px; height: 11px; border-radius: 5.5px;
                             background: root.bubble; border-color: root.bubble-edge; border-width: 1px;
                         }
                         if root.has-thought && !root.large: Rectangle {
+                            opacity: root.part(0.23, 1);
                             x: root.pad + root.avatar-size + 12px; y: root.banner-height + 4px;
                             width: min(root.width - self.x - 12px, thought.preferred-width + 24px);
                             height: (small-bubble.has-hover ? thought.preferred-height : min(thought.preferred-height, 38px)) + 14px;
@@ -1200,10 +1421,11 @@ export component ProfileCard inherits Rectangle {
                             }
                         }
                         Rectangle {
+                            opacity: root.part(0.12, 2);
                             x: root.pad - 6px; y: root.banner-height - root.avatar-size / 2 - 6px;
                             width: root.avatar-size + 12px; height: self.width; border-radius: self.width / 2;
                             background: root.ground;
-                            Avatar { size: root.avatar-size; initial: root.data.initial; tint: root.data.tint; picture: root.data.picture; decoration-url: root.data.decoration-url; animate: card-pointer.has-hover; }
+                            Avatar { size: root.avatar-size; initial: root.data.initial; tint: root.data.tint; picture: root.data.picture; decoration-url: root.data.decoration-url; animate: true; }
                             if root.data.presence != "" && root.data.presence != "offline": StatusDot {
                                 x: parent.width - self.width - (root.large ? 14px : 10px); y: parent.height - self.height - (root.large ? 14px : 10px);
                                 presence: root.data.presence; ring: root.ground;
@@ -1212,28 +1434,97 @@ export component ProfileCard inherits Rectangle {
                             if !root.large && !root.preview: TouchArea {
                                 mouse-cursor: MouseCursor.pointer;
                                 accessible-role: button;
-                                accessible-label: "View full profile";
+                                accessible-label: I18n.t("View full profile", "Открыть полный профиль");
                                 accessible-action-default => { root.enlarge(); }
                                 clicked => { root.enlarge(); }
                             }
                         }
                     }
-                    VerticalLayout {
-                        padding-left: root.pad; padding-right: root.pad; spacing: 12px;
+                    if root.night-card: Rectangle {
+                        background: (@linear-gradient(180deg, (root.data.has-accent ? root.data.accent : root.data.tint).mix(Theme.sidebar, 0.24) 0%, Theme.sidebar 100%)).transparentize(1.0 - root.part(0.22, 0));
                         VerticalLayout {
+                            padding-left: root.pad; padding-right: root.pad; padding-top: 10px; padding-bottom: 10px; spacing: 3px;
+                            if root.data.name-style.length == 0: TextInput {
+                                opacity: root.part(0.30, 1);
+                                text: root.data.name; color: root.data.name-has-color ? root.data.name-color : Theme.text;
+                                font-size: 18px; font-weight: 700; horizontal-alignment: center;
+                                read-only: true; single-line: true; text-cursor-width: 0px;
+                                selection-background-color: Theme.accent.with-alpha(0.35); selection-foreground-color: Theme.text;
+                                accessible-label: I18n.t("Name", "Имя");
+                            }
+                            if root.data.name-style.length > 0: HorizontalLayout {
+                                opacity: root.part(0.30, 1);
+                                alignment: center;
+                                StyledName {
+                                    text: root.data.name; styles: root.data.name-style; ink: root.data.name-has-color ? root.data.name-color : Theme.text;
+                                    font-size: 18px; font-weight: 700;
+                                }
+                            }
+                            if root.data.handle != "" || root.data.pronouns != "": HorizontalLayout {
+                                opacity: root.part(0.30, 1);
+                                spacing: 6px; alignment: center;
+                                if root.data.handle != "": TextInput {
+                                    min-width: 0px; text: root.data.handle;
+                                    color: Theme.secondary; font-size: 13px; font-weight: 500;
+                                    read-only: true; single-line: true; text-cursor-width: 0px;
+                                    selection-background-color: Theme.accent.with-alpha(0.35); selection-foreground-color: Theme.text;
+                                    accessible-label: I18n.t("Username", "Имя пользователя");
+                                }
+                                if root.data.handle != "" && root.data.pronouns != "": Text {
+                                    text: "\u{2022}"; color: Theme.secondary; font-size: 13px; vertical-alignment: center;
+                                }
+                                if root.data.pronouns != "": TextInput {
+                                    min-width: 0px; text: root.data.pronouns;
+                                    color: Theme.secondary; font-size: 13px; font-weight: 400;
+                                    read-only: true; single-line: true; text-cursor-width: 0px;
+                                    selection-background-color: Theme.accent.with-alpha(0.35); selection-foreground-color: Theme.text;
+                                    accessible-label: I18n.t("Pronouns", "Местоимения");
+                                }
+                            }
+                            if root.has-thought: HorizontalLayout {
+                                opacity: root.part(0.23, 1);
+                                alignment: center; padding-top: 4px;
+                                StatusText {
+                                    text: root.data.activity; emoji-url: root.data.activity-emoji;
+                                    color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                                }
+                            }
+                            if root.data.badges.length > 0 || root.data.tag != "": HorizontalLayout {
+                                opacity: root.part(0.47, 2);
+                                alignment: center; spacing: 4px; padding-top: 4px;
+                                if root.data.tag != "": Middle { ServerTagChip { text: root.data.tag; badge: root.data.tag-badge; font-weight: 500; chip-height: 20px; pad: 6px; radius: 3px; fill: Theme.raised; outline: Theme.line; outline-width: 1px; } }
+                                for badge[index] in root.data.badges: Rectangle {
+                                    width: index < 7 ? 20px : 0px; height: index < 7 ? 20px : 0px; visible: index < 7;
+                                    if index < 7: ProfileBadge {
+                                        width: 18px; height: 18px; badge: badge;
+                                        open-link(url) => { root.open-link(url); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.night-card: Rectangle { height: 1px; background: Theme.line; }
+                    VerticalLayout {
+                        padding-left: root.pad; padding-right: root.pad;
+                        padding-top: root.night-card ? 10px : 0px;
+                        padding-bottom: root.night-card ? 10px : 0px;
+                        spacing: root.night-card ? 10px : 12px;
+                        if !root.night-card: VerticalLayout {
                             spacing: 2px;
                             // The name and username select, to copy, as in
                             // Discord; the picture and the banner open the full
                             // profile.
                             if root.data.name-style.length == 0: TextInput {
+                                opacity: root.part(0.30, 1);
                                 text: root.data.name; color: root.data.name-has-color ? root.data.name-color : Theme.text; font-size: root.large ? 26px : 20px; font-weight: 700;
                                 read-only: true; single-line: true;
                                 text-cursor-width: 0px;
                                 selection-background-color: Theme.accent.with-alpha(0.35);
                                 selection-foreground-color: Theme.text;
-                                accessible-label: "Name";
+                                accessible-label: I18n.t("Name", "Имя");
                             }
                             if root.data.name-style.length > 0: Rectangle {
+                                opacity: root.part(0.30, 1);
                                 height: styled-name.preferred-height;
                                 styled-name := StyledName {
                                     width: 100%; height: 100%;
@@ -1247,10 +1538,11 @@ export component ProfileCard inherits Rectangle {
                                     text-cursor-width: 0px;
                                     selection-background-color: Theme.accent.with-alpha(0.35);
                                     selection-foreground-color: Theme.text;
-                                    accessible-label: "Name";
+                                    accessible-label: I18n.t("Name", "Имя");
                                 }
                             }
                             if root.data.handle != "" || root.data.pronouns != "" || root.data.tag != "" || root.data.badges.length > 0: HorizontalLayout {
+                                opacity: root.part(0.30, 1);
                                 spacing: 6px; alignment: start;
                                 if root.data.handle != "": TextInput {
                                     min-width: 0px;
@@ -1260,7 +1552,7 @@ export component ProfileCard inherits Rectangle {
                                     text-cursor-width: 0px;
                                     selection-background-color: Theme.accent.with-alpha(0.35);
                                     selection-foreground-color: Theme.text;
-                                    accessible-label: "Username";
+                                    accessible-label: I18n.t("Username", "Имя пользователя");
                                 }
                                 if root.data.handle != "" && root.data.pronouns != "": Text {
                                     text: "\u{2022}";
@@ -1274,47 +1566,94 @@ export component ProfileCard inherits Rectangle {
                                     text-cursor-width: 0px;
                                     selection-background-color: Theme.accent.with-alpha(0.35);
                                     selection-foreground-color: Theme.text;
-                                    accessible-label: "Pronouns";
+                                    accessible-label: I18n.t("Pronouns", "Местоимения");
                                 }
                                 if root.data.tag != "": Middle { ServerTagChip { text: root.data.tag; badge: root.data.tag-badge; font-weight: 400; chip-height: 24px; pad: 8px; radius: 8px; fill: Theme.overlay.with-alpha(0.08); outline: Theme.overlay.with-alpha(0.03); outline-width: 1px; } }
                             }
-                            if root.data.badges.length > 0: HorizontalLayout {
-                                    alignment: start; spacing: 2px;
-                                    for badge[index] in root.data.badges: ProfileBadge {
-                                        width: 20px; height: 20px; visible: index < 6;
+                            if root.data.badges.length > 0: badge-grid := Rectangle {
+                                opacity: root.part(0.47, 2);
+                                property <int> cols: 7;
+                                property <bool> overflowed: !root.badges-expanded && root.data.badges.length > 14;
+                                property <int> shown: self.overflowed ? 14 : root.data.badges.length;
+                                property <int> slots: self.shown + (self.overflowed ? 1 : 0);
+                                property <int> rows: max(1, ceil(self.slots / self.cols));
+                                height: self.rows * 24px - 2px;
+                                for badge[index] in root.data.badges: Rectangle {
+                                    x: mod(index, badge-grid.cols) * 24px;
+                                    y: floor(index / badge-grid.cols) * 24px;
+                                    width: index < badge-grid.shown ? 22px : 0px;
+                                    height: index < badge-grid.shown ? 22px : 0px;
+                                    visible: index < badge-grid.shown;
+                                    if index < badge-grid.shown: ProfileBadge {
+                                        x: 1px; y: 1px; width: 20px; height: 20px;
                                         badge: badge;
                                         open-link(url) => { root.open-link(url); }
                                     }
-                                    if root.data.badges.length > 6: Text {
-                                        width: 24px; height: 20px;
-                                        text: "+" + (root.data.badges.length - 6); color: Theme.secondary;
-                                        font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-alignment: center;
+                                }
+                                if badge-grid.overflowed: Rectangle {
+                                    x: mod(14, badge-grid.cols) * 24px;
+                                    y: floor(14 / badge-grid.cols) * 24px;
+                                    width: 28px; height: 22px; border-radius: 11px;
+                                    background: badge-more-touch.has-hover ? Theme.active : Theme.raised;
+                                    border-width: 1px; border-color: Theme.line;
+                                    accessible-role: button;
+                                    accessible-label: I18n.t("Show all ", "Показать все значки: ") + root.data.badges.length + I18n.t(" badges", "");
+                                    accessible-action-default => { Tip.text = ""; root.badges-expanded = true; }
+                                    Text {
+                                        text: "+" + (root.data.badges.length - 14);
+                                        color: Theme.secondary; font-size: 11px; font-weight: 700;
                                     }
+                                    badge-more-touch := TouchArea {
+                                        mouse-cursor: MouseCursor.pointer;
+                                        clicked => { Tip.text = ""; root.badges-expanded = true; }
+                                        changed has-hover => {
+                                            if self.has-hover {
+                                                Tip.text = I18n.t("Show all ", "Показать все значки: ") + root.data.badges.length + I18n.t(" badges", "");
+                                                Tip.side = 0;
+                                                Tip.x = self.absolute-position.x + self.width / 2;
+                                                Tip.y = self.absolute-position.y;
+                                            } else if Tip.text == I18n.t("Show all ", "Показать все значки: ") + root.data.badges.length + I18n.t(" badges", "") {
+                                                Tip.text = "";
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
+                        if ThemeStyle.night-chrome && !root.night-card: Rectangle { height: 1px; background: Theme.line; }
                         // The card's actions sit under the name, as in v0.3.0:
                         // the friend chip, the message button and the menu.
                         // One's own card has Edit Profile in their place.
                         if !root.preview && root.data.own: HorizontalLayout {
-                            alignment: start; height: 32px;
-                            ActionButton { text: "Edit Profile"; icon: @image-url("icons/pencil.svg"); primary: true; small: true; clicked => { root.edit-profile(); } }
+                            opacity: root.part(0.62, 0);
+                            alignment: root.night-card ? LayoutAlignment.center : LayoutAlignment.start;
+                            height: root.night-card ? 26px : 32px;
+                            ActionButton { text: I18n.t("Edit Profile", "Редактировать профиль"); icon: @image-url("icons/pencil.svg"); primary: true; small: true; clicked => { root.edit-profile(); } }
                         }
                         if !root.preview && !root.data.own && (root.data.friend > 0 || root.data.can-message || root.data.id != ""): HorizontalLayout {
-                            spacing: 8px; alignment: start; height: 32px;
+                            opacity: root.part(0.62, 0);
+                            spacing: 6px;
+                            alignment: root.night-card ? LayoutAlignment.center : LayoutAlignment.start;
+                            height: root.night-card ? 26px : 32px;
                             if root.data.friend > 0: Rectangle {
-                                height: 32px; width: friend-row.preferred-width; border-radius: 16px;
-                                background: root.data.friend == 3 ? Theme.accent : action-friend.has-hover && root.data.friend != 2 ? Theme.text.transparentize(0.8) : Theme.text.transparentize(0.88);
+                                height: root.night-card ? 26px : 32px; width: friend-row.preferred-width;
+                                border-radius: root.night-card ? 3px : 16px;
+                                border-width: root.night-card ? 1px : 0px;
+                                border-color: Theme.line;
+                                background: root.data.friend == 3 ? Theme.accent
+                                    : root.night-card ? (action-friend.has-hover && root.data.friend != 2 ? Theme.hover : Theme.panel)
+                                    : action-friend.has-hover && root.data.friend != 2 ? Theme.text.transparentize(0.8) : Theme.text.transparentize(0.88);
                                 opacity: root.data.friend == 2 ? 0.5 : 1;
                                 accessible-role: button;
                                 accessible-enabled: root.data.friend != 2;
-                                accessible-label: root.data.friend == 1 ? "Add Friend" : root.data.friend == 2 ? "Friend Request Sent" : root.data.friend == 4 ? "Friends" : "Accept Friend Request";
+                                accessible-label: root.data.friend == 1 ? I18n.t("Add Friend", "Добавить в друзья") : root.data.friend == 2 ? I18n.t("Friend Request Sent", "Запрос отправлен") : root.data.friend == 4 ? I18n.t("Friends", "В друзьях") : I18n.t("Accept Friend Request", "Принять запрос");
                                 accessible-action-default => { if root.data.friend == 4 { root.more(self.absolute-position.x, self.absolute-position.y + self.height); } else { root.befriend(); } }
                                 friend-row := HorizontalLayout {
-                                    padding-left: 12px; padding-right: 12px; spacing: 6px; alignment: center;
-                                    Middle { Image { source: root.data.friend == 4 ? @image-url("icons/check.svg") : @image-url("icons/user-plus.svg"); width: 16px; height: 16px; colorize: root.data.friend == 3 ? Theme.on-accent : Theme.text; } }
+                                    padding-left: root.night-card ? 8px : 12px; padding-right: self.padding-left; spacing: 5px; alignment: center;
+                                    Middle { Image { source: root.data.friend == 4 ? @image-url("icons/check.svg") : @image-url("icons/user-plus.svg"); width: root.night-card ? 14px : 16px; height: self.width; colorize: root.data.friend == 3 ? Theme.on-accent : Theme.text; } }
                                     Text {
-                                        text: root.data.friend == 1 ? "Add Friend" : root.data.friend == 2 ? "Friend Request Sent" : root.data.friend == 4 ? "Friends" : "Accept Friend Request";
-                                        color: root.data.friend == 3 ? Theme.on-accent : Theme.text; font-size: 14px; font-weight: 500; vertical-alignment: center;
+                                        text: root.data.friend == 1 ? I18n.t("Add Friend", "Добавить в друзья") : root.data.friend == 2 ? I18n.t("Friend Request Sent", "Запрос отправлен") : root.data.friend == 4 ? I18n.t("Friends", "В друзьях") : I18n.t("Accept Friend Request", "Принять запрос");
+                                        color: root.data.friend == 3 ? Theme.on-accent : Theme.text; font-size: root.night-card ? 12px : 14px; font-weight: 500; vertical-alignment: center;
                                     }
                                 }
                                 action-friend := TouchArea {
@@ -1323,30 +1662,36 @@ export component ProfileCard inherits Rectangle {
                                 }
                             }
                             if root.data.can-message: Rectangle {
-                                width: 32px; height: 32px; border-radius: 16px;
-                                background: action-message.has-hover ? Theme.text.transparentize(0.8) : Theme.text.transparentize(0.88);
+                                width: root.night-card ? 26px : 32px; height: self.width;
+                                border-radius: root.night-card ? 3px : 16px;
+                                border-width: root.night-card ? 1px : 0px;
+                                border-color: Theme.line;
+                                background: root.night-card ? (action-message.has-hover ? Theme.hover : Theme.panel) : action-message.has-hover ? Theme.text.transparentize(0.8) : Theme.text.transparentize(0.88);
                                 accessible-role: button;
-                                accessible-label: "Message " + root.data.name;
+                                accessible-label: I18n.t("Message ", "Написать ") + root.data.name;
                                 accessible-action-default => { root.message-person(root.data.id); }
-                                Image { source: @image-url("icons/message-circle.svg"); width: 18px; height: 18px; x: 7px; y: 7px; colorize: Theme.text; }
+                                Image { source: @image-url("icons/message-circle.svg"); width: root.night-card ? 14px : 18px; height: self.width; x: (parent.width - self.width) / 2; y: self.x; colorize: Theme.text; }
                                 action-message := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.message-person(root.data.id); } }
                             }
                             if root.data.id != "": Rectangle {
-                                width: 32px; height: 32px; border-radius: 16px;
-                                background: action-more.has-hover ? Theme.text.transparentize(0.8) : Theme.text.transparentize(0.88);
+                                width: root.night-card ? 26px : 32px; height: self.width;
+                                border-radius: root.night-card ? 3px : 16px;
+                                border-width: root.night-card ? 1px : 0px;
+                                border-color: Theme.line;
+                                background: root.night-card ? (action-more.has-hover ? Theme.hover : Theme.panel) : action-more.has-hover ? Theme.text.transparentize(0.8) : Theme.text.transparentize(0.88);
                                 accessible-role: button;
-                                accessible-label: "More actions";
+                                accessible-label: I18n.t("More actions", "Другие действия");
                                 accessible-action-default => { root.more(self.absolute-position.x, self.absolute-position.y + self.height); }
-                                Image { source: @image-url("icons/ellipsis.svg"); width: 18px; height: 18px; x: 7px; y: 7px; colorize: Theme.text; }
+                                Image { source: @image-url("icons/ellipsis.svg"); width: root.night-card ? 14px : 18px; height: self.width; x: (parent.width - self.width) / 2; y: self.x; colorize: Theme.text; }
                                 action-more := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.more(self.absolute-position.x, self.absolute-position.y + self.height); } }
                             }
                         }
                         if root.large && !root.separate-tabs && (root.data.board-tab || root.data.wishlist-tab): HorizontalLayout {
                             alignment: start; spacing: 8px;
                             for page in [
-                                { id: 3, title: "Board", available: root.data.board-tab },
-                                { id: 0, title: "Activity", available: true },
-                                { id: 4, title: "Wishlist", available: root.data.wishlist-tab },
+                                { id: 3, title: I18n.t("Board", "Доска"), available: root.data.board-tab },
+                                { id: 0, title: I18n.t("Activity", "Активность"), available: true },
+                                { id: 4, title: I18n.t("Wishlist", "Вишлист"), available: root.data.wishlist-tab },
                             ]: HorizontalLayout {
                                 if page.available: ActionButton {
                                     text: page.title; small: true; primary: root.tab == page.id;
@@ -1355,16 +1700,17 @@ export component ProfileCard inherits Rectangle {
                             }
                         }
                         for activity in (!root.separate-tabs && (!root.large || root.tab == 0) ? root.data.activities : []): ActivityCard {
+                            opacity: root.part(0.82, 1);
                             activity: activity;
                             open-link(url) => { root.open-link(url); }
                         }
                         if root.large && !root.separate-tabs && root.tab == 0 && root.data.recent.length > 0: VerticalLayout {
                             spacing: 6px;
-                            ProfileHeading { text: "RECENT ACTIVITY"; }
+                            ProfileHeading { text: I18n.t("RECENT ACTIVITY", "НЕДАВНЯЯ АКТИВНОСТЬ"); }
                             for entry in root.data.recent: HorizontalLayout {
                                 height: 52px; spacing: 10px;
                                 ShowcasePicture {
-                                    width: 48px; height: 48px; border-radius: 8px;
+                                    width: 48px; height: 48px; border-radius: ThemeStyle.activity-radius; background: Theme.field;
                                     url: entry.url; label: entry.title; initial: entry.initial;
                                 }
                                 VerticalLayout {
@@ -1378,14 +1724,14 @@ export component ProfileCard inherits Rectangle {
                         if root.large && !root.separate-tabs && root.tab == 3: VerticalLayout {
                             spacing: 8px;
                             if root.data.board-note != "" || root.data.widgets.length == 0: Label {
-                                text: root.data.board-note == "" ? "Nothing on the board yet." : root.data.board-note;
+                                text: root.data.board-note == "" ? I18n.t("Nothing on the board yet.", "На доске пока пусто.") : root.data.board-note;
                             }
                             for widget in root.data.widgets: BoardCard { widget: widget; }
                         }
                         if root.large && !root.separate-tabs && root.tab == 4: VerticalLayout {
                             spacing: 8px;
                             if root.data.wishlist-note != "" || root.data.wishlist.length == 0: Label {
-                                text: root.data.wishlist-note == "" ? "Nothing on the wishlist." : root.data.wishlist-note;
+                                text: root.data.wishlist-note == "" ? I18n.t("Nothing on the wishlist.", "Список желаний пуст.") : root.data.wishlist-note;
                             }
                             for item in root.data.wishlist: WishlistCard {
                                 width: 168px; height: 194px;
@@ -1396,9 +1742,10 @@ export component ProfileCard inherits Rectangle {
                         // full profile lists it in its tabs. "5 mutual friends", a bullet,
                         // "2 mutual servers", in small grey text with no server icon.
                         if !root.large && (root.data.friends.length > 0 || root.data.servers.length > 0): Rectangle {
+                            opacity: root.part(0.82, 1);
                             height: 20px;
                             accessible-role: button;
-                            accessible-label: root.data.own ? "Show friends and servers in the full profile" : "Show mutual friends and servers in the full profile";
+                            accessible-label: root.data.own ? I18n.t("Show friends and servers in the full profile", "Показать друзей и серверы в полном профиле") : I18n.t("Show mutual friends and servers in the full profile", "Показать общих друзей и серверы в полном профиле");
                             accessible-action-default => { root.enlarge(); }
                             HorizontalLayout {
                                 spacing: 4px; alignment: start;
@@ -1419,15 +1766,21 @@ export component ProfileCard inherits Rectangle {
                             TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.enlarge(); } }
                         }
                         if root.data.has-bio: VerticalLayout {
+                            opacity: root.part(0.82, 1);
                             spacing: 6px;
-                            ProfileHeading { text: "ABOUT ME"; }
+                            ProfileHeading { text: I18n.t("ABOUT ME", "О СЕБЕ"); }
                             // The card shows three lines and an ellipsis; the full profile
                             // shows it all. A fixed height, since the text would otherwise
                             // stretch the card past its limit.
                             Rectangle {
                                 clip: true;
-                                height: bio-text.preferred-height;
+                                height: bio-text.preferred-height + (ThemeStyle.night-chrome ? 16px : 0px);
+                                background: ThemeStyle.night-chrome ? Theme.chat : transparent;
+                                border-radius: ThemeStyle.night-chrome ? 3px : 0px;
+                                border-width: ThemeStyle.night-chrome ? 1px : 0px;
+                                border-color: Theme.line;
                                 VerticalLayout {
+                                    padding: ThemeStyle.night-chrome ? 8px : 0px;
                                     bio-text := StyledText {
                                         text: root.data.bio; default-color: Theme.text; link-color: Theme.link;
                                         default-font-size: root.full ? 14px : 13px;
@@ -1454,16 +1807,17 @@ export component ProfileCard inherits Rectangle {
                             Text {
                                 property <bool> cut: !root.full && !root.preview && bio-whole.preferred-height > bio-text.preferred-height + 2px;
                                 height: self.cut ? 16px : 0px; visible: self.cut;
-                                text: "View full bio"; color: Theme.text; font-size: 12px; font-weight: 700;
+                                text: I18n.t("View full bio", "Показать целиком"); color: Theme.text; font-size: 12px; font-weight: 700;
                                 TouchArea { enabled: parent.cut; mouse-cursor: MouseCursor.pointer; clicked => { root.enlarge(); } }
                             }
                         }
                         // The dates, as v0.3.0 shows them: the account's creation
                         // date over "On Discord", and when they joined this server.
                         if root.full && (root.data.created != "" || root.data.joined != ""): VerticalLayout {
+                            opacity: root.part(0.82, 1);
                             spacing: 6px;
-                            if root.separate-tabs: ProfileTitle { text: "Member Since"; }
-                            if !root.separate-tabs: ProfileHeading { text: "MEMBER SINCE"; }
+                            if root.separate-tabs: ProfileTitle { text: I18n.t("Member Since", "В числе участников"); }
+                            if !root.separate-tabs: ProfileHeading { text: I18n.t("MEMBER SINCE", "ДАТА РЕГИСТРАЦИИ И ВСТУПЛЕНИЯ"); }
                             if root.separate-tabs: MemberSince {
                                 created: root.data.created; joined: root.data.joined;
                             }
@@ -1476,9 +1830,9 @@ export component ProfileCard inherits Rectangle {
                                         text-cursor-width: 0px;
                                         selection-background-color: Theme.accent.with-alpha(0.35);
                                         selection-foreground-color: Theme.text;
-                                        accessible-label: "Discord account creation date";
+                                        accessible-label: I18n.t("Discord account creation date", "Дата создания аккаунта Discord");
                                     }
-                                    Text { text: "On Discord"; color: Theme.muted; font-size: 12px; }
+                                    Text { text: I18n.t("On Discord", "В Discord"); color: Theme.muted; font-size: 12px; }
                                 }
                                 if root.data.joined != "": VerticalLayout {
                                     TextInput {
@@ -1487,25 +1841,47 @@ export component ProfileCard inherits Rectangle {
                                         text-cursor-width: 0px;
                                         selection-background-color: Theme.accent.with-alpha(0.35);
                                         selection-foreground-color: Theme.text;
-                                        accessible-label: "Server join date";
+                                        accessible-label: I18n.t("Server join date", "Дата входа на сервер");
                                     }
-                                    Text { text: "In this server"; color: Theme.muted; font-size: 12px; }
+                                    Text { text: I18n.t("In this server", "На этом сервере"); color: Theme.muted; font-size: 12px; }
                                 }
                             }
                         }
                         if (root.large ? root.data.role-rows-large : root.data.role-rows).length > 0: VerticalLayout {
+                            opacity: root.part(0.82, 1);
                             spacing: 6px;
-                            // The card's chips speak for themselves.
-                            if root.full: ProfileHeading { text: "ROLES"; }
+                            // The card's chips speak for themselves (DiscordNight shows uppercase ROLE heading).
+                            if root.full || ThemeStyle.night-chrome: ProfileHeading { text: ThemeStyle.night-chrome ? I18n.t("ROLE", "РОЛЬ") : I18n.t("ROLES", "РОЛИ"); }
                             for row in (root.large ? root.data.role-rows-large : root.data.role-rows): HorizontalLayout {
                                 spacing: 4px; alignment: start;
                                 for role in row.roles: Rectangle {
-                                    height: 24px; border-radius: 8px; background: transparent;
-                                    border-width: 1px; border-color: Theme.text.transparentize(0.8);
+                                    height: ThemeStyle.night-chrome ? 21px : 24px;
+                                    border-radius: ThemeStyle.night-chrome ? 2px : 8px;
+                                    clip: ThemeStyle.night-chrome;
+                                    background: ThemeStyle.night-chrome
+                                        ? (role.has-color ? role.color.mix(Theme.chat, 0.28) : Theme.raised)
+                                        : transparent;
+                                    border-width: 1px;
+                                    border-color: ThemeStyle.night-chrome
+                                        ? (role.has-color ? role.color.with-alpha(0.55) : Theme.line)
+                                        : Theme.text.transparentize(0.8);
                                     HorizontalLayout {
-                                        padding-left: 6px; padding-right: 8px; spacing: 6px;
-                                        Middle { Rectangle { width: 12px; height: 12px; border-radius: 6px; background: role.has-color ? role.color : Theme.faint; } }
-                                        Text { text: role.name; color: Theme.text; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                                        padding-left: ThemeStyle.night-chrome ? 0px : 6px;
+                                        padding-right: ThemeStyle.night-chrome ? 7px : 8px;
+                                        spacing: 6px;
+                                        if ThemeStyle.night-chrome: Rectangle {
+                                            width: 3px;
+                                            background: role.has-color ? role.color : Theme.accent;
+                                        }
+                                        if !ThemeStyle.night-chrome: Middle {
+                                            Rectangle {
+                                                width: 12px;
+                                                height: self.width;
+                                                border-radius: self.width / 2;
+                                                background: role.has-color ? role.color : Theme.faint;
+                                            }
+                                        }
+                                        Text { text: role.name; color: Theme.text; font-size: ThemeStyle.night-chrome ? 11px : 12px; font-weight: 600; vertical-alignment: center; }
                                     }
                                 }
                             }
@@ -1516,7 +1892,7 @@ export component ProfileCard inherits Rectangle {
                                 height: 24px; border-radius: 12px; background: Theme.overlay.with-alpha(0.06);
                                 width: connection-body.preferred-width;
                                 accessible-role: button;
-                                accessible-label: connection.name + " on " + connection.kind;
+                                accessible-label: connection.name + I18n.t(" on ", " в ") + connection.kind;
                                 accessible-action-default => { if connection.url != "" { root.open-link(connection.url); } }
                                 connection-body := HorizontalLayout {
                                     padding-left: 8px; padding-right: 8px; spacing: 6px; alignment: center;
@@ -1529,33 +1905,40 @@ export component ProfileCard inherits Rectangle {
                         }
                         if root.full && root.data.servers.length > 0: VerticalLayout {
                             spacing: 6px;
-                            ProfileHeading { text: "MUTUAL SERVERS — " + root.data.servers.length; }
+                            ProfileHeading { text: I18n.t("MUTUAL SERVERS — ", "ОБЩИЕ СЕРВЕРЫ — ") + root.data.servers.length; }
                             VerticalLayout {
                                 spacing: 0px;
                                 for server in root.data.servers: ProfileListRow {
                                     name: server.name; initial: server.initial; picture: server.picture;
                                     detail: server.nick;
-                                    label: "Open " + server.name + (server.nick != "" ? ", where they're " + server.nick : "");
+                                    label: I18n.t("Open ", "Открыть ") + server.name + (server.nick != "" ? I18n.t(", where they're ", ", ник там: ") + server.nick : "");
                                     clicked => { root.open-server(server, self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
                                 }
                             }
                         }
                         if root.full && root.data.friends.length > 0: VerticalLayout {
                             spacing: 6px;
-                            ProfileHeading { text: "MUTUAL FRIENDS — " + root.data.friends.length; }
+                            ProfileHeading { text: I18n.t("MUTUAL FRIENDS — ", "ОБЩИЕ ДРУЗЬЯ — ") + root.data.friends.length; }
                             VerticalLayout {
                                 spacing: 0px;
                                 for friend in root.data.friends: ProfileListRow {
                                     person: true; name: friend.name; initial: friend.initial; tint: friend.tint;
                                     picture: friend.picture; presence: friend.presence;
-                                    label: friend.name + "'s profile";
+                                    label: I18n.t(friend.name + "'s profile", "Профиль " + friend.name);
                                     clicked => { root.open-friend(friend.id, self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
                                 }
                             }
                         }
-                        if root.data.note != "": Text { text: root.data.note; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+                        if root.data.note != "" && ThemeStyle.night-chrome: VerticalLayout {
+                            opacity: root.part(0.82, 1);
+                            spacing: 4px;
+                            ProfileHeading { text: I18n.t("NOTE", "ЗАМЕТКА"); }
+                            Text { text: root.data.note; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+                        }
+                        if root.data.note != "" && !ThemeStyle.night-chrome: Text { text: root.data.note; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
                         // Escape in the box closes the card, as it does elsewhere.
-                        if !root.large && !root.preview && root.data.message-hint != "": FocusScope {
+                        if !root.night-card && !root.large && !root.preview && root.data.message-hint != "": FocusScope {
+                            opacity: root.part(0.82, 1);
                             // It empties for someone else's profile.
                             property <string> person: root.data.id;
                             changed person => { message-field.text = ""; }
@@ -1566,7 +1949,34 @@ export component ProfileCard inherits Rectangle {
                             message-field := TextField {
                                 placeholder: root.data.message-hint; label: root.data.message-hint;
                                 placeholder-color: Theme.secondary; trailing-icon: @image-url("icons/smile.svg");
-                                text-size: 14px; border-radius: 8px; fill: root.themed ? #ffffff1f : Theme.text.transparentize(0.92);
+                                text-size: 14px;
+                                border-radius: ThemeStyle.night-chrome ? 3px : 8px;
+                                fill: root.themed ? #ffffff1f : ThemeStyle.night-chrome ? Theme.field : Theme.text.transparentize(0.92);
+                                accepted => {
+                                    if self.text != "" {
+                                        root.send-message(self.text);
+                                        self.text = "";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.night-card && !root.preview && root.data.message-hint != "": Rectangle {
+                        background: Theme.sunken;
+                        height: night-msg.preferred-height;
+                        Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.line; }
+                        night-msg := FocusScope {
+                            property <string> person: root.data.id;
+                            changed person => { night-message-field.text = ""; }
+                            key-pressed(event) => {
+                                if event.text == Key.Escape { root.close(); return accept; }
+                                return reject;
+                            }
+                            night-message-field := TextField {
+                                placeholder: root.data.message-hint; label: root.data.message-hint;
+                                placeholder-color: Theme.muted;
+                                text-size: 13px; pad: 14px; ring: false;
+                                border-radius: 0px; fill: transparent;
                                 accepted => {
                                     if self.text != "" {
                                         root.send-message(self.text);
@@ -1599,7 +2009,7 @@ export component ProfileCard inherits Rectangle {
     }
     if root.large && !root.separate-tabs: Rectangle {
         x: parent.width - 44px; y: 10px; width: 34px; height: 34px; border-radius: 17px; background: Theme.tooltip.with-alpha(0.8);
-        IconButton { icon: @image-url("icons/x.svg"); label: "Close profile"; tint: Theme.text; clicked => { root.close(); } }
+        IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close profile", "Закрыть профиль"); tint: Theme.text; clicked => { root.close(); } }
     }
 }
 
@@ -1610,6 +2020,7 @@ export component RoleCard inherits Rectangle {
     in property <bool> role-has-color;
     in property <[MemberRow]> role-members;
     in property <string> role-note;
+    in property <bool> shadow-settled: true;
     /// The tallest the card may be.
     in property <length> limit;
     /// Someone was clicked: their id, and where the card and their row are in the window.
@@ -1618,9 +2029,11 @@ export component RoleCard inherits Rectangle {
     callback choose-member(string);
     width: 260px; height: min(root.limit, role-content.preferred-height);
     background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 8px;
-    drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
+    drop-shadow-blur: Popup.shadow-blur(24px, root.shadow-settled);
+    drop-shadow-color: Popup.shadow-color(#00000080, root.shadow-settled);
+    drop-shadow-offset-y: 8px;
     accessible-role: groupbox;
-    accessible-label: "Role " + root.role-name;
+    accessible-label: I18n.t("Role ", "Роль ") + root.role-name;
     TouchArea { }
     role-content := VerticalLayout {
         padding: 12px; spacing: 4px;

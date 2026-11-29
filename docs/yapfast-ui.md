@@ -24,8 +24,8 @@ sidebar with a filter) and `settings-toggle` (switch faces on the right).
 
 ## Typeface
 
-The UI embeds DM Sans, an OFL-licensed face close to Discord's gg sans (not an
-exact copy; no Discord font is bundled). Default text is 15px; the explicit
+The UI embeds Inter Variable, an OFL-licensed face with full Latin and Cyrillic
+coverage (no Discord font is bundled). Default text is 15px; the explicit
 small (14px) and large (18px) message sizes remain. Provenance and license:
 `ui/fonts/README.md`. Binary packages carry the license (`scripts/release_package.py`,
 `testing/test_font_notices.py`).

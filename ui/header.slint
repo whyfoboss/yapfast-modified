@@ -1,6 +1,6 @@
 import { ClientStyle } from "yapfast/style.slint";
 import { ScrollView, ListView } from "scrollview.slint";
-import { Theme, Middle, Label } from "theme.slint";
+import { Theme, ThemeStyle, Middle, Label, Popup, MenuSurface, I18n } from "theme.slint";
 import { ActionButton, IconButton, Avatar, Picture, Skeleton, SpoilerCover, TextField } from "controls.slint";
 import { StatusDot } from "rail.slint";
 import { ImageCell, PollCard, PollView, TextBlock, TextBlocks } from "messages.slint";
@@ -108,8 +108,10 @@ export component HeaderSearch inherits Rectangle {
     callback edited(string);
     callback choose-suggestion(int);
     callback close-dropdown;
+    callback focus-changed(bool);
 
     public function focus-input() { input.focus(); }
+    public function blur-input() { input.clear-focus(); }
     public function focus-and-select() {
         input.focus();
         input.select-all();
@@ -117,18 +119,25 @@ export component HeaderSearch inherits Rectangle {
 
     init => { if root.autofocus { input.focus(); } }
     changed has-focus => {
+        root.focus-changed(root.has-focus);
         if root.has-focus {
             root.dropdown-open = true;
             root.edited(root.text);
         }
     }
     // Discord's box: 243px with a faint outline, wider while it's used.
-    width: input.has-focus || root.text != "" ? 300px : ClientStyle.enabled ? 240px : 180px;
+    width: input.has-focus || root.text != "" ? 300px : ThemeStyle.spotify-dock ? 160px : ClientStyle.enabled ? 240px : 180px;
     animate width { duration: Theme.quick; }
-    height: ClientStyle.enabled ? 30px : 28px; border-radius: ClientStyle.enabled ? 8px : 6px;
-    background: Theme.sunken;
-    border-width: input.has-focus || ClientStyle.enabled ? 1px : 0px;
-    border-color: input.has-focus ? Theme.accent.with-alpha(0.8) : Theme.line;
+    height: ClientStyle.enabled ? 30px : 28px; border-radius: ThemeStyle.subtle-control-borders ? ThemeStyle.input-radius : ClientStyle.enabled ? 8px : 6px;
+    background: ThemeStyle.spotify-dock ? Theme.field : Theme.sunken;
+    border-width: ThemeStyle.focus-only-input-borders
+        ? (input.has-focus ? 1px : 0px)
+        : (input.has-focus || ClientStyle.enabled ? 1px : 0px);
+    border-color: ThemeStyle.focus-only-input-borders
+        ? (Theme.dark ? self.background.brighter(0.22) : self.background.darker(0.18))
+        : input.has-focus
+            ? (ThemeStyle.subtle-control-borders ? Theme.line.brighter(0.3) : Theme.accent.with-alpha(0.8))
+            : Theme.line;
     Text {
         x: 8px; width: root.width - 36px; height: root.height;
         visible: root.text == "";
@@ -172,15 +181,20 @@ export component HeaderSearch inherits Rectangle {
                             return accept;
                         }
                     }
-                    if event.text == Key.Escape {
+                }
+                if event.text == Key.Escape {
+                    if root.dropdown-open {
                         root.dropdown-open = false;
                         root.close-dropdown();
+                        if root.text == "" { input.clear-focus(); }
                         return accept;
                     }
-                }
-                if event.text == Key.Escape && root.text != "" {
-                    root.dropdown-open = false;
-                    root.clear();
+                    if root.text != "" {
+                        root.dropdown-open = false;
+                        root.clear();
+                        return accept;
+                    }
+                    input.clear-focus();
                     return accept;
                 }
                 return reject;
@@ -201,7 +215,7 @@ export component HeaderSearch inherits Rectangle {
     }
     if root.text != "": IconButton {
         x: root.width - 26px; size: 24px; glyph: 14px; tip-side: 2;
-        icon: @image-url("icons/x.svg"); label: "Clear search";
+        icon: @image-url("icons/x.svg"); label: I18n.t("Clear search", "Очистить поиск");
         clicked => {
             root.dropdown-open = false;
             root.clear();
@@ -210,7 +224,7 @@ export component HeaderSearch inherits Rectangle {
 }
 
 // Discord-style dropdown offering search filter operators and values.
-export component SearchFilterDropdown inherits Rectangle {
+export component SearchFilterDropdown inherits MenuSurface {
     in property <[SearchFilterItem]> items;
     in property <int> selected-index: -1;
     callback item-selected(int);
@@ -221,7 +235,7 @@ export component SearchFilterDropdown inherits Rectangle {
     border-color: Theme.edge;
     border-width: 1px;
     border-radius: 8px;
-    drop-shadow-blur: 16px;
+    drop-shadow-blur: Popup.shadow-blur(16px, root.build >= 0.999);
     drop-shadow-color: #00000080;
     drop-shadow-offset-y: 6px;
     clip: true;
@@ -231,9 +245,11 @@ export component SearchFilterDropdown inherits Rectangle {
         content := VerticalLayout {
             padding: 6px;
             spacing: 2px;
-            for item[idx] in root.items: VerticalLayout {
+            for item[idx] in root.items: entry := VerticalLayout {
+                property <float> order: idx / max(1, root.items.length - 1);
                 spacing: 2px;
                 if item.heading != "": Rectangle {
+                    opacity: root.part(entry.order, 1);
                     height: 22px;
                     HorizontalLayout {
                         padding-left: 8px; padding-right: 8px;
@@ -249,7 +265,7 @@ export component SearchFilterDropdown inherits Rectangle {
                 Rectangle {
                     height: item.kind == 1 ? 38px : 32px;
                     border-radius: 4px;
-                    background: idx == root.selected-index ? Theme.hover : row-touch.has-hover ? Theme.hover.with-alpha(0.5) : transparent;
+                    background: (idx == root.selected-index ? Theme.hover : row-touch.has-hover ? Theme.hover.with-alpha(0.5) : transparent).transparentize(1 - root.part(entry.order, 0));
                     row-touch := TouchArea {
                         mouse-cursor: MouseCursor.pointer;
                         clicked => {
@@ -259,6 +275,7 @@ export component SearchFilterDropdown inherits Rectangle {
                     HorizontalLayout {
                         padding-left: 8px; padding-right: 8px; spacing: 8px;
                         if item.kind == 1: Middle {
+                            opacity: root.part(entry.order, 2);
                             Avatar {
                                 size: 24px;
                                 initial: item.initial;
@@ -267,6 +284,7 @@ export component SearchFilterDropdown inherits Rectangle {
                             }
                         }
                         if item.kind == 0: Middle {
+                            opacity: root.part(entry.order, 2);
                             Rectangle {
                                 width: 20px; height: 20px; border-radius: 4px;
                                 background: Theme.sunken;
@@ -283,6 +301,7 @@ export component SearchFilterDropdown inherits Rectangle {
                             }
                         }
                         if item.kind == 2: Middle {
+                            opacity: root.part(entry.order, 2);
                             Image {
                                 width: 16px; height: 16px;
                                 source: @image-url("icons/hash.svg");
@@ -291,6 +310,7 @@ export component SearchFilterDropdown inherits Rectangle {
                             }
                         }
                         if item.kind == 3: Middle {
+                            opacity: root.part(entry.order, 2);
                             Image {
                                 width: 16px; height: 16px;
                                 source: item.label == "image" ? @image-url("icons/image.svg")
@@ -306,6 +326,7 @@ export component SearchFilterDropdown inherits Rectangle {
                             }
                         }
                         if item.kind == 4: Middle {
+                            opacity: root.part(entry.order, 2);
                             Image {
                                 width: 16px; height: 16px;
                                 source: item.token == "pinned:true " || item.token == "pinned:false " ? @image-url("icons/pin.svg") : @image-url("icons/calendar.svg");
@@ -314,6 +335,7 @@ export component SearchFilterDropdown inherits Rectangle {
                             }
                         }
                         Text {
+                            opacity: root.part(entry.order, 1);
                             text: item.label;
                             color: item.has-color ? item.color : (item.kind == 0 ? Theme.accent : Theme.text);
                             font-size: 13px;
@@ -322,6 +344,7 @@ export component SearchFilterDropdown inherits Rectangle {
                             overflow: elide;
                         }
                         if item.detail != "": Text {
+                            opacity: root.part(entry.order, 1);
                             text: item.detail;
                             color: Theme.muted;
                             font-size: 12px;
@@ -350,7 +373,7 @@ export component FoundCard inherits Rectangle {
     background: pointer.has-hover ? Theme.hover : Theme.chat;
     border-width: root.highlighted ? 2px : 1px; border-color: root.highlighted ? Theme.accent : Theme.line;
     accessible-role: button;
-    accessible-label: root.found.author + ", " + root.found.when + ", jump to the message";
+    accessible-label: root.found.author + ", " + root.found.when + I18n.t(", jump to the message", ", перейти к сообщению");
     accessible-action-default => { root.jump(); }
     pointer := TouchArea {
         mouse-cursor: MouseCursor.pointer;
@@ -394,7 +417,7 @@ export component FoundCard inherits Rectangle {
                             if !cell.loading: Picture {
                                 still: cell.image; frames: cell.frames; delays: cell.delays;
                                 width: parent.width; height: parent.height; image-fit: cover;
-                                accessible-role: image; accessible-label: cell.spoiler ? "Spoiler" : cell.name;
+                                accessible-role: image; accessible-label: cell.spoiler ? I18n.t("Spoiler", "Спойлер") : cell.name;
                             }
                             if cell.spoiler: SpoilerCover { }
                             if cell.video && !cell.spoiler && !cell.loading: Rectangle {
@@ -425,7 +448,7 @@ export component FoundCard inherits Rectangle {
         if pointer.has-hover: ActionButton {
             x: parent.width - self.width - 8px; y: 8px;
             width: self.min-width; height: self.min-height;
-            text: "Jump"; label: "Jump to the message"; small: true;
+            text: I18n.t("Jump", "Перейти"); label: I18n.t("Jump to the message", "Перейти к сообщению"); small: true;
             clicked => { root.jump(); }
         }
     }
@@ -437,10 +460,13 @@ component Popover inherits Rectangle {
     in property <image> icon;
     in property <string> heading;
     in property <string> detail;
+    in property <bool> shadow-settled: true;
     callback close;
     background: Theme.sidebar;
     border-color: Theme.edge; border-width: 1px; border-radius: 10px;
-    drop-shadow-blur: 24px; drop-shadow-color: #00000066; drop-shadow-offset-y: 8px;
+    drop-shadow-blur: Popup.shadow-blur(24px, root.shadow-settled);
+    drop-shadow-color: Popup.shadow-color(#00000066, root.shadow-settled);
+    drop-shadow-offset-y: 8px;
     clip: true;
     accessible-role: groupbox;
     accessible-label: root.heading;
@@ -456,7 +482,7 @@ component Popover inherits Rectangle {
                     Text { text: root.heading; color: Theme.text; font-size: 16px; font-weight: 700; overflow: elide; }
                     if root.detail != "": Text { text: root.detail; color: Theme.muted; font-size: 13px; overflow: elide; }
                 }
-                Middle { IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; tip-side: 2; clicked => { root.close(); } } }
+                Middle { IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; tip-side: 2; clicked => { root.close(); } } }
             }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.edge; }
         }
@@ -470,6 +496,7 @@ export component PinsPopover inherits Rectangle {
     /// Said instead of the list: while it loads, when it fails, or when
     /// there are no pins.
     in property <string> note;
+    in property <bool> shadow-settled: true;
     callback jump(string);
     callback view-image(string, int);
     callback reveal-attachment(string, int);
@@ -480,7 +507,8 @@ export component PinsPopover inherits Rectangle {
     width: 420px;
     Popover {
         icon: @image-url("icons/pin.svg");
-        heading: "Pinned Messages";
+        heading: I18n.t("Pinned Messages", "Закреплённые сообщения");
+        shadow-settled: root.shadow-settled;
         close => { root.close(); }
         if root.note != "": VerticalLayout {
             padding: 24px; spacing: 12px; alignment: center;
@@ -613,6 +641,7 @@ export component ThreadsPopover inherits Rectangle {
     in property <bool> can-create;
     /// How many of the rows are under a heading.
     in property <int> headings;
+    in property <bool> shadow-settled: true;
     /// How tall it would be to show every row.
     out property <length> fit: 49px + (root.headings > 0 ? 32px + (root.headings - 1) * 64px : 16px)
         + root.rows.length * 80px + (root.loading ? 34px : 0px);
@@ -625,10 +654,12 @@ export component ThreadsPopover inherits Rectangle {
     callback create(string);
     background: Theme.sidebar;
     border-color: Theme.edge; border-width: 1px; border-radius: 10px;
-    drop-shadow-blur: 24px; drop-shadow-color: #00000066; drop-shadow-offset-y: 8px;
+    drop-shadow-blur: Popup.shadow-blur(24px, root.shadow-settled);
+    drop-shadow-color: Popup.shadow-color(#00000066, root.shadow-settled);
+    drop-shadow-offset-y: 8px;
     clip: true;
     accessible-role: groupbox;
-    accessible-label: "Threads";
+    accessible-label: I18n.t("Threads", "Ветки");
     /// The list was scrolled by hand since it opened.
     property <bool> scrolled-by-hand;
     TouchArea { }
@@ -638,21 +669,21 @@ export component ThreadsPopover inherits Rectangle {
             HorizontalLayout {
                 padding-left: 16px; padding-right: 10px; spacing: 10px;
                 Middle { Image { source: @image-url("icons/thread.svg"); width: 20px; height: 20px; colorize: Theme.secondary; } }
-                Middle { Text { text: "Threads"; color: Theme.text; font-size: 16px; font-weight: 700; } }
+                Middle { Text { text: I18n.t("Threads", "Ветки"); color: Theme.text; font-size: 16px; font-weight: 700; } }
                 if root.searchable: Middle { Rectangle { width: 1px; height: 24px; background: Theme.line; } }
                 if root.searchable: Middle {
                     HeaderSearch {
                         text <=> root.query;
-                        placeholder: "Search for Thread Name"; autofocus: true;
+                        placeholder: I18n.t("Search for Thread Name", "Поиск ветки по названию"); autofocus: true;
                         search(text) => { root.search(text); }
                         clear => { root.query = ""; root.search(""); }
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }
                 if root.can-create: Middle {
-                    ActionButton { text: "Create"; small: true; primary: true; clicked => { root.create("list"); } }
+                    ActionButton { text: I18n.t("Create", "Создать"); small: true; primary: true; clicked => { root.create("list"); } }
                 }
-                Middle { IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; tip-side: 2; clicked => { root.close(); } } }
+                Middle { IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; tip-side: 2; clicked => { root.close(); } } }
             }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.edge; }
         }
@@ -663,14 +694,14 @@ export component ThreadsPopover inherits Rectangle {
         if root.note == "" && root.empty: VerticalLayout {
             padding: 32px; spacing: 8px; vertical-stretch: 1; alignment: center;
             Image { source: @image-url("icons/thread.svg"); height: 48px; image-fit: contain; colorize: Theme.faint; }
-            Text { text: "There are no threads."; color: Theme.text; font-size: 17px; font-weight: 700; horizontal-alignment: center; }
+            Text { text: I18n.t("There are no threads.", "Веток пока нет."); color: Theme.text; font-size: 17px; font-weight: 700; horizontal-alignment: center; }
             Text {
-                text: "Stay focused on a conversation with a thread - a temporary text channel.";
+                text: I18n.t("Stay focused on a conversation with a thread - a temporary text channel.", "Обсуждайте отдельные темы в ветках — временных текстовых каналах.");
                 color: Theme.muted; font-size: 14px; wrap: word-wrap; horizontal-alignment: center;
             }
             if root.can-create: HorizontalLayout {
                 alignment: center; padding-top: 8px;
-                ActionButton { text: "Create Thread"; primary: true; clicked => { root.create("list-empty"); } }
+                ActionButton { text: I18n.t("Create Thread", "Создать ветку"); primary: true; clicked => { root.create("list-empty"); } }
             }
         }
         if root.note == "" && !root.empty: Rectangle {
@@ -696,7 +727,7 @@ export component ThreadsPopover inherits Rectangle {
         }
         if root.note == "" && !root.empty && root.loading: HorizontalLayout {
             padding: 8px; alignment: center;
-            Text { text: "Loading..."; color: Theme.muted; font-size: 13px; }
+            Text { text: I18n.t("Loading...", "Загрузка..."); color: Theme.muted; font-size: 13px; }
         }
     }
 }
@@ -741,6 +772,7 @@ export component AddPeoplePopover inherits Rectangle {
     in property <bool> adding;
     /// Why adding failed.
     in property <string> note;
+    in property <bool> shadow-settled: true;
     callback query-edited;
     callback choose(string);
     callback add;
@@ -748,10 +780,11 @@ export component AddPeoplePopover inherits Rectangle {
     width: 440px;
     Popover {
         icon: @image-url("icons/user-plus.svg");
-        heading: "Select Friends";
+        heading: I18n.t("Select Friends", "Выберите друзей");
+        shadow-settled: root.shadow-settled;
         detail: root.room - root.chosen > 0
-            ? "You can add " + (root.room - root.chosen) + " more " + (root.room - root.chosen == 1 ? "friend." : "friends.")
-            : "This group has no room for more.";
+            ? I18n.t("You can add ", "Можно добавить ещё ") + (root.room - root.chosen) + " " + I18n.plural(root.room - root.chosen, "friend.", "friends.", "друга.", "друзей.", "друзей.")
+            : I18n.t("This group has no room for more.", "В группе больше нет мест.");
         close => { root.close(); }
         FocusScope {
             key-pressed(event) => {
@@ -765,7 +798,7 @@ export component AddPeoplePopover inherits Rectangle {
                     border-width: field.has-focus ? 1px : 0px; border-color: Theme.accent.with-alpha(0.8);
                     Text {
                         x: 10px; width: parent.width - 20px; visible: root.query == "";
-                        text: "Type the name of a friend"; color: Theme.muted; font-size: 15px; vertical-alignment: center; overflow: elide;
+                        text: I18n.t("Type the name of a friend", "Введите имя друга"); color: Theme.muted; font-size: 15px; vertical-alignment: center; overflow: elide;
                     }
                     field := TextInput {
                         x: 10px; width: parent.width - 20px;
@@ -774,7 +807,7 @@ export component AddPeoplePopover inherits Rectangle {
                         font-size: 15px; color: Theme.text;
                         selection-background-color: Theme.accent.with-alpha(0.35);
                         selection-foreground-color: Theme.text;
-                        accessible-label: "Find a friend";
+                        accessible-label: I18n.t("Find a friend", "Найти друга");
                         edited => { root.query-edited(); }
                         accepted => { if root.chosen > 0 && !root.adding { root.add(); } }
                     }
@@ -818,13 +851,13 @@ export component AddPeoplePopover inherits Rectangle {
                         }
                         if root.people.length == 0: HorizontalLayout {
                             padding: 8px;
-                            Label { text: root.query != "" ? "No friends match." : "All your friends are here already."; }
+                            Label { text: root.query != "" ? I18n.t("No friends match.", "Никто не найден.") : I18n.t("All your friends are here already.", "Все ваши друзья уже здесь."); }
                         }
                     }
                 }
                 if root.note != "": Label { text: root.note; color: Theme.danger; }
                 ActionButton {
-                    text: root.adding ? "Adding..." : root.one-to-one ? "Create Group DM" : "Add to Group";
+                    text: root.adding ? I18n.t("Adding...", "Добавление...") : root.one-to-one ? I18n.t("Create Group DM", "Создать группу") : I18n.t("Add to Group", "Добавить в группу");
                     primary: true; enabled: root.chosen > 0 && !root.adding;
                     clicked => { root.add(); }
                 }
@@ -922,7 +955,7 @@ export component SearchPanel inherits Rectangle {
     callback close;
     background: Theme.sidebar;
     accessible-role: list;
-    accessible-label: "Search results";
+    accessible-label: I18n.t("Search results", "Результаты поиска");
     Rectangle { x: 0; width: 1px; background: Theme.edge; }
     VerticalLayout {
         Rectangle {
@@ -932,18 +965,18 @@ export component SearchPanel inherits Rectangle {
                 HorizontalLayout {
                     spacing: 10px;
                     Text { text: root.heading; color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-                    Middle { IconButton { icon: @image-url("icons/x.svg"); label: "Close search"; size: 28px; glyph: 18px; tip-side: 2; clicked => { root.close(); } } }
+                    Middle { IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close search", "Закрыть поиск"); size: 28px; glyph: 18px; tip-side: 2; clicked => { root.close(); } } }
                 }
                 if root.scope-label != "": HorizontalLayout {
                     spacing: 8px;
                     Text {
-                        text: (root.scope-differs ? "Saved search · " : "Scope · ") + root.scope-label;
+                        text: (root.scope-differs ? I18n.t("Saved search · ", "Сохранённый поиск · ") : I18n.t("Scope · ", "Область · ")) + root.scope-label;
                         color: root.scope-differs ? Theme.accent : Theme.muted;
                         font-size: 12px; font-weight: root.scope-differs ? 600 : 500;
                         vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                     }
                     if root.scope-differs && root.current-place-label != "": ActionButton {
-                        text: "Search here"; small: true;
+                        text: I18n.t("Search here", "Искать здесь"); small: true;
                         clicked => { root.search-here(); }
                     }
                 }
@@ -965,11 +998,11 @@ export component SearchPanel inherits Rectangle {
                     }
                     enabled: root.total > 0;
                     text <=> root.position;
-                    placeholder: "Go to result";
-                    label: "Go to result"; text-size: 13px;
+                    placeholder: I18n.t("Go to result", "Перейти к #");
+                    label: I18n.t("Go to result", "Перейти к результату"); text-size: 13px;
                     accepted => { root.start-at(root.position); }
                 }
-                ActionButton { text: "Go"; small: true; enabled: root.total > 0; clicked => { root.start-at(root.position); } }
+                ActionButton { text: I18n.t("Go", "Перейти"); small: true; enabled: root.total > 0; clicked => { root.start-at(root.position); } }
             }
         }
         if root.jump-hint != "": HorizontalLayout {
@@ -1045,7 +1078,7 @@ export component SearchPanel inherits Rectangle {
             more-row := HorizontalLayout {
                 alignment: center; padding: 10px;
                 ActionButton {
-                    text: root.loading ? "Loading..." : "Show more"; small: true; enabled: !root.loading;
+                    text: root.loading ? I18n.t("Loading...", "Загрузка...") : I18n.t("Show more", "Показать ещё"); small: true; enabled: !root.loading;
                     clicked => { root.more-results(); }
                 }
             }

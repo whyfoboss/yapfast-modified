@@ -2,8 +2,9 @@
 // Disabled for comparisons with the inherited interface.
 export global ClientStyle {
     in-out property <bool> enabled: true;
-    // An open-licensed, bundled face gives every platform the same text metrics.
-    in-out property <string> native-font: "DM Sans";
+    // An open-licensed, bundled face with full Latin and Cyrillic coverage gives
+    // every platform the same text metrics.
+    in-out property <string> native-font: "Inter Variable";
     out property <string> font-family: self.enabled ? self.native-font : "Atkinson Hyperlegible Next";
     out property <length> text-size: self.enabled ? 15px : 16px;
     out property <length> sidebar-width: self.enabled ? 304px : 240px;

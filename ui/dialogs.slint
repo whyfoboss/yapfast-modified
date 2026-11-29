@@ -1,5 +1,5 @@
 import { ScrollView } from "scrollview.slint";
-import { Theme, Middle, Label, Popup, Twemoji, Looks } from "theme.slint";
+import { Theme, ThemeStyle, Middle, Label, Popup, Twemoji, Looks, AnimConfig, I18n } from "theme.slint";
 import { ActionButton, IconButton, Avatar, TextField, MenuItem } from "controls.slint";
 import { DiscordBadge } from "discord.slint";
 import { StatusDot } from "rail.slint";
@@ -45,12 +45,18 @@ export component StatusDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close-status(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(460px, root.width - 48px); height: status-content.preferred-height;
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
-        accessible-label: "Set a custom status";
+        accessible-label: I18n.t("Set a custom status", "Задать свой статус");
         TouchArea { }
         FocusScope {
             key-pressed(event) => {
@@ -60,8 +66,8 @@ export component StatusDialog inherits Rectangle {
             status-content := VerticalLayout {
                 padding: 20px; spacing: 12px;
                 HorizontalLayout {
-                    Text { text: "Set a custom status"; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
-                    IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; clicked => { root.close-status(); } }
+                    Text { text: I18n.t("Set a custom status", "Задать свой статус"); color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                    IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close-status(); } }
                 }
                 HorizontalLayout {
                     spacing: 8px;
@@ -69,7 +75,7 @@ export component StatusDialog inherits Rectangle {
                         width: 40px; height: 40px; border-radius: 6px;
                         background: status-emoji-touch.has-hover ? Theme.hover : Theme.sunken;
                         accessible-role: button;
-                        accessible-label: root.status-emoji.glyph != "" ? "Emoji, " + root.status-emoji.name + ". Change it" : "Pick an emoji";
+                        accessible-label: root.status-emoji.glyph != "" ? I18n.t("Emoji, ", "Эмодзи: ") + root.status-emoji.name + I18n.t(". Change it", ". Изменить") : I18n.t("Pick an emoji", "Выбрать эмодзи");
                         accessible-action-default => { root.pick-emoji(); }
                         if root.status-emoji.glyph != "": EmojiFace { emoji: root.status-emoji; font: root.emoji-font; side: 22px; }
                         if root.status-emoji.glyph == "": Image {
@@ -85,7 +91,7 @@ export component StatusDialog inherits Rectangle {
                             background: remove-touch.has-hover ? Theme.danger : Theme.faint;
                             border-width: 2px; border-color: Theme.raised;
                             accessible-role: button;
-                            accessible-label: "Remove the emoji";
+                            accessible-label: I18n.t("Remove the emoji", "Убрать эмодзи");
                             accessible-action-default => { root.status-emoji = { glyph: "", name: "", key: "" }; }
                             Image { source: @image-url("icons/x.svg"); width: 10px; colorize: Theme.text; }
                             remove-touch := TouchArea {
@@ -97,26 +103,26 @@ export component StatusDialog inherits Rectangle {
                     TextField {
                         init => { self.focus-input(); }
                         min-height: 40px; text-size: 15px; pad: 10px; fill: Theme.sunken;
-                        placeholder: "What's happening?"; label: "Status"; text <=> root.status-text;
+                        placeholder: I18n.t("What's happening?", "Что нового?"); label: I18n.t("Status", "Статус"); text <=> root.status-text;
                         accepted => { root.save-status(); }
                     }
                 }
-                Text { text: "CLEAR AFTER"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                Text { text: I18n.t("CLEAR AFTER", "ОЧИСТИТЬ ЧЕРЕЗ"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 Choices {
-                    label: "Clear after"; options: ["Never", "30 min", "1 hour", "4 hours", "Today"];
+                    label: I18n.t("Clear after", "Очистить через"); options: I18n.ru ? ["Никогда", "30 мин", "1 час", "4 часа", "Сегодня"] : ["Never", "30 min", "1 hour", "4 hours", "Today"];
                     current <=> root.status-clear-after;
                 }
                 if root.status-error != "": Text { text: root.status-error; color: Theme.danger; font-size: 14px; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 8px; padding-top: 4px;
                     if root.has-custom-status: ActionButton {
-                        text: "Clear status"; ghost: true; enabled: !root.status-saving;
+                        text: I18n.t("Clear status", "Очистить статус"); ghost: true; enabled: !root.status-saving;
                         clicked => { root.clear-status(); }
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    ActionButton { text: "Cancel"; ghost: true; clicked => { root.close-status(); } }
+                    ActionButton { text: I18n.t("Cancel", "Отмена"); ghost: true; clicked => { root.close-status(); } }
                     ActionButton {
-                        text: root.status-saving ? "Saving..." : "Save"; primary: true; enabled: !root.status-saving;
+                        text: root.status-saving ? I18n.t("Saving...", "Сохранение...") : I18n.t("Save", "Сохранить"); primary: true; enabled: !root.status-saving;
                         clicked => { root.save-status(); }
                     }
                 }
@@ -143,12 +149,18 @@ export component NewDmDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close-new-dm(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(440px, root.width - 48px); height: min(520px, root.height - 48px);
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
-        accessible-label: "New message";
+        accessible-label: I18n.t("New message", "Новое сообщение");
         TouchArea { }
         FocusScope {
             key-pressed(event) => {
@@ -158,13 +170,13 @@ export component NewDmDialog inherits Rectangle {
             VerticalLayout {
                 padding: 20px; spacing: 12px;
                 HorizontalLayout {
-                    Text { text: "New message"; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
-                    IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; clicked => { root.close-new-dm(); } }
+                    Text { text: I18n.t("New message", "Новое сообщение"); color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                    IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close-new-dm(); } }
                 }
                 TextField {
                     init => { self.focus-input(); }
                     min-height: 36px; text-size: 15px; pad: 10px; fill: Theme.sunken;
-                    placeholder: root.matrix ? "Find a friend, or type a Matrix id" : "Find a friend"; label: "Find people"; text <=> root.new-dm-query;
+                    placeholder: root.matrix ? I18n.t("Find a friend, or type a Matrix id", "Найти друга или ввести Matrix ID") : I18n.t("Find a friend", "Найти друга"); label: I18n.t("Find people", "Найти людей"); text <=> root.new-dm-query;
                     edited => { root.new-dm-search(); }
                 }
                 ScrollView {
@@ -175,7 +187,7 @@ export component NewDmDialog inherits Rectangle {
                             height: 48px; border-radius: 6px;
                             background: person-touch.has-hover && !root.new-dm-starting ? Theme.hover : transparent;
                             accessible-role: button;
-                            accessible-label: "Message " + person.name + ", " + person.detail;
+                            accessible-label: I18n.t("Message ", "Написать ") + person.name + ", " + person.detail;
                             accessible-action-default => { root.start-dm(index); }
                             HorizontalLayout {
                                 padding-left: 8px; padding-right: 8px; spacing: 12px;
@@ -192,7 +204,7 @@ export component NewDmDialog inherits Rectangle {
                                     Text { text: person.detail; color: Theme.muted; font-size: 13px; overflow: elide; }
                                 }
                                 Middle {
-                                    ActionButton { text: "Message"; small: true; primary: person-touch.has-hover; enabled: !root.new-dm-starting; clicked => { root.start-dm(index); } }
+                                    ActionButton { text: I18n.t("Message", "Написать"); small: true; primary: person-touch.has-hover; enabled: !root.new-dm-starting; clicked => { root.start-dm(index); } }
                                 }
                             }
                             person-touch := TouchArea {
@@ -238,12 +250,18 @@ export component ForwardDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close-forward(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(440px, root.width - 48px); height: min(600px, root.height - 48px);
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
-        accessible-label: "Forward To";
+        accessible-label: I18n.t("Forward To", "Переслать");
         TouchArea { }
         FocusScope {
             key-pressed(event) => {
@@ -255,18 +273,18 @@ export component ForwardDialog inherits Rectangle {
                 HorizontalLayout {
                     VerticalLayout {
                         spacing: 2px; horizontal-stretch: 1;
-                        Text { text: "Forward To"; color: Theme.text; font-size: 18px; font-weight: 700; }
+                        Text { text: I18n.t("Forward To", "Переслать"); color: Theme.text; font-size: 18px; font-weight: 700; }
                         Text {
-                            text: root.forward-chosen < root.forward-limit ? "Select where you want to share this message." : "Maximum " + root.forward-limit + " places at once.";
+                            text: root.forward-chosen < root.forward-limit ? I18n.t("Select where you want to share this message.", "Выберите, куда переслать это сообщение.") : I18n.t("Maximum ", "Максимум ") + root.forward-limit + I18n.t(" places at once.", " получателей за раз.");
                             color: Theme.secondary; font-size: 14px; overflow: elide;
                         }
                     }
-                    Middle { IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; clicked => { root.close-forward(); } } }
+                    Middle { IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close-forward(); } } }
                 }
                 TextField {
                     init => { self.focus-input(); }
                     min-height: 36px; text-size: 15px; pad: 10px; fill: Theme.sunken;
-                    placeholder: "Search"; label: "Search"; text <=> root.forward-query;
+                    placeholder: I18n.t("Search", "Поиск"); label: I18n.t("Search", "Поиск"); text <=> root.forward-query;
                     edited => { root.forward-search(); }
                 }
                 ScrollView {
@@ -324,7 +342,7 @@ export component ForwardDialog inherits Rectangle {
                 }
                 TextField {
                     min-height: 40px; text-size: 15px; pad: 10px; fill: Theme.sunken;
-                    placeholder: "Add an optional message..."; label: "Add an optional message"; text <=> root.forward-note;
+                    placeholder: I18n.t("Add an optional message...", "Добавить комментарий (необязательно)..."); label: I18n.t("Add an optional message", "Добавить комментарий"); text <=> root.forward-note;
                     accepted => { if root.forward-chosen > 0 { root.forward-send(root.forward-note); } }
                 }
                 if root.forward-note != "" && root.forward-slowmode != "": Label { text: root.forward-slowmode; }
@@ -332,7 +350,7 @@ export component ForwardDialog inherits Rectangle {
                 HorizontalLayout {
                     alignment: end;
                     ActionButton {
-                        text: root.forward-chosen > 1 ? "Send (" + root.forward-chosen + ")" : "Send";
+                        text: root.forward-chosen > 1 ? I18n.t("Send (", "Отправить (") + root.forward-chosen + ")" : I18n.t("Send", "Отправить");
                         primary: true; enabled: root.forward-chosen > 0;
                         clicked => { root.forward-send(root.forward-note); }
                     }
@@ -368,12 +386,18 @@ export component QuickSwitcher inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close-switcher(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(570px, root.width - 48px); height: min(440px, root.height - 48px);
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
-        accessible-label: "Quick switcher";
+        accessible-label: I18n.t("Quick switcher", "Быстрый переход");
         TouchArea { }
         FocusScope {
             capture-key-pressed(event) => {
@@ -403,7 +427,7 @@ export component QuickSwitcher inherits Rectangle {
                 TextField {
                     init => { self.focus-input(); }
                     min-height: 52px; text-size: 20px; pad: 14px; fill: Theme.sunken;
-                    placeholder: "Where would you like to go?"; label: "Where would you like to go?";
+                    placeholder: I18n.t("Where would you like to go?", "Куда перейти?"); label: I18n.t("Where would you like to go?", "Куда перейти?");
                     text <=> root.switcher-query;
                     edited(text) => {
                         root.chosen = 0;
@@ -412,7 +436,7 @@ export component QuickSwitcher inherits Rectangle {
                     }
                 }
                 if root.switcher-query == "" && root.switcher-places.length > 0: Text {
-                    text: "PREVIOUS CHANNELS"; color: Theme.muted; font-size: 12px; font-weight: 700;
+                    text: I18n.t("PREVIOUS CHANNELS", "НЕДАВНИЕ КАНАЛЫ"); color: Theme.muted; font-size: 12px; font-weight: 700;
                 }
                 list := ScrollView {
                     vertical-stretch: 1;
@@ -423,7 +447,7 @@ export component QuickSwitcher inherits Rectangle {
                             background: index == root.current ? Theme.active : place-touch.has-hover ? Theme.hover : transparent;
                             accessible-role: button;
                             accessible-label: place.name + ", " + place.place
-                                + (place.badge != "" ? ", " + place.badge + " mentions" : place.unread ? ", unread" : "");
+                                + (place.badge != "" ? ", " + place.badge + I18n.t(" mentions", " упомин.") : place.unread ? I18n.t(", unread", ", непрочитано") : "");
                             accessible-action-default => { root.switch-to(place.id); }
                             place-touch := TouchArea {
                                 mouse-cursor: MouseCursor.pointer;
@@ -454,12 +478,12 @@ export component QuickSwitcher inherits Rectangle {
                         }
                         if root.switcher-places.length == 0 && root.switcher-query != "": HorizontalLayout {
                             padding: 8px;
-                            Label { text: "Nothing goes by that name."; }
+                            Label { text: I18n.t("Nothing goes by that name.", "Ничего не найдено."); }
                         }
                     }
                 }
                 Text {
-                    text: "Start a search with @ for people, # for text channels, ! for voice channels or * for servers.";
+                    text: I18n.t("Start a search with @ for people, # for text channels, ! for voice channels or * for servers.", "Начните с @ для людей, # для текстовых каналов, ! для голосовых или * для серверов.");
                     color: Theme.muted; font-size: 12px; wrap: word-wrap;
                 }
             }
@@ -479,12 +503,18 @@ export component LeavingDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(440px, root.width - 48px); height: content.preferred-height;
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
-        accessible-label: "Leaving Yapfast";
+        accessible-label: I18n.t("Leaving Yapfast", "Переход по внешней ссылке");
         TouchArea { }
         FocusScope {
             init => { self.focus(); }
@@ -495,8 +525,8 @@ export component LeavingDialog inherits Rectangle {
             }
             content := VerticalLayout {
                 padding: 20px; spacing: 12px;
-                Text { text: "Leaving Yapfast"; color: Theme.text; font-size: 18px; font-weight: 700; }
-                Text { text: "This link goes to"; color: Theme.secondary; font-size: 15px; }
+                Text { text: I18n.t("Leaving Yapfast", "Переход по внешней ссылке"); color: Theme.text; font-size: 18px; font-weight: 700; }
+                Text { text: I18n.t("This link goes to", "Эта ссылка ведёт на"); color: Theme.secondary; font-size: 15px; }
                 Text { text: root.site; color: Theme.text; font-size: 17px; font-weight: 700; wrap: word-wrap; }
                 Rectangle {
                     background: Theme.sunken; border-radius: 6px;
@@ -508,8 +538,8 @@ export component LeavingDialog inherits Rectangle {
                 }
                 HorizontalLayout {
                     alignment: end; spacing: 8px;
-                    ActionButton { text: "Go back"; ghost: true; clicked => { root.close(); } }
-                    ActionButton { text: "Visit site"; primary: true; clicked => { root.visit(); } }
+                    ActionButton { text: I18n.t("Go back", "Назад"); ghost: true; clicked => { root.close(); } }
+                    ActionButton { text: I18n.t("Visit site", "Перейти"); primary: true; clicked => { root.visit(); } }
                 }
             }
         }
@@ -569,6 +599,7 @@ export component StatusOption inherits Rectangle {
 // The account's Discord status, picked from a menu over the account panel as
 // in Discord, and the ways into its custom status and its profile.
 export component StatusMenu inherits Rectangle {
+    in property <bool> opens-above: true;
     /// "online", "idle", "dnd" or "invisible".
     in property <string> status;
     in property <bool> has-custom-status;
@@ -581,41 +612,55 @@ export component StatusMenu inherits Rectangle {
     callback edit-profile;
     property <float> enter-amount: Looks.better-animations ? 0 : 1;
     init => { self.enter-amount = 1; }
-    animate enter-amount { duration: Popup.popover-enter; easing: ease-out; }
-    opacity: Looks.better-animations ? (0.2 + 0.8 * self.enter-amount) : 1.0;
+    animate enter-amount { duration: Popup.popover-enter; easing: Popup.staged-menu ? linear : AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo; }
+    opacity: Popup.menu-surface-opacity(self.enter-amount);
+    transform-scale-x: Popup.popover-scale-x(self.enter-amount);
+    transform-scale-y: Popup.popover-scale-y(self.enter-amount);
+    transform-rotation: Popup.popover-rotation(self.enter-amount, false);
+    transform-origin: {
+        x: AnimConfig.menu-style == 2 ? 0px : AnimConfig.menu-style == 3 ? self.width * 0.25 : self.width / 2,
+        y: (AnimConfig.menu-style == 1 || AnimConfig.menu-style == 2 || AnimConfig.menu-style == 3) ? self.height : self.height / 2
+    };
     background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 8px;
-    drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
+    drop-shadow-blur: Popup.shadow-blur(24px, self.enter-amount >= 0.999);
+    drop-shadow-color: Popup.shadow-color(#00000080, self.enter-amount >= 0.999);
+    drop-shadow-offset-y: 8px;
     accessible-role: groupbox;
-    accessible-label: "Status";
+    accessible-label: I18n.t("Status", "Статус");
     VerticalLayout {
         padding: 6px; spacing: 2px;
         if root.game-name != "": VerticalLayout {
+            opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.0, root.opens-above, 1));
             padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 6px; spacing: 2px;
             Text { text: root.game-name; color: Theme.text; font-size: 14px; font-weight: 700; overflow: elide; }
-            Text { text: root.game-duration == "" ? "Playing now" : "Playing for " + root.game-duration; color: Theme.secondary; font-size: 12px; }
+            Text { text: root.game-duration == "" ? I18n.t("Playing now", "Сейчас играет") : I18n.t("Playing for ", "В игре: ") + root.game-duration; color: Theme.secondary; font-size: 12px; }
             Rectangle { height: 1px; background: Theme.line; }
             Timer { interval: 20s; running: root.game-duration != ""; triggered => { root.game-duration-due(); } }
         }
-        for option in [
-            { key: "online", name: "Online", note: "" },
-            { key: "idle", name: "Idle", note: "" },
-            { key: "dnd", name: "Do Not Disturb", note: "You won't get message notifications." },
-            { key: "invisible", name: "Invisible", note: "You'll show as offline, but can use Yapfast as usual." },
+        for option[index] in [
+            { key: "online", name: I18n.t("Online", "В сети"), note: "" },
+            { key: "idle", name: I18n.t("Idle", "Не активен"), note: "" },
+            { key: "dnd", name: I18n.t("Do Not Disturb", "Не беспокоить"), note: I18n.t("You won't get message notifications.", "Вы не будете получать уведомления о сообщениях.") },
+            { key: "invisible", name: I18n.t("Invisible", "Невидимка"), note: I18n.t("You'll show as offline, but can use Yapfast as usual.", "Вы выглядите не в сети, но можете пользоваться Yapfast как обычно.") },
         ]: StatusOption {
+            opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, (index + 1) / 7.0, root.opens-above, 1));
             key: option.key; name: option.name; note: option.note; checked: root.status == option.key;
             clicked => { root.choose(option.key); }
         }
         HorizontalLayout {
+            opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.72, root.opens-above, 0));
             padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 4px;
             Rectangle { height: 1px; background: Theme.line; }
         }
         MenuItem {
-            text: root.has-custom-status ? "Change custom status" : "Set a custom status";
+            build: root.enter-amount; build-position: 0.86; build-above: root.opens-above;
+            text: root.has-custom-status ? I18n.t("Change custom status", "Изменить свой статус") : I18n.t("Set a custom status", "Задать свой статус");
             icon: @image-url("icons/smile-plus.svg");
             clicked => { root.custom-status(); }
         }
         MenuItem {
-            text: "Edit Profile";
+            build: root.enter-amount; build-position: 1.0; build-above: root.opens-above;
+            text: I18n.t("Edit Profile", "Редактировать профиль");
             icon: @image-url("icons/user-pen.svg");
             clicked => { root.edit-profile(); }
         }
@@ -661,10 +706,16 @@ export component PersonDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(440px, root.width - 48px); height: person-content.preferred-height;
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
         accessible-label: root.prompt.title;
         TouchArea { }
@@ -679,7 +730,7 @@ export component PersonDialog inherits Rectangle {
                 padding: 20px; spacing: 12px;
                 HorizontalLayout {
                     Text { text: root.prompt.title; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                    IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; clicked => { root.close(); } }
+                    IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close(); } }
                 }
                 if root.prompt.text != "": Label { text: root.prompt.text; }
                 if root.prompt.options.length > 0: VerticalLayout {
@@ -699,7 +750,7 @@ export component PersonDialog inherits Rectangle {
                     changed enabled => { if self.enabled { self.focus-input(); } }
                     enabled: !root.prompt.loading;
                     min-height: 36px; text-size: 15px; pad: 10px; fill: Theme.sunken;
-                    placeholder: root.prompt.loading ? "Loading..." : root.prompt.field; label: root.prompt.field;
+                    placeholder: root.prompt.loading ? I18n.t("Loading...", "Загрузка...") : root.prompt.field; label: root.prompt.field;
                     text <=> root.text;
                     accepted => { root.answer(root.text); }
                 }
@@ -712,7 +763,7 @@ export component PersonDialog inherits Rectangle {
                 }
                 HorizontalLayout {
                     alignment: end; spacing: 8px;
-                    ActionButton { text: "Cancel"; ghost: true; clicked => { root.close(); } }
+                    ActionButton { text: I18n.t("Cancel", "Отмена"); ghost: true; clicked => { root.close(); } }
                     ActionButton {
                         text: root.prompt.confirm; primary: !root.prompt.danger; danger: root.prompt.danger;
                         enabled: !root.prompt.loading && !root.prompt.saving;
@@ -758,12 +809,18 @@ export component ReactionsDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close-reactions(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(600px, root.width - 48px); height: min(720px, root.height - 96px);
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
-        accessible-label: root.voters ? "Votes" : "Reactions";
+        accessible-label: root.voters ? I18n.t("Votes", "Голоса") : I18n.t("Reactions", "Реакции");
         TouchArea { }
         FocusScope {
             init => { self.focus(); }
@@ -775,8 +832,8 @@ export component ReactionsDialog inherits Rectangle {
                 padding-top: 16px; spacing: 0px;
                 HorizontalLayout {
                     padding-left: 24px; padding-right: 16px; padding-bottom: 12px;
-                    Text { text: root.voters ? "Votes" : "Reactions"; color: Theme.text; font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
-                    IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; clicked => { root.close-reactions(); } }
+                    Text { text: root.voters ? I18n.t("Votes", "Голоса") : I18n.t("Reactions", "Реакции"); color: Theme.text; font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                    IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close-reactions(); } }
                 }
                 Rectangle { height: 1px; background: Theme.line; }
                 HorizontalLayout {
@@ -795,7 +852,7 @@ export component ReactionsDialog inherits Rectangle {
                                         y: 0px; height: 32px; border-radius: 8px;
                                         background: parent.chosen ? Theme.active : pill-touch.has-hover ? Theme.hover : transparent;
                                         accessible-role: button;
-                                        accessible-label: pill.name + " " + pill.count + (root.voters ? (pill.count == 1 ? " vote" : " votes") : (pill.count == 1 ? " reaction" : " reactions"));
+                                        accessible-label: pill.name + " " + pill.count + " " + (root.voters ? I18n.plural(pill.count, "vote", "votes", "голос", "голоса", "голосов") : I18n.plural(pill.count, "reaction", "reactions", "реакция", "реакции", "реакций"));
                                         accessible-checked: parent.chosen;
                                         accessible-action-default => { root.select-reaction(pill.key); }
                                         HorizontalLayout {
@@ -835,7 +892,7 @@ export component ReactionsDialog inherits Rectangle {
                                         }
                                         if person.removable && person-touch.has-hover: Middle {
                                             IconButton {
-                                                icon: @image-url("icons/x.svg"); label: "Remove Reaction"; size: 28px; glyph: 16px;
+                                                icon: @image-url("icons/x.svg"); label: I18n.t("Remove Reaction", "Убрать реакцию"); size: 28px; glyph: 16px;
                                                 clicked => { root.remove-reactor(person.id); }
                                             }
                                         }
@@ -844,7 +901,7 @@ export component ReactionsDialog inherits Rectangle {
                             }
                             if root.reactors-loading || root.reactors-more: Rectangle {
                                 height: 52px;
-                                Label { text: "Loading..."; horizontal-alignment: center; vertical-alignment: center; }
+                                Label { text: I18n.t("Loading...", "Загрузка..."); horizontal-alignment: center; vertical-alignment: center; }
                             }
                             if root.reactors-error != "": HorizontalLayout {
                                 padding: 16px;
@@ -904,13 +961,19 @@ export component PollDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(500px, root.width - 48px);
         height: min(root.height - 48px, head.preferred-height + form.preferred-height + foot.preferred-height + 40px);
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
-        accessible-label: "Create a Poll";
+        accessible-label: I18n.t("Create a Poll", "Создать опрос");
         TouchArea { }
         FocusScope {
             key-pressed(event) => {
@@ -921,31 +984,31 @@ export component PollDialog inherits Rectangle {
                 padding: 20px; spacing: 0px;
                 head := HorizontalLayout {
                     padding-bottom: 12px;
-                    Text { text: "Create a Poll"; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
-                    IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; clicked => { root.close(); } }
+                    Text { text: I18n.t("Create a Poll", "Создать опрос"); color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                    IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close(); } }
                 }
                 ScrollView {
                     vertical-stretch: 1;
                     form := VerticalLayout {
                         spacing: 8px; alignment: start;
                         HorizontalLayout {
-                            Text { text: "QUESTION"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; horizontal-stretch: 1; }
+                            Text { text: I18n.t("QUESTION", "ВОПРОС"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; horizontal-stretch: 1; }
                             Text { text: root.question-count; color: Theme.muted; font-size: 12px; }
                         }
                         TextField {
                             init => { self.focus-input(); }
                             min-height: 40px; text-size: 15px; pad: 10px; fill: Theme.sunken;
-                            placeholder: "What question do you want to ask?"; label: "Question"; text <=> root.question;
+                            placeholder: I18n.t("What question do you want to ask?", "Какой вопрос вы хотите задать?"); label: I18n.t("Question", "Вопрос"); text <=> root.question;
                             edited(text) => { root.question-edited(text); }
                         }
-                        Text { text: "ANSWERS"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                        Text { text: I18n.t("ANSWERS", "ВАРИАНТЫ ОТВЕТА"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                         for answer[index] in root.answers: HorizontalLayout {
                             spacing: 8px;
                             Rectangle {
                                 width: 40px; height: 40px; border-radius: 6px;
                                 background: emoji-touch.has-hover ? Theme.hover : Theme.sunken;
                                 accessible-role: button;
-                                accessible-label: answer.emoji.glyph != "" ? "Emoji, " + answer.emoji.name + ". Change it" : "Add emoji, answer " + (index + 1);
+                                accessible-label: answer.emoji.glyph != "" ? I18n.t("Emoji, ", "Эмодзи: ") + answer.emoji.name + I18n.t(". Change it", ". Изменить") : I18n.t("Add emoji, answer ", "Добавить эмодзи к ответу ") + (index + 1);
                                 accessible-action-default => { root.pick-emoji(index, self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
                                 if answer.emoji.glyph != "": EmojiFace { emoji: answer.emoji; font: root.emoji-font; side: 22px; }
                                 if answer.emoji.glyph == "": Image {
@@ -961,7 +1024,7 @@ export component PollDialog inherits Rectangle {
                                     background: remove-emoji-touch.has-hover ? Theme.danger : Theme.faint;
                                     border-width: 2px; border-color: Theme.raised;
                                     accessible-role: button;
-                                    accessible-label: "Remove the emoji";
+                                    accessible-label: I18n.t("Remove the emoji", "Убрать эмодзи");
                                     accessible-action-default => { root.remove-emoji(index); }
                                     Image { source: @image-url("icons/x.svg"); width: 10px; colorize: Theme.text; }
                                     remove-emoji-touch := TouchArea {
@@ -972,13 +1035,13 @@ export component PollDialog inherits Rectangle {
                             }
                             TextField {
                                 min-height: 40px; text-size: 15px; pad: 10px; fill: Theme.sunken;
-                                placeholder: "Type your answer"; label: "Answer " + (index + 1);
+                                placeholder: I18n.t("Type your answer", "Введите вариант ответа"); label: I18n.t("Answer ", "Ответ ") + (index + 1);
                                 text: answer.text;
                                 edited(text) => { root.answer-edited(index, text); }
                             }
                             if root.answers.length > 1: Middle {
                                 IconButton {
-                                    icon: @image-url("icons/trash-2.svg"); label: "Remove answer " + (index + 1); size: 32px; glyph: 18px;
+                                    icon: @image-url("icons/trash-2.svg"); label: I18n.t("Remove answer ", "Удалить ответ ") + (index + 1); size: 32px; glyph: 18px;
                                     clicked => { root.remove-answer(index); }
                                 }
                             }
@@ -986,13 +1049,13 @@ export component PollDialog inherits Rectangle {
                         if root.can-add: HorizontalLayout {
                             alignment: start;
                             ActionButton {
-                                text: "Add another answer"; ghost: true; small: true; icon: @image-url("icons/circle-plus.svg");
+                                text: I18n.t("Add another answer", "Добавить вариант"); ghost: true; small: true; icon: @image-url("icons/circle-plus.svg");
                                 clicked => { root.add-answer(); }
                             }
                         }
-                        Text { text: "DURATION"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                        Text { text: I18n.t("DURATION", "ДЛИТЕЛЬНОСТЬ"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                         Choices {
-                            label: "Duration"; options: ["1 hour", "4 hours", "8 hours", "1 day", "3 days", "1 week", "2 weeks"];
+                            label: I18n.t("Duration", "Длительность"); options: I18n.ru ? ["1 час", "4 часа", "8 часов", "1 день", "3 дня", "1 неделя", "2 недели"] : ["1 hour", "4 hours", "8 hours", "1 day", "3 days", "1 week", "2 weeks"];
                             max-width: 460px; current: root.duration;
                             chosen(index) => { root.choose-duration(index); }
                         }
@@ -1000,7 +1063,7 @@ export component PollDialog inherits Rectangle {
                         Rectangle {
                             accessible-role: checkbox;
                             accessible-checked: root.multiselect;
-                            accessible-label: "Allow Multiple Answers";
+                            accessible-label: I18n.t("Allow Multiple Answers", "Разрешить несколько ответов");
                             accessible-action-default => { root.set-multiselect(!root.multiselect); }
                             HorizontalLayout {
                                 spacing: 10px; padding-top: 4px;
@@ -1012,7 +1075,7 @@ export component PollDialog inherits Rectangle {
                                         if root.multiselect: Image { source: @image-url("icons/check.svg"); width: 14px; height: 14px; colorize: Theme.on-accent; }
                                     }
                                 }
-                                Text { text: "Allow Multiple Answers"; color: Theme.text; font-size: 15px; vertical-alignment: center; horizontal-stretch: 1; }
+                                Text { text: I18n.t("Allow Multiple Answers", "Разрешить несколько вариантов ответа"); color: Theme.text; font-size: 15px; vertical-alignment: center; horizontal-stretch: 1; }
                             }
                             TouchArea {
                                 mouse-cursor: MouseCursor.pointer;
@@ -1026,9 +1089,9 @@ export component PollDialog inherits Rectangle {
                     if root.problem != "": Text { text: root.problem; color: Theme.danger; font-size: 14px; wrap: word-wrap; }
                     HorizontalLayout {
                         alignment: end; spacing: 8px;
-                        ActionButton { text: "Cancel"; ghost: true; clicked => { root.close(); } }
+                        ActionButton { text: I18n.t("Cancel", "Отмена"); ghost: true; clicked => { root.close(); } }
                         ActionButton {
-                            text: root.posting ? "Posting..." : "Post"; primary: true; enabled: root.can-post;
+                            text: root.posting ? I18n.t("Posting...", "Публикация...") : I18n.t("Post", "Опубликовать"); primary: true; enabled: root.can-post;
                             clicked => { root.post(); }
                         }
                     }
@@ -1096,13 +1159,19 @@ export component ReportDialog inherits Rectangle {
         }
     }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(460px, root.width - 32px);
         height: min(600px, max(280px, root.height - 48px));
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
-        accessible-label: "Report Message";
+        accessible-label: I18n.t("Report Message", "Пожаловаться на сообщение");
         TouchArea { }
         dialog-focus := FocusScope {
             init => { self.focus(); }
@@ -1118,12 +1187,12 @@ export component ReportDialog inherits Rectangle {
                 HorizontalLayout {
                     spacing: 8px;
                     Text {
-                        text: "Report Message"; color: Theme.text; font-size: 18px; font-weight: 700;
+                        text: I18n.t("Report Message", "Пожаловаться на сообщение"); color: Theme.text; font-size: 18px; font-weight: 700;
                         vertical-alignment: center; horizontal-stretch: 1;
                     }
                     Middle {
                         IconButton {
-                            icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px;
+                            icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px;
                             enabled: !root.report-submitting;
                             clicked => { if !root.report-submitting { root.close-report(); } }
                         }
@@ -1137,7 +1206,7 @@ export component ReportDialog inherits Rectangle {
                         HorizontalLayout {
                             spacing: 8px;
                             Text {
-                                text: root.report-author != "" ? root.report-author : "Message";
+                                text: root.report-author != "" ? root.report-author : I18n.t("Message", "Сообщение");
                                 color: Theme.text; font-size: 14px; font-weight: 700; overflow: elide; horizontal-stretch: 1;
                             }
                             if root.report-time != "": Text {
@@ -1149,7 +1218,7 @@ export component ReportDialog inherits Rectangle {
                             wrap: word-wrap; max-lines: 3; overflow: elide;
                         }
                         if root.report-preview == "" && root.report-attachments == "": Text {
-                            text: "(no text)"; color: Theme.muted; font-size: 13px; font-italic: true;
+                            text: I18n.t("(no text)", "(нет текста)"); color: Theme.muted; font-size: 13px; font-italic: true;
                         }
                         if root.report-attachments != "": Text {
                             text: root.report-attachments; color: Theme.muted; font-size: 12px; overflow: elide;
@@ -1163,7 +1232,7 @@ export component ReportDialog inherits Rectangle {
                         if root.report-loading: VerticalLayout {
                             padding-top: 24px; padding-bottom: 24px; spacing: 6px;
                             Text {
-                                text: "Loading report options…"; color: Theme.secondary; font-size: 15px;
+                                text: I18n.t("Loading report options…", "Загрузка категорий жалобы…"); color: Theme.secondary; font-size: 15px;
                                 horizontal-alignment: center; wrap: word-wrap;
                             }
                         }
@@ -1179,7 +1248,7 @@ export component ReportDialog inherits Rectangle {
                             if root.report-message-link != "": HorizontalLayout {
                                 alignment: start;
                                 ActionButton {
-                                    text: "Copy Message Link"; icon: @image-url("icons/copy.svg"); small: true;
+                                    text: I18n.t("Copy Message Link", "Копировать ссылку"); icon: @image-url("icons/copy.svg"); small: true;
                                     clicked => { root.copy-report-link(root.report-message-link); }
                                 }
                             }
@@ -1190,18 +1259,18 @@ export component ReportDialog inherits Rectangle {
                                 border-radius: 8px; background: Theme.danger.with-alpha(0.14); border-width: 1px; border-color: Theme.danger.with-alpha(0.45);
                                 VerticalLayout {
                                     padding: 12px; spacing: 6px;
-                                    Text { text: "Couldn't load report options"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                                    Text { text: I18n.t("Couldn't load report options", "Не удалось загрузить категории жалобы"); color: Theme.text; font-size: 14px; font-weight: 700; }
                                     Text { text: root.report-menu-error; color: Theme.danger-text; font-size: 14px; wrap: word-wrap; }
                                 }
                             }
                             HorizontalLayout {
                                 spacing: 8px; alignment: start;
                                 ActionButton {
-                                    text: "Try Again"; primary: true; small: true;
+                                    text: I18n.t("Try Again", "Повторить"); primary: true; small: true;
                                     clicked => { root.report-retry-menu(); }
                                 }
                                 if root.report-message-link != "": ActionButton {
-                                    text: "Copy Message Link"; icon: @image-url("icons/copy.svg"); small: true;
+                                    text: I18n.t("Copy Message Link", "Копировать ссылку"); icon: @image-url("icons/copy.svg"); small: true;
                                     clicked => { root.copy-report-link(root.report-message-link); }
                                 }
                             }
@@ -1215,18 +1284,18 @@ export component ReportDialog inherits Rectangle {
                                     HorizontalLayout {
                                         spacing: 8px;
                                         Middle { Image { source: @image-url("icons/check.svg"); width: 18px; height: 18px; colorize: Theme.live; } }
-                                        Text { text: "Report submitted"; color: Theme.text; font-size: 16px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                                        Text { text: I18n.t("Report submitted", "Жалоба отправлена"); color: Theme.text; font-size: 16px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
                                     }
                                     Text {
-                                        text: "Thank you for helping keep Discord safe. Sending a report does not delete the message or block its author.";
+                                        text: I18n.t("Thank you for helping keep Discord safe. Sending a report does not delete the message or block its author.", "Спасибо, что помогаете делать Discord безопаснее. Отправка жалобы не удаляет сообщение и не блокирует автора.");
                                         color: Theme.secondary; font-size: 14px; wrap: word-wrap;
                                     }
                                     if root.report-summary != "": Text {
-                                        text: "Category: " + root.report-summary;
+                                        text: I18n.t("Category: ", "Категория: ") + root.report-summary;
                                         color: Theme.secondary; font-size: 13px; wrap: word-wrap;
                                     }
                                     if root.report-id != "": Text {
-                                        text: "Report ID: " + root.report-id;
+                                        text: I18n.t("Report ID: ", "ID жалобы: ") + root.report-id;
                                         color: Theme.muted; font-size: 12px; wrap: word-wrap;
                                     }
                                 }
@@ -1241,7 +1310,7 @@ export component ReportDialog inherits Rectangle {
                                 text: root.report-subheader; color: Theme.secondary; font-size: 14px; wrap: word-wrap;
                             }
                             if root.report-summary != "": Text {
-                                text: "Selected: " + root.report-summary; color: Theme.accent; font-size: 13px; font-weight: 600; wrap: word-wrap;
+                                text: I18n.t("Selected: ", "Выбрано: ") + root.report-summary; color: Theme.accent; font-size: 13px; font-weight: 600; wrap: word-wrap;
                             }
                             for option in root.report-options: Rectangle {
                                 min-height: max(42px, option-label.preferred-height + 16px);
@@ -1329,7 +1398,7 @@ export component ReportDialog inherits Rectangle {
                                 VerticalLayout {
                                     padding: 10px; spacing: 4px;
                                     if root.report-timeout-unknown: Text {
-                                        text: "Submission status unknown"; color: Theme.text; font-size: 14px; font-weight: 700;
+                                        text: I18n.t("Submission status unknown", "Статус отправки неизвестен"); color: Theme.text; font-size: 14px; font-weight: 700;
                                     }
                                     Text {
                                         text: root.report-submit-error; color: Theme.danger-text; font-size: 13px; wrap: word-wrap;
@@ -1342,20 +1411,20 @@ export component ReportDialog inherits Rectangle {
                 HorizontalLayout {
                     spacing: 8px;
                     if root.report-can-back && !root.report-submitted && root.report-blocked == "" && root.report-menu-error == "": ActionButton {
-                        text: "Back"; icon: @image-url("icons/arrow-left.svg");
+                        text: I18n.t("Back", "Назад"); icon: @image-url("icons/arrow-left.svg");
                         enabled: !root.report-submitting;
                         clicked => { root.report-back(); }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     ActionButton {
-                        text: root.report-submitted || root.report-blocked != "" ? "Done" : "Cancel";
+                        text: root.report-submitted || root.report-blocked != "" ? I18n.t("Done", "Готово") : I18n.t("Cancel", "Отмена");
                         ghost: !root.report-submitted && root.report-blocked == "";
                         primary: root.report-submitted;
                         enabled: !root.report-submitting;
                         clicked => { if !root.report-submitting { root.close-report(); } }
                     }
                     if root.report-can-submit && !root.report-submitted && root.report-blocked == "" && root.report-menu-error == "": ActionButton {
-                        text: root.report-submitting ? "Submitting…" : root.report-timeout-unknown ? "Submit Again" : "Submit Report";
+                        text: root.report-submitting ? I18n.t("Submitting…", "Отправка…") : root.report-timeout-unknown ? I18n.t("Submit Again", "Отправить снова") : I18n.t("Submit Report", "Отправить жалобу");
                         danger: true;
                         enabled: root.report-can-submit-now && !root.report-submitting;
                         clicked => { root.submit-report(); }

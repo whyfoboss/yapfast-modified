@@ -58,10 +58,10 @@ impl CachedClient {
             self.order.push_back(url.clone());
             self.external.insert(url, key);
             while self.order.len() > KEPT_IMAGES {
-                if let Some(evicted) = self.order.pop_front() {
-                    if let Some(old_key) = self.external.remove(&evicted) {
-                        self.verified.remove(&old_key);
-                    }
+                if let Some(evicted) = self.order.pop_front()
+                    && let Some(old_key) = self.external.remove(&evicted)
+                {
+                    self.verified.remove(&old_key);
                 }
             }
         }
@@ -106,7 +106,8 @@ impl CachedClient {
         let doomed: Vec<String> = self
             .external
             .iter()
-            .filter_map(|(url, key)| (key == mp_key).then(|| url.clone()))
+            .filter(|(_, key)| key.as_str() == mp_key)
+            .map(|(url, _)| url.clone())
             .collect();
         for url in doomed {
             self.external.remove(&url);
@@ -128,7 +129,8 @@ pub(crate) fn soundcloud_original_thumbnail(url: &str) -> Option<String> {
         return None;
     }
     let host = parsed.host_str()?;
-    if !host.eq_ignore_ascii_case("sndcdn.com") && !host.to_ascii_lowercase().ends_with(".sndcdn.com")
+    if !host.eq_ignore_ascii_case("sndcdn.com")
+        && !host.to_ascii_lowercase().ends_with(".sndcdn.com")
     {
         return None;
     }
@@ -136,9 +138,10 @@ pub(crate) fn soundcloud_original_thumbnail(url: &str) -> Option<String> {
         .then(|| url.replacen("500x500.", "50x50.", 1))
 }
 
-fn rpc_cache() -> &'static Mutex<HashMap<(Option<&'static str>, String), CachedClient>> {
-    static CACHE: OnceLock<Mutex<HashMap<(Option<&'static str>, String), CachedClient>>> =
-        OnceLock::new();
+type RpcCache = HashMap<(Option<&'static str>, String), CachedClient>;
+
+fn rpc_cache() -> &'static Mutex<RpcCache> {
+    static CACHE: OnceLock<Mutex<RpcCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -191,8 +194,8 @@ pub(crate) fn subscribe_late_soundcloud_artwork() -> watch::Receiver<Option<Arc<
     late_soundcloud_channel().subscribe()
 }
 
-fn soundcloud_client_channels() -> &'static Mutex<HashMap<Option<&'static str>, watch::Sender<usize>>>
-{
+fn soundcloud_client_channels()
+-> &'static Mutex<HashMap<Option<&'static str>, watch::Sender<usize>>> {
     static CHANNELS: OnceLock<Mutex<HashMap<Option<&'static str>, watch::Sender<usize>>>> =
         OnceLock::new();
     CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -308,7 +311,7 @@ async fn resolve_external_deduped<R: RpcResolver>(
                 api.rpc_external_assets(&client_clone, &refs),
             )
             .await;
-            if matches!(attempt, Err(_)) {
+            if attempt.is_err() {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 attempt = tokio::time::timeout(
                     EXTERNAL_TIMEOUT,
@@ -338,7 +341,9 @@ async fn resolve_external_deduped<R: RpcResolver>(
                 "artwork_resolve_done"
             );
             if let Some(ref batch) = resolved {
-                update_cached_client(&client_clone, |entry| entry.remember_external(batch.clone()));
+                update_cached_client(&client_clone, |entry| {
+                    entry.remember_external(batch.clone())
+                });
             }
             for (url, tx) in senders {
                 let val = resolved.as_ref().and_then(|map| map.get(&url).cloned());
@@ -647,8 +652,14 @@ fn normalize_activity(
 }
 
 pub(crate) trait RpcResolver: Send + Sync + 'static {
-    fn rpc_application<'a>(&'a self, id: &'a str) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
-    fn rpc_assets<'a>(&'a self, id: &'a str) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
+    fn rpc_application<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
+    fn rpc_assets<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
     fn rpc_external_assets<'a>(
         &'a self,
         id: &'a str,
@@ -663,11 +674,17 @@ pub(crate) trait RpcResolver: Send + Sync + 'static {
 }
 
 impl RpcResolver for Api {
-    fn rpc_application<'a>(&'a self, id: &'a str) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+    fn rpc_application<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
         Box::pin(Api::rpc_application(self, id))
     }
 
-    fn rpc_assets<'a>(&'a self, id: &'a str) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+    fn rpc_assets<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
         Box::pin(Api::rpc_assets(self, id))
     }
 
@@ -692,13 +709,15 @@ fn same_track_target(a: &Value, b: &Value) -> bool {
     a["details"] == b["details"] && a["state"] == b["state"] && a["assets"] == b["assets"]
 }
 
+type ArtworkResolution = Pin<Box<dyn Future<Output = (Value, Option<Assets>)> + Send>>;
+
 fn start_soundcloud_proxy_probe<R: RpcResolver>(
     api: Arc<R>,
     client: &str,
     name: &str,
     target: &Value,
     normalized: &Value,
-) -> Option<Pin<Box<dyn Future<Output = (Value, Option<Assets>)> + Send>>> {
+) -> Option<ArtworkResolution> {
     if !name.eq_ignore_ascii_case("SoundCloud") || normalized["type"] != 2 {
         return None;
     }
@@ -1065,7 +1084,11 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                     let mut addresses = Vec::new();
                     let mut fetch_named = false;
                     for key in ["large_image", "small_image"] {
-                        if let Some(image) = pictures[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Some(image) = pictures[key]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             if web_address(image, 512) {
                                 if !images.contains_key(image) {
                                     addresses.push(image.to_owned());
@@ -1084,11 +1107,7 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                         let client_ext = client.clone();
                         external_task = Some(Box::pin(async move {
                             let resolved = resolve_external_deduped(
-                                api_ext,
-                                client_ext,
-                                addresses,
-                                corr_id,
-                                "primary",
+                                api_ext, client_ext, addresses, corr_id, "primary",
                             )
                             .await;
                             (input_for_ext, resolved)
@@ -1106,19 +1125,17 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                             .await
                             .ok()
                             .and_then(Result::ok);
-                            (input_for_named, response.and_then(|v| asset_lookup(&v).ok()))
+                            (
+                                input_for_named,
+                                response.and_then(|v| asset_lookup(&v).ok()),
+                            )
                         }));
                     }
                     if external_task.is_none()
                         && let Some(ref norm) = value
                     {
-                        probe_task = start_soundcloud_proxy_probe(
-                            api.clone(),
-                            &client,
-                            &name,
-                            input,
-                            norm,
-                        );
+                        probe_task =
+                            start_soundcloud_proxy_probe(api.clone(), &client, &name, input, norm);
                     }
                 }
                 let artwork_in_flight = external_task.is_some() || named_task.is_some();
@@ -1370,9 +1387,14 @@ mod tests {
             "state": "Artist",
             "assets": {"large_image": "  ", "small_image": ""}
         });
-        let without =
-            normalize(&empty_only, "1090770350251458592", "SoundCloud", None, &Assets::new())
-                .unwrap();
+        let without = normalize(
+            &empty_only,
+            "1090770350251458592",
+            "SoundCloud",
+            None,
+            &Assets::new(),
+        )
+        .unwrap();
         assert!(without.get("assets").is_none());
 
         let mut cached = CachedClient::default();
@@ -1552,8 +1574,16 @@ mod tests {
         let switch_t0 = Instant::now();
         for (nonce, title, art) in [
             ("rapid-1", "Slow One", "https://i1.sndcdn.com/slow-one.jpg"),
-            ("rapid-2", "Failed Two", "https://i1.sndcdn.com/fail-two.jpg"),
-            ("rapid-3", "Final Three", "https://i1.sndcdn.com/fast-three.jpg"),
+            (
+                "rapid-2",
+                "Failed Two",
+                "https://i1.sndcdn.com/fail-two.jpg",
+            ),
+            (
+                "rapid-3",
+                "Final Three",
+                "https://i1.sndcdn.com/fast-three.jpg",
+            ),
         ] {
             write(
                 &mut ipc,
@@ -1708,9 +1738,10 @@ mod tests {
         let _ = late_rx.borrow_and_update();
 
         let (mut ipc, server) = tokio::io::duplex(8192);
-        let task = tokio::spawn(async move {
-            connection_with(server, resolver, snap_rx, updates_tx, 7).await
-        });
+        let task =
+            tokio::spawn(
+                async move { connection_with(server, resolver, snap_rx, updates_tx, 7).await },
+            );
 
         write(
             &mut ipc,
@@ -1796,7 +1827,7 @@ mod tests {
 
     #[tokio::test]
     async fn rewritten_soundcloud_500x500_falls_back_to_50x50_deduplicates_inflight_and_invalidates()
-    {
+     {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct FallbackApi {
@@ -1947,7 +1978,10 @@ mod tests {
                 break;
             }
         }
-        assert!(saw_fallback_50, "must replace broken 500x500 with resolved 50x50 cover");
+        assert!(
+            saw_fallback_50,
+            "must replace broken 500x500 with resolved 50x50 cover"
+        );
 
         // 3. Reconnect RPC pipe & send same 500x500 URL again -> immediate 0-HTTP-call cache hit to 50x50!
         drop(ipc);

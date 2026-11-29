@@ -1991,7 +1991,10 @@ fn message_logger_does_not_keep_private_interaction_answers() {
     assert!(!logger.has_history("5"));
 
     open.live_with_logger(
-        &Live::Deleted { channel: "11".into(), id: "5".into() },
+        &Live::Deleted {
+            channel: "11".into(),
+            id: "5".into(),
+        },
         Some(&mut logger),
     );
     assert!(!open.shown.messages.contains_key(&5));

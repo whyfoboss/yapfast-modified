@@ -20,6 +20,14 @@ fn bio_with_emoji(bio: &str, emoji: &[yapfast_core::chat::CustomEmoji]) -> Strin
 #[cfg(feature = "discord")]
 fn running_for(started_ms: u64, now_ms: u64) -> String {
     let minutes = now_ms.saturating_sub(started_ms) / 60_000;
+    if super::i18n::is_ru() {
+        return match minutes {
+            0 => "только что начато".to_owned(),
+            1..=59 => format!("{minutes} мин."),
+            60..=1439 => format!("{} ч.", minutes / 60),
+            _ => format!("{} дн.", minutes / 1440),
+        };
+    }
     match minutes {
         0 => "just started".to_owned(),
         1..=59 => format!("for {minutes} min"),
@@ -36,6 +44,16 @@ pub(super) fn finished_ago(at_ms: u64, now_ms: u64) -> String {
     const HOUR: u64 = 60 * MINUTE;
     const DAY: u64 = 24 * HOUR;
     let seconds = now_ms.saturating_sub(at_ms) / 1000;
+    if super::i18n::is_ru() {
+        return match seconds {
+            0..MINUTE => format!("{seconds} сек. назад"),
+            MINUTE..HOUR => format!("{} мин. назад", seconds / MINUTE),
+            _ if seconds < 12 * HOUR => format!("{} ч. назад", seconds / HOUR),
+            _ if seconds < 9 * DAY => format!("{} дн. назад", (seconds / DAY).max(1)),
+            _ if seconds < 28 * DAY => format!("{} нед. назад", seconds / (7 * DAY)),
+            _ => format!("{} мес. назад", (seconds / (30 * DAY)).max(1)),
+        };
+    }
     match seconds {
         0..MINUTE => format!("{seconds}s ago"),
         MINUTE..HOUR => format!("{}m ago", seconds / MINUTE),
@@ -99,10 +117,14 @@ pub(super) fn activity_panel(
             let activity = member.and_then(|member| doing(member, entry));
             let since = match (entry.hours, entry.tracks) {
                 (Some(hours), _) if entry.kind == Kind::TopGame => {
-                    format!("Most played: {hours}h")
+                    if super::i18n::is_ru() {
+                        format!("Больше всего часов: {hours} ч.")
+                    } else {
+                        format!("Most played: {hours}h")
+                    }
                 }
                 (_, Some(tracks)) if entry.kind == Kind::TopArtist => {
-                    format!("{tracks} tracks this week")
+                    super::i18n::tracks_this_week(tracks)
                 }
                 _ if live => running_for(
                     activity
@@ -182,12 +204,7 @@ pub(super) fn activity_panel(
 /// its friends and servers with nobody, so there it says "1 friend" or
 /// "5 servers".
 fn mutual_count(count: usize, what: &str, shared: bool) -> String {
-    let plural = if count == 1 { "" } else { "s" };
-    if shared {
-        format!("{count} mutual {what}{plural}")
-    } else {
-        format!("{count} {what}{plural}")
-    }
+    super::i18n::mutual_label(count, what == "friend", shared)
 }
 
 /// Only mentions get a number; plain unread activity is a dot, because sync
@@ -250,6 +267,39 @@ pub(super) fn activity_rows(activities: &yapfast_core::chat::Activities) -> Mode
 }
 
 #[cfg(feature = "discord")]
+fn localize_paused_state(state: String) -> String {
+    if !super::i18n::is_ru() {
+        return state;
+    }
+    if state == "Paused" {
+        "На паузе".to_owned()
+    } else if let Some(rest) = state
+        .strip_prefix("Paused on ")
+        .or_else(|| state.strip_prefix("Paused at "))
+    {
+        format!("На паузе · {rest}")
+    } else {
+        state
+    }
+}
+
+#[cfg(feature = "discord")]
+fn localized_activity_heading(activity: &yapfast_core::chat::Activity) -> String {
+    if !super::i18n::is_ru() {
+        return activity.heading().to_uppercase();
+    }
+    use yapfast_core::chat::ActivityKind;
+    match activity.kind {
+        ActivityKind::Playing => "ИГРАЕТ".to_owned(),
+        ActivityKind::Streaming => "СТРИМИТ".to_owned(),
+        ActivityKind::Listening => format!("СЛУШАЕТ {}", activity.name.to_uppercase()),
+        ActivityKind::Watching => "СМОТРИТ".to_owned(),
+        ActivityKind::Competing => "СОРЕВНУЕТСЯ".to_owned(),
+        ActivityKind::Hang => "В ТУСОВКЕ".to_owned(),
+    }
+}
+
+#[cfg(feature = "discord")]
 pub(super) fn activity_row(activity: &yapfast_core::chat::Activity) -> ActivityRow {
     let seconds = |ms: Option<u64>| {
         ms.map_or(0, |ms| {
@@ -263,11 +313,12 @@ pub(super) fn activity_row(activity: &yapfast_core::chat::Activity) -> ActivityR
         None => activity.name.to_string(),
     };
     let (name_emoji, name) = yapfast_core::discord::status_parts(&name);
-    let state = match (&activity.state, activity.party) {
-        (Some(state), Some((size, most))) => format!("{state} ({size} of {most})"),
-        (None, Some((size, most))) => format!("{size} of {most}"),
+    let of_word = super::i18n::tr("of", "из");
+    let state = localize_paused_state(match (&activity.state, activity.party) {
+        (Some(state), Some((size, most))) => format!("{state} ({size} {of_word} {most})"),
+        (None, Some((size, most))) => format!("{size} {of_word} {most}"),
         (state, None) => state.as_deref().unwrap_or_default().to_owned(),
-    };
+    });
     // Spotify's card is titled by the song, then by whom and on which album.
     let (name, details, state) = if activity.spotify() {
         let after = |word: &str, text: &Option<Box<str>>| {
@@ -276,14 +327,21 @@ pub(super) fn activity_row(activity: &yapfast_core::chat::Activity) -> ActivityR
         };
         (
             activity.details.as_deref().unwrap_or(name).to_owned(),
-            after("by", &activity.state),
-            after("on", &activity.large_text),
+            after(super::i18n::tr("by", "от"), &activity.state),
+            after(super::i18n::tr("on", "из"), &activity.large_text),
         )
     } else if activity.kind == yapfast_core::chat::ActivityKind::Listening
         && activity.name.eq_ignore_ascii_case("SoundCloud")
-        && activity.details.as_deref().is_some_and(|details| !details.is_empty())
+        && activity
+            .details
+            .as_deref()
+            .is_some_and(|details| !details.is_empty())
     {
-        (activity.details.as_deref().unwrap_or_default().to_owned(), state, String::new())
+        (
+            activity.details.as_deref().unwrap_or_default().to_owned(),
+            state,
+            String::new(),
+        )
     } else {
         (
             name.to_owned(),
@@ -292,7 +350,7 @@ pub(super) fn activity_row(activity: &yapfast_core::chat::Activity) -> ActivityR
         )
     };
     ActivityRow {
-        heading: activity.heading().to_uppercase().into(),
+        heading: localized_activity_heading(activity).into(),
         name: name.into(),
         name_emoji: name_emoji.unwrap_or_default().into(),
         details: details.into(),
@@ -332,12 +390,10 @@ impl Adapter {
                 .iter()
                 .any(|row| row.start > 0 || row.end > 0)
         };
-        let preview_timed = window.get_settings_open()
-            && window.get_settings_section() == 8
-            && {
-                let row = window.get_game_activity_preview();
-                window.get_has_game_activity_preview() && !row.paused && (row.start > 0 || row.end > 0)
-            };
+        let preview_timed = window.get_settings_open() && window.get_settings_section() == 8 && {
+            let row = window.get_game_activity_preview();
+            window.get_has_game_activity_preview() && !row.paused && (row.start > 0 || row.end > 0)
+        };
         let shown = preview_timed
             || (window.get_profile_editor_open()
                 && window
@@ -346,7 +402,7 @@ impl Adapter {
                     .any(|row| !row.paused && (row.start > 0 || row.end > 0)))
             || (self.app.state.profile.is_some() && timed(window.get_profile()))
             || (self.app.state.panel_profile.is_some() && timed(window.get_panel_profile()));
-        if !shown {
+        if !shown || super::SURFACE_PAUSED.get() {
             self.activity_clock.stop();
             return;
         }
@@ -465,9 +521,21 @@ fn wishlist_rows(
         .as_ref()
         .is_some_and(|place| place.private);
     match &profile.wishlist {
-        Wishlist::Unasked | Wishlist::Loading => (ModelRc::default(), "Loading the wishlist..."),
-        Wishlist::Hidden => (ModelRc::default(), "This wishlist is private."),
-        Wishlist::Failed => (ModelRc::default(), "Couldn't load the wishlist."),
+        Wishlist::Unasked | Wishlist::Loading => (
+            ModelRc::default(),
+            super::i18n::tr("Loading the wishlist...", "Загрузка списка желаемого..."),
+        ),
+        Wishlist::Hidden => (
+            ModelRc::default(),
+            super::i18n::tr("This wishlist is private.", "Этот список желаемого скрыт."),
+        ),
+        Wishlist::Failed => (
+            ModelRc::default(),
+            super::i18n::tr(
+                "Couldn't load the wishlist.",
+                "Не удалось загрузить список желаемого.",
+            ),
+        ),
         Wishlist::Loaded(items) => {
             let rows: Vec<ProfileWishlistRow> = items
                 .iter()
@@ -478,7 +546,10 @@ fn wishlist_rows(
                 })
                 .collect();
             let note = if private && !rows.is_empty() {
-                "Your wishlist is private: only you can see it."
+                super::i18n::tr(
+                    "Your wishlist is private: only you can see it.",
+                    "Ваш список желаемого скрыт: его видите только вы.",
+                )
             } else {
                 ""
             };
@@ -509,11 +580,20 @@ pub(super) fn same_widget_rows(
 /// How long ago a time in Unix milliseconds was, as the Activity tab says it.
 fn time_ago(at: u64) -> String {
     let minutes = yapfast_core::clock::now_ms().saturating_sub(at) / 60_000;
-    match minutes {
-        0 => "Just now".to_owned(),
-        1..60 => format!("{minutes}m ago"),
-        60..1440 => format!("{}h ago", minutes / 60),
-        _ => format!("{}d ago", minutes / 1440),
+    if super::i18n::is_ru() {
+        match minutes {
+            0 => "Только что".to_owned(),
+            1..60 => format!("{minutes} мин назад"),
+            60..1440 => format!("{} ч назад", minutes / 60),
+            _ => format!("{} дн назад", minutes / 1440),
+        }
+    } else {
+        match minutes {
+            0 => "Just now".to_owned(),
+            1..60 => format!("{minutes}m ago"),
+            60..1440 => format!("{}h ago", minutes / 60),
+            _ => format!("{}d ago", minutes / 1440),
+        }
     }
 }
 
@@ -722,7 +802,7 @@ pub(super) fn profile_data_with_role_colors(
                 .collect::<Vec<_>>(),
         )),
         note: if view.loading && !view.kept {
-            "Loading the profile...".into()
+            super::i18n::tr("Loading the profile...", "Загрузка профиля...").into()
         } else {
             view.note.clone().unwrap_or_default().into()
         },
@@ -750,7 +830,7 @@ pub(super) fn profile_data_with_role_colors(
         )),
         widgets: widget_rows(&profile.widgets),
         board_note: if profile.board_asked && !profile.board_named {
-            "Loading the board...".into()
+            super::i18n::tr("Loading the board...", "Загрузка панели...").into()
         } else {
             Default::default()
         },

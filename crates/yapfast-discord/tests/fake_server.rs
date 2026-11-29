@@ -1364,52 +1364,93 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
     )
     .await;
     assert_eq!(receive(&mut music).await["evt"], "READY");
-    let track = |title: &str, cover: &str| json!({
-        "type": 2, "details": title, "state": "Fixture artist",
-        "timestamps": {"start": 1800000000000_u64, "end": 1800000072000_u64},
-        "assets": {"large_image": format!("https://example.com/{cover}.png")}
-    });
-    let send_track = |activity: Value| {
-        json!({"cmd":"SET_ACTIVITY","nonce":"music","args":{"pid":46,"activity":activity}})
+    let track = |title: &str, cover: &str| {
+        json!({
+            "type": 2, "details": title, "state": "Fixture artist",
+            "timestamps": {"start": 1800000000000_u64, "end": 1800000072000_u64},
+            "assets": {"large_image": format!("https://example.com/{cover}.png")}
+        })
     };
+    let send_track = |activity: Value| json!({"cmd":"SET_ACTIVITY","nonce":"music","args":{"pid":46,"activity":activity}});
     let shows = |presence: &Value, title: &str, cover: Option<&str>| {
-        presence["activities"].as_array().is_some_and(|a| a.iter().any(|a| {
-            a["name"] == "SoundCloud" && a["application_id"] == "123456789012345681"
-                && a["details"] == title && a["assets"]["large_image"].as_str() == cover
-        }))
+        presence["activities"].as_array().is_some_and(|a| {
+            a.iter().any(|a| {
+                a["name"] == "SoundCloud"
+                    && a["application_id"] == "123456789012345681"
+                    && a["details"] == title
+                    && a["assets"]["large_image"].as_str() == cover
+            })
+        })
     };
     let cover = "mp:external/fixture/https/example.com/slow-artwork.png";
     let first = std::time::Instant::now();
-    send(&mut music, 1, send_track(track("Fixture track", "slow-artwork"))).await;
+    send(
+        &mut music,
+        1,
+        send_track(track("Fixture track", "slow-artwork")),
+    )
+    .await;
     assert_eq!(receive(&mut music).await["nonce"], "music");
-    timeout(Duration::from_secs(1), presence_where(server, |p| {
-        shows(p, "Fixture track", None)
-    }))
+    timeout(
+        Duration::from_secs(1),
+        presence_where(server, |p| shows(p, "Fixture track", None)),
+    )
     .await
     .expect("a new SoundCloud track must be sent while the cover is loading");
-    eprintln!("SoundCloud new RPC track to gateway fixture: {} ms", first.elapsed().as_millis());
+    eprintln!(
+        "SoundCloud new RPC track to gateway fixture: {} ms",
+        first.elapsed().as_millis()
+    );
     presence_where(server, |p| shows(p, "Fixture track", Some(cover))).await;
-    eprintln!("SoundCloud uncached cover to gateway fixture: {} ms", first.elapsed().as_millis());
+    eprintln!(
+        "SoundCloud uncached cover to gateway fixture: {} ms",
+        first.elapsed().as_millis()
+    );
     snapshot_where(discord, |snapshot| {
         !snapshot.presence_preview.pending
             && snapshot.presence_preview.sent.as_ref().is_some_and(|card| {
                 card.details.as_deref() == Some("Fixture track")
-                    && card.large_image.as_deref().is_some_and(|url| url.ends_with("/slow-artwork.png"))
+                    && card
+                        .large_image
+                        .as_deref()
+                        .is_some_and(|url| url.ends_with("/slow-artwork.png"))
             })
-    }).await;
+    })
+    .await;
 
     // Cancel a slow result and keep valid text even when the new lookup fails.
-    send(&mut music, 1, send_track(track("Interrupted", "other-slow-artwork"))).await;
+    send(
+        &mut music,
+        1,
+        send_track(track("Interrupted", "other-slow-artwork")),
+    )
+    .await;
     receive(&mut music).await;
     presence_where(server, |p| shows(p, "Interrupted", None)).await;
-    send(&mut music, 1, send_track(track("Missing", "missing-artwork"))).await;
+    send(
+        &mut music,
+        1,
+        send_track(track("Missing", "missing-artwork")),
+    )
+    .await;
     receive(&mut music).await;
     presence_where(server, |p| shows(p, "Missing", None)).await;
     let cached = std::time::Instant::now();
-    send(&mut music, 1, send_track(track("Fixture track", "slow-artwork"))).await;
-    assert_eq!(receive(&mut music).await["data"]["assets"]["large_image"], cover);
+    send(
+        &mut music,
+        1,
+        send_track(track("Fixture track", "slow-artwork")),
+    )
+    .await;
+    assert_eq!(
+        receive(&mut music).await["data"]["assets"]["large_image"],
+        cover
+    );
     presence_where(server, |p| shows(p, "Fixture track", Some(cover))).await;
-    eprintln!("SoundCloud cached RPC cover to gateway fixture: {} ms", cached.elapsed().as_millis());
+    eprintln!(
+        "SoundCloud cached RPC cover to gateway fixture: {} ms",
+        cached.elapsed().as_millis()
+    );
 
     // SMTC corrects the timeline as the player settles, while RPC still
     // advertises the previous track. These corrections must share one wait.
@@ -1432,11 +1473,19 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
                 discord.set_music_playback(Some(native.clone()));
             }
             tokio::time::sleep_until(changed + Duration::from_millis(2_100)).await;
-            send(&mut music, 1, send_track(track("Native first", "native-first"))).await;
+            send(
+                &mut music,
+                1,
+                send_track(track("Native first", "native-first")),
+            )
+            .await;
             receive(&mut music).await;
         },
         async {
-            presence_where(server, |p| shows(p, "Native first", None) || shows(p, "Native first", Some(new_cover))).await;
+            presence_where(server, |p| {
+                shows(p, "Native first", None) || shows(p, "Native first", Some(new_cover))
+            })
+            .await;
             changed.elapsed().as_millis()
         },
         async {
@@ -1444,10 +1493,20 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
             changed.elapsed().as_millis()
         },
     );
-    eprintln!("SoundCloud delayed RPC with SMTC corrections: text={text_ms} ms, cover={cover_ms} ms");
-    assert!(text_ms < 1_100, "timeline corrections extended the wait: {text_ms} ms");
+    eprintln!(
+        "SoundCloud delayed RPC with SMTC corrections: text={text_ms} ms, cover={cover_ms} ms"
+    );
+    assert!(
+        text_ms < 1_100,
+        "timeline corrections extended the wait: {text_ms} ms"
+    );
     discord.set_music_playback(None);
-    send(&mut music, 1, send_track(track("Fixture track", "slow-artwork"))).await;
+    send(
+        &mut music,
+        1,
+        send_track(track("Fixture track", "slow-artwork")),
+    )
+    .await;
     receive(&mut music).await;
     presence_where(server, |p| shows(p, "Fixture track", Some(cover))).await;
 
@@ -1491,7 +1550,12 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
         "SoundCloud SMTC+RPC cold fast cover to gateway fixture: {} ms",
         fast_cold.elapsed().as_millis()
     );
-    send(&mut music, 1, send_track(track("Fixture track", "slow-artwork"))).await;
+    send(
+        &mut music,
+        1,
+        send_track(track("Fixture track", "slow-artwork")),
+    )
+    .await;
     receive(&mut music).await;
     presence_where(server, |p| shows(p, "Fixture track", Some(cover))).await;
 
@@ -1530,10 +1594,18 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
         })
     };
     presence_where(server, |p| paused_at(p, "Paused on 0:48", cover)).await;
-    eprintln!("SoundCloud pause to gateway fixture: {} ms", pause.elapsed().as_millis());
+    eprintln!(
+        "SoundCloud pause to gateway fixture: {} ms",
+        pause.elapsed().as_millis()
+    );
 
     // A repeated playing RPC payload while SMTC is still paused must NOT restart the running timer:
-    send(&mut music, 1, send_track(track("Fixture track", "slow-artwork"))).await;
+    send(
+        &mut music,
+        1,
+        send_track(track("Fixture track", "slow-artwork")),
+    )
+    .await;
     receive(&mut music).await;
     tokio::time::sleep(Duration::from_millis(120)).await;
     presence_where(server, |p| paused_at(p, "Paused on 0:48", cover)).await;
@@ -1547,7 +1619,12 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
     let resume = std::time::Instant::now();
     playback.start_ms = Some(1_800_000_001_000);
     discord.set_music_playback(Some(playback));
-    send(&mut music, 1, send_track(track("Fixture track", "slow-artwork"))).await;
+    send(
+        &mut music,
+        1,
+        send_track(track("Fixture track", "slow-artwork")),
+    )
+    .await;
     receive(&mut music).await;
     presence_where(server, |p| {
         p["activities"].as_array().is_some_and(|a| {
@@ -1560,7 +1637,10 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
         })
     })
     .await;
-    eprintln!("SoundCloud resume to gateway fixture: {} ms", resume.elapsed().as_millis());
+    eprintln!(
+        "SoundCloud resume to gateway fixture: {} ms",
+        resume.elapsed().as_millis()
+    );
 
     // Ordering 2 + Delayed artwork during pause:
     // Start a track with slow artwork (1500ms), pause via SMTC at 0:48 BEFORE RPC clears, then RPC clears,
@@ -1574,7 +1654,12 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
         start_ms: Some(1_800_000_010_000),
     };
     discord.set_music_playback(Some(delayed_pause.clone()));
-    send(&mut music, 1, send_track(track("Paused slow cover", "slow-pause-artwork"))).await;
+    send(
+        &mut music,
+        1,
+        send_track(track("Paused slow cover", "slow-pause-artwork")),
+    )
+    .await;
     receive(&mut music).await;
     tokio::time::sleep(Duration::from_millis(60)).await;
     delayed_pause.start_ms = None;
@@ -1626,7 +1711,10 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
     .await;
     receive(&mut music).await;
     let fallback_cover = "mp:external/fixture/https/i1.sndcdn.com/artworks-no500-t50x50.png";
-    presence_where(server, |p| shows(p, "Legacy SoundCloud Track", Some(fallback_cover))).await;
+    presence_where(server, |p| {
+        shows(p, "Legacy SoundCloud Track", Some(fallback_cover))
+    })
+    .await;
     eprintln!(
         "SoundCloud missing 500x500 -> 50x50 fallback to gateway fixture: {} ms",
         fallback_t0.elapsed().as_millis()
@@ -1642,14 +1730,25 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
         start_ms: None,
     }));
     presence_where(server, |p| shows(p, "New paused track", None)).await;
-    send(&mut music, 1, send_track(track("New paused track", "new-artwork"))).await;
+    send(
+        &mut music,
+        1,
+        send_track(track("New paused track", "new-artwork")),
+    )
+    .await;
     receive(&mut music).await;
     presence_where(server, |p| {
-        shows(p, "New paused track", Some("mp:external/fixture/https/example.com/new-artwork.png"))
-            && p["activities"].as_array().is_some_and(|a| a.iter().any(|card| {
-                card["details"] == "New paused track" && card["state"] == "Paused on 0:00"
+        shows(
+            p,
+            "New paused track",
+            Some("mp:external/fixture/https/example.com/new-artwork.png"),
+        ) && p["activities"].as_array().is_some_and(|a| {
+            a.iter().any(|card| {
+                card["details"] == "New paused track"
+                    && card["state"] == "Paused on 0:00"
                     && card.get("timestamps").is_none()
-            }))
+            })
+        })
     })
     .await;
     // Observed regression sequence: WebView2 SoundCloud track `"We feel tired  + jinatsu"`
@@ -1679,7 +1778,10 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
     discord.set_music_playback(Some(plus_smtc.clone()));
     send(&mut music, 1, send_track(plus_rpc.clone())).await;
     receive(&mut music).await;
-    presence_where(server, |p| shows(p, "We feel tired  + jinatsu", Some(plus_cover))).await;
+    presence_where(server, |p| {
+        shows(p, "We feel tired  + jinatsu", Some(plus_cover))
+    })
+    .await;
 
     // Pause at 0:08 within the 250ms reconciliation window:
     send(
@@ -1805,8 +1907,7 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
     presence_where(server, |p| {
         p["activities"].as_array().is_some_and(|a| {
             a.iter().any(|card| {
-                card["details"] == "We feel tired  + jinatsu"
-                    && card["state"] == "Paused on 0:08"
+                card["details"] == "We feel tired  + jinatsu" && card["state"] == "Paused on 0:08"
             })
         })
     })
@@ -3273,7 +3374,11 @@ async fn group_dm_search_scopes_participants_and_resolves_duplicate_names() {
         )
         .await
         .unwrap();
-    let said_new: Vec<_> = found_new.messages.iter().map(|m| m.content.as_str()).collect();
+    let said_new: Vec<_> = found_new
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect();
     assert_eq!(said_new, ["Deploy check from new alex"]);
 
     let found_old = discord
@@ -3286,7 +3391,11 @@ async fn group_dm_search_scopes_participants_and_resolves_duplicate_names() {
         )
         .await
         .unwrap();
-    let said_old: Vec<_> = found_old.messages.iter().map(|m| m.content.as_str()).collect();
+    let said_old: Vec<_> = found_old
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect();
     assert_eq!(said_old, ["Deploy check from old alex"]);
 
     // Bound user_id resolves duplicate display name "Alex" cleanly.
@@ -3320,7 +3429,11 @@ async fn group_dm_search_scopes_participants_and_resolves_duplicate_names() {
         .await
         .unwrap();
     assert_eq!(bound_mentions.messages.len(), 1);
-    assert!(bound_mentions.messages[0].content.contains("about deploy check"));
+    assert!(
+        bound_mentions.messages[0]
+            .content
+            .contains("about deploy check")
+    );
 
     // Unbound ambiguous display name refuses to guess and names @username choices.
     let Err(err) = discord
@@ -4226,7 +4339,11 @@ async fn follows_voice_move(close_code: u16, failed_assignment: bool) {
         .find(|found| found.name == "Create Room")
         .map(|found| found.id.clone())
         .unwrap();
-    post_control(server, &format!("/_control/voice-move?channel={to}&close={close_code}"), "");
+    post_control(
+        server,
+        &format!("/_control/voice-move?channel={to}&close={close_code}"),
+        "",
+    );
     let channel = live_where(&mut live, |event| match event {
         Live::VoiceChannel {
             guild: moved,
@@ -5759,6 +5876,10 @@ async fn manages_channels_and_categories() {
         .create_channel(&guild, 4, None, None, &named("Shelf"))
         .await
         .unwrap();
+    let voice_lounge = discord
+        .create_channel(&guild, 2, Some(&shelf), None, &named("Lounge"))
+        .await
+        .unwrap();
     let plans = discord
         .create_channel(
             &guild,
@@ -5778,10 +5899,21 @@ async fn manages_channels_and_categories() {
             .text_channels
             .iter()
             .any(|channel| channel.id == plans)
+            && snapshot.servers[0]
+                .voice_channels
+                .iter()
+                .any(|channel| channel.id == voice_lounge)
     })
     .await;
     let listed = &snapshot.servers[0];
     assert_eq!(listed.categories[&shelf].name, "Shelf");
+    let made_voice = listed
+        .voice_channels
+        .iter()
+        .find(|channel| channel.id == voice_lounge)
+        .unwrap();
+    assert_eq!(made_voice.name, "Lounge");
+    assert_eq!(made_voice.parent.as_deref(), Some(shelf.as_str()));
     let made = listed
         .text_channels
         .iter()
@@ -8088,10 +8220,7 @@ async fn report_message_menu_and_submit_succeeds() {
         .expect("Bob has a message in #general");
 
     let mut elements = BTreeMap::new();
-    elements.insert(
-        "additional_context".to_owned(),
-        vec!["repeated".to_owned()],
-    );
+    elements.insert("additional_context".to_owned(), vec!["repeated".to_owned()]);
     let submission = ReportSubmission {
         version: menu.version.clone(),
         variant: menu.variant.clone(),
@@ -8229,7 +8358,10 @@ async fn report_message_errors_and_timeout() {
     );
     let recorded: serde_json::Value =
         serde_json::from_str(&control(server, "GET", "/_control/reports", "")).unwrap();
-    assert_eq!(recorded["attempts"], 1, "POST report must not auto-retry on 429");
+    assert_eq!(
+        recorded["attempts"], 1,
+        "POST report must not auto-retry on 429"
+    );
 
     // Empty menu is rejected as unusable.
     post_control(server, "/_control/report-config", r#"{"menu_empty":true}"#);

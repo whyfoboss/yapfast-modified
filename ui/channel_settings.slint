@@ -2,7 +2,7 @@
 // do: Overview, its name and a text channel's topic, slowmode and age
 // restriction; and Permissions, its overwrites, each permission allowed,
 // denied or left to the roles for a role or member.
-import { Theme, Middle, Label, Tip } from "theme.slint";
+import { Theme, Middle, Label, Tip, I18n } from "theme.slint";
 import { ActionButton, Avatar, IconButton, TextField } from "controls.slint";
 import { SettingsCard, SettingsFrame, SettingsRow, SettingsTitle, SettingsHeading, SettingsSwitch, UnsavedBar } from "settings.slint";
 import { ListView } from "scrollview.slint";
@@ -85,9 +85,9 @@ component ThreeState inherits Rectangle {
     border-width: 1px; border-color: Theme.line;
     HorizontalLayout {
         for choice[index] in [
-            { icon: @image-url("icons/x.svg"), label: "Deny", fill: Theme.danger },
-            { icon: @image-url("icons/slash.svg"), label: "Passthrough", fill: Theme.faint },
-            { icon: @image-url("icons/check.svg"), label: "Allow", fill: Theme.live },
+            { icon: @image-url("icons/x.svg"), label: I18n.t("Deny", "Запретить"), fill: Theme.danger },
+            { icon: @image-url("icons/slash.svg"), label: I18n.t("Passthrough", "Наследовать"), fill: Theme.faint },
+            { icon: @image-url("icons/check.svg"), label: I18n.t("Allow", "Разрешить"), fill: Theme.live },
         ]: Rectangle {
             border-radius: 5px;
             background: root.state == index ? choice.fill : area.has-hover && root.enabled ? Theme.hover : transparent;
@@ -160,51 +160,51 @@ component OverviewSection inherits VerticalLayout {
     callback write(int, string);
     callback slowmode(int);
     callback nsfw(bool);
-    property <[string]> slowmodes: ["Off", "5s", "10s", "15s", "30s", "1m", "2m", "5m", "10m", "15m", "30m", "1h", "2h", "6h"];
+    property <[string]> slowmodes: I18n.ru ? ["Выкл.", "5с", "10с", "15с", "30с", "1м", "2м", "5м", "10м", "15м", "30м", "1ч", "2ч", "6ч"] : ["Off", "5s", "10s", "15s", "30s", "1m", "2m", "5m", "10m", "15m", "30m", "1h", "2h", "6h"];
     spacing: 20px;
-    SettingsTitle { text: "Overview"; }
+    SettingsTitle { text: I18n.t("Overview", "Обзор"); }
     VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: root.prompt.kind == 2 ? "CATEGORY NAME" : "CHANNEL NAME"; }
+        SettingsHeading { text: root.prompt.kind == 2 ? I18n.t("CATEGORY NAME", "НАЗВАНИЕ КАТЕГОРИИ") : I18n.t("CHANNEL NAME", "НАЗВАНИЕ КАНАЛА"); }
         TextField {
-            text <=> root.name; label: root.prompt.kind == 2 ? "Category name" : "Channel name";
+            text <=> root.name; label: root.prompt.kind == 2 ? I18n.t("Category name", "Название категории") : I18n.t("Channel name", "Название канала");
             enabled: !root.prompt.saving;
             edited(text) => { root.write(0, text); }
         }
     }
     if root.prompt.kind == 0: VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "CHANNEL TOPIC"; }
+        SettingsHeading { text: I18n.t("CHANNEL TOPIC", "ТЕМА КАНАЛА"); }
         TextField {
-            text <=> root.topic; label: "Channel topic"; enabled: !root.prompt.saving;
-            placeholder: "Let everyone know how to use this channel!";
+            text <=> root.topic; label: I18n.t("Channel topic", "Тема канала"); enabled: !root.prompt.saving;
+            placeholder: I18n.t("Let everyone know how to use this channel!", "Расскажите участникам, для чего нужен этот канал!");
             edited(text) => { root.write(1, text); }
         }
     }
     if root.prompt.kind == 0: VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: "SLOWMODE"; }
+        SettingsHeading { text: I18n.t("SLOWMODE", "МЕДЛЕННЫЙ РЕЖИМ"); }
         HorizontalLayout {
             spacing: 8px; alignment: start;
             IconButton {
-                icon: @image-url("icons/chevron-left.svg"); label: "Shorter slowmode"; size: 32px; glyph: 18px;
+                icon: @image-url("icons/chevron-left.svg"); label: I18n.t("Shorter slowmode", "Уменьшить интервал"); size: 32px; glyph: 18px;
                 clicked => { root.slowmode(max(0, root.prompt.slowmode - 1)); }
             }
             Text {
                 min-width: 48px; text: root.slowmodes[root.prompt.slowmode]; color: Theme.text; font-size: 15px;
                 horizontal-alignment: center; vertical-alignment: center;
-                accessible-role: text; accessible-label: "Slowmode " + self.text;
+                accessible-role: text; accessible-label: I18n.t("Slowmode ", "Медленный режим ") + self.text;
             }
             IconButton {
-                icon: @image-url("icons/chevron-right.svg"); label: "Longer slowmode"; size: 32px; glyph: 18px;
+                icon: @image-url("icons/chevron-right.svg"); label: I18n.t("Longer slowmode", "Увеличить интервал"); size: 32px; glyph: 18px;
                 clicked => { root.slowmode(min(root.slowmodes.length - 1, root.prompt.slowmode + 1)); }
             }
         }
-        Label { text: "Members will be restricted to sending one message and creating one thread per this interval, unless they have Bypass Slowmode, Manage Channel or Manage Messages permissions."; }
+        Label { text: I18n.t("Members will be restricted to sending one message and creating one thread per this interval, unless they have Bypass Slowmode, Manage Channel or Manage Messages permissions.", "Участники смогут отправлять одно сообщение и создавать одну ветку за выбранный интервал, кроме тех, у кого есть права обхода медленного режима или управления каналом/сообщениями."); }
     }
     if root.prompt.kind == 0: SettingsSwitch {
-        text: "Age-Restricted Channel";
-        description: "Users will need to confirm they are of over legal age to view the content in this channel. Age-restricted channels are exempt from the explicit content filter.";
+        text: I18n.t("Age-Restricted Channel", "Канал с возрастным ограничением (18+)");
+        description: I18n.t("Users will need to confirm they are of over legal age to view the content in this channel. Age-restricted channels are exempt from the explicit content filter.", "Пользователям придётся подтвердить возраст. На такие каналы не действует фильтр откровенного контента.");
         checked: root.prompt.nsfw; controlled: true; enabled: !root.prompt.saving;
         toggled(on) => { root.nsfw(on); }
     }
@@ -224,11 +224,11 @@ component PermissionsSection inherits VerticalLayout {
         sync := HorizontalLayout {
             padding: 10px; padding-left: 12px; spacing: 12px;
             Text {
-                text: (root.prompt.sync == 1 ? "Permissions synced with category: " : "Permissions not synced with category: ") + root.prompt.category;
+                text: (root.prompt.sync == 1 ? I18n.t("Permissions synced with category: ", "Права синхронизированы с категорией: ") : I18n.t("Permissions not synced with category: ", "Права не синхронизированы с категорией: ")) + root.prompt.category;
                 color: Theme.secondary; font-size: 14px; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1;
             }
             if root.prompt.sync == 2: ActionButton {
-                text: "Sync Now"; primary: true; enabled: root.prompt.may-edit && !root.prompt.saving;
+                text: I18n.t("Sync Now", "Синхронизировать"); primary: true; enabled: root.prompt.may-edit && !root.prompt.saving;
                 clicked => { root.input(25, "", 0); }
             }
         }
@@ -246,16 +246,16 @@ component PermissionsSection inherits VerticalLayout {
             }
         }
     }
-    SettingsHeading { text: "ADVANCED PERMISSIONS"; }
+    SettingsHeading { text: I18n.t("ADVANCED PERMISSIONS", "РАСШИРЕННЫЕ ПРАВА ДОСТУПА"); }
     HorizontalLayout {
         spacing: 16px; vertical-stretch: 1;
         VerticalLayout {
             width: 180px; spacing: 4px;
             HorizontalLayout {
                 height: 28px;
-                Text { text: "ROLES/MEMBERS"; color: Theme.muted; font-size: 12px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                Text { text: I18n.t("ROLES/MEMBERS", "РОЛИ / УЧАСТНИКИ"); color: Theme.muted; font-size: 12px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
                 IconButton {
-                    icon: @image-url("icons/circle-plus.svg"); label: "Add a role or member"; size: 28px; glyph: 16px;
+                    icon: @image-url("icons/circle-plus.svg"); label: I18n.t("Add a role or member", "Добавить роль или участника"); size: 28px; glyph: 16px;
                     enabled: root.prompt.may-edit && !root.prompt.saving;
                     clicked => { root.input(20, "", 0); }
                 }
@@ -299,7 +299,7 @@ component PermissionsSection inherits VerticalLayout {
             if !root.prompt.shown-everyone: HorizontalLayout {
                 alignment: start;
                 ActionButton {
-                    text: "Remove " + root.prompt.shown-name; danger: true; ghost: true;
+                    text: I18n.t("Remove ", "Удалить ") + root.prompt.shown-name; danger: true; ghost: true;
                     enabled: root.prompt.may-edit && !root.prompt.saving;
                     clicked => { root.input(24, "", 0); }
                 }
@@ -330,28 +330,28 @@ component OverwriteConfirmDialog inherits Rectangle {
             box := VerticalLayout {
                 padding: 16px; spacing: 12px;
                 Text {
-                    text: root.prompt.confirm == 1 ? "Delete Permission Settings"
-                        : root.prompt.confirm == 2 ? "Sync permissions?"
-                        : "Pretty sure you don't want to do this";
+                    text: root.prompt.confirm == 1 ? I18n.t("Delete Permission Settings", "Удалить настройки прав")
+                        : root.prompt.confirm == 2 ? I18n.t("Sync permissions?", "Синхронизировать права?")
+                        : I18n.t("Pretty sure you don't want to do this", "Вы точно не хотите этого делать");
                     color: Theme.text; font-size: 20px; font-weight: 700; wrap: word-wrap;
                 }
                 Text {
                     text: root.prompt.confirm == 1
-                        ? "Are you sure you want to delete " + root.prompt.confirm-name + " permissions? This action cannot be undone."
+                        ? I18n.t("Are you sure you want to delete ", "Удалить права для ") + root.prompt.confirm-name + I18n.t(" permissions? This action cannot be undone.", "? Это действие нельзя отменить.")
                         : root.prompt.confirm == 2
-                        ? "Would you like to sync " + root.channel + " permissions with " + root.prompt.category + "?"
-                        : "You cannot deny this permission to " + root.prompt.confirm-name + " because it will deny it to you as well. Allow another role or yourself before trying again.";
+                        ? I18n.t("Would you like to sync ", "Синхронизировать права канала ") + root.channel + I18n.t(" permissions with ", " с категорией ") + root.prompt.category + "?"
+                        : I18n.t("You cannot deny this permission to ", "Нельзя запретить это право для ") + root.prompt.confirm-name + I18n.t(" because it will deny it to you as well. Allow another role or yourself before trying again.", ", иначе вы тоже лишитесь доступа. Сначала выдайте право себе или другой роли.");
                     color: Theme.secondary; font-size: 15px; wrap: word-wrap;
                 }
                 HorizontalLayout {
                     spacing: 8px; alignment: end;
                     ActionButton {
-                        text: root.prompt.confirm == 2 ? "Keep Current Permissions" : root.prompt.confirm == 3 ? "Okay" : "Cancel";
+                        text: root.prompt.confirm == 2 ? I18n.t("Keep Current Permissions", "Оставить текущие") : root.prompt.confirm == 3 ? I18n.t("Okay", "Понятно") : I18n.t("Cancel", "Отмена");
                         ghost: root.prompt.confirm != 3; primary: root.prompt.confirm == 3;
                         clicked => { root.cancel(); }
                     }
                     if root.prompt.confirm != 3: ActionButton {
-                        text: root.prompt.confirm == 1 ? "Delete" : "Sync Permissions";
+                        text: root.prompt.confirm == 1 ? I18n.t("Delete", "Удалить") : I18n.t("Sync Permissions", "Синхронизировать");
                         danger: root.prompt.confirm == 1; primary: root.prompt.confirm == 2;
                         clicked => { root.confirm(); }
                     }
@@ -383,9 +383,9 @@ component AddOverwriteDialog inherits Rectangle {
             TouchArea { }
             VerticalLayout {
                 padding: 16px; spacing: 12px;
-                Text { text: "Add:"; color: Theme.text; font-size: 20px; font-weight: 700; }
+                Text { text: I18n.t("Add:", "Добавить:"); color: Theme.text; font-size: 20px; font-weight: 700; }
                 TextField {
-                    placeholder: "Role/Member"; label: "Role or member"; text-size: 14px;
+                    placeholder: I18n.t("Role/Member", "Роль или участник"); label: I18n.t("Role or member", "Роль или участник"); text-size: 14px;
                     init => { self.focus-input(); }
                     edited(text) => { root.search(text); }
                 }
@@ -394,7 +394,7 @@ component AddOverwriteDialog inherits Rectangle {
                     content-height: list.preferred-height;
                     list := VerticalLayout {
                         alignment: start;
-                        if root.prompt.roles-to-add.length > 0: SettingsHeading { text: "ROLES"; }
+                        if root.prompt.roles-to-add.length > 0: SettingsHeading { text: I18n.t("ROLES", "РОЛИ"); }
                         for role in root.prompt.roles-to-add: Rectangle {
                             height: 36px; border-radius: 4px;
                             background: role-area.has-hover ? Theme.hover : transparent;
@@ -406,7 +406,7 @@ component AddOverwriteDialog inherits Rectangle {
                                 Text { text: role.name; color: Theme.text; font-size: 15px; vertical-alignment: center; overflow: elide; }
                             }
                         }
-                        if root.prompt.members-found.length > 0: SettingsHeading { text: "MEMBERS"; }
+                        if root.prompt.members-found.length > 0: SettingsHeading { text: I18n.t("MEMBERS", "УЧАСТНИКИ"); }
                         for member in root.prompt.members-found: Rectangle {
                             height: 40px; border-radius: 4px;
                             background: member-area.has-hover ? Theme.hover : transparent;
@@ -429,7 +429,7 @@ component AddOverwriteDialog inherits Rectangle {
                 }
                 HorizontalLayout {
                     alignment: end;
-                    ActionButton { text: "Cancel"; ghost: true; clicked => { root.close(); } }
+                    ActionButton { text: I18n.t("Cancel", "Отмена"); ghost: true; clicked => { root.close(); } }
                 }
             }
         }
@@ -458,12 +458,12 @@ export component ChannelSettingsScreen inherits Rectangle {
         motion: root.motion;
         close => { root.input(32, "", 0); }
         frame := SettingsFrame {
-            rows: root.prompt.rows; selected: root.prompt.section; label: "Channel settings";
+            rows: root.prompt.rows; selected: root.prompt.section; label: I18n.t("Channel settings", "Настройки канала");
             bottom: root.bar ? 140px : 56px;
             fill: root.prompt.loaded && root.prompt.section == 1;
             chose(id) => { root.input(10, "", id); }
             close => { root.input(32, "", 0); }
-            if root.prompt.loading: Label { text: "Loading..."; }
+            if root.prompt.loading: Label { text: I18n.t("Loading...", "Загрузка..."); }
             if root.prompt.loaded && root.prompt.section == 0: OverviewSection {
                 prompt: root.prompt; name <=> root.name; topic <=> root.topic;
                 write(field, text) => { root.input(field, text, 0); }

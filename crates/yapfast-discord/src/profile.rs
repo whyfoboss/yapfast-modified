@@ -175,11 +175,37 @@ pub fn recent_entries(value: &Value) -> Vec<RecentEntry> {
                     at,
                     ..Default::default()
                 }),
-                PLAYED_GAME | TOP_GAME => Some(RecentEntry {
-                    title: text(&extra["game_name"])?.to_owned(),
-                    at,
-                    ..Default::default()
-                }),
+                PLAYED_GAME | TOP_GAME => {
+                    let app_id = text(&extra["application_id"])
+                        .map(str::to_owned)
+                        .or_else(|| extra["application_id"].as_u64().map(|id| id.to_string()));
+                    let picture = text(&extra["image_url"])
+                        .or_else(|| text(&extra["icon_url"]))
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            app_id.as_deref().and_then(|id| {
+                                text(&extra["icon"])
+                                    .map(|hash| {
+                                        if hash.starts_with("http://")
+                                            || hash.starts_with("https://")
+                                        {
+                                            hash.to_owned()
+                                        } else {
+                                            ready::application_icon(id, hash)
+                                        }
+                                    })
+                                    .or_else(|| {
+                                        crate::activity::application_icon(id).map(String::from)
+                                    })
+                            })
+                        });
+                    Some(RecentEntry {
+                        title: text(&extra["game_name"])?.to_owned(),
+                        picture,
+                        at,
+                        ..Default::default()
+                    })
+                }
                 _ => None,
             }
         })
@@ -575,6 +601,29 @@ mod tests {
         assert_eq!(entries[0].subtitle, "A band");
         assert!(entries[0].music && entries[0].at.is_some());
         assert_eq!(entries[1].title, "A game");
+        assert_eq!(entries[1].picture, None);
+    }
+
+    #[test]
+    fn recent_activity_resolves_game_icons_from_app_id_or_direct_fields() {
+        let entries = recent_entries(&json!({"entries": [
+            {"content_type": 1, "extra": {"game_name": "Numeric ID", "application_id": 123456}},
+            {"content_type": 3, "extra": {"game_name": "Direct Hash", "application_id": "777", "icon": "deadbeef"}},
+            {"content_type": 1, "extra": {"game_name": "Image URL", "application_id": "888", "image_url": "https://cdn.example/game.png"}},
+        ]}));
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0].picture.as_deref(),
+            Some("discord-app-icon:123456")
+        );
+        assert_eq!(
+            entries[1].picture.as_deref(),
+            Some(&*ready::application_icon("777", "deadbeef"))
+        );
+        assert_eq!(
+            entries[2].picture.as_deref(),
+            Some("https://cdn.example/game.png")
+        );
     }
 
     #[test]

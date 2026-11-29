@@ -1,5 +1,5 @@
 import { ListView } from "scrollview.slint";
-import { Theme, Middle } from "theme.slint";
+import { Theme, Middle, I18n } from "theme.slint";
 import { IconButton, PingToggle, ActionButton, MessagesSkeleton, TextField } from "controls.slint";
 import { FoundRow, FoundCard } from "header.slint";
 import { SettingsSwitch } from "settings.slint";
@@ -50,6 +50,8 @@ export component ThreadPanel inherits Rectangle {
     in property <length> message-font-size;
     in property <[EmojiCell]> bar-reactions;
     thread-hover := MessageHover { width: 0px; height: 0px; }
+    property <int> hover-message-count: root.messages.length;
+    changed hover-message-count => { thread-hover.clear(); }
     in property <string> react-item;
     in property <string> menu-item;
     in property <string> confirm-delete;
@@ -136,10 +138,10 @@ export component ThreadPanel inherits Rectangle {
         root.follow-latest = true;
         thread-list.content-y = min(0px, thread-list.height - thread-list.content-height);
     }
-    property <bool> is-editing: root.compose-label == "Editing your message";
+    property <bool> is-editing: root.compose-label == I18n.t("Editing your message", "Редактирование сообщения");
     background: Theme.chat;
     accessible-role: list;
-    accessible-label: root.name + " thread";
+    accessible-label: I18n.t(" thread", "Ветка ") + root.name;
     Rectangle { x: 0; width: 1px; background: Theme.edge; }
 
     // The newest message stays in view as rows come, until scrolled away from,
@@ -174,15 +176,15 @@ export component ThreadPanel inherits Rectangle {
             HorizontalLayout {
                 padding-left: 16px; padding-right: 10px; spacing: 8px;
                 Middle { Image { source: @image-url("icons/thread.svg"); width: 18px; height: 18px; colorize: Theme.muted; } }
-                Text { text: root.name; color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                Text { text: root.name; accessible-label: root.name; color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
                 Middle {
                     IconButton {
-                        icon: @image-url("icons/ellipsis.svg"); label: "More"; size: 28px; glyph: 18px; tip-side: 2;
+                        icon: @image-url("icons/ellipsis.svg"); label: I18n.t("More", "Ещё"); size: 28px; glyph: 18px; tip-side: 2;
                         clicked => { root.more(self.absolute-position.x, self.absolute-position.y + self.height + 6px); }
                     }
                 }
-                Middle { IconButton { icon: @image-url("icons/maximize.svg"); label: "Open in full view"; size: 28px; glyph: 18px; tip-side: 2; clicked => { root.expand(); } } }
-                Middle { IconButton { icon: @image-url("icons/x.svg"); label: "Close thread"; size: 28px; glyph: 18px; tip-side: 2; clicked => { root.close(); } } }
+                Middle { IconButton { icon: @image-url("icons/maximize.svg"); label: I18n.t("Open in full view", "Развернуть ветку"); size: 28px; glyph: 18px; tip-side: 2; clicked => { root.expand(); } } }
+                Middle { IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close thread", "Закрыть ветку"); size: 28px; glyph: 18px; tip-side: 2; clicked => { root.close(); } } }
             }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
         }
@@ -193,11 +195,30 @@ export component ThreadPanel inherits Rectangle {
                 scrolled => { thread-hover.clear(); root.follow-latest = false; }
                 for message[index] in root.messages: message-row := Rectangle {
                     property <bool> lit: thread-hover.item == message.item;
+                    property <bool> bar-shown: (self.lit || root.react-item == message.item || root.menu-item == message.item || root.confirm-delete == message.item) && !message.deleted && message.delivery == "";
+                    property <bool> row-deleted: message.deleted;
                     property <string> row-item: message.item;
                     property <string> hovered-item;
+                    changed bar-shown => {
+                        if !self.bar-shown {
+                            thread-hover.leave(self.hovered-item, true);
+                            thread-hover.leave(message.item, true);
+                        }
+                    }
+                    changed row-deleted => {
+                        if self.row-deleted {
+                            thread-hover.drop-item(self.hovered-item);
+                            thread-hover.drop-item(message.item);
+                            self.hovered-item = "";
+                        }
+                    }
                     changed row-item => {
                         thread-hover.leave(self.hovered-item, false);
                         thread-hover.leave(self.hovered-item, true);
+                        self.hovered-item = "";
+                        if row-pointer.has-hover && row-pointer.on-body {
+                            row-pointer.update-hover();
+                        }
                     }
                     function hover-row(toolbar: bool) {
                         self.hovered-item = message.item;
@@ -228,7 +249,7 @@ export component ThreadPanel inherits Rectangle {
                     row-pointer := TouchArea {
                         property <bool> on-body: self.mouse-y >= parent.body && self.mouse-y < self.height - parent.tail;
                         function update-hover() {
-                            if self.has-hover && self.on-body { parent.hover-row(false); }
+                            if self.has-hover && self.on-body && !message.deleted { parent.hover-row(false); }
                             else { thread-hover.leave(parent.hovered-item, false); }
                         }
                         changed has-hover => { self.update-hover(); }
@@ -299,7 +320,7 @@ export component ThreadPanel inherits Rectangle {
                     }
                     // The row's actions float over its top edge, as in the timeline,
                     // with fewer reactions for the narrower panel.
-                    if (self.lit || root.react-item == message.item || root.menu-item == message.item || root.confirm-delete == message.item) && !message.deleted && message.delivery == "": message-bar := TouchArea {
+                    if self.bar-shown: message-bar := TouchArea {
                         x: parent.width - self.width - 12px; y: index == 0 ? 4px : -16px;
                         width: actions.preferred-width; height: actions.preferred-height;
                         Rectangle {
@@ -317,19 +338,19 @@ export component ThreadPanel inherits Rectangle {
                             padding: 3px; spacing: 0px;
                             if root.confirm-delete == message.item: HorizontalLayout {
                                 spacing: 4px; padding-left: 8px;
-                                Text { text: "Delete for everyone?"; color: Theme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; }
-                                ActionButton { text: "Delete"; danger: true; small: true; clicked => { root.confirm-delete-message(); } }
-                                ActionButton { text: "Cancel"; ghost: true; small: true; clicked => { root.cancel-delete(); } }
+                                Text { text: I18n.t("Delete for everyone?", "Удалить для всех?"); color: Theme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                                ActionButton { text: I18n.t("Delete", "Удалить"); danger: true; small: true; clicked => { thread-hover.clear(); root.confirm-delete-message(); } }
+                                ActionButton { text: I18n.t("Cancel", "Отмена"); ghost: true; small: true; clicked => { root.cancel-delete(); } }
                             }
                             if root.confirm-delete != message.item: HorizontalLayout {
                                 spacing: 0px;
                                 if message-bar.quick && message.can-pin: IconButton {
                                     icon: message.pinned ? @image-url("icons/pin-off.svg") : @image-url("icons/pin.svg");
-                                    label: message.pinned ? "Unpin" : "Pin";
+                                    label: message.pinned ? I18n.t("Unpin", "Открепить") : I18n.t("Pin", "Закрепить");
                                     clicked => { root.pin-message(message.item); }
                                 }
                                 if message-bar.quick && message.own && message.can-edit && message.can-reply && root.composer-enabled: IconButton {
-                                    icon: @image-url("icons/reply.svg"); label: "Reply";
+                                    icon: @image-url("icons/reply.svg"); label: I18n.t("Reply", "Ответить");
                                     clicked => { root.reply(message.item); root.focus-composer(); }
                                 }
                                 if message.can-react && root.new-reactions-enabled: HorizontalLayout {
@@ -341,23 +362,23 @@ export component ThreadPanel inherits Rectangle {
                                         clicked => { root.react(message.item, cell.key); }
                                     }
                                     IconButton {
-                                        icon: @image-url("icons/smile-plus.svg"); label: "Add reaction";
+                                        icon: @image-url("icons/smile-plus.svg"); label: I18n.t("Add reaction", "Добавить реакцию");
                                         clicked => { root.open-picker(message.item, self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
                                     }
                                 }
-                                if message.own && message.can-edit && root.composer-enabled: IconButton { icon: @image-url("icons/pencil.svg"); label: "Edit"; clicked => { root.edit(message.item); root.focus-composer(); } }
-                                if !(message.own && message.can-edit) && message.can-reply && root.composer-enabled: IconButton { icon: @image-url("icons/reply.svg"); label: "Reply"; clicked => { root.reply(message.item); root.focus-composer(); } }
+                                if message.own && message.can-edit && root.composer-enabled: IconButton { icon: @image-url("icons/pencil.svg"); label: I18n.t("Edit", "Изменить"); clicked => { root.edit(message.item); root.focus-composer(); } }
+                                if !(message.own && message.can-edit) && message.can-reply && root.composer-enabled: IconButton { icon: @image-url("icons/reply.svg"); label: I18n.t("Reply", "Ответить"); clicked => { root.reply(message.item); root.focus-composer(); } }
                                 // Beside Reply, as in Discord, whether or not Shift is held.
                                 if message.can-forward && root.forward-allowed: IconButton {
-                                    icon: @image-url("icons/forward.svg"); label: "Forward";
+                                    icon: @image-url("icons/forward.svg"); label: I18n.t("Forward", "Переслать");
                                     clicked => { root.start-forward(message.item); }
                                 }
                                 if message-bar.deletes: IconButton {
-                                    icon: @image-url("icons/trash-2.svg"); label: "Delete"; danger: true;
-                                    clicked => { root.delete-now(message.item); }
+                                    icon: @image-url("icons/trash-2.svg"); label: I18n.t("Delete", "Удалить"); danger: true;
+                                    clicked => { thread-hover.clear(); root.delete-now(message.item); }
                                 }
                                 if !message-bar.deletes: IconButton {
-                                    icon: @image-url("icons/ellipsis.svg"); label: "More";
+                                    icon: @image-url("icons/ellipsis.svg"); label: I18n.t("More", "Ещё");
                                     clicked => { root.open-menu(message, self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
                                 }
                             }
@@ -370,7 +391,7 @@ export component ThreadPanel inherits Rectangle {
             }
             if root.messages.length == 0 && root.ready: Text {
                 x: 16px; width: parent.width - 32px;
-                text: "This is the start of the " + root.name + " thread.";
+                text: I18n.t("This is the start of the ", "Это начало ветки «") + root.name + I18n.t(" thread.", "».");
                 color: Theme.muted; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
             }
         }
@@ -384,7 +405,7 @@ export component ThreadPanel inherits Rectangle {
                     Image { source: root.is-editing ? @image-url("icons/pencil.svg") : @image-url("icons/reply.svg"); width: 16px; image-fit: contain; colorize: Theme.muted; }
                     Text { text: root.compose-label; color: Theme.secondary; font-size: 14px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
                     if !root.is-editing: VerticalLayout { alignment: center; PingToggle { on: root.reply-ping; toggled => { root.toggle-reply-ping(); } } }
-                    IconButton { icon: @image-url("icons/x.svg"); label: root.is-editing ? "Cancel editing" : "Cancel reply"; size: 28px; glyph: 16px; clicked => { root.cancel-compose(); } }
+                    IconButton { icon: @image-url("icons/x.svg"); label: root.is-editing ? I18n.t("Cancel editing", "Отменить редактирование") : I18n.t("Cancel reply", "Отменить ответ"); size: 28px; glyph: 16px; clicked => { root.cancel-compose(); } }
                 }
             }
             composer-box := Rectangle {
@@ -413,14 +434,14 @@ export component ThreadPanel inherits Rectangle {
                         VerticalLayout {
                             alignment: end; padding-bottom: 8px;
                             IconButton {
-                                icon: @image-url("icons/circle-plus.svg"); label: "Attach files";
+                                icon: @image-url("icons/circle-plus.svg"); label: I18n.t("Attach files", "Прикрепить файлы");
                                 glyph: 22px; enabled: root.can-attach;
                                 clicked => { root.attach(); }
                             }
                         }
                         composer := Composer {
-                            text <=> root.draft; enabled: root.composer-enabled; label: "Message " + root.name;
-                            placeholder: root.is-editing ? "Edit your message" : root.compose-label != "" ? "Write a reply" : "Message " + root.name;
+                            text <=> root.draft; enabled: root.composer-enabled; label: I18n.t("Message ", "Сообщение в ") + root.name;
+                            placeholder: root.is-editing ? I18n.t("Edit your message", "Редактировать сообщение") : root.compose-label != "" ? I18n.t("Write a reply", "Написать ответ") : I18n.t("Message ", "Написать в ") + root.name;
                             edited(text) => { root.draft-edited(text); }
                             accepted => { root.send(); }
                             paste => { root.paste(); }
@@ -436,7 +457,7 @@ export component ThreadPanel inherits Rectangle {
                             alignment: end; padding-bottom: 8px;
                             IconButton {
                                 icon: @image-url("icons/send-horizontal.svg");
-                                label: root.sending ? "Sending..." : root.is-editing ? "Save" : "Send";
+                                label: root.sending ? I18n.t("Sending...", "Отправка...") : root.is-editing ? I18n.t("Save", "Сохранить") : I18n.t("Send", "Отправить");
                                 enabled: root.can-send; emphasis: root.can-send;
                                 clicked => { root.send(); }
                             }
@@ -452,14 +473,14 @@ export component ThreadPanel inherits Rectangle {
     if root.mentions.length > 0 && root.composer-enabled: MentionList {
         x: composer-box.absolute-position.x - root.absolute-position.x;
         width: composer-box.width;
-        y: root.suggestions-y - self.height;
+        y: root.suggestions-y - self.height + self.slide;
         mentions: root.mentions; mention-index: root.mention-index;
         mention-chosen(index) => { root.mention-chosen(index); }
     }
     if root.emoji-suggestions.length > 0 && root.mentions.length == 0 && root.composer-enabled: EmojiSuggestions {
         x: composer-box.absolute-position.x - root.absolute-position.x;
         width: composer-box.width;
-        y: root.suggestions-y - self.height;
+        y: root.suggestions-y - self.height + self.slide;
         emoji: root.emoji-suggestions; query: root.emoji-suggestion-query;
         emoji-index: root.emoji-suggestion-index; emoji-font: root.emoji-font;
         emoji-chosen(index) => { root.emoji-suggestion-chosen(index); }
@@ -502,7 +523,7 @@ export component NewThreadPanel inherits Rectangle {
     callback escape-composing() -> bool;
     background: Theme.chat;
     accessible-role: groupbox;
-    accessible-label: "New Thread";
+    accessible-label: I18n.t("New Thread", "Новая ветка");
     Rectangle { x: 0; width: 1px; background: Theme.edge; }
     VerticalLayout {
         Rectangle {
@@ -510,8 +531,8 @@ export component NewThreadPanel inherits Rectangle {
             HorizontalLayout {
                 padding-left: 16px; padding-right: 10px; spacing: 10px;
                 Middle { Image { source: @image-url("icons/thread.svg"); width: 18px; height: 18px; colorize: Theme.muted; } }
-                Text { text: "New Thread"; color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-                Middle { IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; tip-side: 2; clicked => { root.close(); } } }
+                Text { text: I18n.t("New Thread", "Новая ветка"); color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                Middle { IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; tip-side: 2; clicked => { root.close(); } } }
             }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
         }
@@ -525,21 +546,22 @@ export component NewThreadPanel inherits Rectangle {
             VerticalLayout {
                 spacing: 8px;
                 Text {
-                    text: root.from-message ? "THREAD NAME (OPTIONAL)" : "THREAD NAME";
+                    text: root.from-message ? I18n.t("THREAD NAME (OPTIONAL)", "НАЗВАНИЕ ВЕТКИ (НЕОБЯЗАТЕЛЬНО)") : I18n.t("THREAD NAME", "НАЗВАНИЕ ВЕТКИ");
                     color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px;
                 }
                 name-field := TextField {
-                    text <=> root.name; placeholder: root.name-placeholder; label: "Thread Name";
+                    text <=> root.name; placeholder: root.name-placeholder; label: I18n.t("Thread Name", "Название ветки");
                     enabled: !root.starting;
+                    blur-on-escape: true;
                     edited(text) => { root.name-edited(text); }
                     accepted => { root.focus-composer(); }
                 }
             }
             if root.can-private: SettingsSwitch {
-                text: "Private Thread";
+                text: I18n.t("Private Thread", "Приватная ветка");
                 description: root.private
-                    ? "Only people you invite and moderators can see. You can invite new people by @mentioning them."
-                    : "Only people you invite and moderators can see";
+                    ? I18n.t("Only people you invite and moderators can see. You can invite new people by @mentioning them.", "Видно только приглашённым и модераторам. Приглашайте людей через @упоминание.")
+                    : I18n.t("Only people you invite and moderators can see", "Видно только приглашённым и модераторам");
                 checked: root.private; enabled: !root.only-private && !root.starting;
                 toggled(checked) => { root.private-changed(checked); }
             }
@@ -552,8 +574,8 @@ export component NewThreadPanel inherits Rectangle {
                 HorizontalLayout {
                     padding-left: 8px; padding-right: 8px; spacing: 6px;
                     composer := Composer {
-                        text <=> root.body; enabled: !root.starting; label: "First message";
-                        placeholder: "Enter a message to start the conversation!";
+                        text <=> root.body; enabled: !root.starting; label: I18n.t("First message", "Первое сообщение");
+                        placeholder: I18n.t("Enter a message to start the conversation!", "Напишите первое сообщение, чтобы создать ветку!");
                         edited(text) => { root.body-edited(text); }
                         accepted => { root.create(); }
                         paste => { self.paste-text(); }
@@ -564,7 +586,7 @@ export component NewThreadPanel inherits Rectangle {
                         alignment: end; padding-bottom: 8px;
                         IconButton {
                             icon: @image-url("icons/send-horizontal.svg");
-                            label: root.starting ? "Creating..." : "Create Thread";
+                            label: root.starting ? I18n.t("Creating...", "Создание...") : I18n.t("Create Thread", "Создать ветку");
                             enabled: !root.starting; emphasis: !root.starting && root.body != "";
                             clicked => { root.create(); }
                         }
@@ -583,12 +605,12 @@ export component NewThreadPanel inherits Rectangle {
             background: Theme.sidebar; border-radius: 10px; border-width: 1px; border-color: Theme.edge;
             ask := VerticalLayout {
                 padding: 16px; spacing: 10px;
-                Text { text: "Are you sure you want to go?"; color: Theme.text; font-size: 17px; font-weight: 700; wrap: word-wrap; }
-                Text { text: "Any changes you made will be lost if you exit now."; color: Theme.secondary; font-size: 14px; wrap: word-wrap; }
+                Text { text: I18n.t("Are you sure you want to go?", "Выйти без создания?"); color: Theme.text; font-size: 17px; font-weight: 700; wrap: word-wrap; }
+                Text { text: I18n.t("Any changes you made will be lost if you exit now.", "Введённый текст будет потерян."); color: Theme.secondary; font-size: 14px; wrap: word-wrap; }
                 HorizontalLayout {
                     alignment: end; spacing: 8px; padding-top: 6px;
-                    ActionButton { text: "Back to editing"; ghost: true; clicked => { root.stay(); } }
-                    ActionButton { text: "Exit"; danger: true; clicked => { root.leave(); } }
+                    ActionButton { text: I18n.t("Back to editing", "Вернуться"); ghost: true; clicked => { root.stay(); } }
+                    ActionButton { text: I18n.t("Exit", "Выйти"); danger: true; clicked => { root.leave(); } }
                 }
             }
         }

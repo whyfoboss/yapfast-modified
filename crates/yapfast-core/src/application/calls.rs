@@ -9,12 +9,12 @@ use crate::sounds::Sound;
 /// and nor do those a DM call is still ringing, until they answer.
 pub(super) fn call_sounds(before: &voice::State, after: &voice::State) -> Vec<Effect> {
     let sharing_started = |state: &voice::State| {
-        state
-            .sharing
-            .as_ref()
-            .is_some_and(|share| {
-                matches!(share.phase, voice::SharePhase::Live | voice::SharePhase::Reconnecting)
-            })
+        state.sharing.as_ref().is_some_and(|share| {
+            matches!(
+                share.phase,
+                voice::SharePhase::Live | voice::SharePhase::Reconnecting
+            )
+        })
     };
     match (sharing_started(before), sharing_started(after)) {
         (false, true) => return vec![Effect::OwnStreamSound(Sound::StreamStart)],
@@ -235,6 +235,15 @@ impl Application {
             || self.state.discord_user.as_ref() == Some(&user);
         let streaming = call.is_some_and(|person| person.streaming)
             || listed.is_some_and(|person| person.streaming);
+        // When clicking a non-streaming participant already on the call stage,
+        // open their profile directly rather than reloading the room and trimming pictures.
+        if here
+            && !streaming
+            && !self.state.voice_chat
+            && self.state.selected.as_ref() == Some(&room)
+        {
+            return self.show_profile(user, false);
+        }
         let mut effects = self.dispatch(Action::Open(room.clone()));
         if me || !streaming || self.state.selected.as_ref() != Some(&room) {
             return effects;
@@ -292,11 +301,46 @@ impl Application {
         effects
     }
 
+    pub(super) fn set_fake_deafen_plugin(&mut self, enabled: bool) -> Vec<Effect> {
+        self.fake_deafen_plugin_disabled = !enabled;
+        if enabled {
+            return vec![];
+        }
+        let needs_clear = self.state.voice.active()
+            || self.state.voice.fake_deafen
+            || self.fake_deafen_desired == Some(true);
+        self.fake_deafen_desired = Some(false);
+        if needs_clear {
+            self.voice_command_quietly(voice::Command::FakeDeafen(false))
+        } else {
+            vec![]
+        }
+    }
+
+    pub(super) fn toggle_fake_deafen(&mut self) -> Vec<Effect> {
+        if self.fake_deafen_plugin_disabled || !self.state.voice.active() {
+            return vec![];
+        }
+        let current = self
+            .fake_deafen_desired
+            .unwrap_or(self.state.voice.fake_deafen);
+        let next = !current;
+        self.fake_deafen_desired = Some(next);
+        self.voice_command_quietly(voice::Command::FakeDeafen(next))
+    }
+
     pub(super) fn voice_command_quietly(&mut self, command: voice::Command) -> Vec<Effect> {
+        if let voice::Command::FakeDeafen(enabled) = command {
+            if enabled && self.fake_deafen_plugin_disabled {
+                return vec![];
+            }
+            self.fake_deafen_desired = Some(enabled);
+        }
         if matches!(command, voice::Command::Leave) {
             self.state.switch_voice = None;
             self.state.pending_watch = None;
             self.state.pending_camera = None;
+            self.fake_deafen_desired = None;
         }
         if !self.state.preview {
             return vec![Effect::Backend(Command::Voice(command))];
@@ -375,6 +419,10 @@ impl Application {
                 if deafened {
                     self.state.voice.muted = true;
                 }
+            }
+            voice::Command::FakeDeafen(enabled) => {
+                self.state.voice.fake_deafen = enabled;
+                self.fake_deafen_desired = None;
             }
             _ => {}
         }

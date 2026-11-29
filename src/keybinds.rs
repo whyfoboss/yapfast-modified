@@ -495,6 +495,7 @@ pub fn pause(paused: bool) {
 }
 
 /// Whether global and focused keybinds are temporarily paused for recording.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_paused() -> bool {
     PAUSED.load(Ordering::Relaxed)
 }
@@ -589,11 +590,6 @@ impl Matcher {
     #[cfg_attr(not(windows), allow(dead_code))]
     fn bound(&self, code: u32) -> bool {
         self.position(code).is_some()
-    }
-
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn is_held(&self, code: u32) -> bool {
-        self.position(code).is_some_and(|index| self.held[index])
     }
 
     /// Some keybind holds.
@@ -694,6 +690,18 @@ impl Matcher {
         self.held.fill(false);
         for binding in 0..self.bindings.len() {
             if self.bindings[binding].active {
+                self.deactivate(binding, out);
+            }
+        }
+    }
+
+    /// Close the microphone gate on focus loss. Keep the physical key state
+    /// so a repeat reaching the global hook cannot fire the same bind again.
+    #[cfg(windows)]
+    fn release_holds(&mut self, out: Out) {
+        for binding in 0..self.bindings.len() {
+            let compiled = &self.bindings[binding];
+            if compiled.active && compiled.action.holds() {
                 self.deactivate(binding, out);
             }
         }
@@ -811,7 +819,10 @@ type Report = Arc<dyn Fn(Status) + Send + Sync>;
 thread_local! {
     /// On the window's thread: keybinds from its own key events, while
     /// nothing else hears them.
+    #[cfg(not(windows))]
     static FOCUSED: RefCell<Option<(Matcher, Sink)>> = const { RefCell::new(None) };
+    #[cfg(windows)]
+    static FOCUSED: RefCell<Option<windows::Bindings>> = const { RefCell::new(None) };
     /// On the window's thread: tracks pressed keybinds regardless of backend so
     /// built-in shortcuts, focused buttons, and type-anywhere avoid double actions.
     static WINDOW_TRACKER: RefCell<Option<Matcher>> = const { RefCell::new(None) };
@@ -819,11 +830,31 @@ thread_local! {
     static TALK_CODES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 /// The window's own key events stand in for global keys.
+#[cfg(not(windows))]
 static FOCUSED_ON: AtomicBool = AtomicBool::new(false);
 /// The window's latest key press holds a push-to-talk keybind.
 static PRESSED_TALK_KEY: AtomicBool = AtomicBool::new(false);
 /// The window's latest key press matches or holds any active user keybind.
 static PRESSED_BOUND_KEY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+static FOCUS_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(windows)]
+pub fn register_focus_window(window: &slint::Window) {
+    use slint::winit_030::{
+        WinitWindowAccessor,
+        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    };
+    if let Some(Some(hwnd)) = window.with_winit_window(|winit| {
+        let RawWindowHandle::Win32(handle) = winit.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        Some(handle.hwnd.get())
+    }) {
+        FOCUS_WINDOW.store(hwnd, Ordering::Relaxed);
+    }
+}
 
 /// Result of matching a window event against active user keybinds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -882,6 +913,39 @@ pub fn window_event(event: &WindowEvent) -> WindowOutcome {
         }
         _ => {}
     }
+    #[cfg(windows)]
+    FOCUSED.with_borrow(|focused| {
+        let Some(bindings) = focused.as_ref() else {
+            return;
+        };
+        match event {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                let down = event.state == ElementState::Pressed;
+                if (!down || !event.repeat)
+                    && let Some(code) = event.physical_key.to_scancode()
+                {
+                    bindings.with(|matcher, sink| matcher.key(code, down, sink));
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(key) = Key::mouse(*button) {
+                    bindings.with(|matcher, sink| {
+                        matcher.key(key.scancode, *state == ElementState::Pressed, sink)
+                    });
+                }
+            }
+            WindowEvent::Focused(false) => bindings.with(Matcher::release_holds),
+            WindowEvent::Focused(true) => bindings.with(|matcher, sink| {
+                matcher.resync(None, |code| windows::key_down(&[], code), sink);
+            }),
+            _ => {}
+        }
+    });
+    #[cfg(not(windows))]
     if FOCUSED_ON.load(Ordering::Relaxed) {
         FOCUSED.with_borrow_mut(|focused| {
             let Some((matcher, sink)) = focused.as_mut() else {
@@ -892,12 +956,6 @@ pub fn window_event(event: &WindowEvent) -> WindowOutcome {
                 WindowEvent::KeyboardInput { event, .. } => {
                     if let Some(code) = event.physical_key.to_scancode() {
                         matcher.key(code, event.state == ElementState::Pressed, out);
-                    }
-                }
-                #[cfg(windows)]
-                WindowEvent::MouseInput { state, button, .. } => {
-                    if let Some(key) = Key::mouse(*button) {
-                        matcher.key(key.scancode, *state == ElementState::Pressed, out);
                     }
                 }
                 WindowEvent::Focused(false) => matcher.release_all(out),
@@ -930,6 +988,13 @@ impl Watcher {
         told: impl Fn(Status) + Send + Sync + 'static,
     ) -> Self {
         let sink = Sink { toggled };
+        #[cfg(windows)]
+        let bindings = {
+            let bindings = windows::Bindings::new(Matcher::new(&watched), sink);
+            FOCUSED.set(Some(bindings.clone()));
+            bindings
+        };
+        #[cfg(not(windows))]
         FOCUSED.set(Some((Matcher::new(&watched), sink.clone())));
         WINDOW_TRACKER.set(Some(Matcher::new(&watched)));
         TALK_CODES.set(
@@ -942,6 +1007,7 @@ impl Watcher {
         let status = Arc::new(Mutex::new(Status::default()));
         let shared = status.clone();
         let report: Report = Arc::new(move |now: Status| {
+            #[cfg(not(windows))]
             FOCUSED_ON.store(matches!(now.reach, Reach::Focused(_)), Ordering::Relaxed);
             *shared
                 .lock()
@@ -962,7 +1028,7 @@ impl Watcher {
         #[cfg(windows)]
         let global = {
             let _ = runtime;
-            windows::Hook::start(Matcher::new(&watched), sink, report)
+            windows::Hook::start(bindings, report)
         };
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -989,7 +1055,11 @@ impl Watcher {
         !is_paused()
             && Key::mouse(button).is_some_and(|mouse| {
                 self.watched.iter().any(|binding| {
-                    binding.keys.keys.iter().any(|key| key.scancode == mouse.scancode)
+                    binding
+                        .keys
+                        .keys
+                        .iter()
+                        .any(|key| key.scancode == mouse.scancode)
                 })
             })
     }
@@ -1007,7 +1077,13 @@ impl Drop for Watcher {
         // What hears keys stops first, so nothing holds a key after this.
         #[cfg(any(target_os = "linux", windows))]
         drop(self.global.take());
+        #[cfg(windows)]
+        if let Some(bindings) = FOCUSED.take() {
+            bindings.stop();
+        }
+        #[cfg(not(windows))]
         FOCUSED_ON.store(false, Ordering::Relaxed);
+        #[cfg(not(windows))]
         if let Some((mut matcher, sink)) = FOCUSED.take() {
             matcher.release_all(&mut |action, down| sink.act(action, down));
         }
@@ -1680,7 +1756,12 @@ mod linux {
 
 #[cfg(windows)]
 mod windows {
-    use std::{cell::RefCell, collections::HashMap, ptr, sync::mpsc};
+    use std::{
+        cell::RefCell,
+        collections::HashMap,
+        ptr,
+        sync::{Arc, Mutex, mpsc},
+    };
 
     use slint::winit_030::winit::{
         keyboard::PhysicalKey, platform::scancode::PhysicalKeyExtScancode,
@@ -1698,24 +1779,58 @@ mod windows {
                 CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
                 HC_ACTION, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
                 MSLLHOOKSTRUCT, PostThreadMessageW, SetTimer, SetWindowsHookExW,
-                UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
-                WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
-                XBUTTON2,
+                UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP,
+                WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+                XBUTTON1, XBUTTON2,
             },
         },
     };
 
-    use super::{MOUSE_4, MOUSE_5, Matcher, Reach, Report, Sink, Status};
+    use super::{FOCUS_WINDOW, MOUSE_4, MOUSE_5, Matcher, Out, Reach, Report, Sink, Status};
 
     /// How often a held keybind checks that its keys are still down, in ms.
     const CHECK_EVERY: u32 = 250;
     /// Key events logged at debug level, to tell why a key isn't heard.
     const LOGGED: u32 = 32;
 
+    const KEY_INPUT: u32 = WM_APP + 1;
+    const MOUSE_INPUT: u32 = WM_APP + 2;
+
+    #[derive(Clone)]
+    pub(super) struct Bindings {
+        state: Arc<Mutex<Option<Matcher>>>,
+        sink: Sink,
+    }
+
+    impl Bindings {
+        pub(super) fn new(matcher: Matcher, sink: Sink) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(Some(matcher))),
+                sink,
+            }
+        }
+
+        pub(super) fn with(&self, f: impl FnOnce(&mut Matcher, Out<'_>)) {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(matcher) = state.as_mut() {
+                f(matcher, &mut |action, down| self.sink.act(action, down));
+            }
+        }
+
+        pub(super) fn stop(&self) {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(mut matcher) = state.take() {
+                matcher.release_all(&mut |action, down| self.sink.act(action, down));
+            }
+        }
+    }
+
     /// The hook thread's keybinds; the hook procedures run on it.
     struct Hooked {
-        matcher: Matcher,
-        sink: Sink,
+        bindings: Bindings,
+        /// Production posts the event to the message loop before inspecting it.
+        /// Test callbacks can process their input directly.
+        thread: Option<u32>,
         /// The timer checking held keys, while some keybind holds.
         timer: usize,
         /// The virtual key each bound key last went down with, which
@@ -1739,27 +1854,30 @@ mod windows {
     }
 
     impl Hook {
-        pub(super) fn start(matcher: Matcher, sink: Sink, report: Report) -> Option<Self> {
+        pub(super) fn start(bindings: Bindings, report: Report) -> Option<Self> {
             let mouse = |code: &u32| matches!(*code, MOUSE_4 | MOUSE_5);
-            let (keys, buttons) = (
-                matcher.codes.iter().any(|code| !mouse(code)),
-                matcher.codes.iter().any(mouse),
-            );
-            let virtual_keys = matcher
-                .codes
-                .iter()
-                .filter(|code| !mouse(code))
-                // SAFETY: MapVirtualKeyW only reads its arguments.
-                .map(|&code| unsafe { MapVirtualKeyW(code, MAPVK_VSC_TO_VK_EX) })
-                .filter(|&virtual_key| virtual_key != 0)
-                .collect();
+            let (mut keys, mut buttons, mut virtual_keys) = (false, false, Vec::new());
+            bindings.with(|matcher, _| {
+                keys = matcher.codes.iter().any(|code| !mouse(code));
+                buttons = matcher.codes.iter().any(mouse);
+                virtual_keys = matcher
+                    .codes
+                    .iter()
+                    .filter(|code| !mouse(code))
+                    // SAFETY: MapVirtualKeyW only reads its arguments.
+                    .map(|&code| unsafe { MapVirtualKeyW(code, MAPVK_VSC_TO_VK_EX) })
+                    .filter(|&virtual_key| virtual_key != 0)
+                    .collect();
+            });
             let (started, thread) = mpsc::sync_channel(1);
             let spawned = std::thread::Builder::new()
                 .name("yapfast-keybinds".into())
                 .spawn(move || {
+                    // SAFETY: Windows returns the ID of this thread.
+                    let thread = unsafe { GetCurrentThreadId() };
                     HOOKED.set(Some(Hooked {
-                        matcher,
-                        sink,
+                        bindings,
+                        thread: Some(thread),
                         timer: 0,
                         seen: Vec::new(),
                         virtual_keys,
@@ -1789,11 +1907,24 @@ mod windows {
                             let _ = started.send(None);
                             return;
                         }
-                        let _ = started.send(Some(GetCurrentThreadId()));
+                        let _ = started.send(Some(thread));
                         let mut message: MSG = std::mem::zeroed();
                         while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
-                            if message.message == WM_TIMER {
-                                check_held();
+                            match message.message {
+                                KEY_INPUT => {
+                                    let key = KBDLLHOOKSTRUCT {
+                                        vkCode: message.wParam as u32 & 0xffff,
+                                        scanCode: (message.wParam >> 16) as u32,
+                                        flags: message.lParam as u32 & 0xff,
+                                        ..Default::default()
+                                    };
+                                    handle_keyboard(&key, message.lParam & 0x100 != 0);
+                                }
+                                MOUSE_INPUT => {
+                                    event(message.wParam as u32, message.lParam != 0, None)
+                                }
+                                WM_TIMER => check_held(),
+                                _ => {}
                             }
                         }
                         for hook in [keyboard, mouse] {
@@ -1802,12 +1933,7 @@ mod windows {
                             }
                         }
                     }
-                    if let Some(mut hooked) = HOOKED.take() {
-                        let sink = hooked.sink.clone();
-                        hooked
-                            .matcher
-                            .release_all(&mut |action, down| sink.act(action, down));
-                    }
+                    HOOKED.take();
                 });
             let thread = spawned.ok().and_then(|_| thread.recv().ok().flatten());
             match thread {
@@ -1903,19 +2029,21 @@ mod windows {
         normalize_scancode(key.scanCode, key.flags, key.vkCode, mapped_ex, mapped_vsc)
     }
 
-    /// Whether Windows has `code` down now, by the virtual key it last went
-    /// down with; true for a key that never did, which can't be told.
-    fn key_down(seen: &[(u32, u32)], code: u32) -> bool {
+    /// Check the virtual key reported by the hook, or map the scan code in
+    /// the current layout for keys seen only by the window.
+    pub(super) fn key_down(seen: &[(u32, u32)], code: u32) -> bool {
         let virtual_key = match code {
             MOUSE_4 => u32::from(VK_XBUTTON1),
             MOUSE_5 => u32::from(VK_XBUTTON2),
             _ => match seen.iter().find(|&&(seen, _)| seen == code) {
                 Some(&(_, virtual_key)) => virtual_key,
-                None => return true,
+                // SAFETY: the layout lookup and scan-code translation only read system state.
+                None => unsafe { MapVirtualKeyExW(code, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(0)) },
             },
         };
-        // SAFETY: GetAsyncKeyState only reads the key's state.
-        unsafe { GetAsyncKeyState(virtual_key as i32) as u16 & 0x8000 != 0 }
+        // SAFETY: GetAsyncKeyState only reads the key's state. Leave
+        // unmappable keys to their next physical release event.
+        virtual_key == 0 || unsafe { GetAsyncKeyState(virtual_key as i32) as u16 & 0x8000 != 0 }
     }
 
     /// A bound key went down or came up, on the hook thread, with the
@@ -1923,8 +2051,7 @@ mod windows {
     fn event(code: u32, down: bool, virtual_key: Option<u32>) {
         HOOKED.with_borrow_mut(|hooked| {
             let Some(Hooked {
-                matcher,
-                sink,
+                bindings,
                 timer,
                 seen,
                 ..
@@ -1932,25 +2059,19 @@ mod windows {
             else {
                 return;
             };
-            let out = &mut |action, down| sink.act(action, down);
-            if down {
-                // The hook runs before Windows notes the key down, so a key
-                // held here that Windows has up lost its key-up, as when the
-                // secure desktop took the keys; a repeat's reads down.
-                if matcher.is_held(code) && !key_down(seen, code) {
-                    matcher.key(code, false, out);
+            bindings.with(|matcher, out| {
+                if !matcher.bound(code) {
+                    return;
                 }
-                if let Some(virtual_key) = virtual_key {
+                if down && let Some(virtual_key) = virtual_key {
                     match seen.iter_mut().find(|(seen, _)| *seen == code) {
                         Some(entry) => entry.1 = virtual_key,
                         None => seen.push((code, virtual_key)),
                     }
                 }
-                // The other keys of a combination, likewise.
-                matcher.resync(Some(code), |code| key_down(seen, code), out);
-            }
-            matcher.key(code, down, out);
-            timing(matcher, timer);
+                matcher.key(code, down, out);
+                timing(matcher, timer);
+            });
         });
     }
 
@@ -1973,8 +2094,7 @@ mod windows {
     fn check_held() {
         HOOKED.with_borrow_mut(|hooked| {
             let Some(Hooked {
-                matcher,
-                sink,
+                bindings,
                 timer,
                 seen,
                 ..
@@ -1982,11 +2102,40 @@ mod windows {
             else {
                 return;
             };
-            matcher.resync(None, |code| key_down(seen, code), &mut |action, down| {
-                sink.act(action, down)
+            bindings.with(|matcher, out| {
+                matcher.resync(None, |code| key_down(seen, code), out);
+                timing(matcher, timer);
             });
-            timing(matcher, timer);
         });
+    }
+
+    fn handle_keyboard(key: &KBDLLHOOKSTRUCT, down: bool) {
+        if let Some(scancode) = code(key) {
+            event(scancode, down, Some(key.vkCode));
+        } else if down {
+            log(key, None);
+        }
+    }
+
+    // Only the window with the winit keybind handler owns foreground input.
+    // Detached video and other windows still use the global hook.
+    fn own_foreground() -> bool {
+        let window = FOCUS_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: this only reads the current foreground window.
+        window != 0 && unsafe { GetForegroundWindow() as isize == window }
+    }
+
+    fn post_input(kind: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+        let thread = HOOKED.with_borrow(|hooked| hooked.as_ref().and_then(|hooked| hooked.thread));
+        let Some(thread) = thread else {
+            return false;
+        };
+        if !own_foreground() {
+            // SAFETY: these messages carry only copied numeric keyboard or
+            // mouse fields. Posting doesn't wait for the recipient.
+            unsafe { PostThreadMessageW(thread, kind, wparam, lparam) };
+        }
+        true
     }
 
     /// Logs a few key events at debug level that might be a bound key: a
@@ -2028,19 +2177,10 @@ mod windows {
                 _ => None,
             };
             if let Some(down) = down {
-                let scancode = self::code(key);
-                let bound = scancode.is_some_and(|scancode| {
-                    HOOKED.with_borrow(|hooked| {
-                        hooked
-                            .as_ref()
-                            .is_some_and(|hooked| hooked.matcher.bound(scancode))
-                    })
-                });
-                if down && !bound {
-                    log(key, scancode);
-                }
-                if let (Some(scancode), true) = (scancode, bound) {
-                    event(scancode, down, Some(key.vkCode));
+                let packed = (key.scanCode as usize) << 16 | (key.vkCode as usize & 0xffff);
+                let flags = key.flags as LPARAM | if down { 0x100 } else { 0 };
+                if !post_input(KEY_INPUT, packed, flags) {
+                    handle_keyboard(key, down);
                 }
             }
         }
@@ -2068,7 +2208,9 @@ mod windows {
                 WM_XBUTTONUP => Some(false),
                 _ => None,
             };
-            if let (Some(button), Some(down)) = (button, down) {
+            if let (Some(button), Some(down)) = (button, down)
+                && !post_input(MOUSE_INPUT, button as WPARAM, down as LPARAM)
+            {
                 event(button, down, None);
             }
         }
@@ -2081,8 +2223,8 @@ mod windows {
     #[cfg(test)]
     fn hooked_here(matcher: Matcher, sink: Sink) {
         HOOKED.set(Some(Hooked {
-            matcher,
-            sink,
+            bindings: Bindings::new(matcher, sink),
+            thread: None,
             timer: 0,
             seen: Vec::new(),
             virtual_keys: Vec::new(),
@@ -2205,6 +2347,63 @@ mod windows {
         }
 
         #[test]
+        fn shared_matcher_fires_once_and_handles_loss_of_global_input() {
+            let (sink, toggles) = sink();
+            let bindings =
+                Bindings::new(Matcher::new(&[watched(Action::ToggleMute, &[0x23])]), sink);
+            let focus = bindings.clone();
+            bindings.with(|matcher, out| matcher.key(0x23, true, out));
+            focus.with(|matcher, out| matcher.key(0x23, true, out));
+            focus.with(|matcher, out| matcher.key(0x23, false, out));
+            assert_eq!(*toggles.lock().unwrap(), [Action::ToggleMute]);
+
+            // The window still speaks to the matcher when the global hook drops.
+            focus.with(|matcher, out| matcher.key(0x23, true, out));
+            focus.with(|matcher, out| matcher.key(0x23, false, out));
+            assert_eq!(*toggles.lock().unwrap(), [Action::ToggleMute; 2]);
+
+            bindings.stop();
+            focus.with(|matcher, out| matcher.key(0x23, true, out));
+            assert_eq!(*toggles.lock().unwrap(), [Action::ToggleMute; 2]);
+        }
+
+        #[test]
+        fn losing_window_focus_lets_go_of_temporary_mute() {
+            let _talk = TALK_STATE.lock().unwrap();
+            let (sink, toggles) = sink();
+            let bindings = Bindings::new(
+                Matcher::new(&[
+                    watched(Action::PushToMute, &[0x23]),
+                    watched(Action::ToggleMute, &[0x24]),
+                ]),
+                sink,
+            );
+            bindings.with(|matcher, out| {
+                matcher.key(0x23, true, out);
+                matcher.key(0x24, true, out);
+            });
+            assert!(yapfast_core::push_to_talk::muting());
+            bindings.with(Matcher::release_holds);
+            bindings.with(|matcher, out| {
+                matcher.key(0x23, true, out);
+                matcher.key(0x24, true, out);
+            });
+            assert!(!yapfast_core::push_to_talk::muting());
+            assert_eq!(*toggles.lock().unwrap(), [Action::ToggleMute]);
+
+            bindings.with(|matcher, out| {
+                matcher.key(0x23, false, out);
+                matcher.key(0x24, false, out);
+                matcher.key(0x23, true, out);
+                matcher.key(0x24, true, out);
+            });
+            assert!(yapfast_core::push_to_talk::muting());
+            assert_eq!(*toggles.lock().unwrap(), [Action::ToggleMute; 2]);
+            bindings.stop();
+            assert!(!yapfast_core::push_to_talk::muting());
+        }
+
+        #[test]
         fn the_window_records_mouse_4_and_5() {
             use slint::winit_030::winit::event::MouseButton;
 
@@ -2323,8 +2522,10 @@ mod windows {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let hook = Hook::start(
-                Matcher::new(&[watched(Action::PushToTalk, &[MOUSE_4])]),
-                sink().0,
+                Bindings::new(
+                    Matcher::new(&[watched(Action::PushToTalk, &[MOUSE_4])]),
+                    sink().0,
+                ),
                 Arc::new(|_| {}),
             )
             .expect("no hook");
@@ -2350,11 +2551,13 @@ mod windows {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let (sink, toggles) = sink();
             let hook = Hook::start(
-                Matcher::new(&[
-                    watched(Action::PushToTalk, &[0x2F]),       // V
-                    watched(Action::ToggleMute, &[0x1D, 0x32]), // Ctrl+M
-                ]),
-                sink,
+                Bindings::new(
+                    Matcher::new(&[
+                        watched(Action::PushToTalk, &[0x2F]),       // V
+                        watched(Action::ToggleMute, &[0x1D, 0x32]), // Ctrl+M
+                    ]),
+                    sink,
+                ),
                 Arc::new(|_| {}),
             )
             .expect("no hook");
@@ -2739,15 +2942,24 @@ mod tests {
                 keys: space,
             },
         ]);
-        assert!(!tracker.tracks_key(LEFT_CTRL, true), "modifier alone does not fire");
+        assert!(
+            !tracker.tracks_key(LEFT_CTRL, true),
+            "modifier alone does not fire"
+        );
         assert!(tracker.tracks_key(0x25, true), "chord completion matches");
-        assert!(tracker.tracks_key(0x25, true), "repeat while active still matches");
+        assert!(
+            tracker.tracks_key(0x25, true),
+            "repeat while active still matches"
+        );
         assert!(!tracker.tracks_key(0x25, false));
         assert!(!tracker.tracks_key(LEFT_CTRL, false));
 
         assert!(tracker.tracks_key(0x39, true));
         pause(true);
-        assert!(!tracker.tracks_key(0x39, true), "paused repeat suppresses match");
+        assert!(
+            !tracker.tracks_key(0x39, true),
+            "paused repeat suppresses match"
+        );
         pause(false);
         assert!(!tracker.tracks_key(0x39, false));
     }
@@ -2756,8 +2968,7 @@ mod tests {
     #[test]
     fn windows_scancode_keeps_right_shift_and_falls_back() {
         use windows_sys::Win32::UI::{
-            Input::KeyboardAndMouse::VK_RSHIFT,
-            WindowsAndMessaging::LLKHF_EXTENDED,
+            Input::KeyboardAndMouse::VK_RSHIFT, WindowsAndMessaging::LLKHF_EXTENDED,
         };
         assert_eq!(
             windows::normalize_scancode(0x36, LLKHF_EXTENDED, u32::from(VK_RSHIFT), 0, 0),
@@ -2767,10 +2978,7 @@ mod tests {
             windows::normalize_scancode(0, LLKHF_EXTENDED, u32::from(VK_RSHIFT), 0xE036, 0),
             Some(0x36)
         );
-        assert_eq!(
-            windows::normalize_scancode(0, 0, 0x41, 0, 0x1E),
-            Some(0x1E)
-        );
+        assert_eq!(windows::normalize_scancode(0, 0, 0x41, 0, 0x1E), Some(0x1E));
         assert_eq!(windows::normalize_scancode(0, 0, 0, 0, 0), None);
     }
 

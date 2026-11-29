@@ -686,7 +686,10 @@ impl Application {
         self.state.custom_status = None;
         self.state.discord_show_game = false;
         self.state.discord_playing = None;
-        self.state.discord_presence_preview = Default::default();
+        #[cfg(feature = "discord")]
+        {
+            self.state.discord_presence_preview = Default::default();
+        }
         self.state.join_sounds.clear();
         self.state.sound_catalog = None;
         let mut effects = Vec::new();

@@ -1,11 +1,11 @@
 // Dialogs a Discord server's, category's or channel's menu opens.
 import { StatusDot } from "rail.slint";
 import { ScrollView } from "scrollview.slint";
-import { Theme, Label, Middle, Popup } from "theme.slint";
+import { Theme, ThemeStyle, Label, Middle, Popup, MenuSurface, I18n } from "theme.slint";
 import { ActionButton, Avatar, IconButton, MenuItem, TextField, Motion, StatusText, ServerTagChip, PictureStore, StyledName, NameStyleRow, AccountLook, Nameplate } from "controls.slint";
 import { Choices, Picker, UnsavedBar } from "settings.slint";
 import { NameStyles } from "controls.slint";
-import { ProfileData, ProfileHeading, ProfileTitle, ProfileTheme, MemberSince, ActivityCard, ActivityRow, ProfileBadge, ProfileBadgeRow, BoardCard, WishlistCard } from "people.slint";
+import { ProfileData, ProfileHeading, ProfileTitle, ProfileTheme, MemberSince, ActivityCard, ActivityRow, ProfileBadge, ProfileBadgeRow, BoardCard, ShowcasePicture, WishlistCard } from "people.slint";
 
 // What an invite dialog shows: whom it invites where, and the link once
 // Discord made it.
@@ -40,10 +40,16 @@ export component InviteDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(460px, root.width - 48px); height: invite-content.preferred-height;
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: max(1px, ThemeStyle.border-width); border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
         accessible-label: root.prompt.title;
         TouchArea { }
@@ -57,23 +63,23 @@ export component InviteDialog inherits Rectangle {
                 padding: 20px; spacing: 12px;
                 HorizontalLayout {
                     Text { text: root.prompt.title; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                    IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; clicked => { root.close(); } }
+                    IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close(); } }
                 }
                 if root.prompt.detail != "": Label { text: root.prompt.detail; }
-                Text { text: "INVITE LINK"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                Text { text: I18n.t("INVITE LINK", "ССЫЛКА-ПРИГЛАШЕНИЕ"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 Rectangle {
                     height: 44px; border-radius: 8px; background: Theme.sunken;
                     HorizontalLayout {
                         padding-left: 12px; padding-right: 4px; spacing: 8px;
                         Text {
-                            text: root.prompt.making ? "Making a link..." : root.prompt.link;
+                            text: root.prompt.making ? I18n.t("Making a link...", "Создание ссылки...") : root.prompt.link;
                             color: root.prompt.making ? Theme.muted : Theme.text; font-size: 15px;
                             vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
                         }
                         VerticalLayout {
                             alignment: center;
                             ActionButton {
-                                text: root.copied ? "Copied" : "Copy"; primary: !root.copied;
+                                text: root.copied ? I18n.t("Copied", "Скопировано") : I18n.t("Copy", "Копировать"); primary: !root.copied;
                                 enabled: root.prompt.link != "";
                                 clicked => { root.copy(root.prompt.link); root.copied-link = root.prompt.link; }
                             }
@@ -82,21 +88,21 @@ export component InviteDialog inherits Rectangle {
                 }
                 if root.prompt.note != "": Label { text: root.prompt.note; }
                 if root.prompt.error != "": Text { text: root.prompt.error; color: Theme.danger; font-size: 14px; wrap: word-wrap; }
-                Text { text: "EXPIRE AFTER"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                Text { text: I18n.t("EXPIRE AFTER", "СРОК ДЕЙСТВИЯ"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 Choices {
-                    label: "Expire after"; options: ["30 min", "1 hr", "6 hr", "12 hr", "1 day", "7 days", "Never"];
+                    label: I18n.t("Expire after", "Срок действия"); options: I18n.ru ? ["30 мин", "1 ч", "6 ч", "12 ч", "1 день", "7 дней", "Бессрочно"] : ["30 min", "1 hr", "6 hr", "12 hr", "1 day", "7 days", "Never"];
                     current <=> root.age;
                 }
-                Text { text: "MAX NUMBER OF USES"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                Text { text: I18n.t("MAX NUMBER OF USES", "МАКС. ЧИСЛО ИСПОЛЬЗОВАНИЙ"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 Choices {
-                    label: "Max number of uses"; options: ["No limit", "1", "5", "10", "25", "50", "100"];
+                    label: I18n.t("Max number of uses", "Максимум использований"); options: I18n.ru ? ["Без ограничений", "1", "5", "10", "25", "50", "100"] : ["No limit", "1", "5", "10", "25", "50", "100"];
                     current <=> root.uses;
                 }
                 HorizontalLayout {
                     alignment: end; spacing: 8px; padding-top: 4px;
-                    ActionButton { text: "Done"; ghost: true; clicked => { root.close(); } }
+                    ActionButton { text: I18n.t("Done", "Готово"); ghost: true; clicked => { root.close(); } }
                     ActionButton {
-                        text: "Generate a new link"; enabled: !root.prompt.making;
+                        text: I18n.t("Generate a new link", "Создать новую ссылку"); enabled: !root.prompt.making;
                         clicked => { root.remake(root.age, root.uses); }
                     }
                 }
@@ -145,10 +151,16 @@ export component JoinDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(440px, root.width - 48px); height: join-content.preferred-height;
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: max(1px, ThemeStyle.border-width); border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
         accessible-label: root.prompt.title;
         TouchArea { }
@@ -162,14 +174,14 @@ export component JoinDialog inherits Rectangle {
                 padding: 20px; spacing: 12px;
                 HorizontalLayout {
                     Text { text: root.prompt.title; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                    IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; clicked => { root.close(); } }
+                    IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close(); } }
                 }
-                if root.prompt.field: Label { text: "Paste an invite link or code to join a server you were invited to."; }
-                if root.prompt.field: Text { text: "INVITE LINK"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                if root.prompt.field: Label { text: I18n.t("Paste an invite link or code to join a server you were invited to.", "Вставьте ссылку-приглашение или код для входа на сервер."); }
+                if root.prompt.field: Text { text: I18n.t("INVITE LINK", "ССЫЛКА-ПРИГЛАШЕНИЕ"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 if root.prompt.field: TextField {
                     init => { self.focus-input(); }
                     min-height: 36px; text-size: 15px; pad: 10px;
-                    placeholder: "https://discord.gg/yapfast"; label: "Invite link";
+                    placeholder: "https://discord.gg/yapfast"; label: I18n.t("Invite link", "Ссылка-приглашение");
                     text <=> root.link;
                     accepted => { if !root.prompt.busy { root.find(root.link); } }
                 }
@@ -190,8 +202,8 @@ export component JoinDialog inherits Rectangle {
                 if root.prompt.error != "": Text { text: root.prompt.error; color: Theme.danger; font-size: 14px; wrap: word-wrap; }
                 HorizontalLayout {
                     alignment: end; spacing: 8px; padding-top: 4px;
-                    ActionButton { text: root.prompt.form || root.prompt.confirm == "" ? "Close" : "Cancel"; ghost: true; clicked => { root.close(); } }
-                    if root.prompt.captcha: ActionButton { text: "Open the captcha again"; clicked => { root.open-captcha(); } }
+                    ActionButton { text: root.prompt.form || root.prompt.confirm == "" ? I18n.t("Close", "Закрыть") : I18n.t("Cancel", "Отмена"); ghost: true; clicked => { root.close(); } }
+                    if root.prompt.captcha: ActionButton { text: I18n.t("Open the captcha again", "Открыть капчу снова"); clicked => { root.open-captcha(); } }
                     if root.prompt.confirm != "": ActionButton {
                         text: root.prompt.confirm; primary: true; enabled: !root.prompt.busy;
                         clicked => {
@@ -236,10 +248,16 @@ export component EventDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(440px, root.width - 48px); height: event-content.preferred-height;
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: max(1px, ThemeStyle.border-width); border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
         accessible-label: root.prompt.title;
         TouchArea { }
@@ -253,7 +271,7 @@ export component EventDialog inherits Rectangle {
                 padding: 20px; spacing: 12px;
                 HorizontalLayout {
                     Text { text: root.prompt.title; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                    IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; clicked => { root.close(); } }
+                    IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close(); } }
                 }
                 if root.prompt.found: Rectangle {
                     border-radius: 8px; background: Theme.sunken;
@@ -270,7 +288,7 @@ export component EventDialog inherits Rectangle {
                 if root.prompt.error != "": Text { text: root.prompt.error; color: Theme.danger; font-size: 14px; wrap: word-wrap; }
                 HorizontalLayout {
                     alignment: end; spacing: 8px; padding-top: 4px;
-                    ActionButton { text: root.prompt.confirm == "" ? "Close" : "Cancel"; ghost: true; clicked => { root.close(); } }
+                    ActionButton { text: root.prompt.confirm == "" ? I18n.t("Close", "Закрыть") : I18n.t("Cancel", "Отмена"); ghost: true; clicked => { root.close(); } }
                     if root.prompt.confirm != "": ActionButton {
                         text: root.prompt.confirm; primary: true; enabled: !root.prompt.busy;
                         clicked => { root.toggle-interest(); }
@@ -311,10 +329,16 @@ export component GiftDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(440px, root.width - 48px); height: gift-content.preferred-height;
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: max(1px, ThemeStyle.border-width); border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
         accessible-label: root.prompt.title;
         TouchArea { }
@@ -328,7 +352,7 @@ export component GiftDialog inherits Rectangle {
                 padding: 20px; spacing: 12px;
                 HorizontalLayout {
                     Text { text: root.prompt.title; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                    IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; clicked => { root.close(); } }
+                    IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close(); } }
                 }
                 if root.prompt.found: Rectangle {
                     border-radius: 8px; background: Theme.sunken;
@@ -343,7 +367,7 @@ export component GiftDialog inherits Rectangle {
                 if root.prompt.error != "": Text { text: root.prompt.error; color: Theme.danger; font-size: 14px; wrap: word-wrap; }
                 HorizontalLayout {
                     alignment: end; spacing: 8px; padding-top: 4px;
-                    ActionButton { text: root.prompt.confirm == "" ? "Close" : "Cancel"; ghost: true; clicked => { root.close(); } }
+                    ActionButton { text: root.prompt.confirm == "" ? I18n.t("Close", "Закрыть") : I18n.t("Cancel", "Отмена"); ghost: true; clicked => { root.close(); } }
                     if root.prompt.confirm != "": ActionButton {
                         text: root.prompt.confirm; primary: true; enabled: !root.prompt.busy;
                         clicked => { if root.prompt.browser { root.open-in-browser(); } else { root.redeem(); } }
@@ -400,10 +424,16 @@ export component OAuthDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(440px, root.width - 48px); height: oauth-content.preferred-height;
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: max(1px, ThemeStyle.border-width); border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
         accessible-label: root.prompt.title;
         TouchArea { }
@@ -417,7 +447,7 @@ export component OAuthDialog inherits Rectangle {
                 padding: 20px; spacing: 12px;
                 HorizontalLayout {
                     Text { text: root.prompt.title; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                    IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; clicked => { root.close(); } }
+                    IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close(); } }
                 }
                 if root.prompt.found: Rectangle {
                     border-radius: 8px; background: Theme.sunken;
@@ -434,10 +464,10 @@ export component OAuthDialog inherits Rectangle {
                 }
                 if root.prompt.warning != "": Text { text: root.prompt.warning; color: Theme.danger; font-size: 14px; font-weight: 700; wrap: word-wrap; }
                 if root.prompt.wants != "": Text { text: root.prompt.wants; color: Theme.text; font-size: 14px; wrap: word-wrap; }
-                if root.prompt.guild-picker || root.prompt.guild-name != "": Text { text: "ADD TO SERVER"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                if root.prompt.guild-picker || root.prompt.guild-name != "": Text { text: I18n.t("ADD TO SERVER", "ДОБАВИТЬ НА СЕРВЕР"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 if root.prompt.guild-picker: Picker {
                     model: root.guilds; chosen: root.guild-chosen; enabled: !root.prompt.busy;
-                    accessible-label: "Add to server";
+                    accessible-label: I18n.t("Add to server", "Добавить на сервер");
                     selected => { root.choose-guild(self.current-index); }
                 }
                 if !root.prompt.guild-picker && root.prompt.guild-name != "": Rectangle {
@@ -456,7 +486,7 @@ export component OAuthDialog inherits Rectangle {
                         VerticalLayout {
                             alignment: center;
                             ActionButton {
-                                text: root.copied-address == root.prompt.address ? "Copied" : "Copy";
+                                text: root.copied-address == root.prompt.address ? I18n.t("Copied", "Скопировано") : I18n.t("Copy", "Копировать");
                                 primary: root.copied-address != root.prompt.address;
                                 clicked => { root.copy(root.prompt.address); root.copied-address = root.prompt.address; }
                             }
@@ -466,7 +496,7 @@ export component OAuthDialog inherits Rectangle {
                 if root.prompt.error != "": Text { text: root.prompt.error; color: Theme.danger; font-size: 14px; wrap: word-wrap; }
                 HorizontalLayout {
                     alignment: end; spacing: 8px; padding-top: 4px;
-                    ActionButton { text: root.prompt.confirm == "" ? "Close" : "Cancel"; ghost: true; clicked => { root.close(); } }
+                    ActionButton { text: root.prompt.confirm == "" ? I18n.t("Close", "Закрыть") : I18n.t("Cancel", "Отмена"); ghost: true; clicked => { root.close(); } }
                     if root.prompt.confirm != "": ActionButton {
                         text: root.prompt.confirm; primary: true; enabled: !root.prompt.busy;
                         clicked => { root.authorize(); }
@@ -521,10 +551,16 @@ export component ChannelDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.6 * root.motion);
     TouchArea { clicked => { root.close(); } }
     Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(460px, root.width - 48px); height: channel-content.preferred-height;
-        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        background: Theme.raised; border-color: Theme.edge; border-width: max(1px, ThemeStyle.border-width); border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
         accessible-label: root.prompt.title;
         TouchArea { }
@@ -539,12 +575,12 @@ export component ChannelDialog inherits Rectangle {
                 padding: 20px; spacing: 12px;
                 HorizontalLayout {
                     Text { text: root.prompt.title; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                    IconButton { icon: @image-url("icons/x.svg"); label: "Close"; size: 28px; glyph: 18px; clicked => { root.close(); } }
+                    IconButton { icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close(); } }
                 }
                 if root.prompt.detail != "": Label { text: root.prompt.detail; }
-                if root.prompt.kinds: Text { text: "CHANNEL TYPE"; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
+                if root.prompt.kinds: Text { text: I18n.t("CHANNEL TYPE", "ТИП КАНАЛА"); color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
                 if root.prompt.kinds: Choices {
-                    label: "Channel type"; options: ["Text", "Voice"];
+                    label: I18n.t("Channel type", "Тип канала"); options: I18n.ru ? ["Текстовый", "Голосовой"] : ["Text", "Voice"];
                     current <=> root.kind;
                 }
                 if root.prompt.named: Text { text: root.prompt.field; color: Theme.muted; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
@@ -583,7 +619,7 @@ export component ChannelDialog inherits Rectangle {
                 HorizontalLayout {
                     alignment: end; spacing: 8px; padding-top: 4px;
                     ActionButton {
-                        text: root.prompt.alternative != "" ? root.prompt.alternative : "Cancel"; ghost: true;
+                        text: root.prompt.alternative != "" ? root.prompt.alternative : I18n.t("Cancel", "Отмена"); ghost: true;
                         clicked => { if root.prompt.alternative != "" { root.alternative(); } else { root.close(); } }
                     }
                     ActionButton {
@@ -723,7 +759,7 @@ export component HoverEdit inherits Rectangle {
 component CustomizeGroup inherits VerticalLayout {
     in property <string> title;
     spacing: 8px;
-    Text { text: root.title; color: Theme.text; font-size: 13px; font-weight: 600; }
+    Text { text: root.title; color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
     @children
 }
 
@@ -775,21 +811,23 @@ component ProfileCustomize inherits Rectangle {
     callback open-style;
     callback open-handle-at(int);
     callback open-link(string);
-    width: 241px;
+    width: 264px;
     background: Theme.panel;
     VerticalLayout {
         Rectangle {
             height: 50px;
-            Text { x: 16px; text: "Main Profile"; color: Theme.text; font-size: 16px; font-weight: 600; vertical-alignment: center; height: 100%; }
+            Text { x: 16px; width: parent.width - 32px; text: I18n.t("Main Profile", "Основной профиль"); color: Theme.text; font-size: 16px; font-weight: 600; vertical-alignment: center; height: 100%; overflow: elide; }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
         }
-        ScrollView {
+        custom-scroll := ScrollView {
             vertical-stretch: 1;
+            content-width: self.visible-width;
             content-height: column.preferred-height;
             column := VerticalLayout {
+                width: custom-scroll.visible-width;
                 padding: 16px; spacing: 16px; alignment: start;
                 CustomizeGroup {
-                    title: "Nameplate";
+                    title: I18n.t("Nameplate", "Плашка профиля");
                     CustomizeCell {
                         height: 42px; enabled: true;
                         clicked => { root.open-link("https://discord.com/shop"); }
@@ -807,7 +845,7 @@ component ProfileCustomize inherits Rectangle {
                     }
                 }
                 CustomizeGroup {
-                    title: "Avatar & Decoration";
+                    title: I18n.t("Avatar & Decoration", "Аватар и украшение");
                     HorizontalLayout {
                         spacing: 8px;
                         CustomizeCell {
@@ -819,13 +857,13 @@ component ProfileCustomize inherits Rectangle {
                             enabled: true;
                             clicked => { root.open-link("https://discord.com/shop"); }
                             if root.data.decoration-url != "": Avatar { width: 64px; height: 64px; size: 64px; initial: root.data.initial; tint: root.data.tint; picture: root.data.picture; decoration-url: root.data.decoration-url; }
-                            if root.data.decoration-url == "" && root.decoration-set: Text { text: "Decoration on"; color: Theme.text; font-size: 13px; }
+                            if root.data.decoration-url == "" && root.decoration-set: Text { text: I18n.t("Decoration on", "Украшение включено"); color: Theme.text; font-size: 13px; }
                             if !root.decoration-set: SlotPlus { }
                         }
                     }
                 }
                 CustomizeGroup {
-                    title: "Display Name Style";
+                    title: I18n.t("Display Name Style", "Стиль отображаемого имени");
                     CustomizeCell {
                         height: 42px; enabled: root.look-enabled;
                         clicked => { root.open-style(); }
@@ -837,7 +875,7 @@ component ProfileCustomize inherits Rectangle {
                     }
                 }
                 CustomizeGroup {
-                    title: "Theme & Banner";
+                    title: I18n.t("Theme & Banner", "Тема и баннер");
                     HorizontalLayout {
                         spacing: 8px;
                         // The card's two colours, top and bottom, each on its handle.
@@ -845,12 +883,12 @@ component ProfileCustomize inherits Rectangle {
                             background: root.data.has-theme ? @linear-gradient(180deg, root.data.theme-primary, root.data.theme-secondary) : Theme.raised;
                             if root.look-enabled: ThemeHandle {
                                 y: 4px; fill: root.data.theme-primary; open: root.open-handle == 1;
-                                accessible-label: "Theme's top colour";
+                                accessible-label: I18n.t("Theme's top colour", "Верхний цвет темы");
                                 clicked => { root.open-handle-at(1); }
                             }
                             if root.look-enabled: ThemeHandle {
                                 y: parent.height - self.height - 4px; fill: root.data.theme-secondary; open: root.open-handle == 2;
-                                accessible-label: "Theme's bottom colour";
+                                accessible-label: I18n.t("Theme's bottom colour", "Нижний цвет темы");
                                 clicked => { root.open-handle-at(2); }
                             }
                         }
@@ -859,24 +897,24 @@ component ProfileCustomize inherits Rectangle {
                             clicked => { root.pick(1); }
                             background: root.data.has-accent ? root.data.accent : Theme.raised;
                             if root.data.banner.width > 0: Image { width: parent.width; height: parent.height; source: root.data.banner; image-fit: cover; }
-                            if root.data.banner.width == 0 && !root.data.has-accent: Text { text: "No banner"; color: Theme.muted; font-size: 13px; }
+                            if root.data.banner.width == 0 && !root.data.has-accent: Text { text: I18n.t("No banner", "Нет баннера"); color: Theme.muted; font-size: 13px; }
                         }
                     }
                 }
                 CustomizeGroup {
-                    title: "Profile Effect & Frame";
+                    title: I18n.t("Profile Effect & Frame", "Эффект и рамка профиля");
                     HorizontalLayout {
                         spacing: 8px;
                         CustomizeCell {
                             enabled: true;
                             clicked => { root.open-link("https://discord.com/shop"); }
-                            if root.effect-set: Text { text: "Effect on"; color: Theme.text; font-size: 13px; }
+                            if root.effect-set: Text { text: I18n.t("Effect on", "Эффект включён"); color: Theme.text; font-size: 13px; }
                             if !root.effect-set: SlotPlus { }
                         }
                         CustomizeCell {
                             enabled: true;
                             clicked => { root.open-link("https://discord.com/shop"); }
-                            if root.frame-set: Text { text: "Frame on"; color: Theme.text; font-size: 13px; }
+                            if root.frame-set: Text { text: I18n.t("Frame on", "Рамка включена"); color: Theme.text; font-size: 13px; }
                             if !root.frame-set: SlotPlus { }
                         }
                     }
@@ -946,7 +984,7 @@ component ColourPopover inherits Rectangle {
     }
     field := TextField {
         x: 10px; y: 194px; width: parent.width - 20px; height: 42px;
-        placeholder: "#rrggbb"; label: "Colour code"; text-size: 14px; border-radius: 10px;
+        placeholder: "#rrggbb"; label: I18n.t("Colour code", "Код цвета"); text-size: 14px; border-radius: 10px;
         edited(text) => { root.load(root.parse-hex(text)); root.chosen(text); }
     }
 }
@@ -978,7 +1016,7 @@ export component ProfileTabs inherits Rectangle {
     property <length> inset: root.profile-view ? 0px : 24px;
     property <length> list-width: self.width - self.inset - 18px;
     property <length> list-height: self.height - self.list-y - 8px;
-    property <string> coming-soon: "Adding more from Yapfast is coming soon.";
+    property <string> coming-soon: I18n.t("Adding more from Yapfast is coming soon.", "Редактирование прямо из Yapfast появится позже.");
     horizontal-stretch: 1;
     preferred-width: 0px;
     min-width: 280px;
@@ -988,7 +1026,7 @@ export component ProfileTabs inherits Rectangle {
             spacing: 0px;
             HorizontalLayout {
                 spacing: 24px; alignment: start;
-                for tab[index] in ["Board", "Activity", "Wishlist"]: HorizontalLayout {
+                for tab[index] in (I18n.ru ? ["Доска", "Активность", "Вишлист"] : ["Board", "Activity", "Wishlist"]): HorizontalLayout {
                     if !root.profile-view || index == 1 || (index == 0 ? root.data.board-tab : root.data.wishlist-tab): VerticalLayout {
                     spacing: 8px;
                     Text {
@@ -1012,16 +1050,16 @@ export component ProfileTabs inherits Rectangle {
         activity-list := VerticalLayout {
             width: activity-scroll.visible-width; padding-right: 14px; padding-bottom: 14px;
             spacing: 10px; alignment: start;
-            Text { text: "Current activity"; color: Theme.secondary; font-size: 13px; font-weight: 600; }
-            if root.activities.length == 0: Text { text: "Nothing going on right now."; color: Theme.muted; font-size: 13px; }
+            Text { text: I18n.t("Current activity", "Текущая активность"); color: Theme.secondary; font-size: 13px; font-weight: 600; }
+            if root.activities.length == 0: Text { text: I18n.t("Nothing going on right now.", "Сейчас ничего не запущено."); color: Theme.muted; font-size: 13px; }
             for activity in root.activities: ActivityCard {
                 activity: activity;
                 open-link(url) => { root.open-link(url); }
             }
-            if root.data.recent.length > 0: ProfileHeading { text: "RECENT ACTIVITY"; }
+            if root.data.recent.length > 0: ProfileHeading { text: I18n.t("RECENT ACTIVITY", "НЕДАВНЯЯ АКТИВНОСТЬ"); }
             for entry in root.data.recent: HorizontalLayout {
                 height: 52px; spacing: 10px;
-                Avatar { size: 44px; initial: entry.initial; picture-url: entry.url; }
+                ShowcasePicture { width: 48px; height: 48px; border-radius: ThemeStyle.activity-radius; background: Theme.field; url: entry.url; label: entry.title; initial: entry.initial; }
                 VerticalLayout {
                     alignment: center;
                     Text { text: entry.title; color: Theme.text; font-weight: 600; overflow: elide; }
@@ -1038,8 +1076,8 @@ export component ProfileTabs inherits Rectangle {
         board := VerticalLayout {
             width: board-scroll.visible-width; padding-right: 14px; padding-bottom: 14px; spacing: 12px; alignment: start;
             if root.data.board-note != "": Text { text: root.data.board-note; color: Theme.secondary; font-size: 13px; wrap: word-wrap; }
-            if root.data.board-note == "" && root.data.widgets.length == 0: Text { text: "Nothing on your board yet."; color: Theme.secondary; font-size: 13px; wrap: word-wrap; }
-            if root.data.widgets.length > 0 && !root.profile-view: Text { text: "Your Widgets"; color: Theme.secondary; font-size: 13px; font-weight: 600; }
+            if root.data.board-note == "" && root.data.widgets.length == 0: Text { text: I18n.t("Nothing on your board yet.", "На доске пока пусто."); color: Theme.secondary; font-size: 13px; wrap: word-wrap; }
+            if root.data.widgets.length > 0 && !root.profile-view: Text { text: I18n.t("Your Widgets", "Ваши виджеты"); color: Theme.secondary; font-size: 13px; font-weight: 600; }
             if root.data.board-note == "" && !root.profile-view: Text { text: root.coming-soon; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
             for widget in root.data.widgets: BoardCard { widget: widget; }
         }
@@ -1055,9 +1093,9 @@ export component ProfileTabs inherits Rectangle {
         content-height: wishlist.preferred-height;
         wishlist := VerticalLayout {
             width: wishlist-scroll.visible-width; padding-right: 14px; padding-bottom: 14px; spacing: 12px; alignment: start;
-            if wishlist-scroll.count > 0: Text { text: wishlist-scroll.count + (wishlist-scroll.count == 1 ? " Item" : " Items"); color: Theme.secondary; font-size: 13px; font-weight: 600; }
+            if wishlist-scroll.count > 0: Text { text: wishlist-scroll.count + " " + I18n.plural(wishlist-scroll.count, "Item", "Items", "элемент", "элемента", "элементов"); color: Theme.secondary; font-size: 13px; font-weight: 600; }
             if root.data.wishlist-note != "": Text { text: root.data.wishlist-note; color: Theme.secondary; font-size: 13px; wrap: word-wrap; }
-            if root.data.wishlist-note == "" && wishlist-scroll.count == 0: Text { text: "Nothing on your wishlist yet."; color: Theme.secondary; font-size: 13px; wrap: word-wrap; }
+            if root.data.wishlist-note == "" && wishlist-scroll.count == 0: Text { text: I18n.t("Nothing on your wishlist yet.", "Список желаний пока пуст."); color: Theme.secondary; font-size: 13px; wrap: word-wrap; }
             if root.data.wishlist-note == "" || wishlist-scroll.count > 0: Text { text: root.coming-soon; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
             if wishlist-scroll.count > 0: Rectangle {
                 height: ceil(wishlist-scroll.count / 2) * (wishlist-scroll.card-height + wishlist-scroll.gap) - wishlist-scroll.gap;
@@ -1097,13 +1135,13 @@ component NameStyleWindow inherits Rectangle {
     callback apply(int, int, string);
     pure callback parse-hex(string) -> color;
     property <[{ id: int, family: string, weight: int, label: string }]> faces: [
-        { id: 11, family: "", weight: 500, label: "Default" }, { id: 12, family: "Tempo", weight: 600, label: "Tempo" }, { id: 3, family: "Sakura", weight: 400, label: "Sakura" }, { id: 4, family: "Jellybean", weight: 400, label: "Jellybean" },
+        { id: 11, family: "", weight: 500, label: I18n.t("Default", "Обычный") }, { id: 12, family: "Tempo", weight: 600, label: "Tempo" }, { id: 3, family: "Sakura", weight: 400, label: "Sakura" }, { id: 4, family: "Jellybean", weight: 400, label: "Jellybean" },
         { id: 6, family: "Modern", weight: 500, label: "Modern" }, { id: 7, family: "Néo-castel", weight: 400, label: "Medieval" }, { id: 8, family: "8Bit", weight: 500, label: "8Bit" }, { id: 10, family: "Sinistre", weight: 548, label: "Vampyre" },
         { id: 13, family: "Monkey Bars", weight: 700, label: "Monkey Bars" }, { id: 14, family: "Mainframe", weight: 700, label: "Mainframe" }, { id: 15, family: "Headbang", weight: 400, label: "Headbang" }, { id: 16, family: "Journal", weight: 700, label: "Journal" },
     ];
     property <[{ id: int, label: string }]> effects: [
-        { id: 1, label: "Solid" }, { id: 2, label: "Gradient" }, { id: 3, label: "Neon" }, { id: 4, label: "Toon" },
-        { id: 5, label: "Pop" }, { id: 8, label: "Gummy" }, { id: 7, label: "Prism" },
+        { id: 1, label: I18n.t("Solid", "Сплошной") }, { id: 2, label: I18n.t("Gradient", "Градиент") }, { id: 3, label: I18n.t("Neon", "Неон") }, { id: 4, label: I18n.t("Toon", "Мультяшный") },
+        { id: 5, label: I18n.t("Pop", "Поп") }, { id: 8, label: I18n.t("Gummy", "Мармелад") }, { id: 7, label: I18n.t("Prism", "Призма") },
     ];
     property <[NamePreset]> solid: [{ key: "f0f0f2", c1: #f0f0f2, c2: #f0f0f2, c3: #f0f0f2, c4: #f0f0f2, c5: #f0f0f2 }, { key: "26e36e", c1: #26e36e, c2: #26e36e, c3: #26e36e, c4: #26e36e, c5: #26e36e }, { key: "1f99ec", c1: #1f99ec, c2: #1f99ec, c3: #1f99ec, c4: #1f99ec, c5: #1f99ec }, { key: "c32cfe", c1: #c32cfe, c2: #c32cfe, c3: #c32cfe, c4: #c32cfe, c5: #c32cfe }, { key: "da034a", c1: #da034a, c2: #da034a, c3: #da034a, c4: #da034a, c5: #da034a }, { key: "f93824", c1: #f93824, c2: #f93824, c3: #f93824, c4: #f93824, c5: #f93824 }, { key: "c6a617", c1: #c6a617, c2: #c6a617, c3: #c6a617, c4: #c6a617, c5: #c6a617 }];
     property <[NamePreset]> neon: [{ key: "6b20ee", c1: #6b20ee, c2: #6b20ee, c3: #6b20ee, c4: #6b20ee, c5: #6b20ee }, { key: "26e36e", c1: #26e36e, c2: #26e36e, c3: #26e36e, c4: #26e36e, c5: #26e36e }, { key: "1f99ec", c1: #1f99ec, c2: #1f99ec, c3: #1f99ec, c4: #1f99ec, c5: #1f99ec }, { key: "c32cfe", c1: #c32cfe, c2: #c32cfe, c3: #c32cfe, c4: #c32cfe, c5: #c32cfe }, { key: "da034a", c1: #da034a, c2: #da034a, c3: #da034a, c4: #da034a, c5: #da034a }, { key: "f93824", c1: #f93824, c2: #f93824, c3: #f93824, c4: #f93824, c5: #f93824 }, { key: "c6a617", c1: #c6a617, c2: #c6a617, c3: #c6a617, c4: #c6a617, c5: #c6a617 }];
@@ -1236,7 +1274,7 @@ component NameStyleWindow inherits Rectangle {
     background: Theme.sidebar; border-radius: 16px;
     drop-shadow-blur: 48px; drop-shadow-color: #000000b3; drop-shadow-offset-y: 16px;
     accessible-role: groupbox;
-    accessible-label: "Change Display Name Style";
+    accessible-label: I18n.t("Change Display Name Style", "Стиль отображаемого имени");
     TouchArea { }
     Rectangle { border-radius: 16px; clip: true;
     VerticalLayout {
@@ -1246,8 +1284,8 @@ component NameStyleWindow inherits Rectangle {
                 width: 424px;
                 VerticalLayout {
                     padding: 24px; spacing: 12px; alignment: start;
-                    Text { text: "Change Display Name Style"; color: Theme.text; font-size: 22px; font-weight: 700; }
-                    Text { text: "Font"; color: Theme.secondary; font-size: 13px; font-weight: 600; }
+                    Text { text: I18n.t("Change Display Name Style", "Стиль отображаемого имени"); color: Theme.text; font-size: 22px; font-weight: 700; }
+                    Text { text: I18n.t("Font", "Шрифт"); color: Theme.secondary; font-size: 13px; font-weight: 600; }
                     Rectangle {
                         height: 3 * 68px + 2 * 8px;
                         for face[index] in root.faces: Rectangle {
@@ -1258,7 +1296,7 @@ component NameStyleWindow inherits Rectangle {
                             border-width: root.font == face.id ? 2px : 0px; border-color: Theme.accent;
                             transform-scale: face-touch.has-hover ? 1.04 : 1;
                             animate transform-scale { duration: 120ms; easing: ease-out; }
-                            accessible-role: button; accessible-label: face.family == "" ? "Usual font" : face.family;
+                            accessible-role: button; accessible-label: face.family == "" ? I18n.t("Usual font", "Обычный шрифт") : face.family;
                             Text { text: "Gg"; font-family: face.family; font-weight: face.weight; font-size: 22px; color: Theme.text; }
                             face-touch := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.font = face.id; } }
                             // Its name, over it while pointed at.
@@ -1270,7 +1308,7 @@ component NameStyleWindow inherits Rectangle {
                             }
                         }
                     }
-                    Text { text: "Effect"; color: Theme.secondary; font-size: 13px; font-weight: 600; }
+                    Text { text: I18n.t("Effect", "Эффект"); color: Theme.secondary; font-size: 13px; font-weight: 600; }
                     Rectangle {
                         height: 2 * 68px + 8px;
                         for item[index] in root.effects: Rectangle {
@@ -1286,14 +1324,14 @@ component NameStyleWindow inherits Rectangle {
                             effect-touch := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.pick-effect(item.id); } }
                         }
                     }
-                    Text { text: "Colour"; color: Theme.secondary; font-size: 13px; font-weight: 600; }
+                    Text { text: I18n.t("Colour", "Цвет"); color: Theme.secondary; font-size: 13px; font-weight: 600; }
                     colour-row := HorizontalLayout {
                         spacing: 8px; alignment: start; height: 40px;
                         if !root.bar-shown: Rectangle {
                             width: 40px; border-radius: 12px;
                             background: hex-touch.has-hover || root.hex-open ? Theme.hover : Theme.raised;
                             animate background { duration: 120ms; }
-                            accessible-role: button; accessible-label: "Your own colour";
+                            accessible-role: button; accessible-label: I18n.t("Your own colour", "Свой цвет");
                             Image { source: @image-url("icons/eyedropper.svg"); width: 16px; colorize: Theme.text; }
                             hex-touch := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.open-handle = 0; root.hex-open = !root.hex-open; root.load-pick(root.paint.c1); } }
                         }
@@ -1312,7 +1350,7 @@ component NameStyleWindow inherits Rectangle {
                                 background: root.parse-hex(root.slot-hex(self.number));
                                 border-width: root.open-handle == self.number ? 3px : 2px; border-color: #ffffff;
                                 drop-shadow-blur: 4px; drop-shadow-color: #00000080;
-                                accessible-role: button; accessible-label: "Colour " + self.number;
+                                accessible-role: button; accessible-label: I18n.t("Colour ", "Цвет ") + self.number;
                                 TouchArea {
                                     mouse-cursor: MouseCursor.pointer;
                                     clicked => {
@@ -1333,7 +1371,7 @@ component NameStyleWindow inherits Rectangle {
                             border-width: root.paint.key == preset.key ? 3px : 0px; border-color: Theme.text;
                             transform-scale: swatch-touch.has-hover ? 1.08 : 1;
                             animate transform-scale { duration: 120ms; easing: ease-out; }
-                            accessible-role: button; accessible-label: "Colour " + preset.key;
+                            accessible-role: button; accessible-label: I18n.t("Colour ", "Цвет ") + preset.key;
                             swatch-touch := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.paint = preset; root.hex-open = false; root.open-handle = 0; } }
                         }
                     }
@@ -1373,7 +1411,7 @@ component NameStyleWindow inherits Rectangle {
                         x: 72px; y: 20px; text: root.name; color: root.sample-ink; font-size: 17px; font-weight: 600;
                         font-family: root.style[0].family;
                     }
-                    Text { x: 72px; y: 46px; text: "does anyone read this?"; color: root.sample-ink; font-size: 15px; }
+                    Text { x: 72px; y: 46px; text: I18n.t("does anyone read this?", "это вообще кто-то читает?"); color: root.sample-ink; font-size: 15px; }
                 }
                 Rectangle {
                     x: 40px; y: 418px; width: 282px; height: 50px; border-radius: 10px;
@@ -1387,18 +1425,18 @@ component NameStyleWindow inherits Rectangle {
                 Rectangle {
                     x: parent.width - self.width - 24px; y: parent.height - 64px; width: 76px; height: 40px; border-radius: 12px;
                     background: #00000059;
-                    for mode[index] in [{ light: false, icon: @image-url("icons/moon.svg"), label: "Dark" }, { light: true, icon: @image-url("icons/sun.svg"), label: "Light" }]: Rectangle {
+                    for mode[index] in [{ light: false, icon: @image-url("icons/moon.svg"), label: I18n.t("Dark", "Тёмный") }, { light: true, icon: @image-url("icons/sun.svg"), label: I18n.t("Light", "Светлый") }]: Rectangle {
                         x: 4px + index * 36px; y: 4px; width: 32px; height: 32px; border-radius: 9px;
                         background: root.light-preview == mode.light ? #ffffff26 : mode-touch.has-hover ? #ffffff14 : transparent;
                         animate background { duration: 120ms; }
-                        accessible-role: button; accessible-label: mode.label + " preview";
+                        accessible-role: button; accessible-label: mode.label + I18n.t(" preview", " фон");
                         Image { source: mode.icon; width: 16px; image-fit: contain; colorize: root.light-preview == mode.light ? #ffffff : #ffffffa6; }
                         mode-touch := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.light-preview = mode.light; } }
                     }
                 }
                 Text {
                     x: 28px; y: parent.height - 72px; width: parent.width - 56px - 92px;
-                    text: "Colours and effects don't show in servers, and may look different across Discord."; color: Theme.muted; font-size: 12px; wrap: word-wrap;
+                    text: I18n.t("Colours and effects don't show in servers, and may look different across Discord.", "Цвета и эффекты не отображаются на серверах и могут выглядеть иначе в клиентах Discord."); color: Theme.muted; font-size: 12px; wrap: word-wrap;
                 }
             }
         }
@@ -1406,7 +1444,7 @@ component NameStyleWindow inherits Rectangle {
         HorizontalLayout {
             padding: 16px; spacing: 8px; alignment: end;
             ActionButton {
-                text: "Surprise Me";
+                text: I18n.t("Surprise Me", "Случайный стиль");
                 clicked => {
                     let tick = floor(animation-tick() / 1ms);
                     root.font = root.faces[mod(tick, root.faces.length)].id;
@@ -1415,13 +1453,13 @@ component NameStyleWindow inherits Rectangle {
                     root.paint = list[mod(floor(tick / 53), list.length)];
                 }
             }
-            ActionButton { text: "Apply"; primary: true; enabled: root.changed-any; clicked => { root.apply(root.font, root.effect, root.paint.key); } }
+            ActionButton { text: I18n.t("Apply", "Применить"); primary: true; enabled: root.changed-any; clicked => { root.apply(root.font, root.effect, root.paint.key); } }
         }
     }
     }
     IconButton {
         x: root.width - self.width - 12px; y: 12px; height: self.width;
-        icon: @image-url("icons/x.svg"); label: "Close";
+        icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть");
         clicked => { root.close(); }
     }
     // Clicking away closes the colour picker.
@@ -1472,7 +1510,7 @@ component NameStyleWindow inherits Rectangle {
         }
         pick-field := TextField {
             x: 10px; y: 194px; width: parent.width - 20px; height: 42px;
-            placeholder: "#rrggbb"; label: "Colour code"; text-size: 14px; border-radius: 10px;
+            placeholder: "#rrggbb"; label: I18n.t("Colour code", "Код цвета"); text-size: 14px; border-radius: 10px;
             edited(text) => {
                 let c = root.parse-hex(text);
                 let hsv = c.to-hsv();
@@ -1517,7 +1555,7 @@ export component ProfileEditorDialog inherits Rectangle {
     property <length> avatar-size: 120px;
     // The main profile's text sits in the middle of its half of the card, as
     // Discord's does, so no gap opens between it and the tabs.
-    property <length> pad: root.prompt.main ? clamp((card.width - 241px * root.side-out) / 2 / 2 - 160px, 32px, 80px) : 24px;
+    property <length> pad: root.prompt.main ? clamp((card.width - 264px * root.side-out) / 2 / 2 - 160px, 32px, 80px) : 24px;
     /// Hide Styles and Show Styles: the left panel gives the card its room.
     property <bool> side-open: root.width >= 800px;
     /// How far the left panel is out, from 0 to 1, as Discord's slides.
@@ -1597,12 +1635,17 @@ export component ProfileEditorDialog inherits Rectangle {
     // the pointer stays put as the bar or the banner colour opens; it rises
     // only to keep its end in the window.
     card := Rectangle {
-        opacity: Popup.opacity(root.motion); transform-scale: Popup.scale(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: root.prompt.main ? min(958px, root.width - 96px) + (min(1199px, root.width - 8px) - min(958px, root.width - 96px)) * root.side-out : min(600px, root.width - 48px); height: min(max(card-content.preferred-height, root.prompt.main ? 798px : 620px), root.height - 48px);
-        y: max(24px, min((root.height - (root.prompt.main ? 798px : 600px)) / 2, root.height - 24px - self.height));
+        y: max(24px, min((root.height - (root.prompt.main ? 798px : 600px)) / 2, root.height - 24px - self.height)) + Popup.lift(root.motion);
         background: root.themed ? @linear-gradient(180deg, root.card-top, root.card-bottom) : Theme.sidebar;
         border-color: Theme.edge; border-width: 1px; border-radius: 12px;
-        drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox;
         accessible-label: root.prompt.title;
         // A click on the card, outside what's being edited, ends the editing.
@@ -1625,9 +1668,9 @@ export component ProfileEditorDialog inherits Rectangle {
                 border-radius: 12px; clip: true;
                 HorizontalLayout {
                     if root.prompt.main: Rectangle {
-                        width: 241px * root.side-out; clip: true;
+                        width: 264px * root.side-out; clip: true;
                     ProfileCustomize {
-                        x: parent.width - 241px; height: parent.height;
+                        x: parent.width - 264px; height: parent.height;
                         data: root.prompt.preview;
                         avatar-enabled: root.avatar-editable; banner-enabled: root.banner-editable;
                         look-enabled: root.prompt.look-enabled; open-handle: root.theme-handle;
@@ -1667,7 +1710,7 @@ export component ProfileEditorDialog inherits Rectangle {
                                         x: parent.width - self.width - 12px; y: 12px; locked: root.banner-locked;
                                     }
                                     if root.prompt.reading == "banner": Text {
-                                        text: "Reading..."; color: #ffffff; font-size: 14px; font-weight: 700;
+                                        text: I18n.t("Reading...", "Чтение..."); color: #ffffff; font-size: 14px; font-weight: 700;
                                     }
                                     banner-touch := TouchArea {
                                         enabled: root.banner-editable || root.banner-locked;
@@ -1675,14 +1718,17 @@ export component ProfileEditorDialog inherits Rectangle {
                                         clicked => { if root.banner-editable { root.banner-clicked(); } }
                                     }
                                     banner-menu := PopupWindow {
-                                        x: parent.width - 236px; y: 56px; width: 180px;
-                                        Rectangle {
+                                        x: parent.width - self.width - 12px; y: 48px;
+                                        width: 180px; height: banner-list.preferred-height + 2px;
+                                        close-policy: PopupClosePolicy.close-on-click-outside;
+                                        banner-actions := MenuSurface {
+                                            width: parent.width; height: parent.height;
                                             background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 8px;
                                             drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
-                                            VerticalLayout {
+                                            banner-list := VerticalLayout {
                                                 padding: 6px; spacing: 2px;
-                                                MenuItem { text: "Change Banner"; icon: @image-url("icons/image.svg"); clicked => { banner-menu.close(); root.pick(1); } }
-                                                MenuItem { text: root.prompt.reset-word + " Banner"; icon: @image-url("icons/x.svg"); danger: true; clicked => { banner-menu.close(); root.reset(1); } }
+                                                MenuItem { build: banner-actions.build; build-position: 0; text: I18n.t("Change Banner", "Сменить баннер"); icon: @image-url("icons/image.svg"); clicked => { banner-menu.close(); root.pick(1); } }
+                                                MenuItem { build: banner-actions.build; build-position: 1; text: root.prompt.reset-word + I18n.t(" Banner", " баннер"); icon: @image-url("icons/x.svg"); danger: true; clicked => { banner-menu.close(); root.reset(1); } }
                                             }
                                         }
                                     }
@@ -1696,7 +1742,7 @@ export component ProfileEditorDialog inherits Rectangle {
                                 if !root.prompt.main: Rectangle {
                                     x: parent.width - self.width - 16px; y: 16px; width: 36px; height: 36px;
                                     IconButton {
-                                        icon: @image-url("icons/x.svg"); label: "Close"; size: 36px; glyph: 18px; radius: 18px;
+                                        icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 36px; glyph: 18px; radius: 18px;
                                         fill: #000000b3; tint: #ffffff;
                                         clicked => { root.request-close(); }
                                     }
@@ -1733,14 +1779,14 @@ export component ProfileEditorDialog inherits Rectangle {
                                         height: thought.preferred-width > 154px ? 54px : 36px;
                                         border-radius: 16px; background: root.bubble; border-color: root.bubble-edge; border-width: 1px;
                                         accessible-role: button;
-                                        accessible-label: root.has-status ? "Change custom status" : "Set a custom status";
+                                        accessible-label: root.has-status ? I18n.t("Change custom status", "Изменить свой статус") : I18n.t("Set a custom status", "Задать свой статус");
                                         // The bump joins the bubble with no line between them.
                                         Rectangle { x: 11px; y: 0px; width: 18px; height: 2px; background: root.bubble; }
                                         VerticalLayout {
                                             alignment: center;
                                             padding-left: 13px; padding-right: 13px;
                                             thought := StatusText {
-                                                text: root.has-status ? root.status-text : "Set a custom status";
+                                                text: root.has-status ? root.status-text : I18n.t("Set a custom status", "Задать свой статус");
                                                 emoji-url: root.has-status ? root.status-emoji : "";
                                                 color: root.has-status ? root.ink : root.ink2; font-size: 14px; wrap: word-wrap; max-height: 40px;
                                             }
@@ -1755,7 +1801,7 @@ export component ProfileEditorDialog inherits Rectangle {
                                     if root.prompt.reading == "avatar": Rectangle {
                                         width: root.avatar-size; height: root.avatar-size; border-radius: root.avatar-size / 2;
                                         background: #00000099;
-                                        Text { text: "Reading..."; color: #ffffff; font-size: 13px; font-weight: 700; }
+                                        Text { text: I18n.t("Reading...", "Чтение..."); color: #ffffff; font-size: 13px; font-weight: 700; }
                                     }
                                     avatar-touch := TouchArea {
                                         enabled: root.ready;
@@ -1763,14 +1809,17 @@ export component ProfileEditorDialog inherits Rectangle {
                                         clicked => { if root.avatar-editable { root.avatar-clicked(); } }
                                     }
                                     avatar-menu := PopupWindow {
-                                        x: 12px; y: parent.height - 4px; width: 180px;
-                                        Rectangle {
+                                        x: 0px; y: -self.height - 6px;
+                                        width: 180px; height: avatar-list.preferred-height + 2px;
+                                        close-policy: PopupClosePolicy.close-on-click-outside;
+                                        avatar-actions := MenuSurface {
+                                            width: parent.width; height: parent.height;
                                             background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 8px;
                                             drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
-                                            VerticalLayout {
+                                            avatar-list := VerticalLayout {
                                                 padding: 6px; spacing: 2px;
-                                                MenuItem { text: "Change Avatar"; icon: @image-url("icons/image.svg"); clicked => { avatar-menu.close(); root.pick(0); } }
-                                                MenuItem { text: root.prompt.reset-word + " Avatar"; icon: @image-url("icons/x.svg"); danger: true; clicked => { avatar-menu.close(); root.reset(0); } }
+                                                MenuItem { build: avatar-actions.build; build-position: 0; text: I18n.t("Change Avatar", "Сменить аватар"); icon: @image-url("icons/image.svg"); clicked => { avatar-menu.close(); root.pick(0); } }
+                                                MenuItem { build: avatar-actions.build; build-position: 1; text: root.prompt.reset-word + I18n.t(" Avatar", " аватар"); icon: @image-url("icons/x.svg"); danger: true; clicked => { avatar-menu.close(); root.reset(0); } }
                                             }
                                         }
                                     }
@@ -1786,7 +1835,7 @@ export component ProfileEditorDialog inherits Rectangle {
                                     padding: 10px; spacing: 10px;
                                     HorizontalLayout {
                                         spacing: 10px;
-                                        Middle { Text { text: "Banner color"; color: Theme.text; font-size: 14px; font-weight: 600; } }
+                                        Middle { Text { text: I18n.t("Banner color", "Цвет баннера"); color: Theme.text; font-size: 14px; font-weight: 600; } }
                                         Middle {
                                             Rectangle {
                                                 width: 28px; height: 28px; border-radius: 6px;
@@ -1799,17 +1848,17 @@ export component ProfileEditorDialog inherits Rectangle {
                                                 init => { self.focus-input(); }
                                                 width: 116px; min-height: 32px; text-size: 14px; pad: 8px;
                                                 fill: root.prompt.colour-wrong ? Theme.danger.with-alpha(0.16) : Theme.raised;
-                                                placeholder: "Default"; label: "Banner color";
+                                                placeholder: I18n.t("Default", "По умолчанию"); label: I18n.t("Banner color", "Цвет баннера");
                                                 text <=> root.colour;
                                                 edited(text) => { root.write(3, text); }
                                                 accepted => { root.colour-open = false; scope.focus(); }
                                             }
                                         }
-                                        if root.prompt.colour-wrong: Middle { Text { text: "Not a colour"; color: Theme.danger; font-size: 13px; } }
+                                        if root.prompt.colour-wrong: Middle { Text { text: I18n.t("Not a colour", "Некорректный цвет"); color: Theme.danger; font-size: 13px; } }
                                         Rectangle { horizontal-stretch: 1; }
                                         if root.colour != "": Middle {
                                             ActionButton {
-                                                small: true; ghost: true; text: "Default";
+                                                small: true; ghost: true; text: I18n.t("Default", "По умолчанию");
                                                 clicked => { root.colour = ""; root.write(3, ""); }
                                             }
                                         }
@@ -1828,7 +1877,7 @@ export component ProfileEditorDialog inherits Rectangle {
                                             border-width: root.colour == swatch.hex ? 2px : swatch-touch.has-hover ? 1px : 0px;
                                             border-color: Theme.text;
                                             accessible-role: button;
-                                            accessible-label: "Banner color " + swatch.hex;
+                                            accessible-label: I18n.t("Banner color ", "Цвет баннера ") + swatch.hex;
                                             accessible-action-default => { root.colour = swatch.hex; root.write(3, swatch.hex); }
                                             swatch-touch := TouchArea {
                                                 mouse-cursor: MouseCursor.pointer;
@@ -1844,13 +1893,13 @@ export component ProfileEditorDialog inherits Rectangle {
                                     if root.editing != 1: HorizontalLayout {
                                         spacing: 6px; alignment: start;
                                         StyledName {
-                                            text: root.prompt.loading ? "Loading..." : root.prompt.preview.name;
+                                            text: root.prompt.loading ? I18n.t("Loading...", "Загрузка...") : root.prompt.preview.name;
                                             styles: root.prompt.preview.name-style; ink: root.ink; font-weight: 700;
                                             font-size: root.prompt.main ? 24px : 26px;
                                             HoverEdit {
                                                 x: -7px; y: (parent.height - self.height) / 2; width: max(136px, parent.width + 14px + 28px); height: 40px;
                                                 enabled: root.ready && root.prompt.name-enabled; pencil: true;
-                                                label: root.prompt.main ? "Edit display name" : "Edit server nickname";
+                                                label: root.prompt.main ? I18n.t("Edit display name", "Изменить отображаемое имя") : I18n.t("Edit server nickname", "Изменить никнейм на сервере");
                                                 clicked => { root.edit(1); }
                                             }
                                         }
@@ -1859,7 +1908,7 @@ export component ProfileEditorDialog inherits Rectangle {
                                         init => { self.focus-input(); }
                                         min-height: 40px; text-size: 22px; pad: 8px;
                                         placeholder: root.prompt.name-placeholder;
-                                        label: root.prompt.main ? "Display name" : "Server nickname";
+                                        label: root.prompt.main ? I18n.t("Display name", "Отображаемое имя") : I18n.t("Server nickname", "Никнейм на сервере");
                                         text <=> root.name;
                                         edited(text) => { root.write(0, text); }
                                         accepted => { root.stop-editing(); }
@@ -1883,8 +1932,8 @@ export component ProfileEditorDialog inherits Rectangle {
                                             min-height: 30px; text-size: 14px; pad: 4px;
                                             enabled: root.ready || root.editing == 2;
                                             fill: self.focused ? Theme.sunken : transparent;
-                                            placeholder: root.prompt.pronouns-fallback != "" ? root.prompt.pronouns-fallback : "Add pronouns";
-                                            label: "Pronouns";
+                                            placeholder: root.prompt.pronouns-fallback != "" ? root.prompt.pronouns-fallback : I18n.t("Add pronouns", "Укажите местоимения");
+                                            label: I18n.t("Pronouns", "Местоимения");
                                             text <=> root.pronouns;
                                             changed focused => {
                                                 if self.focused {
@@ -1902,10 +1951,10 @@ export component ProfileEditorDialog inherits Rectangle {
                                             height: 24px; width: min(tag-row.preferred-width, parent.width - self.x); border-radius: 7px;
                                             background: tag-touch.has-hover ? root.ink.with-alpha(0.12) : root.ink.with-alpha(0.07);
                                             animate background { duration: 120ms; }
-                                            accessible-role: button; accessible-label: "Change server tag";
+                                            accessible-role: button; accessible-label: I18n.t("Change server tag", "Сменить тег сервера");
                                             tag-row := HorizontalLayout {
                                                 padding-left: 7px; padding-right: 10px; spacing: 5px;
-                                                if root.prompt.tag-text == "": Text { text: "Server Tag"; color: root.ink2; font-size: 12px; font-italic: true; vertical-alignment: center; }
+                                                if root.prompt.tag-text == "": Text { text: I18n.t("Server Tag", "Тег сервера"); color: root.ink2; font-size: 12px; font-italic: true; vertical-alignment: center; }
                                                 if root.prompt.tag-text != "": Middle { ServerTagChip { text: root.prompt.tag-text; badge: root.prompt.tag-icon; fill: transparent; } }
                                                 Image { source: @image-url("icons/chevron-down.svg"); width: 14px; image-fit: contain; colorize: root.ink2; }
                                             }
@@ -1913,11 +1962,12 @@ export component ProfileEditorDialog inherits Rectangle {
                                             tag-menu := PopupWindow {
                                                 x: 0px; y: 28px; width: 270px; height: min(290px, 56px + 36px * (root.prompt.server-tags.length + 1));
                                                 close-policy: PopupClosePolicy.close-on-click-outside;
-                                                Rectangle {
+                                                tag-actions := MenuSurface {
+                                                    y: self.slide;
                                                     background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 10px; clip: true;
                                                     VerticalLayout {
                                                         padding: 8px; spacing: 6px;
-                                                        tag-search := TextField { placeholder: "Search"; label: "Search server tags"; text-size: 13px; min-height: 32px; border-radius: 8px; }
+                                                        tag-search := TextField { placeholder: I18n.t("Search", "Поиск"); label: I18n.t("Search server tags", "Поиск тегов сервера"); text-size: 13px; min-height: 32px; border-radius: 8px; }
                                                         ScrollView {
                                                             vertical-stretch: 1;
                                                             content-height: tag-list.preferred-height;
@@ -1926,10 +1976,11 @@ export component ProfileEditorDialog inherits Rectangle {
                                                                 Rectangle {
                                                                     height: 36px; border-radius: 6px;
                                                                     background: none-touch.has-hover ? Theme.hover : transparent;
-                                                                    Text { x: 8px; height: 100%; text: "No Server Tag"; color: Theme.muted; font-size: 13px; font-italic: true; vertical-alignment: center; }
+                                                                    Text { x: 8px; height: 100%; text: I18n.t("No Server Tag", "Без тега сервера"); color: Theme.muted; font-size: 13px; font-italic: true; vertical-alignment: center; }
                                                                     none-touch := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.choose-tag(""); tag-menu.close(); } }
                                                                 }
-                                                                for row in root.prompt.server-tags: Rectangle {
+                                                                for row[index] in root.prompt.server-tags: Rectangle {
+                                                                    opacity: tag-actions.part(index / max(1, root.prompt.server-tags.length - 1), 1);
                                                                     property <bool> found: NameStyles.contains(row.name, tag-search.text) || NameStyles.contains(row.tag, tag-search.text);
                                                                     height: self.found ? 36px : 0px; visible: self.found; border-radius: 6px;
                                                                     background: row-touch.has-hover ? Theme.hover : row.id == root.prompt.tag-chosen-id ? Theme.active : transparent;
@@ -1959,21 +2010,25 @@ export component ProfileEditorDialog inherits Rectangle {
                                 if root.prompt.main: HorizontalLayout {
                                     height: 34px; spacing: 8px; alignment: start;
                                     IconButton {
-                                        label: "Shop"; icon: @image-url("icons/shop.svg");
+                                        label: I18n.t("Shop", "Магазин"); icon: @image-url("icons/shop.svg");
                                         size: 34px; height: self.size; glyph: 18px; radius: 8px; fill: Theme.raised;
                                         clicked => { root.open-link("https://discord.com/shop"); }
                                     }
                                     more-button := IconButton {
-                                        icon: @image-url("icons/ellipsis.svg"); label: "More"; size: 34px; glyph: 18px; radius: 8px; fill: Theme.raised;
+                                        icon: @image-url("icons/ellipsis.svg"); label: I18n.t("More", "Ещё"); size: 34px; glyph: 18px; radius: 8px; fill: Theme.raised;
                                         clicked => { more-menu.show(); }
                                     }
                                     more-menu := PopupWindow {
-                                        x: more-button.x; y: 38px; width: 170px;
-                                        Rectangle {
+                                        x: more-button.x; y: 38px;
+                                        width: 170px; height: more-list.preferred-height + 2px;
+                                        close-policy: PopupClosePolicy.close-on-click-outside;
+                                        more-actions := MenuSurface {
+                                            width: parent.width; height: parent.height;
                                             background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 8px;
-                                            VerticalLayout {
+                                            drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
+                                            more-list := VerticalLayout {
                                                 padding: 6px;
-                                                MenuItem { text: "Copy User ID"; icon: @image-url("icons/copy.svg"); clicked => { root.copy-id(); more-menu.close(); } }
+                                                MenuItem { build: more-actions.build; build-position: 0; text: I18n.t("Copy User ID", "Копировать ID пользователя"); icon: @image-url("icons/copy.svg"); clicked => { root.copy-id(); more-menu.close(); } }
                                             }
                                         }
                                     }
@@ -1987,13 +2042,13 @@ export component ProfileEditorDialog inherits Rectangle {
                                         Middle { Image { source: @image-url("icons/lock.svg"); width: 20px; height: 20px; colorize: Theme.accent; } }
                                         VerticalLayout {
                                             horizontal-stretch: 1; spacing: 2px; alignment: center;
-                                            Text { text: "Make unique profiles for each server"; color: Theme.text; font-size: 14px; font-weight: 700; wrap: word-wrap; }
-                                            Label { text: "Customize your profile for every server, from avatar decorations to bios. Only with Nitro."; }
+                                            Text { text: I18n.t("Make unique profiles for each server", "Настройте отдельный профиль для каждого сервера"); color: Theme.text; font-size: 14px; font-weight: 700; wrap: word-wrap; }
+                                            Label { text: I18n.t("Customize your profile for every server, from avatar decorations to bios. Only with Nitro.", "Отдельный аватар, баннер и описание для каждого сервера. Доступно с Nitro."); }
                                         }
                                         Middle {
                                             ActionButton {
                                                 small: true; primary: true;
-                                                text: root.prompt.upgrade ? "Upgrade Nitro" : "Unlock with Nitro";
+                                                text: root.prompt.upgrade ? I18n.t("Upgrade Nitro", "Улучшить Nitro") : I18n.t("Unlock with Nitro", "Открыть с Nitro");
                                                 clicked => { root.unlock-nitro(); }
                                             }
                                         }
@@ -2004,7 +2059,7 @@ export component ProfileEditorDialog inherits Rectangle {
                                     spacing: 6px;
                                     HorizontalLayout {
                                         spacing: 6px; alignment: start;
-                                        Middle { ProfileHeading { text: root.prompt.main ? "Bio" : "ABOUT ME"; color: root.prompt.main ? root.ink : root.ink3; font-size: root.prompt.main ? 13px : 12px; font-weight: root.prompt.main ? 500 : 700; letter-spacing: root.prompt.main ? 0px : 0.6px; } }
+                                        Middle { ProfileHeading { text: root.prompt.main ? I18n.t("Bio", "О себе") : I18n.t("ABOUT ME", "О СЕБЕ"); color: root.prompt.main ? root.ink : root.ink3; font-size: root.prompt.main ? 13px : 12px; font-weight: root.prompt.main ? 500 : 700; letter-spacing: root.prompt.main ? 0px : 0.6px; } }
                                         if !root.prompt.bio-enabled && !root.prompt.loading: Middle {
                                             Image { source: @image-url("icons/lock.svg"); width: 13px; height: 13px; colorize: root.ink3; }
                                         }
@@ -2032,7 +2087,7 @@ export component ProfileEditorDialog inherits Rectangle {
                                         HoverEdit {
                                             x: 0px; y: 0px;
                                             width: parent.width - (bio-preview.content-height > bio-preview.height ? 22px : 0px);
-                                            enabled: root.ready && root.prompt.bio-enabled; label: "Edit bio"; cursor: MouseCursor.text;
+                                            enabled: root.ready && root.prompt.bio-enabled; label: I18n.t("Edit bio", "Изменить «О себе»"); cursor: MouseCursor.text;
                                             clicked => { root.edit(3); }
                                         }
                                     }
@@ -2062,7 +2117,7 @@ export component ProfileEditorDialog inherits Rectangle {
                                                 font-size: 14px; color: Theme.text;
                                                 selection-background-color: Theme.accent.with-alpha(0.35);
                                                 selection-foreground-color: Theme.text;
-                                                accessible-label: "Bio";
+                                                accessible-label: I18n.t("Bio", "О себе");
                                                 edited => { root.write(2, self.text); }
                                                 cursor-position-changed(position) => {
                                                     if position.y + bio-scroll.content-y < 0px {
@@ -2075,21 +2130,21 @@ export component ProfileEditorDialog inherits Rectangle {
                                             }
                                         }
                                         HorizontalLayout {
-                                            Label { text: "You can use markdown and links if you'd like."; horizontal-stretch: 1; }
+                                            Label { text: I18n.t("You can use markdown and links if you'd like.", "Поддерживаются Markdown и ссылки."); horizontal-stretch: 1; }
                                             Text {
-                                                text: root.prompt.bio-left < 0 ? "Too long by " + (-root.prompt.bio-left) : root.prompt.bio-left + " left";
+                                                text: root.prompt.bio-left < 0 ? I18n.t("Too long by ", "Лишних символов: ") + (-root.prompt.bio-left) : root.prompt.bio-left + I18n.t(" left", " осталось");
                                                 color: root.prompt.bio-left < 0 ? Theme.danger : Theme.muted; font-size: 12px;
                                             }
                                         }
                                     }
                                     if root.editing != 3 && root.prompt.bio-left < 0: Text {
-                                        text: "Too long by " + (-root.prompt.bio-left); color: Theme.danger; font-size: 12px;
+                                        text: I18n.t("Too long by ", "Лишних символов: ") + (-root.prompt.bio-left); color: Theme.danger; font-size: 12px;
                                     }
                                 }
                                 if root.prompt.preview.created != "" || root.prompt.preview.joined != "": VerticalLayout {
                                     spacing: 6px;
                                     // The main profile's in its card's words, a server's as a heading.
-                                    ProfileHeading { text: root.prompt.main ? "Member Since" : "MEMBER SINCE"; color: root.prompt.main ? root.ink : root.ink3; font-size: root.prompt.main ? 13px : 12px; font-weight: root.prompt.main ? 500 : 700; letter-spacing: root.prompt.main ? 0px : 0.6px; }
+                                    ProfileHeading { text: root.prompt.main ? I18n.t("Member Since", "В числе участников") : I18n.t("MEMBER SINCE", "ДАТА ВСТУПЛЕНИЯ"); color: root.prompt.main ? root.ink : root.ink3; font-size: root.prompt.main ? 13px : 12px; font-weight: root.prompt.main ? 500 : 700; letter-spacing: root.prompt.main ? 0px : 0.6px; }
                                     MemberSince {
                                         created: root.prompt.preview.created;
                                         joined: root.prompt.preview.joined;
@@ -2099,7 +2154,7 @@ export component ProfileEditorDialog inherits Rectangle {
                                 }
                                 if root.prompt.main: VerticalLayout {
                                     spacing: 6px;
-                                    ProfileHeading { text: "Connections"; color: root.prompt.main ? root.ink : root.ink3; font-size: root.prompt.main ? 13px : 12px; font-weight: root.prompt.main ? 500 : 700; letter-spacing: root.prompt.main ? 0px : 0.6px; }
+                                    ProfileHeading { text: I18n.t("Connections", "Подключения"); color: root.prompt.main ? root.ink : root.ink3; font-size: root.prompt.main ? 13px : 12px; font-weight: root.prompt.main ? 500 : 700; letter-spacing: root.prompt.main ? 0px : 0.6px; }
                                     for connection in root.prompt.preview.connections: Text {
                                         text: connection.name + (connection.kind == "" ? "" : " · " + connection.kind);
                                         color: root.ink2; font-size: 14px; wrap: word-wrap;
@@ -2109,18 +2164,18 @@ export component ProfileEditorDialog inherits Rectangle {
                                         }
                                     }
                                     Text {
-                                        text: "+  Add Connection"; color: root.ink2; font-size: 14px; font-weight: 500;
+                                        text: I18n.t("+  Add Connection", "+  Добавить подключение"); color: root.ink2; font-size: 14px; font-weight: 500;
                                         TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.open-link("https://discord.com/settings/connections"); } }
                                     }
                                 }
                                 if root.prompt.main: VerticalLayout {
                                     spacing: 6px;
-                                    ProfileHeading { text: "Note (only visible to you)"; color: root.prompt.main ? root.ink : root.ink3; font-size: root.prompt.main ? 13px : 12px; font-weight: root.prompt.main ? 500 : 700; letter-spacing: root.prompt.main ? 0px : 0.6px; }
+                                    ProfileHeading { text: I18n.t("Note (only visible to you)", "Заметка (видна только вам)"); color: root.prompt.main ? root.ink : root.ink3; font-size: root.prompt.main ? 13px : 12px; font-weight: root.prompt.main ? 500 : 700; letter-spacing: root.prompt.main ? 0px : 0.6px; }
                                     Text {
-                                        text: "Click to add a note"; color: root.ink3; font-size: 15px; font-italic: true;
+                                        text: I18n.t("Click to add a note", "Нажмите, чтобы добавить заметку"); color: root.ink3; font-size: 15px; font-italic: true;
                                         HoverEdit {
                                             x: -7px; y: (parent.height - self.height) / 2; width: 281px; height: 28px;
-                                            label: "Add a note"; cursor: MouseCursor.text;
+                                            label: I18n.t("Add a note", "Добавить заметку"); cursor: MouseCursor.text;
                                             clicked => { root.edit-note(); }
                                         }
                                     }
@@ -2134,7 +2189,7 @@ export component ProfileEditorDialog inherits Rectangle {
                         IconButton {
                             x: 16px; y: 6px; height: self.size;
                             icon: root.side-open ? @image-url("icons/styles-open.svg") : @image-url("icons/styles-closed.svg");
-                            label: root.side-open ? "Hide Styles" : "Show Styles";
+                            label: root.side-open ? I18n.t("Hide Styles", "Скрыть стили") : I18n.t("Show Styles", "Показать стили");
                             size: 32px; glyph: 16px; radius: 8px; fill: Theme.raised;
                             clicked => { root.side-open = !root.side-open; }
                         }
@@ -2161,7 +2216,7 @@ export component ProfileEditorDialog inherits Rectangle {
     // The main profile's column runs the whole card, so it closes from the corner.
     if root.prompt.main: IconButton {
         x: card.x + card.width - self.width - 12px; y: card.y + 12px; height: self.width;
-        icon: @image-url("icons/x.svg"); label: "Close"; size: 36px; glyph: 18px;
+        icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 36px; glyph: 18px;
         clicked => { root.request-close(); }
     }
     // A theme colour's picker, beside its tile.

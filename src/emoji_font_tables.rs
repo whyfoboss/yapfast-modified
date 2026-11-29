@@ -654,6 +654,7 @@ mod tests {
 
     /// A font whose one character, U+100000, is a red square in COLRv1: glyph
     /// 1 paints glyph 2's outline, 0.8 em square, in the palette's one color.
+    #[cfg(not(target_os = "windows"))]
     fn colrv1_square() -> Vec<u8> {
         let glyphs = [('\u{100000}', Vec::new())];
         let advance = units(i32::from(STRIKE.advance), &STRIKE);
@@ -723,6 +724,13 @@ mod tests {
     /// Fedora installs only the COLRv1 build of Noto Color Emoji. Skia draws
     /// COLRv1 through FreeType, and the prebuilt Skia made for the system's
     /// FreeType drew nothing; Linux uses the one with Skia's own FreeType.
+    ///
+    /// On Windows, Skia uses DirectWrite and the pinned prebuilt `skia-safe`
+    /// binary only links up to `IDWriteFontFace5` (without `IDWriteFontFace7`
+    /// / `IDWritePaintReader` COLRv1 support); Windows emoji fonts use
+    /// CBDT/CBLC bitmaps instead (covered by
+    /// `custom_emoji::tests::skia_draws_the_glyphs_in_colour`).
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn skia_draws_colrv1_glyphs_in_colour() {
         use skia_safe::{Color, Data, Font, FontMgr, Paint, Point, image::CachingHint, surfaces};
