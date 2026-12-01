@@ -109,6 +109,23 @@ pub const AUDIT_PAGE: usize = 50;
 /// How many posts' messages Discord's client asks a forum for at a time.
 pub const POSTS_PER_ASK: usize = 10;
 
+/// Returned when a rate-limited request declines to block waiting on Discord's
+/// cooldown bucket (e.g., RPC external-asset lookups).
+#[derive(Debug)]
+pub(crate) struct RateLimitedError(pub(crate) std::time::Duration);
+
+impl std::fmt::Display for RateLimitedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Discord rate-limited the request ({}s remaining)",
+            self.0.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for RateLimitedError {}
+
 /// Which of a channel's messages a page holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Span<'a> {
@@ -124,11 +141,28 @@ pub enum Span<'a> {
     Around(&'a str),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct User {
     pub id: String,
     pub username: String,
     pub global_name: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+}
+
+impl User {
+    /// Display name shown in the UI: `global_name` falling back to `username`.
+    pub fn display_name(&self) -> &str {
+        self.global_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.username)
+    }
+
+    /// Avatar CDN URL for this account.
+    pub fn avatar_url(&self) -> String {
+        crate::ready::avatar(&self.id, self.avatar.as_deref())
+    }
 }
 
 /// A file uploaded to Discord's storage, ready to attach to a message.
@@ -261,11 +295,31 @@ impl std::fmt::Display for DiscordError {
 
 impl std::error::Error for DiscordError {}
 
+/// Discord's own message from a refusal JSON body when no numeric `code` was sent.
+#[derive(Debug)]
+struct DiscordMessage(String);
+
+impl std::fmt::Display for DiscordMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DiscordMessage {}
+
 /// The code Discord refused a request with, if it gave one.
 pub fn code(error: &anyhow::Error) -> Option<u64> {
     error
         .downcast_ref::<DiscordError>()
         .map(|refusal| refusal.code)
+}
+
+/// Discord's own message from a refused JSON body, if present.
+pub fn discord_message(error: &anyhow::Error) -> Option<&str> {
+    error
+        .downcast_ref::<DiscordError>()
+        .map(|refusal| refusal.message.as_str())
+        .or_else(|| error.downcast_ref::<DiscordMessage>().map(|m| m.0.as_str()))
 }
 
 /// Whether `error` represents a transport/HTTP client failure rather than a
@@ -323,7 +377,7 @@ const DOWNLOADS: usize = 8;
 impl Api {
     pub fn new(token: String) -> Result<Self> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let http = Client::builder()
+        let http = crate::net::with_proxy(Client::builder())
             .user_agent(client::user_agent())
             .cookie_provider(crate::cookies::jar())
             .connect_timeout(std::time::Duration::from_secs(15))
@@ -372,6 +426,10 @@ impl Api {
     /// Without a login, for linking one.
     pub fn anonymous() -> Result<Self> {
         Self::new(String::new())
+    }
+
+    pub(crate) fn http(&self) -> &Client {
+        &self.http
     }
 
     /// Reads the web client's current build number from its page, as a
@@ -533,15 +591,24 @@ impl Api {
     }
 
     /// Discord's media proxy's names for images a game's Rich Presence gives
-    /// by address, as the desktop client asks for them.
+    /// by address, as the desktop client asks for them. Fails fast when the
+    /// route's rate-limit bucket is already cooling down so artwork lookups do
+    /// not stall presence updates for 12+ seconds.
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) async fn rpc_external_assets(&self, id: &str, urls: &[&str]) -> Result<Value> {
         let path = format!("/applications/{id}/external-assets");
-        self.json(with_json(
-            self.request(Method::POST, &path),
-            &json!({"urls": urls}),
-        ))
-        .await
+        let route = limits::route(&Method::POST, &path);
+        let wait = self.limits.wait_time(&route);
+        if wait > std::time::Duration::from_secs(2) {
+            return Err(anyhow!(RateLimitedError(wait)));
+        }
+        let request = with_json(self.request(Method::POST, &path), &json!({"urls": urls}));
+        let response = self.send_request(request, false).await?;
+        let body = response
+            .bytes()
+            .await
+            .context("could not read Discord's answer")?;
+        serde_json::from_slice(&body).context("could not understand Discord's answer")
     }
 
     /// The images an application uploaded, by name, for its Rich Presence.
@@ -553,7 +620,8 @@ impl Api {
 
     /// Checks whether a resolved `mp:external/...` cover actually loads through
     /// Discord's media proxy, distinguishing missing origin renditions (404/415)
-    /// from transient proxy errors.
+    /// from transient proxy errors. Runs outside `self.downloads` so chat media
+    /// downloads never stall activity cover checks.
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) async fn probe_proxy_image(&self, mp_key: &str) -> crate::rpc::proto::ProxyProbe {
         let Some(url) = crate::activity::asset(None, mp_key) else {
@@ -568,30 +636,38 @@ impl Api {
         if allowed(&small).is_err() {
             return crate::rpc::proto::ProxyProbe::Missing;
         }
-        let Ok(_turn) = self.downloads.acquire().await else {
-            return crate::rpc::proto::ProxyProbe::Transient;
-        };
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.http.get(small.as_ref()).send(),
-        )
-        .await
-        {
-            Ok(Ok(response)) if response.status().is_success() => {
+        const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_800);
+        let classify = |status: StatusCode| {
+            if status.is_success() {
                 crate::rpc::proto::ProxyProbe::Available
+            } else if matches!(
+                status,
+                StatusCode::NOT_FOUND
+                    | StatusCode::GONE
+                    | StatusCode::BAD_REQUEST
+                    | StatusCode::UNSUPPORTED_MEDIA_TYPE
+                    | StatusCode::FORBIDDEN
+            ) {
+                crate::rpc::proto::ProxyProbe::Missing
+            } else {
+                crate::rpc::proto::ProxyProbe::Transient
             }
+        };
+        match tokio::time::timeout(PROBE_TIMEOUT, self.http.head(small.as_ref()).send()).await {
             Ok(Ok(response))
                 if matches!(
                     response.status(),
-                    StatusCode::NOT_FOUND
-                        | StatusCode::GONE
-                        | StatusCode::BAD_REQUEST
-                        | StatusCode::UNSUPPORTED_MEDIA_TYPE
-                        | StatusCode::FORBIDDEN
+                    StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
                 ) =>
             {
-                crate::rpc::proto::ProxyProbe::Missing
+                match tokio::time::timeout(PROBE_TIMEOUT, self.http.get(small.as_ref()).send())
+                    .await
+                {
+                    Ok(Ok(response)) => classify(response.status()),
+                    _ => crate::rpc::proto::ProxyProbe::Transient,
+                }
             }
+            Ok(Ok(response)) => classify(response.status()),
             _ => crate::rpc::proto::ProxyProbe::Transient,
         }
     }
@@ -1623,6 +1699,12 @@ impl Api {
             .await
     }
 
+    /// Current account standing and safety classifications for the signed-in user.
+    pub async fn safety_hub(&self) -> Result<Value> {
+        self.json(self.request(Method::GET, "/safety-hub/@me"))
+            .await
+    }
+
     /// A server's guild object, with its settings.
     pub async fn guild(&self, guild: &str) -> Result<Value> {
         self.json(self.request(Method::GET, &format!("/guilds/{guild}")))
@@ -2575,7 +2657,8 @@ impl Api {
             let body = body(response).await;
             self.limits.limited(&route, &headers, &body);
             let Some(next) = again else {
-                return Err(refusal(status, &body));
+                let wait = self.limits.wait_time(&route);
+                return Err(refusal(status, &body).context(RateLimitedError(wait)));
             };
             tracing::warn!(
                 route,
@@ -2617,11 +2700,16 @@ fn refusal(status: StatusCode, body: &Value) -> anyhow::Error {
     // Discord's own words go in the error's chain, for logs: `{:#}` shows them.
     // The status stays at its root, for callers to tell refusals apart.
     let detail = anyhow::Error::new(Refused(status));
-    let detail = match (body["code"].as_u64(), body["message"].as_str()) {
+    let raw_message = body["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|message| !message.is_empty());
+    let detail = match (body["code"].as_u64(), raw_message) {
         (Some(code), Some(message)) => detail.context(DiscordError {
             code,
             message: message.to_owned(),
         }),
+        (None, Some(message)) => detail.context(DiscordMessage(message.to_owned())),
         _ => detail,
     };
     // A request held back for two-factor authentication carries its ticket.
@@ -2669,6 +2757,38 @@ fn refusal(status: StatusCode, body: &Value) -> anyhow::Error {
         (_, Some(MISSING_PERMISSIONS)) => {
             anyhow!("You don't have permission to do that in this server.")
         }
+        (_, Some(SLOWMODE_RATE_LIMIT)) => match body["retry_after"]
+            .as_f64()
+            .filter(|wait| wait.is_finite() && *wait > 0.0)
+        {
+            Some(wait) => anyhow!(
+                "Slowmode is active in this channel. Try again in {} s.",
+                wait.ceil() as u64
+            ),
+            None => match body["message"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
+                Some(message) => anyhow!("{message}"),
+                None => anyhow!("Slowmode is active in this channel."),
+            },
+        },
+        (_, Some(VERIFY_ACCOUNT)) => {
+            anyhow!("You need to verify your account in Discord before doing that.")
+        }
+        (_, Some(SEND_MESSAGES_TEMPORARILY_DISABLED)) => match body["message"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            Some(message) => anyhow!("Sending messages is temporarily disabled: {message}"),
+            None => anyhow!("Sending messages is temporarily disabled on this account."),
+        },
+        (_, Some(AUTOMOD_BLOCKED)) => match body["message"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            Some(message) => anyhow!("Blocked by AutoMod: {message}"),
+            None => anyhow!("Your message was blocked by AutoMod."),
+        },
         (StatusCode::BAD_REQUEST, Some(INVALID_FORM_BODY)) if form_errors(body).is_some() => {
             anyhow!(form_errors(body).unwrap_or_default())
         }
@@ -2679,9 +2799,14 @@ fn refusal(status: StatusCode, body: &Value) -> anyhow::Error {
         },
         _ => match status {
             StatusCode::UNAUTHORIZED => anyhow!(UNAUTHORIZED),
-            StatusCode::FORBIDDEN => {
-                anyhow!("Discord says you don't have permission to do that here.")
-            }
+            StatusCode::FORBIDDEN => match body["message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+            {
+                Some(message) => anyhow!("Discord refused: {message}"),
+                None => anyhow!("Discord says you don't have permission to do that here."),
+            },
             StatusCode::NOT_FOUND => anyhow!("Discord no longer has that message or channel."),
             StatusCode::PAYLOAD_TOO_LARGE => {
                 anyhow!("Discord says the file is too large for your account.")
@@ -2764,8 +2889,12 @@ const GIFT_SUBSCRIPTION_INCOMPATIBLE: u64 = 100023;
 const GIFT_INVOICE_OPEN: u64 = 100024;
 const INVITES_PAUSED: u64 = 40069;
 const UNKNOWN_EVENT: u64 = 10070;
-const MISSING_PERMISSIONS: u64 = 50013;
+pub const SLOWMODE_RATE_LIMIT: u64 = 20016;
+pub const VERIFY_ACCOUNT: u64 = 40002;
+pub const SEND_MESSAGES_TEMPORARILY_DISABLED: u64 = 40004;
+pub const MISSING_PERMISSIONS: u64 = 50013;
 const INVALID_FORM_BODY: u64 = 50035;
+pub const AUTOMOD_BLOCKED: u64 = 200000;
 
 /// The X-Context-Properties header Discord's client sends: where an action
 /// happened, as base64 JSON.
@@ -3233,5 +3362,50 @@ mod tests {
         ));
         assert!(!super::allowed_redirect("https://evil.example/payload.bin"));
         assert!(!super::allowed_redirect("file:///C:/Windows/win.ini"));
+    }
+
+    #[test]
+    fn send_refusal_codes_preserve_discord_message() {
+        use super::{
+            AUTOMOD_BLOCKED, SEND_MESSAGES_TEMPORARILY_DISABLED, VERIFY_ACCOUNT, code,
+            discord_message, refusal,
+        };
+        use reqwest::StatusCode;
+        let disabled = serde_json::json!({
+            "code": SEND_MESSAGES_TEMPORARILY_DISABLED,
+            "message": "Your account is temporarily restricted from sending messages."
+        });
+        let err = refusal(StatusCode::FORBIDDEN, &disabled);
+        assert_eq!(code(&err), Some(SEND_MESSAGES_TEMPORARILY_DISABLED));
+        assert_eq!(
+            discord_message(&err),
+            Some("Your account is temporarily restricted from sending messages.")
+        );
+
+        let verify = serde_json::json!({
+            "code": VERIFY_ACCOUNT,
+            "message": "You need to verify your account in order to perform this action."
+        });
+        let err = refusal(StatusCode::FORBIDDEN, &verify);
+        assert_eq!(code(&err), Some(VERIFY_ACCOUNT));
+        assert_eq!(
+            discord_message(&err),
+            Some("You need to verify your account in order to perform this action.")
+        );
+
+        let automod = serde_json::json!({
+            "code": AUTOMOD_BLOCKED,
+            "message": "Message blocked by AutoMod."
+        });
+        let err = refusal(StatusCode::BAD_REQUEST, &automod);
+        assert_eq!(code(&err), Some(AUTOMOD_BLOCKED));
+        assert_eq!(discord_message(&err), Some("Message blocked by AutoMod."));
+
+        let fallback = serde_json::json!({});
+        let err = refusal(StatusCode::FORBIDDEN, &fallback);
+        assert!(
+            err.to_string()
+                .contains("don't have permission to do that here")
+        );
     }
 }

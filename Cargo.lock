@@ -11508,7 +11508,7 @@ checksum = "aee1b19627c7c60102ab80d3a9cbe18de90bfe03bfa6c3715447681f0e8c8af6"
 
 [[package]]
 name = "yapfast"
-version = "0.5.0-modified"
+version = "0.5.1-modified"
 dependencies = [
  "anyhow",
  "arboard",
@@ -11629,9 +11629,11 @@ dependencies = [
  "serde_json",
  "serenity-voice-model",
  "sha2 0.10.9",
+ "socket2",
  "sysinfo",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "tracing",
  "tracing-subscriber",

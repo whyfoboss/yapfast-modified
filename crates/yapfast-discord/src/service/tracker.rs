@@ -175,6 +175,8 @@ pub(super) struct Tracker {
     /// whether its settings offer age-restricted commands in DMs.
     nsfw_allowed: bool,
     nsfw_commands_in_dms: bool,
+    /// User flags from `READY` / `USER_UPDATE` (`user.flags`).
+    pub(super) user_flags: u64,
     pub(super) playing: Option<Arc<crate::own_activity::Playing>>,
     /// The soundboard's volume and join sounds, from the settings.
     soundboard_volume: Option<f32>,
@@ -213,6 +215,7 @@ impl Tracker {
             email: ready["user"]["email"].is_string(),
             nsfw_allowed: ready["user"]["nsfw_allowed"].as_bool().unwrap_or_default(),
             nsfw_commands_in_dms: false,
+            user_flags: ready["user"]["flags"].as_u64().unwrap_or_default(),
             servers: ready::servers(ready).into_iter().map(Arc::new).collect(),
             published: HashMap::new(),
             emptied: HashMap::new(),
@@ -639,15 +642,18 @@ impl Tracker {
                 // for none.
                 let email = data.get("email").map_or(self.email, Value::is_string);
                 let nsfw = data["nsfw_allowed"].as_bool().unwrap_or(self.nsfw_allowed);
+                let user_flags = data["flags"].as_u64().unwrap_or(self.user_flags);
                 let changed = premium != self.premium
                     || mfa != self.mfa
                     || email != self.email
                     || nsfw != self.nsfw_allowed
+                    || user_flags != self.user_flags
                     || shown(self) != before;
                 self.premium = premium;
                 self.mfa = mfa;
                 self.email = email;
                 self.nsfw_allowed = nsfw;
+                self.user_flags = user_flags;
                 if changed {
                     self.mark_persistent();
                 }
@@ -1059,6 +1065,10 @@ impl Tracker {
         self.voice
             .get(&(guild.to_owned(), self.me.clone()))
             .and_then(|entry| entry.session.as_deref())
+    }
+
+    pub(super) fn stream_rtc_server(&self, key: &str) -> Option<&str> {
+        self.streams.get(key).map(String::as_str)
     }
 
     /// Whether this account's voice state in `guild` belongs to this
@@ -1780,6 +1790,13 @@ impl Tracker {
             .request
             .then(|| self.previews.get(&private.id).cloned())
             .flatten();
+        let official = !private.group
+            && private
+                .recipients
+                .first()
+                .is_some_and(|user| names.is_official(user));
+        let request = !official && private.request;
+        let spam = !official && private.spam;
         Conversation {
             id: private.id.clone(),
             name: title,
@@ -1800,18 +1817,15 @@ impl Tracker {
                 .then(|| private.recipients.first())
                 .flatten()
                 .and_then(|user| names.server_tag(user).cloned()),
-            official: !private.group
-                && private
-                    .recipients
-                    .first()
-                    .is_some_and(|user| names.is_official(user)),
+            official,
             empty: !private.group
-                && !private.request
+                && !request
+                && !official
                 && self.unreads.last_message(&private.id) == 0,
             group: private.group,
             people: private.recipients.len() + 1,
-            request: private.request,
-            spam: private.spam,
+            request,
+            spam,
             person: (!private.group)
                 .then(|| private.recipients.first().cloned())
                 .flatten(),
@@ -2050,6 +2064,7 @@ impl Tracker {
             listed_online: None,
             viewing: self.viewing.iter().chain(&self.beside).cloned().collect(),
             names: super::SharedNames::new(self.names.clone()),
+            restriction: crate::safety::from_user_flags(self.user_flags),
         }
     }
 }

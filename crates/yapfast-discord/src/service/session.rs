@@ -3,7 +3,7 @@
 
 use std::{
     pin::Pin,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use anyhow::{Result, anyhow};
@@ -14,16 +14,16 @@ use tokio::{
 };
 
 use super::{
-    Live, Request, Snapshot, Status, live::live_events, member_lists::MemberLists,
-    member_search::MemberSearches, now_ms, publisher::Publisher, read_acks::ReadAcks, server,
-    stream_openings::StreamOpenings, tracker::Tracker, voice_join::VoiceJoin,
+    Live, Request, SAFETY_HUB_COOLDOWN, SafetyState, Snapshot, Status, apply_safety_state,
+    live::live_events, member_lists::MemberLists, member_search::MemberSearches, now_ms,
+    publisher::Publisher, read_acks::ReadAcks, server, stream_openings::StreamOpenings,
+    tracker::Tracker, voice_join::VoiceJoin,
 };
 use crate::{
     api::Api,
     cache,
     event::Event,
     gateway::{Closed, Dispatch, Gateway, Reconnects, TooManyIdentifies},
-    member_list::Presence,
     message::{self, Names},
     ready,
     settings::Away,
@@ -57,6 +57,7 @@ pub(super) struct Shared {
     /// kept through reconnecting.
     pub(super) viewing: Option<(String, String)>,
     pub(super) beside: Option<(String, String)>,
+    pub(super) safety: Arc<Mutex<SafetyState>>,
 }
 
 impl Shared {
@@ -277,11 +278,20 @@ async fn connected_session(
     let initial_preview = presence_preview.borrow_and_update().clone();
     if let Some(sent) = initial_preview.sent_presence.as_deref() {
         shared.presence = sent.clone();
-        shared.lists.own_presence(&tracker, Presence::parse(sent));
+        shared.lists.own_presence(&tracker, sent);
     }
     let mut snapshot = tracker.snapshot();
     snapshot.presence_preview = initial_preview;
+    apply_safety_state(&mut snapshot, &shared.safety);
     shared.snapshots.send_replace(Arc::new(snapshot));
+    if needs_safety_hub(tracker.user_flags) {
+        spawn_safety_hub(
+            shared.api.clone(),
+            shared.safety.clone(),
+            shared.snapshots.clone(),
+            tracker.user_flags,
+        );
+    }
     tracing::debug!(target: "yapfast_startup", ms = started.elapsed().as_millis() as u64, "Discord online snapshot published");
     // Discord's client counts every command index out of date in a new
     // session.
@@ -301,9 +311,11 @@ async fn connected_session(
         disabled_games: crate::game_detection::custom_games::subscribe_disabled(),
         queued_presence,
         queued_artwork_pending: false,
-        smtc_supersedes_rpc: shared.music_playback.is_some(),
+        smtc_supersedes_rpc: false,
         waiting_for_rpc: false,
         rpc_catchup: Box::pin(tokio::time::sleep(until(None))),
+        waiting_for_smtc_timeline: false,
+        smtc_timeline_catchup: Box::pin(tokio::time::sleep(until(None))),
         waiting_for_smtc_pause: false,
         smtc_pause_catchup: Box::pin(tokio::time::sleep(until(None))),
         gateway,
@@ -376,6 +388,14 @@ fn trim_startup_heap() {
     }
 }
 
+/// Wait for a connected SoundCloud RPC client to deliver track metadata and cover
+/// after SMTC reports a track switch; ends immediately when matching RPC arrives.
+const RPC_CATCHUP: Duration = Duration::from_millis(500);
+/// Wait for Windows SMTC `Paused` after `soundcloud-rs` clears RPC on pause.
+const SMTC_PAUSE_CATCHUP: Duration = Duration::from_millis(220);
+/// Brief coalesce when SMTC reports a new playing track before its timeline (`duration_ms == 0`).
+const SMTC_TIMELINE_CATCHUP: Duration = Duration::from_millis(150);
+
 /// A connected session, and what it waits on.
 struct Session<'a> {
     gateway: Gateway,
@@ -391,6 +411,8 @@ struct Session<'a> {
     smtc_supersedes_rpc: bool,
     waiting_for_rpc: bool,
     rpc_catchup: Pin<Box<Sleep>>,
+    waiting_for_smtc_timeline: bool,
+    smtc_timeline_catchup: Pin<Box<Sleep>>,
     waiting_for_smtc_pause: bool,
     smtc_pause_catchup: Pin<Box<Sleep>>,
     shared: &'a mut Shared,
@@ -438,7 +460,7 @@ impl Session<'_> {
         loop {
             let done = tokio::select! {
                 () = self.publisher.due(), if self.publisher.stale() => {
-                    self.publisher.publish(&mut self.tracker, &self.shared.lists);
+                    self.publisher.publish(&mut self.tracker, &self.shared.lists, &self.shared.safety);
                     self.quiets_changed();
                     Ok(())
                 }
@@ -456,26 +478,41 @@ impl Session<'_> {
                     self.show_presence().await
                 }
                 () = activity_changed(&mut self.shared.activity) => {
-                    let next_identity = self.shared.activity.borrow().as_deref().and_then(|act| {
-                        (act["type"] == 2
-                            && act["name"]
-                                .as_str()
-                                .is_some_and(|n| n.eq_ignore_ascii_case("SoundCloud")))
-                        .then(|| {
-                            (
-                                act["details"].as_str().unwrap_or_default().to_owned(),
-                                act["state"].as_str().unwrap_or_default().to_owned(),
-                            )
-                        })
-                    });
+                    let (next_identity, rpc_has_end, rpc_artwork_pending) = {
+                        let act_ref = self.shared.activity.borrow();
+                        let act = act_ref.as_deref();
+                        let identity = act.and_then(|act| {
+                            (act["type"] == 2
+                                && act["name"]
+                                    .as_str()
+                                    .is_some_and(|n| n.eq_ignore_ascii_case("SoundCloud")))
+                            .then(|| {
+                                (
+                                    act["details"].as_str().unwrap_or_default().to_owned(),
+                                    act["state"].as_str().unwrap_or_default().to_owned(),
+                                )
+                            })
+                        });
+                        let has_end = act.is_some_and(|act| act["timestamps"]["end"].is_u64());
+                        let art_pending = act.is_some_and(|act| act["_artwork_pending"] == true);
+                        (identity, has_end, art_pending)
+                    };
                     match next_identity {
                         Some(identity) if self.last_rpc_identity.as_ref() != Some(&identity) => {
                             self.last_rpc_identity = Some(identity);
                             self.smtc_supersedes_rpc = false;
                             self.waiting_for_rpc = false;
                             self.waiting_for_smtc_pause = false;
-                            self.gateway.set_presence_pending(false);
-                            self.show_presence().await
+                            if rpc_has_end || rpc_artwork_pending {
+                                self.waiting_for_smtc_timeline = false;
+                            }
+                            if self.waiting_for_smtc_timeline {
+                                self.gateway.set_presence_pending(true);
+                                Ok(())
+                            } else {
+                                self.gateway.set_presence_pending(false);
+                                self.show_presence().await
+                            }
                         }
                         Some(_) if self.waiting_for_rpc => {
                             let matches_music = {
@@ -492,23 +529,38 @@ impl Session<'_> {
                                 self.smtc_supersedes_rpc = false;
                                 self.waiting_for_rpc = false;
                                 self.waiting_for_smtc_pause = false;
-                                self.gateway.set_presence_pending(false);
-                                self.show_presence().await
+                                if rpc_has_end || rpc_artwork_pending {
+                                    self.waiting_for_smtc_timeline = false;
+                                }
+                                if self.waiting_for_smtc_timeline {
+                                    self.gateway.set_presence_pending(true);
+                                    Ok(())
+                                } else {
+                                    self.gateway.set_presence_pending(false);
+                                    self.show_presence().await
+                                }
                             } else {
                                 Ok(())
                             }
                         }
                         Some(_) => {
                             self.waiting_for_smtc_pause = false;
-                            self.show_presence().await
+                            if rpc_has_end || rpc_artwork_pending {
+                                self.waiting_for_smtc_timeline = false;
+                            }
+                            if self.waiting_for_smtc_timeline {
+                                self.gateway.set_presence_pending(true);
+                                Ok(())
+                            } else {
+                                self.show_presence().await
+                            }
                         }
                         None => {
                             self.last_rpc_identity = None;
                             self.waiting_for_rpc = false;
-                            // `soundcloud-rs` clears RPC on pause, which can arrive tens of
-                            // milliseconds ahead of Windows SMTC's `Paused` event. Hold off
-                            // briefly so we publish `Paused on m:ss` directly instead of
-                            // flashing a false clear.
+                            // `soundcloud-rs` clears RPC on pause, which can arrive tens to hundreds of
+                            // milliseconds ahead of Windows SMTC's `Paused` event. Hold off briefly
+                            // so we publish `Paused on m:ss` directly instead of flashing a false clear.
                             let rpc_client_alive = !self.had_soundcloud_rpc_client
                                 || *self.soundcloud_rpc_clients.borrow() > 0;
                             let await_smtc_pause = self.tracker.show_game
@@ -529,11 +581,12 @@ impl Session<'_> {
                                 self.waiting_for_smtc_pause = true;
                                 self.smtc_pause_catchup
                                     .as_mut()
-                                    .reset(Instant::now() + Duration::from_millis(100));
+                                    .reset(Instant::now() + SMTC_PAUSE_CATCHUP);
                                 self.gateway.set_presence_pending(true);
                                 Ok(())
                             } else {
                                 self.waiting_for_smtc_pause = false;
+                                self.waiting_for_smtc_timeline = false;
                                 self.gateway.set_presence_pending(false);
                                 self.show_presence().await
                             }
@@ -542,8 +595,22 @@ impl Session<'_> {
                 }
                 () = self.rpc_catchup.as_mut(), if self.waiting_for_rpc => {
                     self.waiting_for_rpc = false;
-                    self.gateway.set_presence_pending(false);
-                    self.show_presence().await
+                    self.smtc_supersedes_rpc = true;
+                    if self.waiting_for_smtc_timeline {
+                        Ok(())
+                    } else {
+                        self.gateway.set_presence_pending(false);
+                        self.show_presence().await
+                    }
+                }
+                () = self.smtc_timeline_catchup.as_mut(), if self.waiting_for_smtc_timeline => {
+                    self.waiting_for_smtc_timeline = false;
+                    if self.waiting_for_rpc {
+                        Ok(())
+                    } else {
+                        self.gateway.set_presence_pending(false);
+                        self.show_presence().await
+                    }
                 }
                 () = self.smtc_pause_catchup.as_mut(), if self.waiting_for_smtc_pause => {
                     self.waiting_for_smtc_pause = false;
@@ -604,9 +671,7 @@ impl Session<'_> {
                     let preview = presence_preview.borrow_and_update().clone();
                     if let Some(sent) = preview.sent_presence.as_deref() {
                         self.shared.presence = sent.clone();
-                        self.shared
-                            .lists
-                            .own_presence(&self.tracker, Presence::parse(sent));
+                        self.shared.lists.own_presence(&self.tracker, sent);
                     }
                     self.shared.snapshots.send_if_modified(|snapshot| {
                         if snapshot.presence_preview == preview {
@@ -643,7 +708,16 @@ impl Session<'_> {
                     Ok(())
                 }
                 () = self.acks.send_when_due(), if self.acks.waiting() => Ok(()),
-                () = self.streams.timed_out(), if self.streams.waiting() => Ok(()),
+                keys = self.streams.next_due(), if self.streams.waiting() => {
+                    let mut result = Ok(());
+                    for key in keys {
+                        if let Err(error) = self.gateway.watch_stream(&key).await {
+                            result = Err(error);
+                            break;
+                        }
+                    }
+                    result
+                }
                 () = self.join.timed_out(), if self.join.waiting() => Ok(()),
                 event = self.gateway.next() => match event {
                     Ok(event) => self.event(event).await,
@@ -779,9 +853,13 @@ impl Session<'_> {
                     .go_live(gateway, &self.tracker, guild, channel, reply)
                     .await
             }
-            Request::Watch { stream_key, reply } => {
+            Request::Watch {
+                stream_key,
+                reset,
+                reply,
+            } => {
                 self.streams
-                    .watch(gateway, &self.tracker, stream_key, reply)
+                    .watch(gateway, &self.tracker, stream_key, reset, reply)
                     .await
             }
             Request::EndStream { stream_key } => self.streams.end(gateway, &stream_key).await,
@@ -834,31 +912,70 @@ impl Session<'_> {
                             && next.artist == previous.artist
                     });
                 self.shared.music_playback = playback;
-                self.smtc_supersedes_rpc = self.shared.music_playback.is_some();
                 self.waiting_for_smtc_pause = false;
-                let await_rpc = self.tracker.show_game
-                    && self.shared.music_playback.as_ref().is_some_and(|music| {
-                        music.soundcloud_source
-                            && music.start_ms.is_some()
-                            && !music.title.trim().is_empty()
-                            && self.shared.activity.borrow().as_deref().is_some_and(|act| {
-                                act["name"]
-                                    .as_str()
-                                    .is_some_and(|n| n.eq_ignore_ascii_case("SoundCloud"))
-                                    && act["type"] == 2
-                                    && crate::activity::activity(act)
-                                        .is_some_and(|rpc| !music.matches(&rpc))
-                            })
+                let Some(music) = self.shared.music_playback.as_ref() else {
+                    self.smtc_supersedes_rpc = false;
+                    self.waiting_for_rpc = false;
+                    self.waiting_for_smtc_timeline = false;
+                    self.gateway.set_presence_pending(false);
+                    return self.show_presence().await;
+                };
+                let soundcloud_rpc_alive = *self.soundcloud_rpc_clients.borrow() > 0;
+                let (rpc_is_soundcloud, rpc_matches, rpc_has_end) = {
+                    let act_ref = self.shared.activity.borrow();
+                    let is_sc = act_ref.as_deref().is_some_and(|act| {
+                        act["name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case("SoundCloud"))
+                            && act["type"] == 2
                     });
-                // Give RPC one chance to supply the new track and its cover.
-                // Timeline corrections must not extend or restart that wait.
+                    let matches = is_sc
+                        && act_ref
+                            .as_deref()
+                            .and_then(crate::activity::activity)
+                            .is_some_and(|rpc| music.matches(&rpc));
+                    let has_end = act_ref
+                        .as_deref()
+                        .is_some_and(|act| act["timestamps"]["end"].is_u64());
+                    (is_sc, matches, has_end)
+                };
+                let await_rpc = self.tracker.show_game
+                    && music.soundcloud_source
+                    && music.start_ms.is_some()
+                    && !music.title.trim().is_empty()
+                    && (soundcloud_rpc_alive || rpc_is_soundcloud)
+                    && !rpc_matches;
+                if rpc_matches {
+                    self.smtc_supersedes_rpc = false;
+                    self.waiting_for_rpc = false;
+                } else if !await_rpc && music.soundcloud_source && rpc_is_soundcloud {
+                    self.smtc_supersedes_rpc = true;
+                }
+                // When a SoundCloud RPC client is active, RPC owns track metadata/artwork
+                // while SMTC supplies timeline/pause/seek; wake immediately once RPC arrives.
                 if await_rpc && !same_running_track {
+                    self.smtc_supersedes_rpc = false;
                     self.waiting_for_rpc = true;
                     self.rpc_catchup
                         .as_mut()
-                        .reset(Instant::now() + Duration::from_millis(350));
+                        .reset(Instant::now() + RPC_CATCHUP);
                 }
-                if await_rpc && self.waiting_for_rpc {
+                let await_timeline = self.tracker.show_game
+                    && music.start_ms.is_some()
+                    && music.duration_ms == 0
+                    && !music.title.trim().is_empty()
+                    && !(rpc_matches && rpc_has_end);
+                if await_timeline {
+                    if !same_running_track || !self.waiting_for_smtc_timeline {
+                        self.waiting_for_smtc_timeline = true;
+                        self.smtc_timeline_catchup
+                            .as_mut()
+                            .reset(Instant::now() + SMTC_TIMELINE_CATCHUP);
+                    }
+                } else {
+                    self.waiting_for_smtc_timeline = false;
+                }
+                if (await_rpc && self.waiting_for_rpc) || self.waiting_for_smtc_timeline {
                     self.gateway.set_presence_pending(true);
                     Ok(())
                 } else {
@@ -871,6 +988,7 @@ impl Session<'_> {
                 if self.shared.custom_activity != custom {
                     self.shared.custom_activity = custom;
                     self.waiting_for_rpc = false;
+                    self.waiting_for_smtc_timeline = false;
                     self.waiting_for_smtc_pause = false;
                     self.gateway.set_presence_pending(false);
                     self.show_presence().await
@@ -886,7 +1004,9 @@ impl Session<'_> {
                 }
                 if !shown {
                     self.waiting_for_rpc = false;
+                    self.waiting_for_smtc_timeline = false;
                     self.waiting_for_smtc_pause = false;
+                    self.smtc_supersedes_rpc = false;
                     self.last_soundcloud = None;
                     self.gateway.set_presence_pending(false);
                 }
@@ -919,6 +1039,11 @@ impl Session<'_> {
                 }
                 Ok(())
             }
+            Request::SafetyUpdated => {
+                self.publisher
+                    .publish(&mut self.tracker, &self.shared.lists, &self.shared.safety);
+                Ok(())
+            }
         }
     }
 
@@ -948,6 +1073,15 @@ impl Session<'_> {
     async fn event(&mut self, mut dispatch: Dispatch) -> Result<()> {
         self.place_ephemeral(&mut dispatch);
         let (event, data) = (&dispatch.event, &dispatch.data);
+        if *event == Event::StreamDelete
+            && let Some(watch_key) = self.streams.take_reset_delete(data)
+        {
+            if let Some(key) = watch_key {
+                self.tracker.apply(event, data);
+                self.gateway.watch_stream(&key).await?;
+            }
+            return Ok(());
+        }
         // A server update that no join or stream waits for moves one
         // under way.
         let awaited = match event {
@@ -1050,6 +1184,14 @@ impl Session<'_> {
         if *event == Event::UserUpdate {
             self.shared.lists.user_changed(&self.tracker, data);
             let _ = self.shared.live.send(Live::Names);
+            if needs_safety_hub(self.tracker.user_flags) {
+                spawn_safety_hub(
+                    self.shared.api.clone(),
+                    self.shared.safety.clone(),
+                    self.shared.snapshots.clone(),
+                    self.tracker.user_flags,
+                );
+            }
         }
         if !awaited && let Some(moved) = self.tracker.moved(event, data) {
             self.shared.send_live(moved);
@@ -1142,7 +1284,7 @@ impl Session<'_> {
                 .custom_activity
                 .as_ref()
                 .filter(|_| self.tracker.show_game),
-            self.smtc_supersedes_rpc && !self.waiting_for_rpc,
+            self.smtc_supersedes_rpc && !self.waiting_for_rpc && !self.waiting_for_smtc_timeline,
         );
         let shown_activity = presence["activities"]
             .as_array()
@@ -1245,4 +1387,57 @@ fn status_left(tracker: &Tracker) -> Duration {
         .map_or(Duration::from_secs(86_400 * 365), |at| {
             Duration::from_millis(at.saturating_sub(now_ms()))
         })
+}
+
+/// Whether passive `user.flags` indicate a safety notice or restriction that
+/// warrants checking `/safety-hub/@me` for human-readable details.
+fn needs_safety_hub(user_flags: u64) -> bool {
+    user_flags
+        & (crate::safety::HAS_UNREAD_URGENT_MESSAGES
+            | crate::safety::QUARANTINED
+            | crate::safety::DISABLED
+            | crate::safety::DISABLED_SUSPICIOUS_ACTIVITY)
+        != 0
+}
+
+fn spawn_safety_hub(
+    api: Arc<Api>,
+    safety: Arc<Mutex<SafetyState>>,
+    snapshots: watch::Sender<Arc<Snapshot>>,
+    user_flags: u64,
+) {
+    let now = std::time::Instant::now();
+    {
+        let mut guard = safety
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .last_hub_fetch
+            .is_some_and(|at| now.saturating_duration_since(at) < SAFETY_HUB_COOLDOWN)
+        {
+            return;
+        }
+        guard.last_hub_fetch = Some(now);
+    }
+    tokio::spawn(async move {
+        match api.safety_hub().await {
+            Ok(value) => {
+                let parsed = crate::safety::parse_hub(&value, now_ms());
+                {
+                    let mut guard = safety
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.override_restriction = parsed;
+                }
+                snapshots.send_modify(|snapshot| {
+                    let snapshot = Arc::make_mut(snapshot);
+                    snapshot.restriction = crate::safety::from_user_flags(user_flags);
+                    apply_safety_state(snapshot, &safety);
+                });
+            }
+            Err(error) => {
+                tracing::debug!(%error, "safety hub background fetch failed");
+            }
+        }
+    });
 }

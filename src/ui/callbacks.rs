@@ -1089,6 +1089,11 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     bind!(on_close_forward, Action::CloseForward);
     bind!(on_close_switcher, Action::CloseSwitcher);
     bind!(on_dismiss_notice, Action::DismissNotice);
+    bind!(
+        on_dismiss_account_restriction,
+        Action::DismissAccountRestriction
+    );
+    bind!(on_dismiss_composer_error, Action::DismissComposerError);
     bind!(on_close_image, Action::CloseImage);
     {
         let adapter = adapter.clone();
@@ -1284,6 +1289,17 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         value: value.into(),
                     },
                 );
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_open_switcher(move || {
+            if let Some(window) = weak.upgrade()
+                && !window.get_switcher_open()
+            {
+                adapter.borrow_mut().action(&window, Action::ToggleSwitcher);
             }
         });
     }
@@ -1669,6 +1685,94 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         };
         state.borrow_mut().action(&window, action);
     });
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_middle_mark_read(move |id| {
+            let Some(window) = weak.upgrade() else { return };
+            adapter
+                .borrow_mut()
+                .action(&window, Action::MarkRead(id.into()));
+            // Sidebar middle-click marks read without starting sidebar autoscroll,
+            // while leaving timeline middle-click autoscroll untouched.
+            let weak_cancel = weak.clone();
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                if let Some(window) = weak_cancel.upgrade()
+                    && window.global::<Autoscroll>().get_shown()
+                {
+                    window
+                        .window()
+                        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                            position: slint::LogicalPosition::new(0.0, 0.0),
+                            delta_x: 0.0,
+                            delta_y: 0.0,
+                        });
+                }
+            });
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_peek_channel(move |id, x, y| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            if !window.get_peek_channels() {
+                return;
+            }
+            let mut ad = adapter.borrow_mut();
+            let room_id = id.to_string();
+            ad.peek_pending = Some((room_id, x, y));
+            let state = Rc::downgrade(&adapter);
+            let weak = weak.clone();
+            ad.peek_due.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(220),
+                move || {
+                    let (Some(adapter), Some(window)) = (state.upgrade(), weak.upgrade()) else {
+                        return;
+                    };
+                    if !window.get_alt_held() || !window.get_peek_channels() {
+                        return;
+                    }
+                    let pending = adapter.borrow_mut().peek_pending.take();
+                    if let Some((room_id, px, py)) = pending {
+                        window.set_peek_x(px);
+                        window.set_peek_y(py);
+                        adapter
+                            .borrow_mut()
+                            .action(&window, Action::PeekChannel(room_id));
+                    }
+                },
+            );
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_peek_leave(move |id| {
+            let mut ad = adapter.borrow_mut();
+            if ad
+                .peek_pending
+                .as_ref()
+                .is_some_and(|(pending_id, _, _)| pending_id == id.as_str())
+            {
+                ad.peek_due.stop();
+                ad.peek_pending = None;
+            }
+            if ad
+                .app
+                .state
+                .peek
+                .as_ref()
+                .is_some_and(|peek| peek.room == id.as_str())
+                && let Some(window) = weak.upgrade()
+            {
+                ad.action(&window, Action::ClosePeek);
+            }
+        });
+    }
     bind!(on_close_role, Action::CloseRole);
     bind!(on_close_new_dm, Action::CloseNewDm);
     bind!(on_more_results, Action::MoreResults);
@@ -1706,41 +1810,19 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 adapter
                     .borrow_mut()
                     .action(&window, Action::SearchStartAt(position.into()));
-                let active_gen = adapter
-                    .borrow()
-                    .app
-                    .state
-                    .search
-                    .as_ref()
-                    .map(|s| s.generation);
-                if let Some(target_gen) = active_gen {
-                    for delay_ms in [0u64, 30, 100, 250, 500] {
-                        let weak = weak.clone();
-                        let adapter = Rc::downgrade(&adapter);
-                        slint::Timer::single_shot(
-                            std::time::Duration::from_millis(delay_ms),
-                            move || {
-                                let (Some(window), Some(adapter)) =
-                                    (weak.upgrade(), adapter.upgrade())
-                                else {
-                                    return;
-                                };
-                                let current_gen = adapter
-                                    .borrow()
-                                    .app
-                                    .state
-                                    .search
-                                    .as_ref()
-                                    .map(|s| s.generation);
-                                if current_gen == Some(target_gen) {
-                                    window.set_search_jump_settle_tick(
-                                        window.get_search_jump_settle_tick().wrapping_add(1),
-                                    );
-                                }
-                            },
-                        );
-                    }
-                }
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_search_go_page(move |page| {
+            if let Some(window) = weak.upgrade()
+                && page > 0
+            {
+                adapter
+                    .borrow_mut()
+                    .action(&window, Action::SearchPage(page as u32));
             }
         });
     }
@@ -1806,7 +1888,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 }
                 let max_end = end.min(search.results.len());
                 let clamped_start = start.min(max_end);
-                let key = (search.generation, clamped_start, max_end);
+                let key = (
+                    search.generation,
+                    search.page_revision,
+                    clamped_start,
+                    max_end,
+                );
                 if ad.search_viewport_sent == Some(key) {
                     return;
                 }
@@ -2480,6 +2567,88 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             window.set_leaving_link(SharedString::default());
         }
     });
+    bind!(on_open_manage_accounts, Action::OpenManageAccounts);
+    bind!(on_close_manage_accounts, Action::CloseManageAccounts);
+    bind!(on_start_add_account, Action::StartAddAccount);
+    bind!(on_cancel_add_account, Action::CancelAddAccount);
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_switch_discord_account(move |user_id| {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .action(&window, Action::SwitchDiscordAccount(user_id.into()));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_logout_discord_account(move |user_id| {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .action(&window, Action::LogoutDiscordAccount(user_id.into()));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_choose_app_icon(move |mode, theme_id| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().choose_app_icon(&window, mode, &theme_id);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_choose_tray_icon(move |mode, theme_id| {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .choose_tray_icon(&window, mode, &theme_id);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_tray_uses_app_icon_toggled(move |same| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().set_tray_uses_app_icon(&window, same);
+        }
+    });
+    for (tray, bind_fn) in [
+        (
+            false,
+            YapfastWindow::on_pick_custom_app_icon as fn(&YapfastWindow, _),
+        ),
+        (
+            true,
+            YapfastWindow::on_pick_custom_tray_icon as fn(&YapfastWindow, _),
+        ),
+    ] {
+        let state = adapter.clone();
+        bind_fn(window, move || {
+            let weak = Rc::downgrade(&state);
+            state.borrow_mut().dialog(async move {
+                let file = rfd::AsyncFileDialog::new()
+                    .set_title(if tray {
+                        super::i18n::tr("Choose Tray Icon", "Выбор иконки трея")
+                    } else {
+                        super::i18n::tr("Choose Application Icon", "Выбор иконки приложения")
+                    })
+                    .add_filter(
+                        super::i18n::tr("Icons & Images", "Иконки и изображения"),
+                        &["png", "ico", "jpg", "jpeg", "webp"],
+                    )
+                    .pick_file()
+                    .await;
+                if let (Some(file), Some(adapter)) = (file, weak.upgrade()) {
+                    let window = adapter.borrow().window.upgrade();
+                    if let Some(window) = window {
+                        adapter
+                            .borrow_mut()
+                            .apply_picked_icon(&window, tray, file.path());
+                    }
+                }
+            });
+        });
+    }
     let state = adapter.clone();
     let weak = window.as_weak();
     window.on_choose_ui_theme(move |id| {
@@ -2552,6 +2721,247 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             state.borrow_mut().delete_theme(&window);
         }
     });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_appearance_opened(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().ensure_fonts_loaded(&window);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_choose_ui_font(move |index| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().choose_ui_font(&window, index);
+        }
+    });
+    let state = adapter.clone();
+    window.on_pick_custom_font(move || {
+        let weak = Rc::downgrade(&state);
+        state.borrow_mut().dialog(async move {
+            let file = rfd::AsyncFileDialog::new()
+                .set_title(super::i18n::tr("Choose UI Font", "Выбор шрифта интерфейса"))
+                .add_filter(super::i18n::tr("Fonts", "Шрифты"), &["ttf", "otf", "ttc"])
+                .pick_file()
+                .await;
+            if let (Some(file), Some(adapter)) = (file, weak.upgrade())
+                && let Some(window) = adapter.borrow().window.upgrade()
+            {
+                adapter
+                    .borrow_mut()
+                    .apply_picked_font_file(&window, file.path());
+            }
+        });
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_reset_ui_font(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().reset_ui_font(&window);
+        }
+    });
+    let state = adapter.clone();
+    window.on_pick_editor_font(move || pick_editor_media(&state, None));
+    let state = adapter.clone();
+    window.on_pick_editor_sound(move |slot| pick_editor_media(&state, Some(slot)));
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_reset_editor_font(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().reset_theme_font(&window);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_reset_editor_sound(move |slot| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().reset_theme_sound(&window, slot);
+        }
+    });
+    let state = adapter.clone();
+    window.on_play_editor_sound(move |slot| {
+        state.borrow_mut().preview_sound_slot(slot, true);
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_refresh_marketplace(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow().refresh_marketplace_model(&window);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_marketplace_search(move |query| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().marketplace_search(&window, &query);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_review_marketplace_theme(move |id| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().review_marketplace_theme(&window, &id);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_close_marketplace_review(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().close_marketplace_review(&window);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_trial_marketplace_theme(move |id| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().start_theme_trial(&window, &id);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_keep_theme_trial(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().keep_theme_trial(&window);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_cancel_theme_trial(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().cancel_theme_trial(&window);
+        }
+    });
+    for (from_editor, bind_fn) in [
+        (
+            false,
+            YapfastWindow::on_export_current_theme as fn(&YapfastWindow, _),
+        ),
+        (
+            true,
+            YapfastWindow::on_export_editor_theme as fn(&YapfastWindow, _),
+        ),
+    ] {
+        let state = adapter.clone();
+        bind_fn(window, move || {
+            let weak = Rc::downgrade(&state);
+            state.borrow_mut().dialog(async move {
+                let file = rfd::AsyncFileDialog::new()
+                    .set_title(super::i18n::tr("Export Theme JSON", "Экспорт темы JSON"))
+                    .set_file_name("yapfast-theme.json")
+                    .add_filter(super::i18n::tr("Theme JSON", "Тема JSON"), &["json"])
+                    .save_file()
+                    .await;
+                if let (Some(file), Some(adapter)) = (file, weak.upgrade())
+                    && let Some(window) = adapter.borrow().window.upgrade()
+                {
+                    adapter
+                        .borrow_mut()
+                        .export_theme_to_path(&window, file.path(), from_editor);
+                }
+            });
+        });
+    }
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_copy_current_theme(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().copy_current_theme_json(&window);
+        }
+    });
+    let state = adapter.clone();
+    window.on_import_theme_file(move || {
+        let weak = Rc::downgrade(&state);
+        state.borrow_mut().dialog(async move {
+            let file = rfd::AsyncFileDialog::new()
+                .set_title(super::i18n::tr("Import Theme JSON", "Импорт темы JSON"))
+                .add_filter(super::i18n::tr("Theme JSON", "Тема JSON"), &["json"])
+                .pick_file()
+                .await;
+            if let (Some(file), Some(adapter)) = (file, weak.upgrade())
+                && let Some(window) = adapter.borrow().window.upgrade()
+            {
+                adapter
+                    .borrow_mut()
+                    .import_theme_from_file(&window, file.path());
+            }
+        });
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_paste_theme_clipboard(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().paste_theme_clipboard(&window);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_import_theme_from_text(move |raw| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().import_theme_json_str(&window, &raw);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_import_theme_from_url(move |url| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().import_theme_from_url(&window, &url);
+        }
+    });
+    let state = adapter.clone();
+    window.on_theme_author_edited(move |text| {
+        state.borrow_mut().theme_author_edited(&text);
+    });
+    let state = adapter.clone();
+    window.on_theme_description_edited(move |text| {
+        state.borrow_mut().theme_description_edited(&text);
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_theme_base_ui_chosen(move |index| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().theme_base_ui_chosen(&window, index);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_theme_style_override_changed(move |pr, cr, br, pg, compact, dividers| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().theme_style_override_changed(
+                &window,
+                appearance::StyleSliders {
+                    panel_radius: pr,
+                    card_radius: cr,
+                    button_radius: br,
+                    panel_gap: pg,
+                    compact,
+                    dividers,
+                },
+            );
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_reset_theme_style_overrides(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().reset_theme_style_overrides(&window);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_select_theme_colour(move |index| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().select_theme_colour(&window, index);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_theme_colour_hsva_changed(move |index, h, s, v, a| {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .theme_colour_hsva_changed(&window, index, h, s, v, a);
+        }
+    });
     let weak = window.as_weak();
     window.on_call_volumes_changed(move || {
         if let Some(window) = weak.upgrade() {
@@ -2580,10 +2990,32 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let language = layout.apply_language(&window);
         let language_changed = language != previous_language;
         layout.text_size = Some(window.get_text_size());
+        let prev_font_px = layout.effective_message_font_px();
+        let raw_font_px = window.get_message_font_px();
+        let next_font_px = if raw_font_px >= 12 {
+            let clamped = raw_font_px.clamp(12, 24);
+            layout.message_font_px = Some(clamped);
+            window.set_message_font_px(clamped);
+            clamped
+        } else {
+            layout.message_font_px = None;
+            window.set_message_font_px(0);
+            0
+        };
+        let next_scroll = window.get_scroll_speed().clamp(50, 300);
+        layout.scroll_speed = Some(next_scroll);
+        window.set_scroll_speed(next_scroll);
+        SCROLL_SPEED.set(next_scroll);
+        layout.sync_reduced_motion = Some(window.get_sync_reduced_motion());
+        layout.reduced_motion = Some(window.get_reduced_motion());
+        window.set_os_reduced_motion(os_reduced_motion());
+        let font_px_changed = next_font_px != prev_font_px;
         layout.link_previews = Some(window.get_link_previews());
         layout.boost_gems = Some(window.get_boost_gems());
         layout.reply_ping = Some(window.get_reply_ping_default());
         layout.strip_tracking = Some(window.get_strip_tracking());
+        layout.peek_channels = Some(window.get_peek_channels());
+        layout.dm_search_switcher = Some(window.get_dm_search_switcher());
         layout.nameplates = Some(window.get_show_nameplates());
         layout.collapse_long = window.get_collapse_long();
         layout.animate = chosen(&ANIMATES, window.get_animate());
@@ -2615,29 +3047,73 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         layout.notifications = Some(window.get_notifications());
         layout.notification_text = Some(window.get_notification_text());
         layout.flash_taskbar = Some(window.get_flash_taskbar());
+        let prev_taskbar_badge = layout.taskbar_unread_badge.unwrap_or(true);
+        let next_taskbar_badge = window.get_taskbar_unread_badge();
+        layout.taskbar_unread_badge = Some(next_taskbar_badge);
         layout.sound_set = chosen(&SoundSet::ALL, window.get_sound_set());
+        #[cfg(feature = "discord")]
+        {
+            yapfast_core::ring::set_discord_sound_set(layout.sound_set == SoundSet::Discord);
+        }
         layout.sound_volume = Some(window.get_sound_volume().clamp(0, 200) as u8);
         layout.adjust_each_sound = window.get_adjust_each_sound();
         layout.gpu_rendering = window.get_gpu_rendering();
         layout.gpu_encoding = Some(window.get_gpu_encoding());
+        layout.enhanced_live_preview = window.get_enhanced_live_preview();
+        let prev_stream_stats = layout.show_stream_stats;
+        let next_stream_stats = window.get_show_stream_stats();
+        layout.show_stream_stats = next_stream_stats;
         #[cfg(feature = "discord")]
-        yapfast_core::stream_worker::set_hardware_encoding(window.get_gpu_encoding());
+        {
+            yapfast_core::stream_worker::set_hardware_encoding(window.get_gpu_encoding());
+            yapfast_core::stream_worker::set_enhanced_live_preview(layout.enhanced_live_preview);
+        }
         layout.close_to_tray = Some(window.get_close_to_tray());
         layout.multiple_windows = window.get_multiple_windows();
         layout.developer_mode = window.get_developer_mode();
+        layout.start_minimized = window.get_start_minimized();
         adapter.layout.write(&adapter.root);
+        #[cfg(feature = "discord")]
+        if adapter.layout.sound_set == SoundSet::Discord {
+            yapfast_core::sounds::ensure_discord_sounds_cached(
+                &adapter.runtime.handle(),
+                adapter.root.join("discord-sounds"),
+            );
+        }
+        if font_px_changed {
+            adapter.restyle = true;
+            adapter.aside_restyle = true;
+        }
+        if next_taskbar_badge != prev_taskbar_badge {
+            adapter.show_title(&window);
+        }
+        if next_stream_stats != prev_stream_stats {
+            adapter.show_voice(&window);
+        }
         adapter.run_emoji_animations(&window);
         adapter.watch_keybinds(&window);
         let start = window.get_start_on_sign_in();
-        if AUTOSTART.get() && start != autostart::enabled() {
-            match autostart::set(start) {
+        let minimized = window.get_start_minimized();
+        let desired = if !start {
+            autostart::Mode::Off
+        } else if minimized {
+            autostart::Mode::Minimized
+        } else {
+            autostart::Mode::Window
+        };
+        if AUTOSTART.get() && desired != autostart::mode() {
+            match autostart::set(desired) {
                 Ok(()) => {
-                    tracing::info!(start, "starting at sign-in changed");
+                    tracing::info!(?desired, "starting at sign-in changed");
                     window.set_autostart_note(super::autostart_hint(true));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "could not change starting at sign-in");
-                    window.set_start_on_sign_in(!start);
+                    let current = autostart::mode();
+                    window.set_start_on_sign_in(current != autostart::Mode::Off);
+                    if current != autostart::Mode::Off {
+                        window.set_start_minimized(current == autostart::Mode::Minimized);
+                    }
                     window.set_autostart_note(
                         format!(
                             "{}: {error}",
@@ -2667,12 +3143,40 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             (window.get_reply_ping_default(), window.get_strip_tracking());
         adapter.app.dispatch(Action::ReplyPing(reply_ping));
         adapter.app.dispatch(Action::StripTracking(strip_tracking));
+        if !window.get_peek_channels() {
+            adapter.peek_due.stop();
+            adapter.peek_pending = None;
+            let _ = adapter.app.dispatch(Action::ClosePeek);
+            adapter.show_peek(&window);
+        }
+        if window.get_dm_search_switcher() && !window.get_filter().is_empty() {
+            window.set_filter(SharedString::default());
+            adapter.show_sidebar(&window);
+        }
         adapter
             .app
             .dispatch(Action::HideNameplates(!window.get_show_nameplates()));
         adapter.restyle = true;
         if language_changed {
             window.set_ui_themes(theme::ui_theme_cards());
+            window.set_themes(theme::cards(&adapter.layout.custom_themes));
+            adapter.sync_font_ui_state(&window);
+            adapter.sync_editor_base_options(&window);
+            adapter.refresh_marketplace_model(&window);
+            window.set_custom_sounds(adapter.custom_sounds.rows(&adapter.root));
+            window.set_autostart_note(super::autostart_hint(AUTOSTART.get()));
+            window.set_voice_udp_prime_error(
+                super::apply_network_prime(&adapter.layout)
+                    .err()
+                    .unwrap_or_default()
+                    .into(),
+            );
+            window.set_network_proxy_error(
+                super::validate_proxy_text(&window.get_network_proxy())
+                    .err()
+                    .unwrap_or_default()
+                    .into(),
+            );
             adapter.show_title(&window);
             adapter.show_account(&window);
             adapter.show_sidebar(&window);
@@ -2690,6 +3194,45 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         // It refreshes the window, and asks for what the profile switches
         // may now show.
         adapter.action(&window, Action::SetCosmetics(cosmetics));
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_network_prime_changed(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let mut adapter = state.borrow_mut();
+        adapter.layout.voice_udp_prime = window.get_voice_udp_prime();
+        let packets = window.get_voice_udp_prime_packets();
+        adapter.layout.voice_udp_prime_packets = Some(packets.trim().to_owned());
+        let first = window.get_voice_udp_prime_first_packet();
+        let first_trimmed = first.trim();
+        adapter.layout.voice_udp_prime_first_packet =
+            (!first_trimmed.is_empty()).then(|| first_trimmed.to_owned());
+        adapter.layout.voice_udp_prime_delay_ms =
+            Some(window.get_voice_udp_prime_delay_ms().clamp(0, 500) as u32);
+        let err = super::apply_network_prime(&adapter.layout)
+            .err()
+            .unwrap_or_default();
+        window.set_voice_udp_prime_error(err.into());
+        adapter.write_layout_soon();
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_network_proxy_changed(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let mut adapter = state.borrow_mut();
+        let raw = window.get_network_proxy();
+        let trimmed = raw.trim();
+        match super::validate_proxy_text(trimmed) {
+            Ok(()) => {
+                window.set_network_proxy_error(SharedString::default());
+                adapter.layout.network_proxy = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                adapter.write_layout_soon();
+            }
+            Err(err) => {
+                window.set_network_proxy_error(err.into());
+            }
+        }
+        super::sync_proxy_restart_flag(&window, &adapter.layout, &adapter.active_proxy);
     });
     let state = adapter.clone();
     let weak = window.as_weak();
@@ -2722,13 +3265,81 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             state.borrow().play(sound);
         }
     });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_custom_sound_set_toggled(move |on| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().toggle_custom_sound_set(&window, on);
+        }
+    });
+    let state = adapter.clone();
+    window.on_import_custom_sound_folder(move || {
+        let weak = Rc::downgrade(&state);
+        state.borrow_mut().dialog(async move {
+            let folder = rfd::AsyncFileDialog::new()
+                .set_title(super::i18n::tr(
+                    "Import Custom Sounds Folder",
+                    "Импорт папки со звуками",
+                ))
+                .pick_folder()
+                .await;
+            if let (Some(folder), Some(adapter)) = (folder, weak.upgrade())
+                && let Some(window) = adapter.borrow().window.upgrade()
+            {
+                adapter
+                    .borrow_mut()
+                    .apply_picked_custom_sound_folder(&window, folder.path());
+            }
+        });
+    });
+    let state = adapter.clone();
+    window.on_pick_custom_sound_slot(move |index| {
+        let weak = Rc::downgrade(&state);
+        state.borrow_mut().dialog(async move {
+            let file = rfd::AsyncFileDialog::new()
+                .set_title(super::i18n::tr("Choose Custom Sound", "Выбор звука"))
+                .add_filter(
+                    super::i18n::tr("Audio", "Аудио"),
+                    &["wav", "ogg", "opus", "mp3", "flac"],
+                )
+                .pick_file()
+                .await;
+            if let (Some(file), Some(adapter)) = (file, weak.upgrade())
+                && let Some(window) = adapter.borrow().window.upgrade()
+            {
+                adapter
+                    .borrow_mut()
+                    .apply_picked_custom_sound(&window, index, file.path());
+            }
+        });
+    });
+    let state = adapter.clone();
+    window.on_play_custom_sound_slot(move |index| {
+        state.borrow_mut().play_custom_sound_slot(index);
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_reset_custom_sound_slot(move |index| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().reset_custom_sound_slot(&window, index);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_reset_all_custom_sounds(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().reset_all_custom_sounds(&window);
+        }
+    });
     window.on_volume_of(|person, stream| {
         let kind = if stream {
             yapfast_core::volume::Kind::Stream
         } else {
             yapfast_core::volume::Kind::Voice
         };
-        yapfast_core::volume::to_slider(yapfast_core::volume::get(kind, &person)).round() as i32
+        let max_slider = yapfast_core::volume::effective_max_slider();
+        (yapfast_core::volume::to_slider(yapfast_core::volume::get(kind, &person)).round() as i32)
+            .clamp(0, max_slider)
     });
     let state = adapter.clone();
     window.on_volume_changed(move |person, stream, value, done| {
@@ -2737,6 +3348,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         } else {
             yapfast_core::volume::Kind::Voice
         };
+        let value = value.clamp(0, yapfast_core::volume::effective_max_slider());
         // Within a step of the default is the default, as Discord snaps it.
         let default = kind.default_gain();
         let volume = if (value as f32 - yapfast_core::volume::to_slider(default)).abs() < 1.0 {
@@ -2793,6 +3405,17 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     });
     let state = adapter.clone();
     let weak = window.as_weak();
+    window.on_hide_voice_activity_toggled(move |hide| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.hide_voice_activity = hide;
+        adapter.layout.write(&adapter.root);
+        if let Some(window) = weak.upgrade() {
+            window.set_hide_voice_activity(hide);
+            adapter.show_sidebar(&window);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
     window.on_role_colors_everywhere_toggled(move |on| {
         let mut adapter = state.borrow_mut();
         adapter.layout.role_colors_everywhere = on;
@@ -2832,12 +3455,16 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let state = adapter.clone();
     let weak = window.as_weak();
     window.on_auto_update_toggled(move |on| {
-        let mut adapter = state.borrow_mut();
-        adapter.layout.auto_update = on;
-        adapter.layout.write(&adapter.root);
-        if let Some(window) = weak.upgrade() {
-            window.set_auto_update(on);
-        }
+        let preview = {
+            let mut adapter = state.borrow_mut();
+            adapter.layout.auto_update = on;
+            adapter.layout.write(&adapter.root);
+            if let Some(window) = weak.upgrade() {
+                window.set_auto_update(on);
+            }
+            adapter.app.state.preview
+        };
+        super::updater::sync_periodic_timer(&state, &weak, preview);
     });
     let state = adapter.clone();
     let weak = window.as_weak();
@@ -2848,6 +3475,35 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let weak = window.as_weak();
     window.on_install_update(move || {
         super::updater::start_install(&state, &weak);
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_cancel_update_download(move || {
+        super::updater::cancel_download(&state, &weak);
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_skip_update_version(move || {
+        super::updater::skip_version(&state, &weak);
+    });
+    let state = adapter.clone();
+    window.on_open_update_release(move || {
+        super::updater::view_release(&state);
+    });
+    let weak = window.as_weak();
+    window.on_copy_app_version(move || {
+        super::updater::copy_version(&weak);
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_extended_volume_plugin_toggled(move |on| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.extended_volume_plugin = on;
+        adapter.layout.write(&adapter.root);
+        yapfast_core::volume::set_extended(on);
+        if let Some(window) = weak.upgrade() {
+            window.set_extended_volume_plugin(on);
+        }
     });
     let state = adapter.clone();
     let weak = window.as_weak();
@@ -3932,12 +4588,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         };
 
         if let Some(sharing) = voice.sharing.as_ref() {
-            sharing
-                .frames
-                .set_preview_demand(
-                    share_target.is_some() && window.window().is_visible(),
-                    cfg!(windows) && !super::FOCUSED.get(),
-                );
+            let throttled =
+                cfg!(windows) && !super::FOCUSED.get() && !adapter.layout.enhanced_live_preview;
+            sharing.frames.set_preview_demand(
+                share_target.is_some() && window.window().is_visible(),
+                throttled,
+            );
         }
         if let Some(target) = share_target {
             if target.is_some() {
@@ -4298,6 +4954,15 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     adapter.gate_meter =
                         Some(yapfast_core::discord_audio::GateMeter::start(Some(&id)));
                 }
+                #[cfg(feature = "discord")]
+                if adapter.mic_test.is_some() {
+                    let speaker = adapter.app.state.voice.speaker.clone();
+                    adapter.mic_test = None;
+                    adapter.mic_test = Some(yapfast_core::discord_audio::MicTest::start(
+                        Some(&id),
+                        speaker.as_deref(),
+                    ));
+                }
                 adapter.action(&window, Action::Voice(voice::Command::Microphone(id)));
             }
         }
@@ -4317,9 +4982,17 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     .map(|device| device.id.clone())
             });
             if let Some(id) = id {
-                state
-                    .borrow_mut()
-                    .action(&window, Action::Voice(voice::Command::Speaker(id)));
+                let mut adapter = state.borrow_mut();
+                #[cfg(feature = "discord")]
+                if adapter.mic_test.is_some() {
+                    let mic = adapter.app.state.voice.microphone.clone();
+                    adapter.mic_test = None;
+                    adapter.mic_test = Some(yapfast_core::discord_audio::MicTest::start(
+                        mic.as_deref(),
+                        Some(&id),
+                    ));
+                }
+                adapter.action(&window, Action::Voice(voice::Command::Speaker(id)));
             }
         }
     });
@@ -4546,6 +5219,57 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     #[cfg(feature = "discord")]
     {
         let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_test_mic(move |on| {
+            let mut adapter = state.borrow_mut();
+            adapter.mic_test = None;
+            if on {
+                if adapter.app.state.voice.active() {
+                    let was_deafened = adapter.app.state.voice.deafened;
+                    adapter.mic_test_saved_deafen = Some(was_deafened);
+                    if !was_deafened && let Some(window) = weak.upgrade() {
+                        adapter.action(&window, Action::Voice(voice::Command::Deafen(true)));
+                    }
+                }
+                let microphone = adapter.app.state.voice.microphone.clone();
+                let speaker = adapter.app.state.voice.speaker.clone();
+                adapter.mic_test = Some(yapfast_core::discord_audio::MicTest::start(
+                    microphone.as_deref(),
+                    speaker.as_deref(),
+                ));
+            } else if let Some(was_deafened) = adapter.mic_test_saved_deafen.take()
+                && !was_deafened
+                && adapter.app.state.voice.active()
+                && adapter.app.state.voice.deafened
+                && let Some(window) = weak.upgrade()
+            {
+                adapter.action(&window, Action::Voice(voice::Command::Deafen(false)));
+            }
+        });
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_mic_test_tick(move || {
+            if let (Some(window), Some(test)) = (weak.upgrade(), &state.borrow().mic_test) {
+                window.set_mic_test_level(test.level().max(-100.0));
+                window.set_mic_test_sending(test.sending());
+                window.set_mic_test_note(SharedString::from(
+                    if !yapfast_core::discord_audio::AVAILABLE {
+                        super::i18n::tr(
+                            "Microphone loopback isn't available on this system yet.",
+                            "Локальная проверка микрофона пока недоступна в этой системе.",
+                        )
+                    } else if test.failed() {
+                        super::i18n::tr(
+                            "Yapfast couldn't open the microphone or speakers for loopback. Check your audio devices.",
+                            "Yapfast не удалось открыть микрофон или динамики для проверки. Проверьте аудиоустройства.",
+                        )
+                    } else {
+                        ""
+                    },
+                ));
+            }
+        });
+        let state = adapter.clone();
         window.on_gate_metering(move |on| {
             let mut adapter = state.borrow_mut();
             let microphone = adapter.app.state.voice.microphone.clone();
@@ -4586,6 +5310,37 @@ thread_local! {
 
 /// Puts the cursor at a byte offset in the channel's composer, or the
 /// thread's beside it, and the keyboard there.
+fn pick_editor_media(adapter: &Rc<RefCell<Adapter>>, slot: Option<i32>) {
+    let epoch = adapter.borrow().editor_media_epoch;
+    let weak = Rc::downgrade(adapter);
+    adapter.borrow_mut().dialog(async move {
+        let picker = rfd::AsyncFileDialog::new();
+        let picker = if slot.is_some() {
+            picker.add_filter(
+                super::i18n::tr("Audio", "Аудио"),
+                &["wav", "ogg", "opus", "mp3", "flac"],
+            )
+        } else {
+            picker.add_filter(super::i18n::tr("Fonts", "Шрифты"), &["ttf", "otf", "ttc"])
+        };
+        let (Some(file), Some(adapter)) = (picker.pick_file().await, weak.upgrade()) else {
+            return;
+        };
+        let mut adapter = adapter.borrow_mut();
+        if adapter.editor_media_epoch != epoch {
+            return;
+        }
+        let Some(window) = adapter.window.upgrade() else {
+            return;
+        };
+        if let Some(slot) = slot {
+            adapter.pick_theme_sound(&window, slot, file.path());
+        } else {
+            adapter.pick_theme_font(&window, file.path());
+        }
+    });
+}
+
 fn place_composer_caret(window: &YapfastWindow, (aside, caret): (bool, usize)) {
     let caret = i32::try_from(caret).unwrap_or(i32::MAX);
     if aside {

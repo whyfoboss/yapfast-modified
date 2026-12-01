@@ -851,3 +851,29 @@ with a shortcut to **Settings → Advanced**.
 formatted timestamps live without restarting. In Russian mode, the nine top-level
 toggle labels under **Settings → Plugins** keep their English plugin names
 while headings, descriptions, and sub-settings translate cleanly.
+
+## Accessibility and sidebar workflow additions
+
+- **Settings → Accessibility**: dedicated section (`id: 12`) controlling exact
+  message font size (`12..24 px`, synced with legacy `text_size` presets),
+  mouse-wheel scroll speed (`50%..300%`), **Reduced Motion** with OS preference
+  sync (`SPI_GETCLIENTAREAANIMATION` on Windows / GTK settings on Linux) that
+  suppresses `Looks.moving` and `Looks.better-animations` without erasing the
+  user's saved animation settings. GIF, emoji, and sticker autoplay have
+  separate controls. Their unfocused mode plays only on a visible, unpaused
+  surface. A minimized window pauses playback.
+- **Read-only channel Peek**: holding `Alt` while hovering an unselected
+  readable text channel or DM opens a compact floating preview of up to 5 recent
+  messages after a 220 ms debounce, backed by a bounded 8-room / 30-second TTL
+  LRU cache (`DiscordCommand::PeekHistory`) that never sends read receipts or
+  switches the active channel. Controlled by **Peek at channels** in
+  **Settings -> Messages**.
+- **Sidebar unreads, middle-click read, DM typing, and Quick Switcher**:
+  long server channel lists display floating **New Unreads** / **New Mentions**
+  jump pills at the top or bottom edge; middle-clicking a channel marks it read
+  without activating sidebar autoscroll (leaving timeline autoscroll intact);
+  the DM list highlights active `typing...` states while visible; `No Access`
+  hidden channels sanitize `___hidden___` names and list allowed roles;
+  **Search DMs with the quick switcher** in **Settings -> Messages** turns the
+  DM search field into a Quick Switcher (`Ctrl+K`) button; and Quick Switcher
+  `@` searches both 1:1 DM friend nicknames and group DM participants.

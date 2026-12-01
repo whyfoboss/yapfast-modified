@@ -44,8 +44,10 @@ mod call_link;
 mod call_timer;
 mod callbacks;
 mod channel_settings;
+mod custom_sounds;
 mod emoji_animation;
 mod emoji_grid;
+mod font;
 mod games;
 mod gifs;
 mod i18n;
@@ -65,6 +67,7 @@ mod server_settings;
 mod shell;
 mod stickers;
 mod theme;
+mod theme_pkg;
 mod tiles;
 mod title_bar;
 mod updater;
@@ -108,8 +111,10 @@ pub fn run(
     background: bool,
     open_link: Option<String>,
 ) -> Result<Exit> {
-    let (plan, placement, system_title_bar, mut instance) = {
+    let (plan, placement, system_title_bar, active_proxy, mut instance) = {
         let mut layout = Layout::read(&root);
+        let active_proxy = apply_startup_network(&layout);
+        let _ = apply_network_prime(&layout);
         let instance = if preview {
             crate::instance::Instance::default()
         } else {
@@ -134,9 +139,23 @@ pub fn run(
             &layout.custom_themes,
         );
         let chosen = theme::adapt_for_ui(layout.ui_theme.as_deref(), palette_id, chosen);
-        crate::icon::set_initial_theme(chosen.accent, chosen.on_accent);
+        let app_source =
+            layout.resolve_icon_source(&root, &layout.app_icon, chosen, layout.ui_theme.as_deref());
+        let tray_source = if layout.tray_uses_app_icon.unwrap_or(true) {
+            app_source.clone()
+        } else {
+            layout.resolve_icon_source(&root, &layout.tray_icon, chosen, layout.ui_theme.as_deref())
+        };
+        crate::icon::set_initial_source(app_source);
+        crate::tray::set_icon_source(tray_source);
         title_bar::choose(layout.system_title_bar);
-        (plan, layout.window, layout.system_title_bar, instance)
+        (
+            plan,
+            layout.window,
+            layout.system_title_bar,
+            active_proxy,
+            instance,
+        )
     };
     decode_into_slint_buffers();
     pictures::make_frames_in_slint_buffers();
@@ -208,6 +227,11 @@ pub fn run(
     }
     prepare(&window);
     let adapter = Adapter::new(Arc::new(runtime), root, &window)?;
+    {
+        let mut guard = adapter.borrow_mut();
+        guard.active_proxy = active_proxy;
+        sync_proxy_restart_flag(&window, &guard.layout, &guard.active_proxy);
+    }
     bind_callbacks(&window, &adapter);
     watch_window(&window, &adapter);
     adapter.borrow_mut().watch_away();
@@ -219,6 +243,7 @@ pub fn run(
         slint::Timer::single_shot(Duration::from_secs(4), move || {
             updater::start_check(&weak_ctrl, &weak_win, false);
         });
+        updater::sync_periodic_timer(&adapter, &window.as_weak(), preview);
     }
     if !preview {
         adapter.borrow_mut().pending_link = open_link;
@@ -271,6 +296,10 @@ pub fn run(
     let late_gpu_failure = shell.gpu_failure();
     drop(shell);
     let mut adapter = adapter.borrow_mut();
+    if adapter.layout_dirty {
+        adapter.layout.write(&adapter.root);
+        adapter.layout_dirty = false;
+    }
     placement::flush(&adapter);
     // The icon goes before Yapfast does, not when Windows next looks at it.
     adapter.tray = None;
@@ -303,8 +332,16 @@ fn prepare(window: &YapfastWindow) {
     window.set_build_version(env!("CARGO_PKG_VERSION").into());
     // The entry is the setting, so each window reads it as it is.
     let autostart = AUTOSTART.get();
+    let autostart_mode = if autostart {
+        autostart::mode()
+    } else {
+        autostart::Mode::Off
+    };
     window.set_autostart_available(autostart);
-    window.set_start_on_sign_in(autostart && autostart::enabled());
+    window.set_start_on_sign_in(autostart && autostart_mode != autostart::Mode::Off);
+    if autostart && autostart_mode != autostart::Mode::Off {
+        window.set_start_minimized(autostart_mode == autostart::Mode::Minimized);
+    }
     window.set_autostart_note(autostart_hint(autostart));
     // Without Matrix everything is Discord's, so its badge would say nothing.
     window
@@ -343,6 +380,171 @@ pub(super) fn autostart_hint(available: bool) -> SharedString {
     }
 }
 
+const DEFAULT_PRIME_PACKETS: &str = "00, 01";
+const DEFAULT_PRIME_DELAY_MS: u32 = 50;
+
+fn apply_startup_network(layout: &Layout) -> String {
+    let raw = layout.network_proxy.as_deref().unwrap_or("").trim();
+    #[cfg(feature = "discord")]
+    {
+        if raw.is_empty() {
+            yapfast_core::yapfast_discord::net::set_proxy(None);
+            return String::new();
+        }
+        match yapfast_core::yapfast_discord::net::Proxy::parse(raw) {
+            Ok(proxy) => {
+                tracing::info!(proxy = %proxy.redacted(), "configured Discord network proxy");
+                yapfast_core::yapfast_discord::net::set_proxy(Some(proxy));
+                raw.to_owned()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "ignoring invalid saved proxy URL");
+                yapfast_core::yapfast_discord::net::set_proxy(None);
+                String::new()
+            }
+        }
+    }
+    #[cfg(not(feature = "discord"))]
+    {
+        let _ = raw;
+        String::new()
+    }
+}
+
+#[cfg(feature = "discord")]
+fn translate_prime_error(err: &anyhow::Error) -> String {
+    let msg = err.to_string();
+    if msg.contains("empty") {
+        i18n::tr(
+            "Enter at least one hex byte or clear the custom first packet.",
+            "Введите хотя бы один hex-байт или очистите поле кастомного первого пакета.",
+        )
+        .to_owned()
+    } else if msg.contains("even number") {
+        i18n::tr(
+            "Each hex packet must have an even number of hex digits (e.g. 00, deadbeef).",
+            "Каждый hex-пакет должен содержать чётное число цифр (например, 00, deadbeef).",
+        )
+        .to_owned()
+    } else if msg.contains("At most") {
+        i18n::tr(
+            "Too many priming packets (maximum 16).",
+            "Слишком много priming-пакетов (максимум 16).",
+        )
+        .to_owned()
+    } else if msg.contains("at most") {
+        i18n::tr(
+            "Each priming packet must be at most 1200 bytes.",
+            "Размер одного priming-пакета не должен превышать 1200 байт.",
+        )
+        .to_owned()
+    } else {
+        i18n::tr(
+            "Packets must be comma-separated hex bytes (e.g. 00, 01).",
+            "Пакеты должны быть указаны как hex-байты через запятую (например, 00, 01).",
+        )
+        .to_owned()
+    }
+}
+
+#[cfg(feature = "discord")]
+fn translate_proxy_error(err: &anyhow::Error) -> String {
+    let msg = err.to_string();
+    if msg.contains("Unsupported proxy scheme") {
+        i18n::tr(
+            "Unsupported proxy scheme. Use http://, https://, socks5:// or socks5h://.",
+            "Неподдерживаемая схема прокси. Используйте http://, https://, socks5:// или socks5h://.",
+        )
+        .to_owned()
+    } else if msg.contains("host") {
+        i18n::tr(
+            "Proxy URL must include a valid host.",
+            "URL прокси должен содержать корректный хост.",
+        )
+        .to_owned()
+    } else if msg.contains("port") {
+        i18n::tr(
+            "Proxy port must be between 1 and 65535.",
+            "Порт прокси должен быть от 1 до 65535.",
+        )
+        .to_owned()
+    } else if msg.contains("path, query, or fragment") {
+        i18n::tr(
+            "Proxy URL cannot contain a path, query string, or fragment.",
+            "URL прокси не должен содержать путь, query-параметры или фрагмент.",
+        )
+        .to_owned()
+    } else if msg.contains("255 bytes") {
+        i18n::tr(
+            "SOCKS5 username and password must be at most 255 bytes each.",
+            "Логин и пароль SOCKS5 не должны превышать 255 байт каждый.",
+        )
+        .to_owned()
+    } else {
+        i18n::tr(
+            "Invalid proxy URL. Expected format: http://, https://, socks5:// or socks5h://host:port.",
+            "Некорректный URL прокси. Ожидается формат: http://, https://, socks5:// или socks5h://host:port.",
+        )
+        .to_owned()
+    }
+}
+
+fn apply_network_prime(layout: &Layout) -> Result<(), String> {
+    #[cfg(feature = "discord")]
+    {
+        if !layout.voice_udp_prime {
+            yapfast_core::yapfast_discord::net::set_prime(None);
+            return Ok(());
+        }
+        let packets = layout
+            .voice_udp_prime_packets
+            .as_deref()
+            .unwrap_or(DEFAULT_PRIME_PACKETS);
+        let first = layout.voice_udp_prime_first_packet.as_deref().unwrap_or("");
+        let delay = layout
+            .voice_udp_prime_delay_ms
+            .unwrap_or(DEFAULT_PRIME_DELAY_MS);
+        match yapfast_core::yapfast_discord::net::Prime::from_inputs(first, packets, delay) {
+            Ok(prime) => {
+                yapfast_core::yapfast_discord::net::set_prime(Some(prime));
+                Ok(())
+            }
+            Err(error) => {
+                yapfast_core::yapfast_discord::net::set_prime(None);
+                Err(translate_prime_error(&error))
+            }
+        }
+    }
+    #[cfg(not(feature = "discord"))]
+    {
+        let _ = layout;
+        Ok(())
+    }
+}
+
+fn validate_proxy_text(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    #[cfg(feature = "discord")]
+    {
+        yapfast_core::yapfast_discord::net::Proxy::parse(trimmed)
+            .map(|_| ())
+            .map_err(|error| translate_proxy_error(&error))
+    }
+    #[cfg(not(feature = "discord"))]
+    {
+        let _ = trimmed;
+        Ok(())
+    }
+}
+
+fn sync_proxy_restart_flag(window: &YapfastWindow, layout: &Layout, active_proxy: &str) {
+    let saved = layout.network_proxy.as_deref().unwrap_or("").trim();
+    window.set_network_proxy_restart_needed(saved != active_proxy);
+}
+
 /// The most backend events applied together before the window refreshes, so
 /// a long burst still lets the window keep up.
 const EVENT_BATCH: usize = 256;
@@ -371,6 +573,84 @@ fn side_button_action(button: slint::winit_030::winit::event::MouseButton) -> Op
         MouseButton::Back => Some(Action::NavigateBack),
         MouseButton::Forward => Some(Action::NavigateForward),
         _ => None,
+    }
+}
+
+fn dispatch_shortcut(
+    adapter: &std::rc::Weak<RefCell<Adapter>>,
+    window: &YapfastWindow,
+    shortcut: crate::shortcuts::ShortcutAction,
+) {
+    use crate::shortcuts::{BrowseShortcut, ShortcutAction};
+    match shortcut {
+        ShortcutAction::ToggleShortcuts => {
+            window.set_shortcuts_open(!window.get_shortcuts_open());
+        }
+        ShortcutAction::CloseShortcuts => {
+            window.set_shortcuts_open(false);
+        }
+        ShortcutAction::ToggleSettings => {
+            let next = !window.get_settings_open();
+            window.set_settings_open(next);
+            if next {
+                window.invoke_refresh_devices();
+            }
+        }
+        ShortcutAction::ToggleInbox => {
+            let next = !window.get_inbox_open();
+            window.set_inbox_open(next);
+            if next {
+                window.invoke_inbox_opened();
+            }
+        }
+        ShortcutAction::ToggleMute => window.invoke_toggle_mute(),
+        ShortcutAction::ToggleDeafen => window.invoke_toggle_deafen(),
+        ShortcutAction::ToggleMembers => window.invoke_toggle_member_list_panel(),
+        ShortcutAction::StepChannel(delta) => {
+            if let Some(adapter) = adapter.upgrade() {
+                adapter
+                    .borrow_mut()
+                    .action(window, Action::StepChannel(delta));
+            }
+        }
+        ShortcutAction::StepServer(delta) => {
+            if let Some(adapter) = adapter.upgrade() {
+                adapter
+                    .borrow_mut()
+                    .action(window, Action::StepServer(delta));
+            }
+        }
+        ShortcutAction::MarkChannelRead => {
+            if let Some(adapter) = adapter.upgrade() {
+                let target = adapter.borrow().app.state.selected.clone();
+                if let Some(id) = target {
+                    adapter.borrow_mut().action(window, Action::MarkRead(id));
+                }
+            }
+        }
+        ShortcutAction::MarkServerRead => {
+            if let Some(adapter) = adapter.upgrade() {
+                let target = match &adapter.borrow().app.state.navigation {
+                    yapfast_core::application::Navigation::Server(id) => Some(id.clone()),
+                    yapfast_core::application::Navigation::DirectMessages => None,
+                };
+                if let Some(id) = target {
+                    adapter.borrow_mut().action(window, Action::MarkRead(id));
+                }
+            }
+        }
+        ShortcutAction::Browse(kind) => {
+            let name = match kind {
+                BrowseShortcut::Edit => "edit",
+                BrowseShortcut::Reply => "reply",
+                BrowseShortcut::Thread => "thread",
+                BrowseShortcut::Pin => "pin",
+                BrowseShortcut::Forward => "forward",
+                BrowseShortcut::Copy => "copy",
+                BrowseShortcut::Delete => "delete",
+            };
+            window.invoke_trigger_browse_shortcut(name.into());
+        }
     }
 }
 
@@ -687,6 +967,8 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                     && let Some(window) = weak.upgrade()
                     && window.get_workspace()
                     && !window.get_settings_open()
+                    && !window.get_shortcuts_open()
+                    && (!window.get_modal_open() || window.get_switcher_open())
                     && window.get_leaving_link().is_empty()
                 {
                     if !key.repeat {
@@ -726,13 +1008,83 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                     }
                     return EventResult::PreventDefault;
                 }
+                // Dispatch layout-independent built-in app shortcuts strictly after
+                // custom global keybinds (`!keybind.matched`) and respecting focused text inputs.
+                if let WindowEvent::KeyboardInput { event: key, .. } = event
+                    && !keybind.matched
+                    && key.state == ElementState::Pressed
+                    && let PhysicalKey::Code(code) = key.physical_key
+                    && let Some(window) = weak.upgrade()
+                {
+                    let ctx = crate::shortcuts::ShortcutContext {
+                        workspace: window.get_workspace(),
+                        settings_open: window.get_settings_open(),
+                        shortcuts_open: window.get_shortcuts_open(),
+                        modal_open: window.get_modal_open(),
+                        leaving_link: !window.get_leaving_link().is_empty(),
+                        recording: window.get_keybind_recording() >= 0
+                            || window.get_talk_recording(),
+                        text_input_focused: i_slint_core::window::WindowInner::from_pub(
+                            window.window(),
+                        )
+                        .text_input_focused(),
+                        browsing: window.get_browsing(),
+                        voice_active: window.get_voice_active(),
+                        has_room: window.get_room_selected(),
+                        has_server: !window.get_dms_selected()
+                            && !window.get_sidebar_title().is_empty(),
+                    };
+                    if let Some(shortcut) = crate::shortcuts::resolve(code, keys.modifiers(), &ctx)
+                    {
+                        if !key.repeat {
+                            let (adapter, weak) = (adapter.clone(), weak.clone());
+                            slint::Timer::single_shot(Duration::ZERO, move || {
+                                let Some(window) = weak.upgrade() else {
+                                    return;
+                                };
+                                dispatch_shortcut(&adapter, &window, shortcut);
+                            });
+                        }
+                        return EventResult::PreventDefault;
+                    }
+                }
                 let outcome = keys.event(event);
                 // Shift turns a message's hover bar into its quick actions,
                 // as in Discord's client, wherever the focus is.
                 match event {
                     WindowEvent::CursorMoved { position, .. } => cursor = Some(*position),
                     WindowEvent::CursorLeft { .. } => cursor = None,
-                    WindowEvent::MouseWheel { .. } => {
+                    WindowEvent::MouseWheel { delta, .. } => {
+                        let scroll_speed = SCROLL_SPEED.get().clamp(50, 300);
+                        let mut scaled_wheel = false;
+                        if scroll_speed != 100
+                            && let Some(position) = cursor
+                        {
+                            let factor = scroll_speed as f32 / 100.0;
+                            let scale = slint_window.scale_factor();
+                            let logical = position.to_logical::<f32>(f64::from(scale));
+                            let logical_pos = slint::LogicalPosition::new(logical.x, logical.y);
+                            let (dx, dy) = match delta {
+                                slint::winit_030::winit::event::MouseScrollDelta::LineDelta(
+                                    x,
+                                    y,
+                                ) => (*x * 60.0 * factor, *y * 60.0 * factor),
+                                slint::winit_030::winit::event::MouseScrollDelta::PixelDelta(
+                                    pos,
+                                ) => {
+                                    let l = pos.to_logical::<f32>(f64::from(scale));
+                                    (l.x * factor, l.y * factor)
+                                }
+                            };
+                            slint_window.dispatch_event(
+                                slint::platform::WindowEvent::PointerScrolled {
+                                    position: logical_pos,
+                                    delta_x: dx,
+                                    delta_y: dy,
+                                },
+                            );
+                            scaled_wheel = true;
+                        }
                         if let Some(position) = cursor
                             && let Some(window) = weak.upgrade()
                             && !window.get_browsing()
@@ -749,8 +1101,25 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                                 }
                             });
                         }
+                        if scaled_wheel {
+                            return EventResult::PreventDefault;
+                        }
                     }
                     _ => {}
+                }
+                if let Some(window) = weak.upgrade()
+                    && window.get_alt_held() != keys.alt()
+                {
+                    let alt = keys.alt();
+                    window.set_alt_held(alt);
+                    if !alt && let Some(adapter) = adapter.upgrade() {
+                        let mut ad = adapter.borrow_mut();
+                        ad.peek_due.stop();
+                        ad.peek_pending = None;
+                        if ad.app.state.peek.is_some() {
+                            ad.action(&window, Action::ClosePeek);
+                        }
+                    }
                 }
                 if let Some(window) = weak.upgrade()
                     && window.get_shift_held() != keys.shift()
@@ -788,6 +1157,8 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                     && let Some(window) = weak.upgrade()
                     && window.get_workspace()
                     && !window.get_settings_open()
+                    && !window.get_modal_open()
+                    && !window.get_shortcuts_open()
                 {
                     if !key.repeat {
                         navigate(
@@ -836,6 +1207,8 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                     && let Some(window) = weak.upgrade()
                     && window.get_workspace()
                     && !window.get_settings_open()
+                    && !window.get_modal_open()
+                    && !window.get_shortcuts_open()
                 {
                     if *state == ElementState::Pressed {
                         #[cfg(windows)]
@@ -1194,6 +1567,19 @@ fn control(path: PathBuf, shell: Rc<shell::Shell>) -> slint::Timer {
                         }
                         Ok(())
                     }
+                    "jump-position" => {
+                        if let Some(window) = window {
+                            tracing::info!(
+                                target: "yapfast_memory",
+                                top = window.get_jump_view_start(),
+                                height = window.get_jump_view_height(),
+                                viewport = window.get_jump_view_extent(),
+                                remaining = window.get_jump_settling(),
+                                "target message geometry"
+                            );
+                        }
+                        Ok(())
+                    }
                     "mem-stats" => {
                         let adapter = adapter.borrow();
                         let state = &adapter.app.state;
@@ -1521,6 +1907,9 @@ struct Layout {
     pub active_simulated_scenario: Option<i32>,
     /// Messages from people this account blocked don't show at all.
     hide_blocked: bool,
+    /// Hide friends' server voice channel activity from the DM list and Friends screen.
+    #[serde(default)]
+    hide_voice_activity: bool,
     /// Server usernames take their highest role's colour, rather than the
     /// theme's text colour.
     role_colors_everywhere: bool,
@@ -1533,6 +1922,9 @@ struct Layout {
     /// A message that notifies while Yapfast isn't in front flashes the
     /// taskbar; on unless turned off.
     flash_taskbar: Option<bool>,
+    /// Shows the unread counter badge (1..9, 9+) on the taskbar icon; on unless turned off.
+    #[serde(default)]
+    taskbar_unread_badge: Option<bool>,
     /// DMs pinned to the top of the DM list, by room ID, the first pinned first.
     pinned: Vec<String>,
     /// Message times as 9:41 PM rather than 21:41.
@@ -1544,6 +1936,18 @@ struct Layout {
     date_format: Option<i32>,
     /// Message text: 0 small, 1 default, 2 large.
     text_size: Option<i32>,
+    /// Exact chat message font size in pixels (`12..=24`), compatible with legacy `text_size`.
+    #[serde(default)]
+    message_font_px: Option<i32>,
+    /// Mouse wheel scroll speed percentage (`50..=300`, default 100).
+    #[serde(default)]
+    scroll_speed: Option<i32>,
+    /// Manual reduced motion toggle (used when `sync_reduced_motion` is false).
+    #[serde(default)]
+    reduced_motion: Option<bool>,
+    /// Follow OS reduced-motion setting automatically (default true).
+    #[serde(default)]
+    sync_reduced_motion: Option<bool>,
     /// Link previews under messages; on unless turned off.
     link_previews: Option<bool>,
     /// A gem by each server booster in the member list; on unless turned off.
@@ -1552,6 +1956,12 @@ struct Layout {
     reply_ping: Option<bool>,
     /// Tracking comes out of links in sent messages; on unless turned off.
     strip_tracking: Option<bool>,
+    /// Alt-hover read-only channel/DM peek preview in the sidebar; on unless turned off.
+    #[serde(default)]
+    peek_channels: Option<bool>,
+    /// Clicking the DM search bar opens Quick Switcher (Ctrl+K) instead of local filter.
+    #[serde(default)]
+    dm_search_switcher: Option<bool>,
     /// Nameplates show; on unless turned off.
     nameplates: Option<bool>,
     /// Long messages fold to a few lines, with Show more; off unless turned
@@ -1617,12 +2027,18 @@ struct Layout {
     /// Built-in Server Member Count plugin toggle.
     #[serde(default)]
     member_count_plugin: Option<bool>,
+    /// Built-in Extended Volume plugin toggle (unlocks 400% voice + stream boost).
+    #[serde(default)]
+    extended_volume_plugin: bool,
     /// Experimental Fake Deafen plugin toggle for Discord voice controls.
     #[serde(default)]
     fake_deafen_plugin: Option<bool>,
     /// Automatic check for GitHub release updates on startup (`whyfoboss/yapfast-modified`).
     #[serde(default)]
     auto_update: bool,
+    /// Release version explicitly skipped by the user for background badges/toasts.
+    #[serde(default)]
+    skipped_update_version: Option<String>,
     /// Saved interface language (`"en"` or `"ru"`).
     #[serde(default)]
     language: Option<String>,
@@ -1651,13 +2067,57 @@ struct Layout {
     /// Screen sharing encodes on the GPU where it has an encoder; on unless
     /// turned off.
     gpu_encoding: Option<bool>,
+    /// Show the local Go Live preview at full stream resolution and frame rate.
+    #[serde(default)]
+    enhanced_live_preview: bool,
+    /// Show codec, resolution, FPS, and bitrate overlay on watched Go Live streams on hover.
+    #[serde(default)]
+    show_stream_stats: bool,
+    /// When autostart is enabled, start Yapfast minimized to the tray (`--minimized`).
+    #[serde(default)]
+    start_minimized: bool,
+    /// Send UDP priming packets (Drover) before voice/stream IP discovery.
+    #[serde(default)]
+    voice_udp_prime: bool,
+    /// Comma-separated hex packets for UDP priming (`00, 01` by default).
+    #[serde(default)]
+    voice_udp_prime_packets: Option<String>,
+    /// Optional extra first custom hex packet sent before [`Self::voice_udp_prime_packets`].
+    #[serde(default)]
+    voice_udp_prime_first_packet: Option<String>,
+    /// Pause in ms between priming packets and UDP IP discovery (capped at 500 ms).
+    #[serde(default)]
+    voice_udp_prime_delay_ms: Option<u32>,
+    /// Optional proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`) for Discord HTTP/WS/hCaptcha.
+    #[serde(default)]
+    network_proxy: Option<String>,
     /// The custom visual UI theme chosen (`default`, `dark-plus`, etc.).
     #[serde(default)]
     ui_theme: Option<String>,
     /// The colour palette chosen, by its id; Yap/Bonfire unless chosen.
     theme: Option<String>,
+    /// User-chosen UI font family overriding theme default.
+    #[serde(default)]
+    ui_font: Option<String>,
+    /// Stored custom font filename inside `<root>/fonts/`.
+    #[serde(default)]
+    ui_font_file: Option<String>,
+    /// Enable per-slot custom notification and call sounds.
+    #[serde(default)]
+    custom_sound_set: bool,
     /// The person's own themes, in the order Appearance shows them.
     custom_themes: Vec<theme::Custom>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    theme_media: std::collections::BTreeMap<String, appearance::ThemeMedia>,
+    /// Application/taskbar icon selection (FollowTheme / Default / Theme / Custom).
+    #[serde(default)]
+    app_icon: crate::icon::IconChoice,
+    /// Whether the tray icon mirrors `app_icon`; defaults to true when `None`.
+    #[serde(default)]
+    tray_uses_app_icon: Option<bool>,
+    /// Independent tray icon selection used when `tray_uses_app_icon` is false.
+    #[serde(default)]
+    tray_icon: crate::icon::IconChoice,
     /// Closing the window leaves Yapfast in the system tray; on unless turned off.
     close_to_tray: Option<bool>,
     /// Starting Yapfast again on this folder starts another, rather than
@@ -1804,6 +2264,61 @@ enum Animate {
 /// The animation settings' choices, in the order they show.
 const ANIMATES: [Animate; 3] = [Animate::Focused, Animate::Always, Animate::Never];
 
+thread_local! {
+    /// Mouse wheel scroll multiplier in percent (`50..=300`, default 100).
+    static SCROLL_SPEED: Cell<i32> = const { Cell::new(100) };
+    /// Effective reduced-motion state (either manual or synced from OS).
+    static REDUCED_MOTION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Queries the host OS reduced-motion preference without spawning subprocesses.
+pub(super) fn os_reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut enabled: i32 = 1;
+        // SAFETY: `enabled` is a valid aligned `i32` (`BOOL`) out-parameter for
+        // `SPI_GETCLIENTAREAANIMATION`.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut enabled as *mut i32).cast(),
+                0,
+            )
+        };
+        ok != 0 && enabled == 0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+        if let Some(base) = base {
+            for rel in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+                if let Ok(text) = std::fs::read_to_string(base.join(rel)) {
+                    for line in text.lines() {
+                        let line = line.trim();
+                        if let Some((key, value)) = line.split_once('=')
+                            && key.trim().eq_ignore_ascii_case("gtk-enable-animations")
+                        {
+                            let val = value.trim();
+                            return val == "0" || val.eq_ignore_ascii_case("false");
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
 /// Asks the desktop to flash Yapfast's taskbar entry, or stops it: an urgency
 /// hint on X11, an activation request on Wayland, a flash on Windows.
 fn attention(window: &YapfastWindow, wanted: bool) {
@@ -1827,7 +2342,9 @@ fn show_motion(window: &YapfastWindow) {
         .with_winit_window(|native| native.is_minimized().unwrap_or(false))
         .unwrap_or(false);
     let playing = playing && !minimized;
-    window.global::<Motion>().set_surface_paused(paused);
+    window
+        .global::<Motion>()
+        .set_surface_paused(paused || minimized);
     window.global::<Motion>().set_playing(playing);
     window
         .global::<Motion>()
@@ -1914,6 +2431,9 @@ impl Layout {
                 keys: keys.clone(),
             });
         let others = self.keybinds.iter().filter_map(|binding| {
+            if !binding.enabled {
+                return None;
+            }
             let keys = binding.keys.clone()?;
             match binding.action {
                 crate::keybinds::Action::Unassigned => None,
@@ -2024,16 +2544,36 @@ impl Layout {
 
     /// Sets Settings' profile switches as saved, and whether collectibles'
     /// animated pictures may be asked for.
+    fn effective_message_font_px(&self) -> i32 {
+        self.message_font_px
+            .map(|px| px.clamp(12, 24))
+            .unwrap_or_else(|| match self.text_size.unwrap_or(1) {
+                0 => 14,
+                2 => 18,
+                _ => 0,
+            })
+    }
+
+    fn effective_reduced_motion(&self) -> bool {
+        if self.sync_reduced_motion.unwrap_or(true) {
+            os_reduced_motion()
+        } else {
+            self.reduced_motion.unwrap_or(false)
+        }
+    }
+
     fn show_cosmetics(&self, window: &YapfastWindow) {
+        let reduced = self.effective_reduced_motion();
+        REDUCED_MOTION.set(reduced);
         let cosmetics = self.cosmetics();
         let looks = window.global::<Looks>();
         looks.set_profile_effects(cosmetics.effects);
         looks.set_decorations(cosmetics.decorations);
-        looks.set_moving(cosmetics.moving);
+        looks.set_moving(cosmetics.moving && !reduced);
         looks.set_name_styles(cosmetics.name_styles);
         looks.set_server_tags(cosmetics.server_tags);
         looks.set_profile_frames(cosmetics.frames);
-        let effective = self.better_animations && self.animate != Animate::Never;
+        let effective = self.better_animations && !reduced;
         looks.set_better_animations(effective);
         let anim = window.global::<AnimConfig>();
         anim.set_switch_style(self.anim.switch_style.clamp(0, 4));
@@ -2048,20 +2588,26 @@ impl Layout {
         anim.set_speed(self.anim.speed.clamp(0, 4));
         anim.set_high_fps(self.anim.high_fps);
         anim.set_settings_expanded(self.anim.settings_expanded);
-        pictures::set_moving_collectibles(cosmetics.moving);
+        pictures::set_moving_collectibles(cosmetics.moving && !reduced);
     }
 
     /// Reads Settings' profile switches.
     fn read_cosmetics(&mut self, window: &YapfastWindow) {
+        let was_reduced = REDUCED_MOTION.get();
+        let reduced = self.effective_reduced_motion();
+        REDUCED_MOTION.set(reduced);
         let looks = window.global::<Looks>();
         self.profile_effects = Some(looks.get_profile_effects());
         self.decorations = Some(looks.get_decorations());
-        self.moving_cosmetics = Some(looks.get_moving());
+        if !reduced && !was_reduced {
+            self.moving_cosmetics = Some(looks.get_moving());
+            self.better_animations = looks.get_better_animations();
+        }
         self.name_styles = Some(looks.get_name_styles());
         self.server_tags = Some(looks.get_server_tags());
         self.profile_frames = Some(looks.get_profile_frames());
-        self.better_animations = looks.get_better_animations();
-        let effective = self.better_animations && self.animate != Animate::Never;
+        looks.set_moving(self.cosmetics().moving && !reduced);
+        let effective = self.better_animations && !reduced;
         looks.set_better_animations(effective);
         let anim = window.global::<AnimConfig>();
         self.anim = BetterAnimSettings {
@@ -2079,7 +2625,7 @@ impl Layout {
             high_fps: anim.get_high_fps(),
             settings_expanded: anim.get_settings_expanded(),
         };
-        pictures::set_moving_collectibles(self.cosmetics().moving);
+        pictures::set_moving_collectibles(self.cosmetics().moving && !reduced);
     }
 
     /// Applies internal legacy game rules and disabled-game exclusions.
@@ -2162,6 +2708,27 @@ impl Layout {
             * sounds::gain(self.each_sound(sound))
     }
 
+    fn active_theme_media(&self) -> Option<&appearance::ThemeMedia> {
+        self.theme
+            .as_deref()
+            .and_then(|id| self.theme_media.get(id))
+    }
+
+    fn effective_theme_style(&self) -> (theme::Style, Option<String>) {
+        if let Some(theme_id) = self.theme.as_deref()
+            && let Some(custom) = self.custom_themes.iter().find(|entry| entry.id == theme_id)
+        {
+            let base = custom.base_ui_theme.as_deref().or(self.ui_theme.as_deref());
+            let style = theme::ui_style(base).with_overrides(&custom.style_overrides);
+            let family = self
+                .active_theme_media()
+                .and_then(appearance::ThemeMedia::family)
+                .or(custom.style_overrides.font_family.as_deref());
+            return (style, family.map(str::to_owned));
+        }
+        (theme::ui_style(self.ui_theme.as_deref()), None)
+    }
+
     // Appearance checks can apply these preferences without changing global audio gains.
     fn apply_appearance(&self, window: &YapfastWindow) {
         // Before the first frame, which the event loop draws. A window made
@@ -2173,17 +2740,142 @@ impl Layout {
             .then_some("bonfire");
         let (id, chosen) =
             theme::chosen(self.theme.as_deref().or(default_theme), &self.custom_themes);
+        let ui_theme = self
+            .custom_themes
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| entry.base_ui_theme.as_deref())
+            .and_then(theme::find_ui_theme)
+            .unwrap_or(ui_theme);
         let chosen = theme::adapt_for_ui(Some(ui_theme.id), id, chosen);
         chosen.apply(window);
-        ui_theme.style.apply(window);
-        crate::icon::apply_theme(window, chosen.accent, chosen.on_accent);
+        let (style, theme_font) = self.effective_theme_style();
+        let active_font = self
+            .ui_font
+            .as_deref()
+            .filter(|f| !f.trim().is_empty())
+            .or(theme_font.as_deref());
+        style.apply_with_font(window, active_font);
         window.set_ui_theme_id(ui_theme.id.into());
         window.set_ui_themes(theme::ui_theme_cards());
         window.set_theme_id(id.into());
         window.set_themes(theme::cards(&self.custom_themes));
+        window.set_ui_font_name(active_font.unwrap_or("").into());
         if let Some(width) = self.sidebar_width {
             window.set_sidebar_width(width);
         }
+    }
+
+    fn resolve_icon_source(
+        &self,
+        root: &std::path::Path,
+        choice: &crate::icon::IconChoice,
+        active_theme: theme::Theme,
+        ui_theme_id: Option<&str>,
+    ) -> crate::icon::IconSource {
+        match choice {
+            crate::icon::IconChoice::FollowTheme => {
+                crate::icon::IconSource::from_colors(active_theme.accent, active_theme.on_accent)
+            }
+            crate::icon::IconChoice::Default => crate::icon::IconSource::default(),
+            crate::icon::IconChoice::Theme { id } => {
+                let (tid, t) = theme::chosen(Some(id.as_str()), &self.custom_themes);
+                let adapted = theme::adapt_for_ui(ui_theme_id, tid, t);
+                crate::icon::IconSource::from_colors(adapted.accent, adapted.on_accent)
+            }
+            crate::icon::IconChoice::Custom { path } => {
+                let mut components = std::path::Path::new(path).components();
+                let valid_file = match (components.next(), components.next()) {
+                    (Some(std::path::Component::Normal(file_name)), None) => Some(file_name),
+                    _ => None,
+                };
+                valid_file
+                    .map(|file_name| root.join("icons").join(file_name))
+                    .and_then(|candidate| {
+                        crate::icon::load_cached_custom_icon(&candidate).map(|pixels| {
+                            use std::hash::{Hash, Hasher};
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            candidate.hash(&mut h);
+                            if let Ok(meta) = std::fs::metadata(&candidate) {
+                                meta.len().hash(&mut h);
+                                if let Ok(modified) = meta.modified() {
+                                    modified
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .ok()
+                                        .map(|d| d.as_nanos())
+                                        .hash(&mut h);
+                                }
+                            }
+                            crate::icon::IconSource::Custom {
+                                revision: h.finish(),
+                                pixels,
+                            }
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        crate::icon::IconSource::from_colors(
+                            active_theme.accent,
+                            active_theme.on_accent,
+                        )
+                    })
+            }
+        }
+    }
+
+    fn apply_icons(&self, root: &std::path::Path, window: &YapfastWindow, write_disk: bool) {
+        let ui_theme = theme::chosen_ui_theme(self.ui_theme.as_deref());
+        let default_theme = window
+            .global::<ClientStyle>()
+            .get_enabled()
+            .then_some("bonfire");
+        let (id, chosen) =
+            theme::chosen(self.theme.as_deref().or(default_theme), &self.custom_themes);
+        let chosen = theme::adapt_for_ui(Some(ui_theme.id), id, chosen);
+        let app_source = self.resolve_icon_source(root, &self.app_icon, chosen, Some(ui_theme.id));
+        let tray_source = if self.tray_uses_app_icon.unwrap_or(true) {
+            app_source.clone()
+        } else {
+            self.resolve_icon_source(root, &self.tray_icon, chosen, Some(ui_theme.id))
+        };
+        crate::icon::apply_icon_source(window, app_source.clone(), write_disk);
+        crate::tray::set_icon_source(tray_source.clone());
+        self.sync_icon_ui(window, &app_source, &tray_source);
+    }
+
+    fn sync_icon_ui(
+        &self,
+        window: &YapfastWindow,
+        app_source: &crate::icon::IconSource,
+        tray_source: &crate::icon::IconSource,
+    ) {
+        fn encode_choice(choice: &crate::icon::IconChoice) -> (i32, &str) {
+            match choice {
+                crate::icon::IconChoice::FollowTheme => (0, ""),
+                crate::icon::IconChoice::Default => (1, ""),
+                crate::icon::IconChoice::Theme { id } => (2, id.as_str()),
+                crate::icon::IconChoice::Custom { .. } => (3, ""),
+            }
+        }
+        let render_preview = |source: &crate::icon::IconSource| -> slint::Image {
+            crate::icon::render_source_rgba(64, source)
+                .map(|rgba| {
+                    let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(64, 64);
+                    if rgba.len() == buf.as_bytes().len() {
+                        buf.make_mut_bytes().copy_from_slice(&rgba);
+                    }
+                    slint::Image::from_rgba8(buf)
+                })
+                .unwrap_or_default()
+        };
+        let (app_mode, app_theme) = encode_choice(&self.app_icon);
+        window.set_app_icon_mode(app_mode);
+        window.set_app_icon_theme_id(app_theme.into());
+        window.set_app_icon_preview(render_preview(app_source));
+        window.set_tray_uses_app_icon(self.tray_uses_app_icon.unwrap_or(true));
+        let (tray_mode, tray_theme) = encode_choice(&self.tray_icon);
+        window.set_tray_icon_mode(tray_mode);
+        window.set_tray_icon_theme_id(tray_theme.into());
+        window.set_tray_icon_preview(render_preview(tray_source));
     }
 
     fn apply(&self, window: &YapfastWindow) {
@@ -2193,11 +2885,13 @@ impl Layout {
         self.apply_custom_activity(window);
         window.set_show_idle(self.show_idle.unwrap_or(true));
         window.set_hide_blocked(self.hide_blocked);
+        window.set_hide_voice_activity(self.hide_voice_activity);
         window.set_role_colors_everywhere(self.role_colors_everywhere);
         window.set_message_logger(self.message_logger);
         window.set_skip_call_prompt(self.skip_call_prompt);
         window.set_activity_cards_hidden(self.activity_cards_hidden);
         window.set_flash_taskbar(self.flash_taskbar.unwrap_or(true));
+        window.set_taskbar_unread_badge(self.taskbar_unread_badge.unwrap_or(true));
         self.apply_appearance(window);
         if let Some(width) = self.aside_width {
             window.set_aside_width(width);
@@ -2210,11 +2904,31 @@ impl Layout {
         window.set_twelve_hour_clock(self.twelve_hour_clock);
         window.set_clock_seconds(self.clock_seconds);
         window.set_date_format(self.date_format.unwrap_or(-1));
-        window.set_text_size(self.text_size.unwrap_or(1).clamp(0, 2));
+        let font_px = self.effective_message_font_px();
+        window.set_message_font_px(font_px);
+        window.set_text_size(if font_px == 0 {
+            self.text_size.unwrap_or(1).clamp(0, 2)
+        } else if font_px <= 14 {
+            0
+        } else if font_px >= 18 {
+            2
+        } else {
+            1
+        });
+        let scroll_speed = self.scroll_speed.unwrap_or(100).clamp(50, 300);
+        window.set_scroll_speed(scroll_speed);
+        SCROLL_SPEED.set(scroll_speed);
+        let sync_rm = self.sync_reduced_motion.unwrap_or(true);
+        let manual_rm = self.reduced_motion.unwrap_or(false);
+        window.set_sync_reduced_motion(sync_rm);
+        window.set_reduced_motion(manual_rm);
+        window.set_os_reduced_motion(os_reduced_motion());
         window.set_link_previews(self.link_previews.unwrap_or(true));
         window.set_boost_gems(self.boost_gems.unwrap_or(true));
         window.set_reply_ping_default(self.reply_ping.unwrap_or(true));
         window.set_strip_tracking(self.strip_tracking.unwrap_or(true));
+        window.set_peek_channels(self.peek_channels.unwrap_or(true));
+        window.set_dm_search_switcher(self.dm_search_switcher.unwrap_or(false));
         window.set_show_nameplates(self.nameplates.unwrap_or(true));
         window.set_collapse_long(self.collapse_long);
         window.set_animate(choice(&ANIMATES, self.animate));
@@ -2262,6 +2976,8 @@ impl Layout {
         }
         window.set_dont_show_typing(self.dont_show_typing());
         window.set_member_count_plugin(self.member_count_plugin.unwrap_or(false));
+        yapfast_core::volume::set_extended(self.extended_volume_plugin);
+        window.set_extended_volume_plugin(self.extended_volume_plugin);
         window.set_fake_deafen_plugin(self.fake_deafen_plugin.unwrap_or(false));
         window.set_auto_update(self.auto_update);
         window.set_read_all_notifications_button(self.read_all_notifications_button);
@@ -2270,10 +2986,47 @@ impl Layout {
         window.set_sound_set(choice(&SoundSet::ALL, self.sound_set));
         window.set_sound_volume(self.sound_volume.unwrap_or(DEFAULT_SOUND_VOLUME).into());
         window.set_adjust_each_sound(self.adjust_each_sound);
+        window.set_custom_sound_set(self.custom_sound_set);
         window.set_gpu_rendering(self.gpu_rendering);
         window.set_gpu_encoding(self.gpu_encoding.unwrap_or(true));
+        window.set_enhanced_live_preview(self.enhanced_live_preview);
+        window.set_show_stream_stats(self.show_stream_stats);
         #[cfg(feature = "discord")]
-        yapfast_core::stream_worker::set_hardware_encoding(self.gpu_encoding.unwrap_or(true));
+        {
+            yapfast_core::stream_worker::set_hardware_encoding(self.gpu_encoding.unwrap_or(true));
+            yapfast_core::stream_worker::set_enhanced_live_preview(self.enhanced_live_preview);
+        }
+        if autostart::mode() == autostart::Mode::Off {
+            window.set_start_minimized(self.start_minimized);
+        }
+        window.set_voice_udp_prime(self.voice_udp_prime);
+        window.set_voice_udp_prime_packets(
+            self.voice_udp_prime_packets
+                .as_deref()
+                .unwrap_or(DEFAULT_PRIME_PACKETS)
+                .into(),
+        );
+        window.set_voice_udp_prime_first_packet(
+            self.voice_udp_prime_first_packet
+                .as_deref()
+                .unwrap_or("")
+                .into(),
+        );
+        window.set_voice_udp_prime_delay_ms(
+            self.voice_udp_prime_delay_ms
+                .unwrap_or(DEFAULT_PRIME_DELAY_MS)
+                .min(500) as i32,
+        );
+        window
+            .set_voice_udp_prime_error(apply_network_prime(self).err().unwrap_or_default().into());
+        let saved_proxy = self.network_proxy.as_deref().unwrap_or("").trim();
+        window.set_network_proxy(saved_proxy.into());
+        window.set_network_proxy_error(
+            validate_proxy_text(saved_proxy)
+                .err()
+                .unwrap_or_default()
+                .into(),
+        );
         window.set_close_to_tray(self.close_to_tray.unwrap_or(true));
         window.set_multiple_windows(self.multiple_windows);
         window.set_developer_mode(self.developer_mode);
@@ -2399,7 +3152,10 @@ struct Models {
     /// The answers of the poll being made.
     poll_answers: Rc<VecModel<PollAnswerDraft>>,
     search_results: Rc<VecModel<FoundRow>>,
+    search_pages: Rc<VecModel<SearchPageButton>>,
     search_filter_suggestions: Rc<VecModel<SearchFilterItem>>,
+    saved_accounts: Rc<VecModel<SavedAccountRow>>,
+    peek_messages: Rc<VecModel<PeekMessageRow>>,
     history_entries: Rc<VecModel<EditHistoryRow>>,
     add_people: Rc<VecModel<PickRow>>,
     role_members: Rc<VecModel<MemberRow>>,
@@ -2485,7 +3241,10 @@ impl Models {
         window.set_reactor_rows(ModelRc::from(self.reactor_rows.clone()));
         window.set_poll_answers(ModelRc::from(self.poll_answers.clone()));
         window.set_search_results(ModelRc::from(self.search_results.clone()));
+        window.set_search_pages(ModelRc::from(self.search_pages.clone()));
         window.set_search_filter_suggestions(ModelRc::from(self.search_filter_suggestions.clone()));
+        window.set_saved_accounts(ModelRc::from(self.saved_accounts.clone()));
+        window.set_peek_messages(ModelRc::from(self.peek_messages.clone()));
         window.set_history_entries(ModelRc::from(self.history_entries.clone()));
         window.set_add_people(ModelRc::from(self.add_people.clone()));
         window.set_role_members(ModelRc::from(self.role_members.clone()));
@@ -2526,85 +3285,124 @@ impl Models {
     }
 }
 
+/// An embedded SVG icon parsed lazily on first use, so unopened context menus
+/// and rare channel states never parse SVGs or hold `resvg` trees at startup.
+struct LazyIcon {
+    svg: &'static [u8],
+    loaded: std::cell::OnceCell<slint::Image>,
+}
+
+impl LazyIcon {
+    const fn new(svg: &'static [u8]) -> Self {
+        Self {
+            svg,
+            loaded: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(super) fn image(&self) -> &slint::Image {
+        self.loaded
+            .get_or_init(|| slint::Image::load_from_svg_data(self.svg).unwrap_or_default())
+    }
+}
+
+impl std::ops::Deref for LazyIcon {
+    type Target = slint::Image;
+
+    fn deref(&self) -> &Self::Target {
+        self.image()
+    }
+}
+
+impl PartialEq<LazyIcon> for slint::Image {
+    fn eq(&self, other: &LazyIcon) -> bool {
+        self == other.image()
+    }
+}
+
 /// A kind of Discord channel's icon, alone and with a lock or a warning
 /// sign at its top right, as Discord's client marks a channel @everyone is
 /// kept out of and an age-restricted one.
 struct ChannelIcon {
-    plain: slint::Image,
-    private: slint::Image,
-    age_restricted: slint::Image,
+    plain: LazyIcon,
+    private: LazyIcon,
+    age_restricted: LazyIcon,
 }
 
 impl ChannelIcon {
-    fn load(plain: &[u8], private: &[u8], age_restricted: &[u8]) -> Result<Self> {
-        Ok(Self {
-            plain: slint::Image::load_from_svg_data(plain)?,
-            private: slint::Image::load_from_svg_data(private)?,
-            age_restricted: slint::Image::load_from_svg_data(age_restricted)?,
-        })
+    const fn new(
+        plain: &'static [u8],
+        private: &'static [u8],
+        age_restricted: &'static [u8],
+    ) -> Self {
+        Self {
+            plain: LazyIcon::new(plain),
+            private: LazyIcon::new(private),
+            age_restricted: LazyIcon::new(age_restricted),
+        }
     }
 }
 
 struct Icons {
-    dm: slint::Image,
-    chat: slint::Image,
+    dm: LazyIcon,
+    chat: LazyIcon,
     text: ChannelIcon,
     /// A boxed ID, for Copy ID.
-    id: slint::Image,
-    thread: slint::Image,
+    id: LazyIcon,
+    thread: LazyIcon,
     forum: ChannelIcon,
     voice: ChannelIcon,
     announcement: ChannelIcon,
     media: ChannelIcon,
     /// A stage channel's, which Discord doesn't mark age-restricted.
     stage: ChannelIcon,
-    rules: slint::Image,
-    lock: slint::Image,
-    read: slint::Image,
-    call: slint::Image,
-    profile: slint::Image,
-    copy: slint::Image,
-    befriend: slint::Image,
-    cancel: slint::Image,
-    pin: slint::Image,
-    unpin: slint::Image,
-    note: slint::Image,
-    nickname: slint::Image,
-    unfriend: slint::Image,
-    ignore: slint::Image,
-    show: slint::Image,
-    block: slint::Image,
-    mute: slint::Image,
-    unmute: slint::Image,
+    rules: LazyIcon,
+    lock: LazyIcon,
+    read: LazyIcon,
+    call: LazyIcon,
+    profile: LazyIcon,
+    copy: LazyIcon,
+    befriend: LazyIcon,
+    cancel: LazyIcon,
+    pin: LazyIcon,
+    unpin: LazyIcon,
+    note: LazyIcon,
+    nickname: LazyIcon,
+    unfriend: LazyIcon,
+    ignore: LazyIcon,
+    show: LazyIcon,
+    block: LazyIcon,
+    mute: LazyIcon,
+    unmute: LazyIcon,
     // A server member's menu.
-    mention: slint::Image,
-    rename: slint::Image,
-    roles: slint::Image,
-    timeout: slint::Image,
-    kick: slint::Image,
-    ban: slint::Image,
+    mention: LazyIcon,
+    rename: LazyIcon,
+    roles: LazyIcon,
+    timeout: LazyIcon,
+    kick: LazyIcon,
+    ban: LazyIcon,
     /// A Discord server's Audit Log, Members and Invites.
-    history: slint::Image,
-    members: slint::Image,
-    invites: slint::Image,
+    history: LazyIcon,
+    members: LazyIcon,
+    invites: LazyIcon,
     /// A Discord server's Emoji; its Stickers have `note`.
-    emoji: slint::Image,
+    emoji: LazyIcon,
     /// Transfer Ownership in a member's menu.
-    crown: slint::Image,
+    crown: LazyIcon,
     // A Discord server's and channel's menus.
-    create: slint::Image,
-    create_category: slint::Image,
-    settings: slint::Image,
-    edit: slint::Image,
-    duplicate: slint::Image,
-    delete: slint::Image,
-    leave: slint::Image,
+    create: LazyIcon,
+    create_category: LazyIcon,
+    settings: LazyIcon,
+    edit: LazyIcon,
+    duplicate: LazyIcon,
+    delete: LazyIcon,
+    leave: LazyIcon,
     // Someone's menu in a voice channel.
-    mic_off: slint::Image,
-    soundboard: slint::Image,
-    deafen: slint::Image,
-    move_to: slint::Image,
-    disconnect: slint::Image,
+    mic_off: LazyIcon,
+    soundboard: LazyIcon,
+    deafen: LazyIcon,
+    move_to: LazyIcon,
+    disconnect: LazyIcon,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2671,6 +3469,8 @@ struct Adapter {
     media_cover_source: Option<std::sync::Weak<yapfast_core::chat::Picture>>,
     pending_media_seek: Option<games::PendingMediaSeek>,
     media_seek_due: slint::Timer,
+    media_seek_coalesce: slint::Timer,
+    media_seek_deferred: bool,
     #[cfg(feature = "discord")]
     published_music: Option<yapfast_core::yapfast_discord::own_activity::MusicPlayback>,
     #[cfg(feature = "discord")]
@@ -2719,6 +3519,13 @@ struct Adapter {
     aside_restyle: bool,
     /// What the sidebar showed last, so it's built again only once that changes.
     sidebar: Option<SidebarShown>,
+    /// What the member roster showed last, so 500+ member rows are skipped on unrelated refreshes.
+    members_shown: Option<refresh::MembersShown>,
+    /// Signature of `saved_accounts` last written into `models.saved_accounts`.
+    #[cfg(feature = "discord")]
+    saved_accounts_sig: u64,
+    /// `AppState::picture_changes` last synced to `AVATAR_SOURCES` and `PictureStore.revision`.
+    avatar_sources_version: u64,
     /// The account's own profile its card showed last, so the card is built
     /// again only once that or one of its pictures changes.
     account_profile_shown: Option<AccountCardShown>,
@@ -2749,6 +3556,9 @@ struct Adapter {
     /// the tags it offered and had.
     guidelines_shown: Option<Arc<yapfast_core::chat::Topic>>,
     post_tags_shown: Option<(Vec<yapfast_core::chat::ForumTag>, Vec<String>)>,
+    /// Debounces Alt-hover channel Peek so sweeping across the sidebar never spams HTTP.
+    peek_due: slint::Timer,
+    peek_pending: Option<(String, f32, f32)>,
     /// Shows pictures that arrived, together with those that follow them closely.
     pictures_due: slint::Timer,
     /// A custom emoji's picture arrived for the emoji picker, shown with
@@ -2765,9 +3575,10 @@ struct Adapter {
     visibility: visibility::Tracker,
     search_bindings: Vec<yapfast_core::chat::SearchUserBinding>,
     search_shown_gen: u64,
+    search_shown_page_rev: i32,
     search_row_sigs: Vec<(String, u64)>,
     pins_row_sigs: Vec<(String, u64)>,
-    search_viewport_sent: Option<(u64, usize, usize)>,
+    search_viewport_sent: Option<(u64, i32, usize, usize)>,
     search_found_members_sig: u64,
     /// Writes the layout once the window holds still after moving or resizing.
     placement_due: slint::Timer,
@@ -2867,6 +3678,12 @@ struct Adapter {
     /// show the voice gate's sensitivity.
     #[cfg(feature = "discord")]
     gate_meter: Option<yapfast_core::discord_audio::GateMeter>,
+    /// Local microphone-to-speaker loopback while Voice Settings' Mic Test runs.
+    #[cfg(feature = "discord")]
+    mic_test: Option<yapfast_core::discord_audio::MicTest>,
+    /// Prior deafen state saved when Mic Test temporarily deafens an active call.
+    #[cfg(feature = "discord")]
+    mic_test_saved_deafen: Option<bool>,
     /// Watches the keybinds while any is set, with or without the window.
     keybinds: Option<crate::keybinds::Watcher>,
     /// Shared target updated on tray recreate so long-lived keybind hooks
@@ -2899,7 +3716,21 @@ struct Adapter {
     stickers: stickers::Shown,
     /// A Discord link handed to this start before Discord is online.
     pending_link: Option<String>,
+    /// Normalized proxy URL active for this process (never logged with credentials).
+    active_proxy: String,
     updater: updater::UpdaterState,
+    /// Per-slot custom sound PCM store (empty unless `layout.custom_sound_set` is on).
+    custom_sounds: custom_sounds::CustomSoundStore,
+    theme_sounds: custom_sounds::CustomSoundStore,
+    editor_media: appearance::ThemeMedia,
+    editor_media_epoch: u64,
+    sound_preview: Option<yapfast_core::sounds::SoundPreview>,
+    /// Active 30s marketplace preview trial with saved baseline for guaranteed rollback.
+    theme_trial: Option<appearance::ThemeTrial>,
+    marketplace_query: String,
+    /// Populated lazily only when Appearance opens so startup cost stays near zero.
+    fonts_loaded: bool,
+    available_fonts: Vec<String>,
 }
 
 impl Adapter {
@@ -2932,110 +3763,117 @@ impl Adapter {
         #[cfg(test)]
         yapfast_core::silence_audio();
         let icons = Icons {
-            dm: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/message-circle.svg"))?,
-            chat: slint::Image::load_from_svg_data(include_bytes!(
-                "../ui/icons/message-square-text.svg"
-            ))?,
-            text: ChannelIcon::load(
+            dm: LazyIcon::new(include_bytes!("../ui/icons/message-circle.svg")),
+            chat: LazyIcon::new(include_bytes!("../ui/icons/message-square-text.svg")),
+            text: ChannelIcon::new(
                 include_bytes!("../ui/icons/hash.svg"),
                 include_bytes!("../ui/icons/hash-lock.svg"),
                 include_bytes!("../ui/icons/hash-warning.svg"),
-            )?,
-            id: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/id-filled.svg"))?,
-            thread: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/thread.svg"))?,
-            forum: ChannelIcon::load(
+            ),
+            id: LazyIcon::new(include_bytes!("../ui/icons/id-filled.svg")),
+            thread: LazyIcon::new(include_bytes!("../ui/icons/thread.svg")),
+            forum: ChannelIcon::new(
                 include_bytes!("../ui/icons/message-square-text.svg"),
                 include_bytes!("../ui/icons/message-square-text-lock.svg"),
                 include_bytes!("../ui/icons/message-square-text-warning.svg"),
-            )?,
-            voice: ChannelIcon::load(
+            ),
+            voice: ChannelIcon::new(
                 include_bytes!("../ui/icons/volume-2.svg"),
                 include_bytes!("../ui/icons/volume-2-lock.svg"),
                 include_bytes!("../ui/icons/volume-2-warning.svg"),
-            )?,
-            announcement: ChannelIcon::load(
+            ),
+            announcement: ChannelIcon::new(
                 include_bytes!("../ui/icons/megaphone.svg"),
                 include_bytes!("../ui/icons/megaphone-lock.svg"),
                 include_bytes!("../ui/icons/megaphone-warning.svg"),
-            )?,
-            media: ChannelIcon::load(
+            ),
+            media: ChannelIcon::new(
                 include_bytes!("../ui/icons/image.svg"),
                 include_bytes!("../ui/icons/image-lock.svg"),
                 include_bytes!("../ui/icons/image-warning.svg"),
-            )?,
-            stage: ChannelIcon::load(
+            ),
+            stage: ChannelIcon::new(
                 include_bytes!("../ui/icons/stage.svg"),
                 include_bytes!("../ui/icons/stage-lock.svg"),
                 include_bytes!("../ui/icons/stage.svg"),
-            )?,
-            rules: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/rules.svg"))?,
-            lock: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/lock.svg"))?,
-            read: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/check.svg"))?,
-            call: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/phone.svg"))?,
-            profile: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/user.svg"))?,
-            copy: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/copy.svg"))?,
-            befriend: slint::Image::load_from_svg_data(include_bytes!(
-                "../ui/icons/user-plus.svg"
-            ))?,
-            cancel: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/x.svg"))?,
-            pin: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/pin.svg"))?,
-            unpin: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/pin-off.svg"))?,
-            note: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/sticky-note.svg"))?,
-            nickname: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/user-pen.svg"))?,
-            unfriend: slint::Image::load_from_svg_data(include_bytes!(
-                "../ui/icons/user-minus.svg"
-            ))?,
-            ignore: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/eye-off.svg"))?,
-            show: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/eye.svg"))?,
-            block: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/ban.svg"))?,
-            mute: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/bell-off.svg"))?,
-            unmute: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/bell.svg"))?,
-            mention: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/at-sign.svg"))?,
-            rename: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/pencil.svg"))?,
-            roles: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/shield.svg"))?,
-            timeout: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/clock.svg"))?,
-            kick: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/user-x.svg"))?,
-            ban: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/gavel.svg"))?,
-            history: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/history.svg"))?,
-            members: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/users.svg"))?,
-            invites: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/link.svg"))?,
-            emoji: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/smile.svg"))?,
-            crown: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/crown.svg"))?,
-            create: slint::Image::load_from_svg_data(include_bytes!(
-                "../ui/icons/circle-plus.svg"
-            ))?,
-            create_category: slint::Image::load_from_svg_data(include_bytes!(
-                "../ui/icons/folder-plus.svg"
-            ))?,
-            settings: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/settings.svg"))?,
-            edit: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/pencil.svg"))?,
-            duplicate: slint::Image::load_from_svg_data(include_bytes!(
-                "../ui/icons/copy-plus.svg"
-            ))?,
-            delete: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/trash-2.svg"))?,
-            leave: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/log-out.svg"))?,
-            mic_off: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/mic-off.svg"))?,
-            soundboard: slint::Image::load_from_svg_data(include_bytes!(
-                "../ui/icons/soundboard.svg"
-            ))?,
-            deafen: slint::Image::load_from_svg_data(include_bytes!(
-                "../ui/icons/headphone-off.svg"
-            ))?,
-            move_to: slint::Image::load_from_svg_data(include_bytes!("../ui/icons/forward.svg"))?,
-            disconnect: slint::Image::load_from_svg_data(include_bytes!(
-                "../ui/icons/phone-off.svg"
-            ))?,
+            ),
+            rules: LazyIcon::new(include_bytes!("../ui/icons/rules.svg")),
+            lock: LazyIcon::new(include_bytes!("../ui/icons/lock.svg")),
+            read: LazyIcon::new(include_bytes!("../ui/icons/check.svg")),
+            call: LazyIcon::new(include_bytes!("../ui/icons/phone.svg")),
+            profile: LazyIcon::new(include_bytes!("../ui/icons/user.svg")),
+            copy: LazyIcon::new(include_bytes!("../ui/icons/copy.svg")),
+            befriend: LazyIcon::new(include_bytes!("../ui/icons/user-plus.svg")),
+            cancel: LazyIcon::new(include_bytes!("../ui/icons/x.svg")),
+            pin: LazyIcon::new(include_bytes!("../ui/icons/pin.svg")),
+            unpin: LazyIcon::new(include_bytes!("../ui/icons/pin-off.svg")),
+            note: LazyIcon::new(include_bytes!("../ui/icons/sticky-note.svg")),
+            nickname: LazyIcon::new(include_bytes!("../ui/icons/user-pen.svg")),
+            unfriend: LazyIcon::new(include_bytes!("../ui/icons/user-minus.svg")),
+            ignore: LazyIcon::new(include_bytes!("../ui/icons/eye-off.svg")),
+            show: LazyIcon::new(include_bytes!("../ui/icons/eye.svg")),
+            block: LazyIcon::new(include_bytes!("../ui/icons/ban.svg")),
+            mute: LazyIcon::new(include_bytes!("../ui/icons/bell-off.svg")),
+            unmute: LazyIcon::new(include_bytes!("../ui/icons/bell.svg")),
+            mention: LazyIcon::new(include_bytes!("../ui/icons/at-sign.svg")),
+            rename: LazyIcon::new(include_bytes!("../ui/icons/pencil.svg")),
+            roles: LazyIcon::new(include_bytes!("../ui/icons/shield.svg")),
+            timeout: LazyIcon::new(include_bytes!("../ui/icons/clock.svg")),
+            kick: LazyIcon::new(include_bytes!("../ui/icons/user-x.svg")),
+            ban: LazyIcon::new(include_bytes!("../ui/icons/gavel.svg")),
+            history: LazyIcon::new(include_bytes!("../ui/icons/history.svg")),
+            members: LazyIcon::new(include_bytes!("../ui/icons/users.svg")),
+            invites: LazyIcon::new(include_bytes!("../ui/icons/link.svg")),
+            emoji: LazyIcon::new(include_bytes!("../ui/icons/smile.svg")),
+            crown: LazyIcon::new(include_bytes!("../ui/icons/crown.svg")),
+            create: LazyIcon::new(include_bytes!("../ui/icons/circle-plus.svg")),
+            create_category: LazyIcon::new(include_bytes!("../ui/icons/folder-plus.svg")),
+            settings: LazyIcon::new(include_bytes!("../ui/icons/settings.svg")),
+            edit: LazyIcon::new(include_bytes!("../ui/icons/pencil.svg")),
+            duplicate: LazyIcon::new(include_bytes!("../ui/icons/copy-plus.svg")),
+            delete: LazyIcon::new(include_bytes!("../ui/icons/trash-2.svg")),
+            leave: LazyIcon::new(include_bytes!("../ui/icons/log-out.svg")),
+            mic_off: LazyIcon::new(include_bytes!("../ui/icons/mic-off.svg")),
+            soundboard: LazyIcon::new(include_bytes!("../ui/icons/soundboard.svg")),
+            deafen: LazyIcon::new(include_bytes!("../ui/icons/headphone-off.svg")),
+            move_to: LazyIcon::new(include_bytes!("../ui/icons/forward.svg")),
+            disconnect: LazyIcon::new(include_bytes!("../ui/icons/phone-off.svg")),
         };
         let models = Models::default();
         models.attach(window);
-        let layout = Layout::read(&root);
+        let mut layout = Layout::read(&root);
+        Self::restore_theme_font(&mut layout, &root);
+        if let Some(font_file) = layout.ui_font_file.as_deref()
+            && let Some(family) = font::load_saved_custom_font(&root, font_file)
+            && layout.ui_font.is_none()
+        {
+            layout.ui_font = Some(family);
+        }
+        let custom_sounds = if layout.custom_sound_set {
+            custom_sounds::CustomSoundStore::load_all(&root)
+        } else {
+            custom_sounds::CustomSoundStore::default()
+        };
+        let theme_sounds = Self::active_theme_sound_store(&layout, &root);
+        theme_sounds.sync_ringtones(&custom_sounds);
+        let discord_sound_dir = root.join("discord-sounds");
+        sounds::set_discord_sound_dir(discord_sound_dir.clone());
+        #[cfg(feature = "discord")]
+        {
+            yapfast_core::ring::set_discord_sound_set(layout.sound_set == SoundSet::Discord);
+            if layout.sound_set == SoundSet::Discord {
+                sounds::ensure_discord_sounds_cached(&runtime.handle(), discord_sound_dir);
+            }
+        }
         {
             #[cfg(test)]
             let _vol = VOLUME_TEST_LOCK
                 .read()
                 .unwrap_or_else(|error| error.into_inner());
             layout.apply(window);
+            layout.apply_icons(&root, window, true);
         }
+        window.set_custom_sounds(custom_sounds.rows(&root));
         let mut app = Application::default();
         app.remember_reaction_uses(layout.reactions.clone());
         app.remember_sticker_favorites(
@@ -3159,7 +3997,11 @@ impl Adapter {
                 media_cover_source: None,
                 pending_media_seek: None,
                 media_seek_due: slint::Timer::default(),
+                media_seek_coalesce: slint::Timer::default(),
+                media_seek_deferred: false,
                 pictures_due: slint::Timer::default(),
+                peek_due: slint::Timer::default(),
+                peek_pending: None,
                 emoji_due: slint::Timer::default(),
                 layout_due: slint::Timer::default(),
                 #[cfg(windows)]
@@ -3167,14 +4009,20 @@ impl Adapter {
                 #[cfg(windows)]
                 voice_heap_release: None,
                 layout_dirty: false,
+                active_proxy: String::new(),
                 idle_trim_due: slint::Timer::default(),
                 visibility: visibility::Tracker::default(),
                 search_bindings: Vec::new(),
                 search_shown_gen: 0,
+                search_shown_page_rev: -1,
                 search_row_sigs: Vec::new(),
                 pins_row_sigs: Vec::new(),
                 search_viewport_sent: None,
                 search_found_members_sig: 0,
+                members_shown: None,
+                #[cfg(feature = "discord")]
+                saved_accounts_sig: u64::MAX,
+                avatar_sources_version: u64::MAX,
                 placement_due: slint::Timer::default(),
                 video_quiet: Cell::new(0),
                 stream_refresh_needed: Cell::new(false),
@@ -3221,6 +4069,10 @@ impl Adapter {
                 watched_streams: Vec::new(),
                 #[cfg(feature = "discord")]
                 gate_meter: None,
+                #[cfg(feature = "discord")]
+                mic_test: None,
+                #[cfg(feature = "discord")]
+                mic_test_saved_deafen: None,
                 keybinds: None,
                 keybind_window: Arc::new(std::sync::Mutex::new(window.as_weak())),
                 thumbnails: HashMap::new(),
@@ -3239,8 +4091,23 @@ impl Adapter {
                 stickers: stickers::Shown::default(),
                 pending_link: None,
                 updater: updater::UpdaterState::default(),
+                custom_sounds,
+                theme_sounds,
+                editor_media: appearance::ThemeMedia::default(),
+                editor_media_epoch: 0,
+                sound_preview: None,
+                theme_trial: None,
+                marketplace_query: String::new(),
+                fonts_loaded: false,
+                available_fonts: Vec::new(),
             })
         }))
+        .inspect(|adapter| {
+            let borrowed = adapter.borrow();
+            borrowed.sync_font_ui_state(window);
+            borrowed.refresh_marketplace_model(window);
+            borrowed.sync_editor_base_options(window);
+        })
     }
 
     /// Starts, changes or stops watching the keybinds as settings say, and
@@ -3341,8 +4208,10 @@ impl Adapter {
                 .read()
                 .unwrap_or_else(|error| error.into_inner());
             self.layout.apply(window);
+            self.layout.apply_icons(&self.root, window, false);
         }
         self.updater.apply(window);
+        sync_proxy_restart_flag(window, &self.layout, &self.active_proxy);
         self.watch_keybinds(window);
         self.show_protocol(window);
         // The theme being edited goes unsaved with the old window, and rows
@@ -3748,12 +4617,17 @@ impl Adapter {
 
     /// Plays a sound on the call's speakers, at the volume set for it.
     fn play(&self, sound: Sound) {
-        sounds::play(
-            self.layout.sound_set,
-            sound,
-            self.layout.sound_gain(sound),
-            self.app.state.voice.speaker.as_deref(),
-        );
+        let gain = self.layout.sound_gain(sound);
+        let speaker = self.app.state.voice.speaker.as_deref();
+        if let Some(pcm) = self
+            .theme_sounds
+            .get_event(sound)
+            .or_else(|| self.custom_sounds.get_event(sound))
+        {
+            sounds::play_decoded(pcm, gain, speaker);
+            return;
+        }
+        sounds::play(self.layout.sound_set, sound, gain, speaker);
     }
 
     /// Opens a Discord link handed to this start once Discord is online
@@ -3819,7 +4693,8 @@ impl Adapter {
 
     fn start_channel_transition(&mut self, window: &YapfastWindow, id: String, outgoing: String) {
         let animated = self.layout.better_animations
-            && self.layout.animate != Animate::Never
+            && !self.layout.effective_reduced_motion()
+            && !window.global::<Motion>().get_surface_paused()
             && self.layout.anim.switch_style != 0;
 
         if !animated {
@@ -3975,7 +4850,8 @@ impl Adapter {
 
     fn start_workspace_transition(&mut self, window: &YapfastWindow, target_str: String) {
         let animated = self.layout.better_animations
-            && self.layout.animate != Animate::Never
+            && !self.layout.effective_reduced_motion()
+            && !window.global::<Motion>().get_surface_paused()
             && self.layout.anim.workspace_style != 0;
 
         if !animated {
@@ -4252,20 +5128,38 @@ impl Adapter {
                 ChannelInput::Name(_) | ChannelInput::Topic(_) | ChannelInput::FindMembers(_)
             )
         );
-        // Pictures asked for change nothing on screen until they come.
+        // Pictures asked for and scroll-viewport subscriptions change nothing on screen
+        // until backend responses arrive.
         let quiet = matches!(
             action,
-            Action::LoadPicturesFirst(_)
+            Action::LoadPictures(_)
+                | Action::LoadPicturesFirst(_)
                 | Action::KeepEmojiPictures(_)
                 | Action::CacheEmojiPictures
+                | Action::MembersViewport { .. }
+                | Action::SearchViewport { .. }
         );
+        // Timeline scroll viewport updates only need animated emoji tracking if items changed.
+        let visible_messages = matches!(action, Action::VisibleMessages { .. });
+        let peeking = matches!(action, Action::PeekChannel(_) | Action::ClosePeek);
         #[cfg(windows)]
         let previous_heap = self.media_heap_state();
         let effects = self.app.dispatch(action);
+        let had_effects = !effects.is_empty();
         self.execute(effects);
         #[cfg(windows)]
         self.update_media_heap_release(previous_heap);
         if quiet {
+            return;
+        }
+        if visible_messages {
+            if had_effects {
+                self.show_emoji_animations(window);
+            }
+            return;
+        }
+        if peeking {
+            self.show_peek(window);
             return;
         }
         if channel_setting {
@@ -4401,26 +5295,34 @@ impl Adapter {
             slint::TimerMode::SingleShot,
             Duration::from_secs(4),
             move || {
+                let mut active_call = false;
                 if let Some(adapter) = weak_adapter.upgrade()
                     && let Ok(mut adapter) = adapter.try_borrow_mut()
                 {
-                    let Adapter { app, pictures, .. } = &mut *adapter;
-                    app.trim_offscreen_pictures(false);
-                    pictures.retain(|url, _| app.state.pictures.contains_key(url));
-                    if pictures.capacity() > pictures.len().saturating_mul(2) + 64 {
-                        pictures.shrink_to_fit();
+                    if adapter.app.state.voice.active() {
+                        active_call = true;
+                    } else {
+                        let Adapter { app, pictures, .. } = &mut *adapter;
+                        app.trim_offscreen_pictures(false);
+                        pictures.retain(|url, _| app.state.pictures.contains_key(url));
+                        if pictures.capacity() > pictures.len().saturating_mul(2) + 64 {
+                            pictures.shrink_to_fit();
+                        }
+                        pictures::sweep_now(false);
+                        #[cfg(windows)]
+                        {
+                            let runtime = adapter.runtime.clone();
+                            adapter.voice_heap_release = Some(runtime.spawn(async {
+                                let _ = tokio::task::spawn_blocking(|| {
+                                    trim();
+                                })
+                                .await;
+                            }));
+                        }
                     }
-                    pictures::sweep_now(false);
-                    #[cfg(windows)]
-                    {
-                        let runtime = adapter.runtime.clone();
-                        adapter.voice_heap_release = Some(runtime.spawn(async {
-                            let _ = tokio::task::spawn_blocking(|| {
-                                trim();
-                            })
-                            .await;
-                        }));
-                    }
+                }
+                if active_call {
+                    return;
                 }
                 if let Some(window) = weak_window.upgrade() {
                     window.window().purge_caches();

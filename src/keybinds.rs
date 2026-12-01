@@ -249,22 +249,30 @@ impl Action {
     /// What it does, as Discord's settings say under it.
     pub fn description(self) -> &'static str {
         match self {
-            Action::Unassigned => {
-                "This action doesn't do anything! Please choose one from the drop down."
-            }
-            Action::PushToTalk => {
-                "Hold to temporarily enable your microphone while in Push to Talk mode."
-            }
-            Action::PushToMute => {
-                "Hold to temporarily disable your microphone while in Voice Activity mode."
-            }
-            Action::ToggleMute => "Toggle your microphone's transmission on and off.",
-            Action::ToggleDeafen => {
-                "Toggle your speaker's playback on and off. Also disables your microphone while deafened."
-            }
-            Action::ToggleVoiceMode => {
-                "Toggle to switch between Push To Talk and Voice Activity mode."
-            }
+            Action::Unassigned => yapfast_core::clock::tr(
+                "This action doesn't do anything! Please choose one from the drop down.",
+                "Это действие ничего не делает! Выберите действие из списка.",
+            ),
+            Action::PushToTalk => yapfast_core::clock::tr(
+                "Hold to temporarily enable your microphone while in Push to Talk mode.",
+                "Удерживайте для временного включения микрофона в режиме «Рация».",
+            ),
+            Action::PushToMute => yapfast_core::clock::tr(
+                "Hold to temporarily disable your microphone while in Voice Activity mode.",
+                "Удерживайте для временного отключения микрофона в режиме активации по голосу.",
+            ),
+            Action::ToggleMute => yapfast_core::clock::tr(
+                "Toggle your microphone's transmission on and off.",
+                "Включить или отключить передачу с микрофона.",
+            ),
+            Action::ToggleDeafen => yapfast_core::clock::tr(
+                "Toggle your speaker's playback on and off. Also disables your microphone while deafened.",
+                "Включить или отключить звук. Также отключает микрофон при заглушении звука.",
+            ),
+            Action::ToggleVoiceMode => yapfast_core::clock::tr(
+                "Toggle to switch between Push To Talk and Voice Activity mode.",
+                "Переключиться между режимами «Рация» и активации по голосу.",
+            ),
         }
     }
 
@@ -283,6 +291,14 @@ impl Action {
     }
 }
 
+const fn default_enabled() -> bool {
+    true
+}
+
+fn is_enabled(value: &bool) -> bool {
+    *value
+}
+
 /// A keybind in settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
@@ -294,6 +310,9 @@ pub struct Binding {
     /// None until recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Shortcut>,
+    /// Disabled keybinds remain saved in settings but are not registered or matched.
+    #[serde(default = "default_enabled", skip_serializing_if = "is_enabled")]
+    pub enabled: bool,
 }
 
 impl Binding {
@@ -2875,14 +2894,29 @@ mod tests {
         assert_eq!(binding.shortcut_id(), "keybind-4");
         let unrecorded: Binding = serde_json::from_value(serde_json::json!({ "id": 1 })).unwrap();
         assert_eq!(unrecorded.keys, None);
+        assert!(unrecorded.enabled);
+        let disabled: Binding =
+            serde_json::from_value(serde_json::json!({ "id": 3, "enabled": false })).unwrap();
+        assert!(!disabled.enabled);
         assert_eq!(
             serde_json::to_value(Binding {
                 id: 2,
                 action: Action::ToggleDeafen,
-                keys: None
+                keys: None,
+                enabled: true,
             })
             .unwrap(),
             serde_json::json!({ "id": 2, "action": "toggle_deafen" })
+        );
+        assert_eq!(
+            serde_json::to_value(Binding {
+                id: 2,
+                action: Action::ToggleDeafen,
+                keys: None,
+                enabled: false,
+            })
+            .unwrap(),
+            serde_json::json!({ "id": 2, "action": "toggle_deafen", "enabled": false })
         );
     }
 

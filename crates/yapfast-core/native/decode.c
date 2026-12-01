@@ -78,8 +78,9 @@ struct yapfast_decoder *yapfast_decoder_new(int codec, unsigned threads) {
   }
   decoder->context->thread_count = (int)threads;
   decoder->context->max_pixels = (int64_t)MAX_SIDE * MAX_SIDE;
-  /* Show each frame as soon as it's decoded. */
-  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY;
+  /* Show each frame as soon as it's decoded, including complete pictures whose
+   * references went missing on RTP while PLI/FIR fetches a clean IDR. */
+  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_OUTPUT_CORRUPT;
   if (avcodec_open2(decoder->context, h264, NULL) < 0) {
     yapfast_decoder_free(decoder);
     return NULL;
@@ -123,6 +124,8 @@ int yapfast_decoder_decode(struct yapfast_decoder *decoder, const unsigned char 
     picture->v_stride = image->stride[VPX_PLANE_V];
     return 1;
   }
+  /* The previous picture is valid only until this call. */
+  av_frame_unref(decoder->frame);
   /* FFmpeg's parsers may read a little past the end. */
   size_t needed = size + AV_INPUT_BUFFER_PADDING_SIZE;
   if (decoder->padded_size < needed) {

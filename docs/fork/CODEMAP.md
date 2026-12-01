@@ -38,8 +38,13 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   Ultra-Smooth Animations (`12 ms` tick / `10 ms` min emoji delay with Software
   renderer warning & "Open Advanced" button), Read All Notifications Button, Role
   Colours Everywhere, Message Logger (with Clear Log), Show Hidden Channels, Don't
-  Show When You're Typing, Custom Activity (off by default), and an **Experimental**
-  section containing Fake Deafen (`fake_deafen_plugin` in `Layout`, off by default).
+  Show When You're Typing, Custom Activity (off by default), Server Member Count,
+  Extended Volume (`extended_volume_plugin` in `Layout`, off by default; keeps User
+  and Stream sliders capped at 200% when off, unlocks 400% with transparent
+  `soft_clip` limiting and `100%` + `200%` ticks/snaps on `VolumeSlider` when on),
+  and an **Experimental** section containing Fake Deafen (`fake_deafen_plugin` in
+  `Layout`, off by default, using redesigned undercover headphones+mask icons
+  `ui/icons/fake-deafen.svg` and `ui/icons/fake-deafen-on.svg`).
 - Read All button: `ReadAllButton` (`ui/rail.slint:845`) is placed in `ServerRail`
   below the DM item and above the server list separator. Always renders literal
   `"read all"` across locales when `read_all_notifications_button` is on.
@@ -95,7 +100,12 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   panels), a warm yellow-amber `#f5c542` accent (`#141208` `on-accent`, `#f8cf5d`
   links), centered role headings with full-width underlines, and a compact
   `4 px` `Theme.sidebar` `ProfileCard` + matte `AccountPopover` with centered header,
-  `2 px` left-barred `ROLE` chips, `NOTE`, and flush `Theme.sunken` bottom message bar;
+  `2 px` left-barred `ROLE` chips, `NOTE`, flush `Theme.sunken` bottom message bar,
+  and a liquid gliding left-edge accent indicator (`LiquidAccentBar` in
+  `ui/rail.slint`, wired across `RoomList`, `SettingsNavigation`, and
+  `SettingsFrame`) active strictly when `ThemeStyle.flat-monolith &&
+  Looks.better-animations && Looks.moving` (preserving the static `voice-connected`
+  bar and snapping on server/filter switches);
   `Midnight` uses inverted slate hierarchy (`#14161d` dark panels over `#1e212b` `12 px`
   gaps/inputs) with zero panel/control/divider borders (`border-width: 0`,
   `panel-border-width: 0`, `show-dividers: false`), `separate-chat-header`, standard
@@ -152,12 +162,12 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   - Live switching: toggling `LANGUAGE` (`English` / `Русский`) in
     `AppearanceSettings` updates `I18n.ru`, `clock::LANGUAGE`, `ui_themes` cards,
     and the window title immediately without restarting.
-  - Plugins title invariant: all 9 top-level toggle titles in `PluginsSettings`
+  - Plugins title invariant: all 10 top-level toggle titles in `PluginsSettings`
     (`ui/settings.slint`) remain strictly in English (`Better Animations`,
     `Read All Notifications Button`, `Role colours everywhere`, `Message logger`,
     `Show Hidden Channels`, `Don't Show When You're Typing`, `Custom Activity`,
-    `Server Member Count`, `Fake Deafen`) while section headings, sub-controls,
-    and descriptions localize to RU/EN.
+    `Server Member Count`, `Extended Volume`, `Fake Deafen`) while section headings,
+    sub-controls, and descriptions localize to RU/EN.
 - Pinned Slint compiler support (`with_bundled_translations`) in
   `crates/yapfast-ui/build.rs` and `vendor/i-slint-core/translations.rs` remains
   unused.
@@ -208,8 +218,10 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   same `FoundRow`.
 - Fake: `testing/fake_discord.ts:110` documents per-channel and per-server
   search, 25 at a time, with content, `has`, `min_id`, `max_id`, `pinned`;
-  `searchFilter` (`:1696`) implements it. Filters are Discord names only,
-  with no Russian aliases and no suggestion popup.
+  `searchFilter` (`:1696`) implements it. `HeaderSearch` (`ui/header.slint`)
+  provides a `SearchFilterDropdown` (`src/ui/search.rs`), `"Jump to"`, and
+  `"Search here"`, though inline tokenized filter pills and Russian filter
+  aliases are not implemented yet.
 - UNVERIFIED in this session: UI search interaction; the service tests cover
   search against the fake.
 
@@ -338,18 +350,33 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   (`chat.rs:3788`).
 - UI: `MemberActivityRow` and the Activity panel (`ui/people.slint:85`,
   `:100`), `ActivityRow` (`:349`), `ActivityClock` (`:367`), `ActivityCard`
-  (`:669`) with large/small pictures and elapsed/left time; profile Activity
-  tab (`:1140`); friend rows show an activity line
-  (`ui/friends.slint:220`).
+  (`:669`) styled 1:1 with Discord (rounded `Theme.raised` card, sentence-case
+  heading such as `Listening to SoundCloud` / `Слушает SoundCloud`, `60×60`
+  `8px`-rounded cover, inline `[mm:ss] ━━━ [mm:ss]` progress bar inside the right
+  column when playing, and `Paused on m:ss` / `На паузе m:ss` + green music note
+  + green monospace timestamp when paused for both own and other users' profiles;
+  never renders an `"UPDATE PENDING"` placeholder card); profile Activity
+  tab (`:1140`); friend rows show an activity line (`ui/friends.slint:220`).
+  Own activity dispatch (`windows_smtc.rs`, `own_activity.rs`, `gateway.rs`,
+  `service/session.rs`, `src/ui/games.rs`) sends track changes, pauses, and
+  seeks immediately on free `OP 3` slots (40 ms SMTC gap, 45 ms artwork
+  coalesce, 0 ms single-click seek / 120 ms scrub coalesce, 45 ms/55 ms
+  RPC-SMTC handoff) while exposing `PresencePreview.rate_limited` strictly during
+  5/20 s bursts.
 - Pictures & memory bounds: `PictureStore` global (`ui/controls.slint`) wired
   to `src/ui/pictures.rs` (`Previews` 3 MiB cap, `MAX_GLOBAL_CURSORS = 8` cross-animation
   decoder budget, `sweep_now()` on room switch, focus loss, and window detach),
   `Application::trim_offscreen_pictures_inner` (`KEPT_PICTURE_BYTES = 10 MiB`,
-  `ROOM_SWITCH_TRIM_BYTES = 3 MiB`, `LARGE_BANNER_TRIM_BYTES = 4 MiB`,
+  `ROOM_SWITCH_TRIM_BYTES = 1 MiB`, `LARGE_BANNER_TRIM_BYTES = 4 MiB`,
   `MAX_OFFSCREEN_EMOJI = 64` / 2 MiB off-screen custom emoji cap, `shrink_to_fit()`
   on over-allocated picture tables, and `activity_panel_pictures` +
   `small_picture`-normalized activity thumbnail retention in `application.rs`),
   `PREVIEW_CACHE_BYTES = 4 MiB` (`discord_text/channels.rs`),
+  `opt-level = "s"` on `yapfast-ui` across profiles (shrinking resident code/RELRO
+  without touching media/Go Live crates), bounded Tokio blocking pool
+  (`max_blocking_threads(4)`, 5 s keep-alive in `runtime.rs`), `LazyIcon` on-demand
+  SVG parsing in `src/ui.rs`, lazy zero-copy `DisplayName-*` font registration in
+  `src/ui/name_style.rs`, active-call guard on `schedule_idle_trim`,
   `vendor/i-slint-renderer-skia` caps (`16 MiB` global resource cache, `6 MiB` font
   cache, `28 MiB` Ganesh `DirectContext` cache, 15s throttled `ScratchResourcesOnly`
   cleanup, synchronous `Window::purge_caches()` clearing Slint `image_cache`/
@@ -364,6 +391,14 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   `ui/voice.slint` gating `CallLinkCard` measure timers on `!Motion.surface-paused`,
   `MediaHeapState.settings_open` idle release, `MAX_PRESENCE_CACHE = 512`
   (`yapfast-discord/src/service.rs`), and `KEPT_NAMES = 64` (`catalog.rs`).
+- Timeline jump & Appearance polish: `ui/yapfast.slint` `start-jump-glide` skips
+  coarse `estimate-jump` for already-visible rows, performs a single smooth 210 ms
+  ease-out-cubic glide timed by `animation-tick()` (0 ms snap when Reduced Motion
+  or Better Animations is off, `<= 2 px` deadzone, immediate cancel on manual
+  scroll); `AppearanceSettings` removes the redundant "Open Marketplace" button
+  under Installed and aligns `Export JSON` height with `Save` and `Cancel`;
+  `SoundSet::Discord` (index 6 in `crates/yapfast-core/src/sounds.rs`) adds a
+  built-in DSP-synthesized Discord sound set across all 12 events.
 - Activity Priority UI (`src/ui/games.rs`, `ui/settings.slint`): `DetectedAppRow`
   with `32x32` rounded icons (cached Win32 `.exe` icons from `game_detection.rs`),
   omitted redundant `GAME`/path metadata, and voice-participant-style DnD.
@@ -405,16 +440,95 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   `Watching`, `Competing`, `Streaming`), and `own_activity::CustomPresence` in
   `service/session.rs`, wired via `ui/icons/grip-vertical.svg` and
   `Settings -> Plugins / Game activity`.
-- Core state: `AppState.pending_watch: Option<(String, String)>`
-  (`application.rs:538`) holds at most one stream to watch; `ShowVoicePerson`
-  (`:2091`) starts a watch or shows the call; the pending watch is cleared on
-  disconnect (`:3846`). Decode/playback: `Playback`/`Wake` (`playback.rs:16`,
-  `:27`), `Progress`/`Playing`/`play` (`video_player.rs:55`, `:246`, `:260`).
-- UI: `StreamPip` (`ui/voice.slint:581`) is one picture-in-picture tile;
-  call stage and controls in `VoiceDock`/`ParticipantGrid`/`CallControls`
-  (`:334`, `:742`, `:989`); `ViewerStack` (`:44`) shows viewers of one
-  stream. Multiple simultaneous streams, multiple tiles, and mixing several
-  stream audio tracks do not exist.
+- UI & Watching streams: `StreamPip` (`ui/voice.slint:581`) renders the
+  picture-in-picture stream tile, and `AppState` / `ui/voice.slint` supports
+  multi-stream watching across concurrent calls/watch slots (`ParticipantGrid`,
+  `CallControls`, `ViewerStack`, and `discord_voice` watch mixing), plus
+  zero-copy D3D11 Go Live capture and `AMF`/GPU encode (`StreamOpenings` and
+  `GatewayGrace` recovery).
+- Stage 1 hardening (`v0.5.0-modified+`):
+  - `ui/sign-in.slint`: responsive card spacing/padding under `840px` and
+    fixed right-column width bounds (`220px..320px`, `horizontal-stretch: 0`)
+    so the preview action button never overflows in EN or RU.
+  - Official Discord notices, send refusals, safety banner, and moderator
+    timeout clock: `crates/yapfast-discord/src/safety.rs`, `message.rs`
+    (`OFFICIAL_DISCORD_ID`, `AUTO_MODERATION_ACTION`), `embed.rs` (safety
+    embeds), `components.rs` (`LABEL = 18`, recursive `CONTAINER`), `api.rs`
+    (`403`/`40004`/`40002`/`200000`/`20016`, `safety_hub`),
+    `discord_text/open_channel.rs` (`Event::SendRefused`, `shown_timeout`),
+    `ui/yapfast.slint` (`account-restriction` banner and `composer-error` strip),
+    and `ui/messages.slint` (`author-timed-out` clock icon).
+- Stage 2 fork upgrades:
+  - **Multi-account switching**: `crates/yapfast-discord/src/token.rs`
+    (`SavedAccount`, `discord-token:<id>`, legacy migration, atomic index),
+    `crates/yapfast-discord/src/cache.rs` (`set_account`, isolated
+    `<root>/discord-accounts/<id>/`), `crates/yapfast-core/src/chat.rs`
+    (`SwitchAccount`/`RemoveAccount` with `discord_gen` isolation &
+    `leave_discord_voice`), `application/discord_account.rs`
+    (`discord_switched`), `ui/yapfast/account-popover.slint`
+    (`AccountSwitcherFlyout`), and `ui/dialogs.slint` (`ManageAccountsDialog`).
+    `discord_link.rs` hands verified credentials to the current application
+    link attempt. `store_linked_account` writes them with an optional active
+    pointer update. Adding an account from an active session leaves that
+    session selected. Explicit switching checks the saved credentials
+    before publishing the new active account. `SavedAccount::avatar_url` is
+    shared by the two account lists and accepts legacy hashes and CDN URLs.
+  - **Custom icons & Windows taskbar badge**: `src/icon.rs` (`IconChoice`,
+    `IconSource`, `import_custom_icon`, `compose_taskbar_badge`,
+    `set_unread_badge`, `cleanup_window_icons`), `src/tray.rs` (`set_icon_source`,
+    custom unread dot), `src/notify.rs` (`set_icon_source`),
+    `src/ui/shell.rs` (`unread_badge_count`, `Drop` cleanup),
+    `ui/settings.slint` (`AppearanceSettings`), and `ui/yapfast/window-bar.slint`.
+  - **Enhanced GitHub Releases auto-updater (`whyfoboss/yapfast-modified`)**:
+    `crates/yapfast-discord/src/updater.rs` (`DownloadProgress`,
+    `DownloadCancelled`, `TempFileGuard`, `download_with_progress`),
+    `src/ui/updater.rs` (progress text/fraction, mid-stream cancel, `Skip this
+    version`, `View release`, `Copy version`, 6-hour `periodic_timer`, single
+    desktop notification per version opening About), `ui/yapfast/settings-nav.slint`
+    & `ui/settings.slint` (`AboutSettings` scrollable `WHAT'S NEW` & nav badge).
+  - **Keybinds toggle & built-in shortcuts**: `src/keybinds.rs`
+    (`Binding.enabled`, localized EN/RU `Action::description`), `src/zoom.rs`
+    (`Modifiers` + `meta`), `src/shortcuts.rs` (layout-independent `KeyCode` +
+    exact modifiers respecting `Custom Global Keybind > Focused Text Input >
+    Built-in App Shortcut`), `ui/composer.slint` (Cyrillic `Ctrl+G/E`), and
+    `ui/dialogs.slint` (`ShortcutsDialog` via `Ctrl+/`).
+  - **Blocks A–D fork upgrades**:
+    - **Taskbar unread badge & Reply media preview**: `src/icon.rs`
+      (`compose_taskbar_badge` top-right circular badge with cutout gap, `1..9`,
+      distinct `9+`), `Layout.taskbar_unread_badge` toggle in
+      `NotificationSettings`, and reply attachment/sticker icon + fallback text
+      (`reply_attachment_of_message` / `reply_attachment_fallback`).
+    - **Chat performance & paginated Search**: `AppState::members_version`,
+      `MembersShown` O(1) cache, in-place `AVATAR_SOURCES` updates,
+      `flush_pictures()` (`24 ms` batch), `VisibleMessages` emoji-only fast
+      path, `O(N)` Slint row visibility reporting, and native Discord-style
+      paginated Search (`SEARCH_PAGE = 25`, direct offset jump `<= 9975`,
+      5-page LRU cache stripping previews, race guard, 429 page preservation).
+    - **Accessibility & sidebar/messages UX**: `AccessibilitySettings`
+      (`id: 12`: `12..24 px` exact message font size, `50%..300%` scroll speed
+      via `SCROLL_SPEED`, `Reduced Motion` + OS sync via `SPI_GETCLIENTAREAANIMATION`
+      preserving saved `better_animations`/`moving_cosmetics`, autoplay policy),
+      read-only channel Peek (`Alt`+hover, 220 ms debounce, 8-room 30 s TTL LRU
+      cache via `DiscordCommand::PeekHistory` without `view`/`mark_read`,
+      toggleable via `MessageSettings` and working on both channels and DMs),
+      `Search DMs with the quick switcher` toggle + Quick Switcher DM/group
+      participant search under `@`, `No Access` hidden channel screen with
+      allowed roles (`hidden_channel_allowed_roles`), DM list `typing...`
+      indicator, floating `New Unreads` / `New Mentions` pills, and
+      middle-click mark read without triggering sidebar autoscroll.
+    - **Media, voice, Go Live viewer & UI polish**: inline `AudioPlayer`
+      for `.mp3/.ogg/.wav/.flac/.opus/.m4a` (`<= 50 MiB`, lazy `SOUND_ONLY`
+      decode via `Playback::start`), `MicTest` local loopback in `VoiceSettings`
+      (temporarily deafening active calls and restoring on stop), `400%`
+      per-user voice volume (`volume::MAX_VOICE`) with transparent-knee
+      `discord_audio::soft_clip`, Soundboard volume in call button right-click
+      menu and `Soundboard` popover, voice channel `N / user_limit` pill,
+      3-minute solo DM call auto-leave (`AppState::solo_dm_call` + `CallTimer`),
+      Go Live viewer diagnostics (`WatchStats` via `Report::Watching`),
+      `Hide server voice activity` in `DiscordSettings`, stable mini-profile
+      `Message @name` input during async profile/member updates, read-only
+      clickable `View Reactions` under timeout/read-only, and smooth
+      `ImageViewer` wheel/double-click/drag zoom & pan (`1.0x..5.0x`).
 
 ## 12. Clipboard and the local store
 

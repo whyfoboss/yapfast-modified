@@ -53,6 +53,8 @@ export struct RoomRow {
     person: bool,
     /// Who is in a Discord voice channel, shown without joining it.
     people: [PersonRow],
+    /// Voice channel member cap (`user_limit`); 0 for unlimited.
+    user-limit: int,
     /// A DM with a call going on.
     call: bool,
     /// The server tag a one-to-one DM's person wears, and its badge's address.
@@ -68,6 +70,8 @@ export struct RoomRow {
     /// the status's custom emoji.
     presence: string,
     detail: string, detail-emoji: string,
+    /// Someone is actively typing in this DM (shown while DM list is visible).
+    typing: bool,
     /// The server voice channel a one-to-one Discord DM's other person is
     /// in, by room id, with its name and its server's; the room is empty
     /// when they're in none.
@@ -462,6 +466,84 @@ export component StatusDot inherits Rectangle {
     }
 }
 
+/// Gliding liquid left-edge selection indicator for `DiscordNight` (`ThemeStyle.flat-monolith`).
+/// Animates top and bottom edges independently with asymmetric easing so the bar stretches
+/// and flows like water between items strictly when Better Animations + motion are active.
+export component LiquidAccentBar inherits Rectangle {
+    in property <length> target-x: 0px;
+    in property <length> target-y: 0px;
+    in property <length> target-height: 0px;
+    in property <bool> has-target: false;
+    /// Optional content-y offset when overlaying a ListView so scrolling moves the bar
+    /// frame-locked without retriggering selection animations.
+    in property <length> scroll-offset: 0px;
+    /// Changes on unrelated server/filter switches so the bar snaps instead of flying across.
+    in property <string> context-key: "";
+    in property <bool> active: ThemeStyle.flat-monolith && Looks.better-animations && Looks.moving;
+    out property <length> current-top: root.top-edge;
+    out property <length> current-bottom: root.bottom-edge;
+    private property <length> top-edge: 0px;
+    private property <length> bottom-edge: 0px;
+    private property <length> settled-top: 0px;
+    private property <length> settled-bottom: 0px;
+    private property <bool> initialized: false;
+    private property <bool> snapping: true;
+    private property <bool> moving-down: true;
+    private property <string> last-context: "";
+
+    function sync(snap: bool) {
+        if !root.active || !root.has-target || root.target-height <= 0px {
+            root.initialized = false;
+            return;
+        }
+        let next-top = root.target-y;
+        let next-bottom = root.target-y + root.target-height;
+        let context-changed = root.context-key != root.last-context;
+        root.last-context = root.context-key;
+        if snap || context-changed || !root.initialized {
+            root.snapping = true;
+            root.top-edge = next-top;
+            root.bottom-edge = next-bottom;
+            root.settled-top = next-top;
+            root.settled-bottom = next-bottom;
+            root.initialized = true;
+        } else if abs(next-top - root.settled-top) > 0.5px || abs(next-bottom - root.settled-bottom) > 0.5px {
+            root.snapping = false;
+            root.moving-down = next-top >= root.settled-top;
+            root.top-edge = next-top;
+            root.bottom-edge = next-bottom;
+            root.settled-top = next-top;
+            root.settled-bottom = next-bottom;
+        }
+    }
+
+    changed target-y => { root.sync(false); }
+    changed target-height => { root.sync(false); }
+    changed has-target => { root.sync(!root.has-target); }
+    changed context-key => { root.sync(true); }
+    changed active => { root.sync(true); }
+    init => { root.sync(true); }
+
+    animate top-edge {
+        duration: root.snapping || !root.active ? 0ms : root.moving-down ? 270ms : 150ms;
+        easing: root.moving-down ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : ease-out-expo;
+    }
+    animate bottom-edge {
+        duration: root.snapping || !root.active ? 0ms : root.moving-down ? 150ms : 270ms;
+        easing: root.moving-down ? ease-out-expo : cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    background: transparent;
+    if root.active && root.has-target && root.initialized && root.target-height > 0px: Rectangle {
+        x: root.target-x;
+        y: min(root.top-edge, root.bottom-edge) + root.scroll-offset;
+        width: 3px;
+        height: max(3px, abs(root.bottom-edge - root.top-edge));
+        border-radius: 0px;
+        background: Theme.accent;
+    }
+}
+
 // A channel or DM in the sidebar.
 export component ChannelRow inherits Rectangle {
     in property <string> text;
@@ -482,6 +564,20 @@ export component ChannelRow inherits Rectangle {
     in property <bool> discord;
     in property <bool> voice-connected;
     in property <bool> selected;
+    /// Hides the static left `flat-monolith` selection bar when a parent `LiquidAccentBar` draws it.
+    in property <bool> suppress-selected-bar: false;
+    /// Reports `(absolute-x, absolute-y, height)` while selected and `suppress-selected-bar` is active.
+    callback selected-bounds(length, length, length);
+    property <length> tracked-abs-y: self.absolute-position.y;
+    function emit-selected-bounds() {
+        if root.selected && root.suppress-selected-bar && self.height > 0px {
+            root.selected-bounds(self.absolute-position.x, self.absolute-position.y, self.height);
+        }
+    }
+    init => { self.emit-selected-bounds(); }
+    changed selected => { self.emit-selected-bounds(); }
+    changed suppress-selected-bar => { self.emit-selected-bounds(); }
+    changed tracked-abs-y => { self.emit-selected-bounds(); }
     /// Red, as a settings sidebar's Delete Channel or Delete Server.
     in property <bool> danger;
     in property <bool> unread;
@@ -508,10 +604,19 @@ export component ChannelRow inherits Rectangle {
     /// The server voice channel their person is in, as RoomRow has it.
     in property <string> voice-channel;
     in property <string> voice-server;
+    /// Someone is typing in this DM row.
+    in property <bool> typing;
+    /// Alt modifier is currently held down (for Alt-hover channel Peek).
+    in property <bool> alt-held;
+    /// Whether this row supports Alt-hover read-only Peek preview.
+    in property <bool> peekable;
     /// A Discord thread, which the line from its channel marks in place of an icon.
     in property <bool> thread;
     /// A voice channel with a chat, which a button on the row opens.
     in property <bool> chat;
+    /// Voice channel participant count and optional user cap (0 = unlimited).
+    in property <int> voice-count;
+    in property <int> user-limit;
     /// Visual drop target states during voice participant dragging.
     in property <bool> voice-drop-target: false;
     in property <bool> voice-drop-hovered: false;
@@ -532,6 +637,11 @@ export component ChannelRow inherits Rectangle {
     // Refused until the button goes down again.
     property <bool> refused;
     callback clicked;
+    /// Middle-clicked to mark read without triggering sidebar autoscroll.
+    callback middle-clicked;
+    /// Alt-hover read-only Peek entered/left on a readable server text channel.
+    callback peek-enter(length, length);
+    callback peek-leave;
     /// Their person's voice channel was clicked, to go to it.
     callback open-voice;
     callback open-chat;
@@ -573,7 +683,7 @@ export component ChannelRow inherits Rectangle {
         : root.selected || root.voice-connected || root.unread ? Theme.text
         : pointer.has-hover ? Theme.secondary : Theme.muted;
     // VS Code Dark+, Discord Dark, Win11 Fluent, DiscordNight bar, or System24 selection stripe.
-    if (root.selected || root.voice-connected) && ThemeStyle.flat-monolith: Rectangle {
+    if ((root.selected && !root.suppress-selected-bar) || root.voice-connected) && ThemeStyle.flat-monolith: Rectangle {
         x: 0px; y: 0px;
         width: 3px; height: parent.height;
         border-radius: 0px;
@@ -636,9 +746,20 @@ export component ChannelRow inherits Rectangle {
                 }
                 if root.dragging { root.dragged(self.absolute-position.y + self.mouse-y); }
             }
+            property <bool> peeking: root.peekable && root.alt-held && self.has-hover && !root.dragging;
+            changed peeking => {
+                if self.peeking {
+                    root.peek-enter(root.absolute-position.x + root.width, root.absolute-position.y);
+                } else {
+                    root.peek-leave();
+                }
+            }
             pointer-event(event) => {
                 if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                     root.context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+                if event.button == PointerEventButton.middle && event.kind == PointerEventKind.down {
+                    root.middle-clicked();
                 }
                 if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
                     root.refused = false;
@@ -736,7 +857,11 @@ export component ChannelRow inherits Rectangle {
                             channel: root.voice-channel; server: root.voice-server; font-size: 12px; compact: true;
                             clicked => { root.open-voice(); }
                         }
-                        StatusText { text: root.detail; emoji-url: root.detail-emoji; font-size: 12px; }
+                        StatusText {
+                            text: root.detail; emoji-url: root.detail-emoji; font-size: 12px;
+                            color: root.typing ? Theme.accent : Theme.muted;
+                            font-weight: root.typing ? 600 : 400;
+                        }
                     }
                 }
                 // Discord offers to wave at someone in a DM nobody has written in yet.
@@ -768,6 +893,20 @@ export component ChannelRow inherits Rectangle {
                     Rectangle {
                         width: max(18px, badge-text.preferred-width + 10px); height: 18px; border-radius: 9px; background: Theme.danger;
                         badge-text := Text { text: root.badge; color: Theme.on-danger; font-size: 11px; font-weight: 700; }
+                    }
+                }
+                if root.user-limit > 0: Middle {
+                    Rectangle {
+                        height: 18px; width: limit-text.preferred-width + 10px; border-radius: 5px;
+                        background: root.voice-count >= root.user-limit ? Theme.danger.with-alpha(0.18) : Theme.sunken;
+                        border-width: 1px;
+                        border-color: root.voice-count >= root.user-limit ? Theme.danger.with-alpha(0.45) : Theme.line;
+                        limit-text := Text {
+                            text: root.voice-count + " / " + root.user-limit;
+                            color: root.voice-count >= root.user-limit ? Theme.danger : Theme.muted;
+                            font-size: 11px; font-weight: 600;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
                     }
                 }
                 // A voice channel's chat opens without joining it, from a
@@ -1158,7 +1297,7 @@ export component ServerRail inherits Rectangle {
                             }
                         }
                         property <color> folder-tint: server.folder-default-color ? ThemeStyle.default-folder-color : server.tint;
-                        property <length> middle: self.absolute-position.y + self.height / 2;
+                        property <length> middle: root.drag-id != "" ? self.absolute-position.y + self.height / 2 : 0px;
                         property <bool> picture-nearby:
                             self.absolute-position.y + self.height > list.absolute-position.y - ClientStyle.rail-tile
                             && self.absolute-position.y < list.absolute-position.y + list.visible-height + ClientStyle.rail-tile;
@@ -1173,8 +1312,8 @@ export component ServerRail inherits Rectangle {
                                 root.target-id = "";
                             }
                         }
-                        changed pointed => { self.report-target(); }
-                        changed middle => { self.report-target(); }
+                        changed pointed => { if root.drag-id != "" || root.target-id == server.id { self.report-target(); } }
+                        changed middle => { if root.drag-id != "" { self.report-target(); } }
                         // Home already has a pinned separator. Keep the model's line
                         // only when it separates unread DMs from servers below them.
                         height: server.divider ? (ClientStyle.enabled && index == 0 ? 0px : (ClientStyle.enabled ? 1px : 2px) + 8px) : (server.folder ? ClientStyle.folder-tile : ClientStyle.rail-tile) + (ClientStyle.enabled && ((server.folder && server.open) || (server.nested && server.last)) ? 4px : 0px) + (ClientStyle.enabled && server.folder && server.open ? 0px : 8px);
@@ -1268,6 +1407,8 @@ component DmScreenLinks inherits VerticalLayout {
     in property <bool> friends-open;
     in property <bool> requests-current;
     in property <string> requests-badge;
+    in property <bool> suppress-selected-bar: false;
+    callback selected-bounds(length, length, length);
     callback open-friends;
     callback open-requests;
     padding-top: 6px; padding-bottom: 6px; spacing: 2px;
@@ -1275,6 +1416,8 @@ component DmScreenLinks inherits VerticalLayout {
         text: I18n.t("Friends", "Друзья");
         icon: @image-url("icons/users.svg");
         selected: root.friends-open;
+        suppress-selected-bar: root.suppress-selected-bar;
+        selected-bounds(x, y, h) => { root.selected-bounds(x, y, h); }
         clicked => { root.open-friends(); }
     }
     ChannelRow {
@@ -1282,6 +1425,8 @@ component DmScreenLinks inherits VerticalLayout {
         label: I18n.t("Requests", "Запросы") + (root.requests-badge != "" ? ", " + root.requests-badge + I18n.t(" waiting", " ожидает") : "");
         icon: @image-url("icons/inbox.svg");
         selected: root.requests-current; badge: root.requests-badge;
+        suppress-selected-bar: root.suppress-selected-bar;
+        selected-bounds(x, y, h) => { root.selected-bounds(x, y, h); }
         clicked => { root.open-requests(); }
     }
 }
@@ -1290,12 +1435,16 @@ component DmScreenLinks inherits VerticalLayout {
 // Discord's client.
 component BrowseLink inherits VerticalLayout {
     in property <bool> browsing;
+    in property <bool> suppress-selected-bar: false;
+    callback selected-bounds(length, length, length);
     callback open-browse;
     padding-top: 6px; padding-bottom: 6px;
     ChannelRow {
         text: I18n.t("Browse channels", "Просмотр каналов");
         icon: @image-url("icons/hash.svg");
         selected: root.browsing;
+        suppress-selected-bar: root.suppress-selected-bar;
+        selected-bounds(x, y, h) => { root.selected-bounds(x, y, h); }
         clicked => { root.open-browse(); }
     }
 }
@@ -1305,6 +1454,20 @@ export component RoomList inherits Rectangle {
     in property <bool> dms-selected;
     in property <bool> discord-linked;
     in property <bool> preview;
+    in property <string> context-key: "";
+    property <bool> liquid-nav: ThemeStyle.flat-monolith && Looks.better-animations && Looks.moving;
+    property <length> liquid-x: 8px;
+    property <length> liquid-y: 0px;
+    property <length> liquid-h: 0px;
+    property <bool> liquid-has: false;
+    out property <bool> liquid-active: root.liquid-nav && root.liquid-has;
+    changed context-key => { root.liquid-has = false; }
+    function update-liquid(abs-x: length, abs-y: length, h: length) {
+        root.liquid-x = abs-x - list.absolute-position.x;
+        root.liquid-y = abs-y - list.absolute-position.y - list.content-y;
+        root.liquid-h = h;
+        root.liquid-has = true;
+    }
     in property <bool> friends-open;
     /// The requests screen, or a request from it, is on screen.
     in property <bool> requests-current;
@@ -1352,6 +1515,18 @@ export component RoomList inherits Rectangle {
     callback open-category-menu(string, length, length);
     /// Empty channel list area was right-clicked: where in the window.
     callback open-empty-menu(length, length);
+    /// Middle-click on a channel/DM row marks it read without starting autoscroll.
+    callback middle-mark-read(string);
+    /// Alt-hover read-only Peek on a server text channel or DM.
+    in property <bool> alt-held;
+    in property <bool> peek-enabled: true;
+    callback peek-channel(string, length, length);
+    callback peek-leave(string);
+    /// First/last unread and mention row indices in `rooms` for floating jump pills.
+    in property <int> first-unread-row: -1;
+    in property <int> last-unread-row: -1;
+    in property <int> first-mention-row: -1;
+    in property <int> last-mention-row: -1;
     /// Dragging a Discord server's channels and categories, by their rows'
     /// places: `start-arranging` asks whether one may be dragged, and
     /// `arranging` is the one being dragged, 0 for none, with the places it
@@ -1507,14 +1682,19 @@ export component RoomList inherits Rectangle {
             if root.sidebar-empty != "": HorizontalLayout { padding: 8px; Label { text: root.sidebar-empty; } }
         }
         // A list view makes only the rows in sight, which matters with hundreds of DMs.
-        list := ListView {
+        Rectangle {
             vertical-stretch: 1;
+            clip: true;
+            list := ListView {
+                width: parent.width; height: parent.height;
             for room[index] in root.rooms: VerticalLayout {
                 padding-left: 8px; padding-right: 8px;
                 padding-bottom: index == root.rooms.length - 1 ? 12px : 2px;
                 spacing: 2px;
                 if index == 0 && root.screens: DmScreenLinks {
                     friends-open: root.friends-open; requests-current: root.requests-current; requests-badge: root.requests-badge;
+                    suppress-selected-bar: root.liquid-nav;
+                    selected-bounds(x, y, h) => { root.update-liquid(x, y, h); }
                     open-friends => { root.open-friends(); }
                     open-requests => { root.open-requests(); }
                 }
@@ -1525,6 +1705,8 @@ export component RoomList inherits Rectangle {
                 }
                 if index == 0 && root.browse-offered: BrowseLink {
                     browsing: root.browsing;
+                    suppress-selected-bar: root.liquid-nav;
+                    selected-bounds(x, y, h) => { root.update-liquid(x, y, h); }
                     open-browse => { root.open-browse(); }
                 }
                 // A server's pinned channels end with a line, as in Discord.
@@ -1592,7 +1774,14 @@ export component RoomList inherits Rectangle {
                         label: room.name + I18n.t(", thread", ", ветка") + (room.muted ? I18n.t(", muted", ", без звука") : "")
                             + (room.badge != "" ? ", " + room.badge + I18n.t(" mentions", " упомин.") : room.unread ? I18n.t(", unread", ", непрочитано") : "");
                         selected: room.selected; unread: room.unread; badge: room.badge; muted: room.muted;
-                        clicked => { root.select-room(room.id); }
+                        suppress-selected-bar: root.liquid-nav;
+                        selected-bounds(x, y, h) => { root.update-liquid(x, y, h); }
+                        alt-held: root.alt-held;
+                        peekable: root.peek-enabled && !room.selected && !room.locked;
+                        clicked => { root.peek-leave(room.id); root.select-room(room.id); }
+                        middle-clicked => { root.middle-mark-read(room.id); }
+                        peek-enter(x, y) => { root.peek-channel(room.id, x, y); }
+                        peek-leave => { root.peek-leave(room.id); }
                         context-menu(x, y) => { root.open-room-menu(room.id, x, y); }
                     }
                 }
@@ -1607,6 +1796,8 @@ export component RoomList inherits Rectangle {
                         + (room.locked ? I18n.t(", locked", ", закрыто") : "") + (room.call ? I18n.t(", in a call", ", в звонке") : "") + (room.badge != "" ? ", " + room.badge + I18n.t(" mentions", " упомин.") : room.unread ? I18n.t(", unread", ", непрочитано") : "");
                     icon: room.icon; person: room.direct; initial: room.initial; tint: room.tint;
                     chat: room.chat;
+                    voice-count: room.voice ? (room.id == root.voice-channel ? root.participants.length : room.people.length) : 0;
+                    user-limit: room.user-limit;
                     open-chat => { root.open-chat(room.id); }
                     picture: room.picture; picture-url: room.picture-url; discord: room.discord;
                     decoration-url: room.decoration-url; nameplate-url: room.nameplate-url;
@@ -1614,11 +1805,19 @@ export component RoomList inherits Rectangle {
                     tag: room.tag; tag-badge: room.tag-badge; official: room.official; wave: room.wave;
                     waved => { root.wave(room.wave); }
                     selected: room.selected; unread: room.unread; badge: room.badge; locked: room.locked;
+                    suppress-selected-bar: root.liquid-nav;
+                    selected-bounds(x, y, h) => { root.update-liquid(x, y, h); }
                     call: room.call; presence: room.presence; detail: room.detail; detail-emoji: room.detail-emoji;
+                    typing: room.typing;
+                    alt-held: root.alt-held;
+                    peekable: root.peek-enabled && !room.voice && !room.locked && !room.selected;
                     voice-channel: room.voice-channel; voice-server: room.voice-server;
                     // Discord doesn't dim a muted voice channel, only a text one.
                     pinned: room.pinned && room.direct; muted: room.muted && !room.voice;
-                    clicked => { root.select-room(room.id); }
+                    clicked => { root.peek-leave(room.id); root.select-room(room.id); }
+                    middle-clicked => { root.middle-mark-read(room.id); }
+                    peek-enter(x, y) => { root.peek-channel(room.id, x, y); }
+                    peek-leave => { root.peek-leave(room.id); }
                     open-voice => { root.open-voice(room.voice-room); }
                     context-menu(x, y) => { root.open-room-menu(room.id, x, y); }
                     opacity: root.dimmed(room.voice) ? 0.3 : 1;
@@ -1861,6 +2060,17 @@ export component RoomList inherits Rectangle {
                     }
                 }
             }
+            }
+            room-liquid-bar := LiquidAccentBar {
+                width: parent.width; height: parent.height;
+                target-x: root.liquid-x;
+                target-y: root.liquid-y;
+                target-height: root.liquid-h;
+                has-target: root.liquid-has && root.rooms.length > 0;
+                scroll-offset: list.content-y;
+                context-key: root.context-key;
+                active: root.liquid-nav;
+            }
         }
     }
     // What's dragged follows the pointer, faint, as a browser draws it.
@@ -1887,6 +2097,73 @@ export component RoomList inherits Rectangle {
                 text: root.dragged-row.name; color: Theme.text; font-size: 16px; font-weight: 500;
                 vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
             }
+        }
+    }
+    // Floating "New Unreads" / "New Mentions" jump pills on long server channel lists.
+    property <int> room-count: max(1, root.rooms.length);
+    property <bool> list-scrollable: !root.dms-selected && root.rooms.length > 0 && list.content-height > list.visible-height + 12px;
+    property <int> vis-top-row: root.list-scrollable
+        ? clamp(floor((-list.content-y / max(1px, list.content-height)) * root.room-count), 0, root.room-count - 1) : 0;
+    property <int> vis-bot-row: root.list-scrollable
+        ? clamp(ceil(((-list.content-y + list.visible-height) / max(1px, list.content-height)) * root.room-count) - 1, 0, root.room-count - 1) : root.room-count - 1;
+    property <bool> mention-above: root.list-scrollable && root.first-mention-row >= 0 && root.first-mention-row < root.vis-top-row;
+    property <bool> unread-above: root.list-scrollable && root.first-unread-row >= 0 && root.first-unread-row < root.vis-top-row;
+    property <bool> mention-below: root.list-scrollable && root.last-mention-row >= 0 && root.last-mention-row > root.vis-bot-row;
+    property <bool> unread-below: root.list-scrollable && root.last-unread-row >= 0 && root.last-unread-row > root.vis-bot-row;
+    function jump-to-row(row: int) {
+        let target-y = list.content-height * clamp(row, 0, root.room-count - 1) / root.room-count;
+        list.content-y = max(min(0px, list.visible-height - list.content-height), min(0px, 24px - target-y));
+    }
+    if root.mention-above || root.unread-above: Rectangle {
+        x: (parent.width - self.width) / 2; y: 8px; z: 25;
+        width: min(parent.width - 20px, top-pill-row.preferred-width + 20px);
+        height: 26px; border-radius: 13px;
+        background: root.mention-above
+            ? (top-pill-touch.has-hover ? Theme.danger-hover : Theme.danger)
+            : (top-pill-touch.has-hover ? Theme.accent-hover : Theme.raised);
+        border-width: root.mention-above ? 0px : 1px; border-color: Theme.edge;
+        drop-shadow-blur: 10px; drop-shadow-color: #00000070; drop-shadow-offset-y: 3px;
+        accessible-role: button;
+        accessible-label: root.mention-above ? I18n.t("New Mentions above", "Новые упоминания выше") : I18n.t("New Unreads above", "Непрочитанные выше");
+        accessible-action-default => { root.jump-to-row(root.mention-above ? root.first-mention-row : root.first-unread-row); }
+        top-pill-row := HorizontalLayout {
+            padding-left: 10px; padding-right: 10px; spacing: 5px; alignment: center;
+            Image { source: @image-url("icons/chevron-down.svg"); width: 13px; height: 13px; transform-rotation: 180deg; colorize: root.mention-above ? Theme.on-danger : Theme.text; }
+            Text {
+                text: root.mention-above ? I18n.t("New Mentions", "Упоминания") : I18n.t("New Unreads", "Непрочитанные");
+                color: root.mention-above ? Theme.on-danger : Theme.text;
+                font-size: 11px; font-weight: 700; vertical-alignment: center; overflow: elide;
+            }
+        }
+        top-pill-touch := TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.jump-to-row(root.mention-above ? root.first-mention-row : root.first-unread-row); }
+        }
+    }
+    if root.mention-below || root.unread-below: Rectangle {
+        x: (parent.width - self.width) / 2; y: parent.height - self.height - 8px; z: 25;
+        width: min(parent.width - 20px, bot-pill-row.preferred-width + 20px);
+        height: 26px; border-radius: 13px;
+        background: root.mention-below
+            ? (bot-pill-touch.has-hover ? Theme.danger-hover : Theme.danger)
+            : (bot-pill-touch.has-hover ? Theme.accent-hover : Theme.raised);
+        border-width: root.mention-below ? 0px : 1px; border-color: Theme.edge;
+        drop-shadow-blur: 10px; drop-shadow-color: #00000070; drop-shadow-offset-y: 3px;
+        accessible-role: button;
+        accessible-label: root.mention-below ? I18n.t("New Mentions below", "Новые упоминания ниже") : I18n.t("New Unreads below", "Непрочитанные ниже");
+        accessible-action-default => { root.jump-to-row(root.mention-below ? root.last-mention-row : root.last-unread-row); }
+        bot-pill-row := HorizontalLayout {
+            padding-left: 10px; padding-right: 10px; spacing: 5px; alignment: center;
+            Image { source: @image-url("icons/chevron-down.svg"); width: 13px; height: 13px; colorize: root.mention-below ? Theme.on-danger : Theme.text; }
+            Text {
+                text: root.mention-below ? I18n.t("New Mentions", "Упоминания") : I18n.t("New Unreads", "Непрочитанные");
+                color: root.mention-below ? Theme.on-danger : Theme.text;
+                font-size: 11px; font-weight: 700; vertical-alignment: center; overflow: elide;
+            }
+        }
+        bot-pill-touch := TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.jump-to-row(root.mention-below ? root.last-mention-row : root.last-unread-row); }
         }
     }
     // Tracking layer covering the room list during participant drag

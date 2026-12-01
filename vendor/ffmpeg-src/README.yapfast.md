@@ -60,6 +60,9 @@ folder only when an AMF encoder opens.
   bitrate only when it opens the encoder. AMF takes the target, peak and
   buffer size as it runs; the patch sets them before the next frame when
   the bitrate changes, the peak first when it rises.
+- `hevc-reuse-decoded-reference.patch`: the low-delay Go Live decoder can
+  substitute a nearby decoded picture for a missing reference without
+  allocating an extra picture. It requests a keyframe to clear artifacts.
 
 ## Updating
 

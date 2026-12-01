@@ -295,15 +295,21 @@ impl Volume {
     }
 }
 
-/// Sets `pcm` to `volume`, clipping at full scale.
+/// Sets `pcm` to `volume`, using a transparent-knee soft limiter above 100%
+/// so streams boosted up to 400% stay clean without harsh hard-clipping buzz.
 fn scale(pcm: &mut [i16], volume: f32) {
     if volume == 1.0 {
         return;
     }
     for sample in pcm {
-        *sample = (f32::from(*sample) * volume)
-            .round()
-            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        let scaled = f32::from(*sample) * volume;
+        *sample = if volume > 1.0 {
+            crate::volume::soft_clip(scaled)
+        } else {
+            scaled
+                .round()
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+        };
     }
 }
 
@@ -617,9 +623,15 @@ mod tests {
         scale(&mut scaled, volume.get());
         assert_eq!(
             scaled,
-            [2000, -2000, i16::MAX],
-            "louder clips at full scale"
+            [2000, -2000, crate::volume::soft_clip(60_000.0)],
+            "boosted peaks soft-limit cleanly instead of hard-clipping"
         );
+        volume.set(crate::volume::from_slider(400.0));
+        let mut boosted = [1000i16, -1000, 30_000, -30_000];
+        scale(&mut boosted, volume.get());
+        assert!(boosted[0] > 7900 && boosted[0] < 8000);
+        assert!(boosted[2] > 30_000 && boosted[2] < i16::MAX);
+        assert_eq!(boosted[3], -boosted[2]);
     }
 
     #[cfg(target_os = "linux")]

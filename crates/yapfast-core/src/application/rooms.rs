@@ -222,6 +222,15 @@ impl AppState {
         choices
     }
 
+    /// Whether this account is currently timed out in `room`.
+    pub fn timed_out_in(&self, room: &str) -> bool {
+        self.rooms
+            .iter()
+            .find(|candidate| candidate.id == room)
+            .and_then(|room| room.timed_out_until)
+            .is_some_and(|until| until > crate::clock::now_ms())
+    }
+
     /// Whether Yapfast can open a DM with someone: one that's listed, or a new
     /// one with a Discord friend, a member of the open Discord server's
     /// channel, or a Matrix user.
@@ -231,8 +240,9 @@ impl AppState {
                 && (user.starts_with('@')
                     || self.discord_friends.iter().any(|friend| friend == user)
                     || (self.discord_user.is_some()
-                        && self.discord_server_open()
-                        && self.person(user).is_some())))
+                        && (self.profile.as_ref().is_some_and(|view| {
+                            view.profile.id == user && !view.profile.id.starts_with('@')
+                        }) || (self.discord_server_open() && self.person(user).is_some())))))
     }
 
     /// Whether the open conversation is a Discord server's channel.
@@ -700,6 +710,88 @@ impl Application {
             .collect()
     }
 
+    /// Steps to the previous (`delta < 0`) or next (`delta > 0`) selectable room
+    /// in the active server or DM list (`Alt+Up` / `Alt+Down`).
+    pub(super) fn step_channel(&mut self, delta: i32) -> Vec<Effect> {
+        if delta == 0 {
+            return vec![];
+        }
+        let candidates: Vec<String> = match &self.state.navigation {
+            Navigation::DirectMessages => self
+                .state
+                .rooms
+                .iter()
+                .filter(|room| room.direct && !room.request && !room.unlisted)
+                .map(|room| room.id.clone())
+                .collect(),
+            Navigation::Server(server_id) => {
+                let Some(server) = self.state.servers.iter().find(|s| &s.id == server_id) else {
+                    return vec![];
+                };
+                server
+                    .channels
+                    .iter()
+                    .filter(|id| {
+                        self.state
+                            .rooms
+                            .iter()
+                            .any(|room| &room.id == *id && !room.locked)
+                    })
+                    .cloned()
+                    .collect()
+            }
+        };
+        if candidates.is_empty() {
+            return vec![];
+        }
+        let next = match self
+            .state
+            .selected
+            .as_ref()
+            .and_then(|sel| candidates.iter().position(|id| id == sel))
+        {
+            Some(idx) => {
+                let len = candidates.len() as isize;
+                let target = (idx as isize + delta.signum() as isize).clamp(0, len - 1) as usize;
+                if target == idx {
+                    return vec![];
+                }
+                candidates[target].clone()
+            }
+            None => {
+                if delta > 0 {
+                    candidates[0].clone()
+                } else {
+                    candidates[candidates.len() - 1].clone()
+                }
+            }
+        };
+        self.dispatch(Action::Open(next))
+    }
+
+    /// Steps between Direct Messages and servers in the server rail
+    /// (`Ctrl+Alt+Up` / `Ctrl+Alt+Down`).
+    pub(super) fn step_server(&mut self, delta: i32) -> Vec<Effect> {
+        if delta == 0 {
+            return vec![];
+        }
+        let mut places = Vec::with_capacity(1 + self.state.servers.len());
+        places.push(Navigation::DirectMessages);
+        for server in &self.state.servers {
+            places.push(Navigation::Server(server.id.clone()));
+        }
+        let idx = places
+            .iter()
+            .position(|nav| *nav == self.state.navigation)
+            .unwrap_or(0);
+        let len = places.len() as isize;
+        let target = (idx as isize + delta.signum() as isize).clamp(0, len - 1) as usize;
+        if target == idx {
+            return vec![];
+        }
+        self.dispatch(Action::Navigate(places[target].clone()))
+    }
+
     /// Pins a listed DM to the top of the DM list, or unpins it.
     pub(super) fn pin(&mut self, room: String, pinned: bool) -> Vec<Effect> {
         let choice = if pinned {
@@ -883,6 +975,7 @@ impl Application {
             // As in Discord's client, a failed control's line goes with
             // the channel.
             self.state.interaction_failed = None;
+            self.state.composer_error = None;
             self.last_member_range = None;
         }
         effects.extend(self.show_room(id, chat));
@@ -955,6 +1048,7 @@ impl Application {
         self.state.messages = Arc::new(vec![]);
         self.visible_messages.clear();
         self.state.members = None;
+        self.state.members_version = self.state.members_version.wrapping_add(1);
         // A voice channel's call leaves its chat's messages for later.
         if !self.state.preview
             && !voice_room
@@ -963,13 +1057,22 @@ impl Application {
             let shown = self.shown.remove(index);
             self.state.messages = shown.messages;
             self.state.members = shown.members;
+            self.state.members_version = self.state.members_version.wrapping_add(1);
             self.state.room_ready = true;
             // Its commands' rows as they are now, not as they were.
             self.show_sent_commands();
         }
         self.state.selection_version = self.state.selection_version.wrapping_add(1);
-        // Typing is followed only in the open conversation, so what's known of others is stale.
-        self.state.typing.clear();
+        // Keep DM typing states alive so the DM sidebar shows live "typing..." indicators;
+        // clear stale server channel typing entries on room switch.
+        self.state.typing.retain(|room_id, _| {
+            self.state
+                .rooms
+                .iter()
+                .any(|room| room.id == *room_id && room.direct)
+        });
+        self.state.peek = None;
+        self.state.locked_roles.clear();
         self.state.mention_query = None;
         self.state.mention_groups.clear();
         self.state.found_members.clear();
@@ -988,6 +1091,7 @@ impl Application {
             if !voice_room {
                 self.state.messages = Arc::new(self.samples.get(&id).cloned().unwrap_or_default());
                 self.state.members = Some(Ok(preview_members(&id)));
+                self.state.members_version = self.state.members_version.wrapping_add(1);
             }
         } else if voice_room {
             effects.push(Effect::Backend(Command::CloseRoom));
@@ -1001,8 +1105,18 @@ impl Application {
             // Discord would refuse its messages, and refusals count against
             // the account, so Yapfast doesn't ask.
             self.state.room_ready = true;
-            self.state.notice =
-                Some("Your roles on this Discord server don't let you read this channel.".into());
+            #[cfg(feature = "discord")]
+            {
+                self.state.locked_roles = self
+                    .discord
+                    .as_ref()
+                    .map(|snapshot| discord::hidden_channel_allowed_roles(snapshot, &id))
+                    .unwrap_or_default();
+            }
+            self.state.notice = Some(
+                "No Access — Your roles on this Discord server don't let you view this channel."
+                    .into(),
+            );
             effects.push(Effect::Backend(Command::CloseRoom));
         } else {
             effects.push(Effect::Backend(Command::Open(id)));
@@ -1076,6 +1190,7 @@ impl Application {
         self.state.messages = Arc::new(vec![]);
         self.visible_messages.clear();
         self.state.members = None;
+        self.state.members_version = self.state.members_version.wrapping_add(1);
         self.state.topic = None;
         self.state.selection_version = self.state.selection_version.wrapping_add(1);
         if !self.state.preview {

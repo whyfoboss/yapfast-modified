@@ -44,6 +44,8 @@ pub struct ReactionsWindow {
     /// This account may remove others' reactions here: a Discord
     /// moderator's.
     pub can_remove: bool,
+    /// This account is currently timed out in this room, so reactions are view-only.
+    pub timed_out: bool,
 }
 
 impl ReactionsWindow {
@@ -186,10 +188,13 @@ impl Application {
         let Some(room) = self.state.room_of(&item).cloned() else {
             return vec![];
         };
+        let timed_out = self.state.timed_out_in(&room);
         self.state.hovered_reaction = None;
         self.state.reactions = Some(ReactionsWindow {
-            can_remove: Network::of(&room) == Network::Discord
+            can_remove: !timed_out
+                && Network::of(&room) == Network::Discord
                 && self.may(&room, Permission::ManageMessages),
+            timed_out,
             room,
             item,
             ..Default::default()
@@ -279,8 +284,8 @@ impl Application {
             return vec![];
         };
         let mine = window.people[at].me;
-        // A vote is taken back from its poll, not here.
-        if window.poll || (!mine && !window.can_remove) {
+        // A vote is taken back from its poll, not here; timeouts make reactions read-only.
+        if window.poll || window.timed_out || (!mine && !window.can_remove) {
             return vec![];
         }
         window.people.remove(at);

@@ -483,7 +483,7 @@ export struct ProfileServerRow {
 export struct ProfileFriendRow { id: string, name: string, initial: string, tint: color, picture: image, presence: string }
 /// One of someone's activities, as their profile's card shows it.
 export struct ActivityRow {
-    /// "PLAYING", "LISTENING TO SPOTIFY" and the like.
+    /// "Playing", "Listening to SoundCloud", "Слушает SoundCloud" and the like.
     heading: string,
     /// The game or app, or a Hang status's words, after its emoji's picture.
     name: string, name-emoji: string,
@@ -888,62 +888,61 @@ component ActivityTime inherits Rectangle {
 
 export component ActivityCard inherits Rectangle {
     in property <ActivityRow> activity;
+    in property <bool> flat: false;
     in property <image> fallback: root.activity.media ? @image-url("icons/music.svg") : @image-url("icons/gamepad.svg");
     callback open-link(string);
     property <bool> timed: root.activity.start > 0 || root.activity.end > 0;
-    // A song, with its start and end, shows how far it's got on a bar.
+    // A song, with its start and end, shows how far it's got on a bar inside the right column.
     property <bool> bar: root.activity.start > 0 && root.activity.end > root.activity.start;
     property <int> length: root.activity.end - root.activity.start;
     property <int> played: max(0, min(self.length, root.activity.paused ? root.activity.paused-position : ActivityClock.now - root.activity.start));
-    /// `0:42`, `12:05` or `1:02:03`.
+    /// `0:17`, `12:05` or `1:02:03`.
     pure function clock(seconds: int) -> string {
-        let hours = floor(seconds / 3600);
-        let minutes = Math.mod(floor(seconds / 60), 60);
-        let rest = Math.mod(seconds, 60);
+        let clamped = max(0, seconds);
+        let hours = floor(clamped / 3600);
+        let minutes = Math.mod(floor(clamped / 60), 60);
+        let rest = Math.mod(clamped, 60);
         (hours > 0 ? hours + ":" + (minutes < 10 ? "0" : "") : "") + minutes + ":" + (rest < 10 ? "0" : "") + rest
     }
-    background: ThemeStyle.spotify-dock ? Theme.raised : transparent;
-    border-radius: ThemeStyle.spotify-dock ? ThemeStyle.activity-radius : 0px;
+    /// `00:18`, `01:33` or `1:02:03` for Discord's inline media progress bar.
+    pure function media-clock(seconds: int) -> string {
+        let clamped = max(0, seconds);
+        let hours = floor(clamped / 3600);
+        let minutes = Math.mod(floor(clamped / 60), 60);
+        let rest = Math.mod(clamped, 60);
+        (hours > 0 ? hours + ":" : "") + (minutes < 10 ? "0" : "") + minutes + ":" + (rest < 10 ? "0" : "") + rest
+    }
+    background: root.flat ? transparent : Theme.raised;
+    border-radius: root.flat ? 0px : 8px;
     border-width: 0px;
     border-color: Theme.outline;
     VerticalLayout {
-        padding: ThemeStyle.spotify-dock ? 10px : 0px;
+        padding: root.flat ? 0px : 12px;
         spacing: 8px;
-        if ThemeStyle.github-headers: Rectangle {
-            height: 24px; border-radius: 4px; background: Theme.raised;
-            border-width: 1px; border-color: Theme.line;
-            HorizontalLayout {
-                padding-left: 8px; padding-right: 8px;
-                Text { text: root.activity.heading; color: Theme.muted; font-size: 12px; font-weight: 600; vertical-alignment: center; overflow: elide; }
-            }
+        Text {
+            text: root.activity.heading;
+            color: Theme.text;
+            font-size: 12.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
         }
-        if ThemeStyle.spotify-dock && !ThemeStyle.github-headers: HorizontalLayout {
-            alignment: start;
-            Rectangle {
-                height: 20px; border-radius: 10px; background: Theme.accent-soft;
-                HorizontalLayout {
-                    padding-left: 8px; padding-right: 8px;
-                    Text { text: root.activity.heading; color: Theme.accent; font-size: 11px; font-weight: 800; vertical-alignment: center; }
-                }
-            }
-        }
-        if !ThemeStyle.github-headers && !ThemeStyle.spotify-dock: ProfileHeading { text: root.activity.heading; }
         HorizontalLayout {
             spacing: 12px;
             if root.activity.large-url != "" || root.activity.artwork.width > 0 || root.fallback.width > 0: Rectangle {
-                property <length> cover: ThemeStyle.spotify-dock ? 72px : 64px;
+                property <length> cover: 60px;
                 width: self.cover; height: self.cover;
-                ActivityPicture { size: parent.cover; url: root.activity.large-url; label: root.activity.large-text; artwork: root.activity.artwork; fallback: root.fallback; }
+                ActivityPicture { size: parent.cover; border-radius: 8px; url: root.activity.large-url; label: root.activity.large-text; artwork: root.activity.artwork; fallback: root.fallback; }
                 if root.activity.small-url != "": Rectangle {
-                    x: parent.width - 20px; y: parent.height - 20px; width: 26px; height: 26px; border-radius: 13px; background: ThemeStyle.spotify-dock ? Theme.raised : Theme.sidebar;
+                    x: parent.width - 18px; y: parent.height - 18px; width: 22px; height: 22px; border-radius: 11px; background: Theme.raised;
                     Rectangle {
-                        width: 22px; height: 22px; border-radius: 11px; clip: true;
-                        ActivityPicture { size: 22px; border-radius: 11px; url: root.activity.small-url; label: root.activity.small-text; }
+                        width: 18px; height: 18px; border-radius: 9px; clip: true;
+                        ActivityPicture { size: 18px; border-radius: 9px; url: root.activity.small-url; label: root.activity.small-text; }
                     }
                 }
             }
             VerticalLayout {
-                alignment: center; spacing: 2px; horizontal-stretch: 1;
+                alignment: center; spacing: 3px; horizontal-stretch: 1; min-width: 0px;
                 if root.activity.link == "": StatusText { text: root.activity.name; emoji-url: root.activity.name-emoji; color: Theme.text; font-size: 14px; font-weight: 700; }
                 // A song's title opens its page, as in Discord.
                 if root.activity.link != "": HorizontalLayout {
@@ -961,26 +960,75 @@ export component ActivityCard inherits Rectangle {
                     }
                 }
                 if root.activity.details != "": Text { text: root.activity.details; color: Theme.secondary; font-size: 13px; overflow: elide; }
-                if root.activity.state != "": Text { text: root.activity.state; color: Theme.secondary; font-size: 13px; overflow: elide; }
-                if root.timed && !root.bar: ActivityTime {
-                    text: root.activity.paused ? root.clock(root.activity.paused-position) + I18n.t(" elapsed", " прошло") : root.activity.start > 0
+                if !root.activity.paused && root.activity.state != "": Text { text: root.activity.state; color: Theme.secondary; font-size: 13px; overflow: elide; }
+                // Playing media: inline progress row inside the right column (`00:18 ━━━ 01:33`).
+                if root.bar && !root.activity.paused: HorizontalLayout {
+                    spacing: 8px;
+                    height: 16px;
+                    // Fixed width prevents per-second relayout of the surrounding profile card.
+                    Rectangle {
+                        width: root.length >= 3600 ? 52px : 38px;
+                        height: 16px;
+                        Text {
+                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                            text: root.media-clock(root.played);
+                            color: Theme.secondary;
+                            font-family: "Consolas";
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Rectangle {
+                            height: 4px;
+                            border-radius: 2px;
+                            background: Theme.text.with-alpha(0.22);
+                            Rectangle {
+                                x: 0px; y: 0px;
+                                width: parent.width * root.played / max(1, root.length);
+                                height: parent.height;
+                                border-radius: 2px;
+                                background: ThemeStyle.spotify-dock ? Theme.accent : Theme.text;
+                            }
+                        }
+                    }
+                    Text {
+                        text: root.media-clock(root.length);
+                        color: Theme.secondary;
+                        font-family: "Consolas";
+                        font-size: 11.5px;
+                        vertical-alignment: center;
+                    }
+                }
+                // Paused media: green music note icon + green monospace time, no progress bar.
+                if root.activity.paused && root.activity.media: HorizontalLayout {
+                    spacing: 5px;
+                    alignment: start;
+                    height: 16px;
+                    Middle {
+                        Image {
+                            source: @image-url("icons/music.svg");
+                            width: 13px; height: 13px;
+                            image-fit: contain;
+                            colorize: Theme.live;
+                        }
+                    }
+                    Text {
+                        text: root.clock(root.activity.paused-position);
+                        color: Theme.live;
+                        font-family: "Consolas";
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+                if root.timed && !root.bar && !root.activity.paused: ActivityTime {
+                    text: root.activity.start > 0
                         ? root.clock(max(0, ActivityClock.now - root.activity.start)) + I18n.t(" elapsed", " прошло")
                         : root.clock(max(0, root.activity.end - ActivityClock.now)) + I18n.t(" left", " осталось");
                 }
-            }
-        }
-        if root.bar: VerticalLayout {
-            spacing: 4px;
-            Rectangle {
-                height: 4px; border-radius: 2px; background: ThemeStyle.spotify-dock ? Theme.line : Theme.raised;
-                Rectangle {
-                    x: 0px; width: parent.width * root.played / max(1, root.length);
-                    border-radius: 2px; background: ThemeStyle.spotify-dock ? Theme.accent : Theme.text;
-                }
-            }
-            HorizontalLayout {
-                ActivityTime { text: root.clock(root.played); }
-                Text { text: root.clock(root.length); color: Theme.muted; font-size: 12px; horizontal-alignment: right; }
             }
         }
         if root.activity.url != "": HorizontalLayout {
@@ -1937,7 +1985,7 @@ export component ProfileCard inherits Rectangle {
                         }
                         if root.data.note != "" && !ThemeStyle.night-chrome: Text { text: root.data.note; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
                         // Escape in the box closes the card, as it does elsewhere.
-                        if !root.night-card && !root.large && !root.preview && root.data.message-hint != "": FocusScope {
+                        if !root.night-card && !root.large && !root.preview && root.data.can-message: FocusScope {
                             opacity: root.part(0.82, 1);
                             // It empties for someone else's profile.
                             property <string> person: root.data.id;
@@ -1947,7 +1995,8 @@ export component ProfileCard inherits Rectangle {
                                 return reject;
                             }
                             message-field := TextField {
-                                placeholder: root.data.message-hint; label: root.data.message-hint;
+                                placeholder: root.data.message-hint != "" ? root.data.message-hint : I18n.t("Message", "Написать");
+                                label: root.data.message-hint != "" ? root.data.message-hint : I18n.t("Message", "Написать");
                                 placeholder-color: Theme.secondary; trailing-icon: @image-url("icons/smile.svg");
                                 text-size: 14px;
                                 border-radius: ThemeStyle.night-chrome ? 3px : 8px;
@@ -1961,7 +2010,7 @@ export component ProfileCard inherits Rectangle {
                             }
                         }
                     }
-                    if root.night-card && !root.preview && root.data.message-hint != "": Rectangle {
+                    if root.night-card && !root.preview && root.data.can-message: Rectangle {
                         background: Theme.sunken;
                         height: night-msg.preferred-height;
                         Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.line; }
@@ -1973,7 +2022,8 @@ export component ProfileCard inherits Rectangle {
                                 return reject;
                             }
                             night-message-field := TextField {
-                                placeholder: root.data.message-hint; label: root.data.message-hint;
+                                placeholder: root.data.message-hint != "" ? root.data.message-hint : I18n.t("Message", "Написать");
+                                label: root.data.message-hint != "" ? root.data.message-hint : I18n.t("Message", "Написать");
                                 placeholder-color: Theme.muted;
                                 text-size: 13px; pad: 14px; ring: false;
                                 border-radius: 0px; fill: transparent;

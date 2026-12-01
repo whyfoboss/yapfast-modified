@@ -28,6 +28,15 @@ pub(super) struct Pending {
     /// Files sent with it.
     pub(super) files: Vec<PendingFile>,
     pub(super) failed: bool,
+    pub(super) error: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SendRefusal {
+    pub(super) body: String,
+    pub(super) files: Vec<OutgoingFile>,
+    pub(super) reason: String,
+    pub(super) code: Option<u64>,
 }
 
 pub(super) struct PendingFile {
@@ -832,6 +841,7 @@ impl OpenChannel {
             options,
             files,
             failed: false,
+            error: None,
         });
         self.start_send(discord, done, &nonce);
     }
@@ -845,6 +855,7 @@ impl OpenChannel {
             return;
         };
         pending.failed = false;
+        pending.error = None;
         let (discord, done) = (discord.clone(), done.clone());
         let (room, guild, channel) = (self.room.clone(), self.guild.clone(), self.channel.clone());
         let (nonce, body, reply, options) = (
@@ -864,7 +875,7 @@ impl OpenChannel {
                 for (path, name, spoiler) in files {
                     let data = tokio::fs::read(&path)
                         .await
-                        .map_err(|_| format!("Yapfast could not read {name}."))?;
+                        .map_err(|_| (format!("Yapfast could not read {name}."), None))?;
                     read.push((upload_name(&name, spoiler), data));
                 }
                 let sending = yapfast_discord::api::Sending {
@@ -873,10 +884,28 @@ impl OpenChannel {
                     ping_reply: !options.quiet_reply,
                     silent: options.silent,
                 };
-                discord
-                    .send(&guild, &channel, &body, sending, read)
-                    .await
-                    .map_err(|error| error.to_string())
+                match discord.send(&guild, &channel, &body, sending, read).await {
+                    Ok(message) => Ok(message),
+                    Err(error) => {
+                        let (reason, code) = localize_send_error(&error);
+                        if matches!(
+                            code,
+                            Some(
+                                yapfast_discord::api::SEND_MESSAGES_TEMPORARILY_DISABLED
+                                    | yapfast_discord::api::VERIFY_ACCOUNT
+                            )
+                        ) {
+                            let detail =
+                                yapfast_discord::api::discord_message(&error).map(str::to_owned);
+                            discord.note_send_restriction(code.unwrap(), detail);
+                            let discord_hub = discord.clone();
+                            tokio::spawn(async move {
+                                discord_hub.refresh_safety_hub().await;
+                            });
+                        }
+                        Err((reason, code))
+                    }
+                }
             }
             .await;
             let _ = done.send(Done::Sent {
@@ -887,20 +916,41 @@ impl OpenChannel {
         });
     }
 
-    pub fn sent(&mut self, nonce: &str, result: Result<Message, String>) -> Option<String> {
+    pub(super) fn sent(
+        &mut self,
+        nonce: &str,
+        result: Result<Message, (String, Option<u64>)>,
+    ) -> Option<SendRefusal> {
         match result {
             Ok(message) => {
                 self.pending.retain(|pending| pending.nonce != nonce);
                 self.insert(message);
                 None
             }
-            Err(error) => {
+            Err((reason, code)) => {
+                let mut body = String::new();
+                let mut files = Vec::new();
                 for pending in &mut self.pending {
                     if pending.nonce == nonce {
                         pending.failed = true;
+                        pending.error = Some(reason.clone());
+                        body = pending.body.clone();
+                        files = pending
+                            .files
+                            .iter()
+                            .map(|file| OutgoingFile {
+                                path: file.path.clone(),
+                                spoiler: file.spoiler,
+                            })
+                            .collect();
                     }
                 }
-                Some(error)
+                Some(SendRefusal {
+                    body,
+                    files,
+                    reason,
+                    code,
+                })
             }
         }
     }
@@ -1668,6 +1718,12 @@ impl OpenChannel {
                     server.deletes(channel, &me, &server.marks.roles)
                 })
         });
+        // At server level, as Discord's client checks before marking a timed-out author.
+        let moderates = server.as_ref().is_some_and(|server| {
+            server.server_permissions(&me, &server.marks.roles)
+                & yapfast_discord::ready::permission::MODERATE_MEMBERS
+                != 0
+        });
         let rendering = Rendering {
             names: discord.names_version(),
             me: me.clone(),
@@ -1676,6 +1732,7 @@ impl OpenChannel {
             may_pin,
             may_forward,
             deletes,
+            moderates,
         };
         if !rendering.alike(&self.rendered_with) {
             self.rendered.clear();
@@ -1738,8 +1795,16 @@ impl OpenChannel {
                 } else {
                     Delivery::Sending
                 },
+                delivery_error: pending.error.clone(),
                 reply: pending.reply.as_ref().and_then(|id| {
                     let original = self.message(id.parse().unwrap_or_default())?;
+                    let quoted = DiscordReply::quoting(original);
+                    let attachment = match quoted {
+                        DiscordReply::Message { attachment, .. } => {
+                            map_reply_attachment(attachment)
+                        }
+                        _ => crate::chat::ReplyAttachment::None,
+                    };
                     Some(Reply {
                         author: name(&original.author_id, &original.author),
                         avatar: Some(discord.avatar(Some(&self.guild), &original.author_id)),
@@ -1748,6 +1813,7 @@ impl OpenChannel {
                         )),
                         item: Some(format!("d:{id}")),
                         color: server.and_then(|server| discord.color(server, &original.author_id)),
+                        attachment,
                     })
                 }),
                 attachments: pending
@@ -1879,12 +1945,14 @@ impl OpenChannel {
                 author_id,
                 author,
                 content,
+                attachment,
             } => Reply {
                 author: name(author_id, author),
                 avatar: Some(discord.avatar(Some(&self.guild), author_id)),
                 body: plain_snippet(&crate::spoiler::hide(&discord.render(server, content))),
                 item: Some(format!("d:{id}")),
                 color: server.and_then(|server| discord.color(server, author_id)),
+                attachment: map_reply_attachment(*attachment),
             },
             DiscordReply::Deleted => Reply {
                 author: String::new(),
@@ -1892,6 +1960,7 @@ impl OpenChannel {
                 body: "The original message was deleted.".into(),
                 item: None,
                 color: None,
+                attachment: crate::chat::ReplyAttachment::None,
             },
             DiscordReply::Unknown { id } => Reply {
                 author: String::new(),
@@ -1904,6 +1973,7 @@ impl OpenChannel {
                 .into(),
                 item: (!id.is_empty()).then(|| format!("d:{id}")),
                 color: None,
+                attachment: crate::chat::ReplyAttachment::None,
             },
         });
         let timestamp = message.timestamp();
@@ -1975,7 +2045,37 @@ impl OpenChannel {
             poll: message.poll.as_ref().map(|poll| chat_poll(poll, own)),
             notice: chat_notice(message),
             report_target: message.starter_target.clone(),
+            author_timed_out_until: self.moderated_timeout(
+                discord,
+                server.zip(marks),
+                me,
+                &message.author_id,
+            ),
+            delivery_error: None,
         }
+    }
+
+    /// When `author`'s timeout ends, in Unix milliseconds, for an account that
+    /// may time them out; see [`shown_timeout`].
+    fn moderated_timeout(
+        &self,
+        discord: &Discord,
+        server: Option<(
+            &yapfast_discord::ready::Server,
+            &yapfast_discord::marked::ServerMarks,
+        )>,
+        me: &str,
+        author: &str,
+    ) -> Option<u64> {
+        let (server, marks) = server.filter(|_| self.rendered_with.moderates)?;
+        let until = discord.timed_out_until(&self.guild, author)?;
+        let roles = discord.roles(&self.guild, author);
+        shown_timeout(
+            server,
+            (me, marks.roles.as_slice()),
+            (author, &roles[..]),
+            until,
+        )
     }
 
     /// The thread a message leads to, as Yapfast knows it now if it does: its
@@ -2031,6 +2131,62 @@ impl OpenChannel {
     }
 }
 
+/// When `author`, holding `roles` and timed out `until`, has their timeout
+/// shown to `me` (holding `my_roles`) with `MODERATE_MEMBERS` in the server:
+/// only when `me` outranks `author`, never on the owner, oneself, or equals.
+pub(super) fn shown_timeout(
+    server: &yapfast_discord::ready::Server,
+    (me, my_roles): (&str, &[String]),
+    (author, roles): (&str, &[String]),
+    until: u64,
+) -> Option<u64> {
+    server
+        .outranks(me, my_roles, author, roles)
+        .then_some(until)
+}
+
+fn localize_send_error(error: &anyhow::Error) -> (String, Option<u64>) {
+    let code = yapfast_discord::api::code(error);
+    let detail = yapfast_discord::api::discord_message(error)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reason = match code {
+        Some(yapfast_discord::api::SLOWMODE_RATE_LIMIT) => error.to_string(),
+        Some(yapfast_discord::api::VERIFY_ACCOUNT) => crate::clock::tr(
+            "You need to verify your account in Discord before sending messages.",
+            "Перед отправкой сообщений необходимо подтвердить аккаунт в Discord.",
+        )
+        .to_owned(),
+        Some(yapfast_discord::api::SEND_MESSAGES_TEMPORARILY_DISABLED) => {
+            let prefix = crate::clock::tr(
+                "Sending messages is temporarily disabled on this account.",
+                "Отправка сообщений временно отключена для этого аккаунта.",
+            );
+            match detail {
+                Some(msg) => format!("{prefix} ({msg})"),
+                None => prefix.to_owned(),
+            }
+        }
+        Some(yapfast_discord::api::AUTOMOD_BLOCKED) => {
+            let prefix = crate::clock::tr(
+                "Your message was blocked by AutoMod.",
+                "Сообщение заблокировано AutoMod.",
+            );
+            match detail {
+                Some(msg) => format!("{prefix} {msg}"),
+                None => prefix.to_owned(),
+            }
+        }
+        Some(yapfast_discord::api::MISSING_PERMISSIONS) => crate::clock::tr(
+            "You don't have permission to send messages here.",
+            "У вас нет прав на отправку сообщений здесь.",
+        )
+        .to_owned(),
+        _ => error.to_string(),
+    };
+    (reason, code)
+}
+
 /// What rendering a message depends on besides the message and its
 /// previews: the names known, who this account is and blocks, the server's
 /// roles and channels, which mentions show by name, and this account's roles
@@ -2047,6 +2203,9 @@ pub(super) struct Rendering {
     pub(super) may_forward: bool,
     /// Whose messages this account may delete here.
     pub(super) deletes: Deletes,
+    /// This account has Moderate Members in the server, so its messages show
+    /// whom it outranks timed out.
+    pub(super) moderates: bool,
 }
 
 impl Rendering {
@@ -2069,6 +2228,9 @@ impl Rendering {
                     || (one.role_names == other.role_names
                         && one.role_colors == other.role_colors
                         && channels(one).eq(channels(other))))
+                    && (Arc::ptr_eq(&one.server, &other.server)
+                        || (one.role_positions == other.role_positions
+                            && one.owner_id == other.owner_id))
                     && (Arc::ptr_eq(marks, others)
                         || (marks.roles == others.roles
                             && marks.suppress_everyone == others.suppress_everyone
@@ -2082,6 +2244,7 @@ impl Rendering {
             && self.may_pin == other.may_pin
             && self.may_forward == other.may_forward
             && self.deletes == other.deletes
+            && self.moderates == other.moderates
             && server
     }
 }
@@ -2215,6 +2378,21 @@ fn change(
             (res, Vec::new())
         }
         _ => (None, Vec::new()),
+    }
+}
+
+fn map_reply_attachment(
+    kind: yapfast_discord::message::ReplyAttachment,
+) -> crate::chat::ReplyAttachment {
+    use crate::chat::ReplyAttachment as Core;
+    use yapfast_discord::message::ReplyAttachment as Discord;
+    match kind {
+        Discord::None => Core::None,
+        Discord::Image => Core::Image,
+        Discord::Video => Core::Video,
+        Discord::Audio => Core::Audio,
+        Discord::File => Core::File,
+        Discord::Sticker => Core::Sticker,
     }
 }
 

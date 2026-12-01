@@ -1,6 +1,7 @@
 //! Opening WebSockets to Discord: linking, the gateway and voice. They trust
 //! the certificates the system trusts, as HTTPS requests do, so a CA added
-//! for a reverse proxy works for both.
+//! for a reverse proxy works for both, and go through any proxy set in
+//! Settings -> Advanced -> Network ([`crate::net`]).
 
 use std::sync::{Arc, OnceLock};
 
@@ -8,21 +9,48 @@ use rustls::ClientConfig;
 use rustls_platform_verifier::ConfigVerifierExt;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
     tungstenite::{self, client::IntoClientRequest, error::TlsError, handshake::client::Response},
 };
 
-/// Opens a WebSocket to `request`.
+pub(crate) type Socket = WebSocketStream<MaybeTlsStream<crate::net::Transport>>;
+
+/// Opens a WebSocket to `request`, tunneling through [`crate::net::proxy`] if set.
 pub(crate) async fn connect(
     request: impl IntoClientRequest + Unpin,
-) -> tungstenite::Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response)> {
-    let connector = Connector::Rustls(config().map_err(TlsError::Rustls)?);
-    connect_async_tls_with_config(request, None, false, Some(connector)).await
+) -> tungstenite::Result<(Socket, Response)> {
+    let tls = config().map_err(TlsError::Rustls)?;
+    let connector = Connector::Rustls(tls.clone());
+    let request = request.into_client_request()?;
+    let uri = request.uri();
+    let host = uri
+        .host()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("ws") {
+        80
+    } else {
+        443
+    });
+    let stream = match crate::net::proxy() {
+        Some(proxy) => proxy
+            .tunnel(&host, port, &tls)
+            .await
+            .map_err(|error| tungstenite::Error::Io(std::io::Error::other(format!("{error:#}"))))?,
+        None => crate::net::Transport::Plain(
+            TcpStream::connect((host.as_str(), port))
+                .await
+                .map_err(tungstenite::Error::Io)?,
+        ),
+    };
+    client_async_tls_with_config(request, stream, None, Some(connector)).await
 }
 
 /// The one TLS setup every socket shares: on Linux, making it reads and parses
 /// the system's certificates. Without one, every reconnect would.
-fn config() -> Result<Arc<ClientConfig>, rustls::Error> {
+pub(crate) fn config() -> Result<Arc<ClientConfig>, rustls::Error> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     if let Some(config) = CONFIG.get() {
         return Ok(config.clone());

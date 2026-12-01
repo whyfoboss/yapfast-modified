@@ -96,7 +96,7 @@ pub enum Done {
     Sent {
         room: String,
         nonce: String,
-        result: Result<Message, String>,
+        result: Result<Message, (String, Option<u64>)>,
     },
     Edited {
         room: String,
@@ -199,9 +199,17 @@ impl Chat {
             Err(error) => return Err(error),
         };
         tracing::debug!(target: "yapfast_startup", ms = started.elapsed().as_millis() as u64, "Discord credentials restored");
-        let discord = Discord::start(token)?;
+        Self::start_with_token(token).map(Some)
+    }
+
+    /// Connects a specific Discord account token.
+    pub(crate) fn start_with_token(token: String) -> anyhow::Result<Self> {
+        Ok(Self::from_service(Discord::start(token)?))
+    }
+
+    pub(crate) fn from_service(discord: Discord) -> Self {
         let (done, finished) = tokio::sync::mpsc::unbounded_channel();
-        Ok(Some(Self {
+        Self {
             states: Some(discord.snapshots()),
             live: Some(discord.live()),
             discord,
@@ -218,7 +226,7 @@ impl Chat {
             },
             video: None,
             video_sound: (1.0, false),
-        }))
+        }
     }
 
     pub(crate) fn service(&self) -> Discord {
@@ -330,27 +338,37 @@ impl Chat {
             .shown_mut(&video.room)
             .and_then(|channel| channel.attachment(&video.item, index))
             .and_then(|attachment| {
-                let url = if attachment.voice_ms.is_some() {
+                let audio_file = attachment.voice_ms.is_none()
+                    && attachment.video_url.is_none()
+                    && crate::chat::is_playable_audio(&attachment.name)
+                    && attachment
+                        .size
+                        .is_none_or(|size| size <= crate::chat::MAX_AUDIO_BYTES);
+                let url = if attachment.voice_ms.is_some() || audio_file {
                     attachment.url.to_string()
                 } else {
                     attachment.video_url.clone()?
                 };
-                Some((url, attachment.size, attachment.voice_ms))
+                Some((url, attachment.size, attachment.voice_ms, audio_file))
             });
-        let Some((url, size, voice_ms)) = found else {
+        let Some((url, size, voice_ms, audio_file)) = found else {
             video.loading = false;
             video.error = Some(
                 crate::clock::tr(
-                    "This video is no longer available.",
-                    "Это видео больше недоступно.",
+                    "This media is no longer available.",
+                    "Этот медиафайл больше недоступен.",
                 )
                 .into(),
             );
             let _ = events.send(Event::Video(Some(video)));
             return;
         };
+        let audio_only = voice_ms.is_some() || audio_file;
         let frame = if let Some(duration) = voice_ms {
             video.duration_ms = (duration > 0).then_some(u64::from(duration));
+            video.size = Some((0, 0));
+            (0, 0)
+        } else if audio_file {
             video.size = Some((0, 0));
             (0, 0)
         } else {
@@ -361,6 +379,8 @@ impl Chat {
         let discord = self.discord.clone();
         let limit = if voice_ms.is_some() {
             32 * 1024 * 1024
+        } else if audio_file {
+            crate::chat::MAX_AUDIO_BYTES
         } else {
             MAX_VIDEO_BYTES
         };
@@ -384,10 +404,17 @@ impl Chat {
                 tracing::warn!(error = format!("{error:#}"), "could not play a video");
                 video.loading = false;
                 video.error = Some(
-                    crate::clock::tr(
-                        "Yapfast couldn't play this video.",
-                        "Yapfast не удалось воспроизвести это видео.",
-                    )
+                    if audio_only {
+                        crate::clock::tr(
+                            "Yapfast couldn't play this audio.",
+                            "Yapfast не удалось воспроизвести это аудио.",
+                        )
+                    } else {
+                        crate::clock::tr(
+                            "Yapfast couldn't play this video.",
+                            "Yapfast не удалось воспроизвести это видео.",
+                        )
+                    }
                     .into(),
                 );
                 let _ = events.send(Event::Video(Some(video)));

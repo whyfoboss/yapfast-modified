@@ -56,7 +56,7 @@ impl Tray {
 
 /// Yapfast's logo in Yap's marigold, `size` pixels square, with a red dot for
 /// unread messages cut into its corner.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn logo(size: u32, unread: bool) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
     logo_in_colours(size, unread, 0xffbf47, 0x1d1607)
 }
@@ -91,12 +91,54 @@ fn logo_in_colours(
         .to_rgba8()
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows, test))]
+fn logo_rgba(
+    size: u32,
+    unread: bool,
+    accent: u32,
+    foreground: u32,
+) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    logo_in_colours(size, unread, accent, foreground)
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+fn source_pixels(
+    size: u32,
+    unread: bool,
+    source: &crate::icon::IconSource,
+) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    match source {
+        crate::icon::IconSource::Logo { accent, foreground } => {
+            logo_rgba(size, unread, *accent, *foreground)
+        }
+        crate::icon::IconSource::Custom { .. } => {
+            let mut rgba = crate::icon::render_source_rgba(size, source)?;
+            if unread {
+                rgba = crate::icon::compose_tray_unread_dot(&rgba, size);
+            }
+            let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(size, size);
+            if rgba.len() == buf.as_bytes().len() {
+                buf.make_mut_bytes().copy_from_slice(&rgba);
+            }
+            Some(buf)
+        }
+    }
+}
+
+/// Applies a resolved `IconSource` to the tray icon across platforms.
+pub fn set_icon_source(source: crate::icon::IconSource) {
+    #[cfg(windows)]
+    windows::set_icon_source(source);
+    #[cfg(target_os = "linux")]
+    linux::set_icon_source(source);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = source;
+}
+
+/// Applies theme accent/foreground colours as a logo tray icon.
+#[allow(dead_code)]
 pub fn set_icon_theme(accent: slint::Color, foreground: slint::Color) {
-    windows::set_icon_theme(
-        accent.as_argb_encoded() & 0xffffff,
-        foreground.as_argb_encoded() & 0xffffff,
-    );
+    set_icon_source(crate::icon::IconSource::from_colors(accent, foreground));
 }
 
 #[cfg(target_os = "linux")]
@@ -109,7 +151,7 @@ use windows as platform;
 #[cfg(target_os = "linux")]
 mod linux {
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     };
@@ -121,42 +163,94 @@ mod linux {
     /// The tray's sizes of the icon; the tray scales the nearest.
     const SIZES: [u32; 2] = [32, 64];
 
+    enum Update {
+        Shown(Shown),
+        Icons([Vec<ksni::Icon>; 2]),
+    }
+
+    struct LinuxState {
+        source: crate::icon::IconSource,
+        updates: Option<mpsc::Sender<Update>>,
+    }
+
+    static LINUX_STATE: Mutex<Option<LinuxState>> = Mutex::new(None);
+
+    fn build_icons(source: &crate::icon::IconSource) -> [Vec<ksni::Icon>; 2] {
+        let make = |unread| {
+            SIZES
+                .iter()
+                .filter_map(|&size| super::source_pixels(size, unread, source))
+                .map(|pixels| ksni::Icon {
+                    width: pixels.width() as i32,
+                    height: pixels.height() as i32,
+                    // ARGB, in network byte order.
+                    data: pixels
+                        .as_slice()
+                        .iter()
+                        .flat_map(|pixel| [pixel.a, pixel.r, pixel.g, pixel.b])
+                        .collect(),
+                })
+                .collect()
+        };
+        [make(false), make(true)]
+    }
+
+    pub fn set_icon_source(source: crate::icon::IconSource) {
+        let sender = {
+            let mut guard = LINUX_STATE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = guard.get_or_insert_with(|| LinuxState {
+                source: source.clone(),
+                updates: None,
+            });
+            state.source = source.clone();
+            state.updates.clone()
+        };
+        if let Some(tx) = sender {
+            let _ = tx.send(Update::Icons(build_icons(&source)));
+        }
+    }
+
     pub struct Tray {
-        updates: mpsc::Sender<Shown>,
+        updates: mpsc::Sender<Update>,
         /// Registered with a running StatusNotifierWatcher.
         online: Arc<AtomicBool>,
     }
 
     impl Tray {
         pub fn start(chosen: fn(Choice)) -> Option<Self> {
-            let icons = |unread| {
-                SIZES
-                    .iter()
-                    .filter_map(|&size| super::logo(size, unread))
-                    .map(|pixels| ksni::Icon {
-                        width: pixels.width() as i32,
-                        height: pixels.height() as i32,
-                        // ARGB, in network byte order.
-                        data: pixels
-                            .as_slice()
-                            .iter()
-                            .flat_map(|pixel| [pixel.a, pixel.r, pixel.g, pixel.b])
-                            .collect(),
-                    })
-                    .collect()
+            let source = {
+                let guard = LINUX_STATE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .as_ref()
+                    .map(|state| state.source.clone())
+                    .unwrap_or_default()
             };
             let online = Arc::new(AtomicBool::new(false));
             let item = Item {
                 shown: Shown::default(),
-                icons: [icons(false), icons(true)],
+                icons: build_icons(&source),
                 chosen,
                 online: online.clone(),
             };
-            let (updates, shown) = mpsc::channel();
+            let (updates, rx) = mpsc::channel();
+            {
+                let mut guard = LINUX_STATE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let state = guard.get_or_insert_with(|| LinuxState {
+                    source,
+                    updates: None,
+                });
+                state.updates = Some(updates.clone());
+            }
             // Registering waits on the bus, and so does each update.
             let started = std::thread::Builder::new()
                 .name("yapfast-tray".into())
-                .spawn(move || run(item, shown));
+                .spawn(move || run(item, rx));
             if let Err(error) = started {
                 tracing::warn!(%error, "could not start the tray icon");
                 return None;
@@ -169,11 +263,11 @@ mod linux {
         }
 
         pub fn show(&self, shown: Shown) {
-            let _ = self.updates.send(shown);
+            let _ = self.updates.send(Update::Shown(shown));
         }
     }
 
-    fn run(item: Item, shown: mpsc::Receiver<Shown>) {
+    fn run(item: Item, updates: mpsc::Receiver<Update>) {
         use ksni::blocking::TrayMethods;
         let online = item.online.clone();
         let chosen = item.chosen;
@@ -192,8 +286,15 @@ mod linux {
             tracing::info!("tray icon shown");
             choose(chosen, Choice::Available);
         }
-        for shown in shown {
-            handle.update(|item| item.shown = shown);
+        for update in updates {
+            match update {
+                Update::Shown(shown) => {
+                    handle.update(|item| item.shown = shown);
+                }
+                Update::Icons(icons) => {
+                    handle.update(|item| item.icons = icons);
+                }
+            }
         }
         handle.shutdown().wait();
     }
@@ -325,11 +426,19 @@ mod windows {
         /// thread, whose message loop winit runs.
         static ICON: RefCell<Option<Icon>> = const { RefCell::new(None) };
         static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
-        static COLOUR: Cell<(u32, u32)> = const { Cell::new((0xffbf47, 0x1d1607)) };
+        static SOURCE: RefCell<crate::icon::IconSource> = RefCell::new(crate::icon::IconSource::default());
     }
 
-    pub fn set_icon_theme(accent: u32, foreground: u32) {
-        if COLOUR.replace((accent, foreground)) == (accent, foreground) {
+    pub fn set_icon_source(source: crate::icon::IconSource) {
+        let changed = SOURCE.with_borrow_mut(|slot| {
+            if *slot == source {
+                false
+            } else {
+                *slot = source;
+                true
+            }
+        });
+        if !changed {
             return;
         }
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 256) as u32;
@@ -409,6 +518,16 @@ mod windows {
                 TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
                 let size = GetSystemMetrics(SM_CXSMICON).clamp(16, 256) as u32;
                 let icons = [icon(size, false), icon(size, true)];
+                if icons[0].is_null() || icons[1].is_null() {
+                    for h in icons {
+                        if !h.is_null() {
+                            DestroyIcon(h);
+                        }
+                    }
+                    DestroyWindow(window);
+                    tracing::warn!("could not create tray icon HICON");
+                    return None;
+                }
                 let mut data = NOTIFYICONDATAW {
                     cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                     hWnd: window,
@@ -477,8 +596,8 @@ mod windows {
     /// The logo as an icon with an alpha channel: colour as BGRA, and an empty
     /// mask, which the alpha replaces.
     fn icon(size: u32, unread: bool) -> HICON {
-        let (accent, foreground) = COLOUR.get();
-        let Some(pixels) = super::logo_in_colours(size, unread, accent, foreground) else {
+        let pixels = SOURCE.with_borrow(|source| super::source_pixels(size, unread, source));
+        let Some(pixels) = pixels else {
             return std::ptr::null_mut();
         };
         let colour: Vec<u8> = pixels
@@ -671,5 +790,27 @@ mod tests {
         // The dot is in the bottom-right corner.
         let corner = (24 * 32 + 24) as usize;
         assert!(red(&unread.as_slice()[corner]));
+    }
+
+    #[test]
+    fn custom_tray_icon_renders_unread_dot_too() {
+        let pixels = std::sync::Arc::new(crate::icon::RgbaPixels {
+            width: 32,
+            height: 32,
+            data: [40u8, 80, 160, 255].repeat(32 * 32),
+        });
+        let source = crate::icon::IconSource::Custom {
+            revision: 1,
+            pixels,
+        };
+        let plain = super::source_pixels(32, false, &source).unwrap();
+        let unread = super::source_pixels(32, true, &source).unwrap();
+        assert_ne!(plain.as_slice(), unread.as_slice());
+        assert!(
+            unread
+                .as_slice()
+                .iter()
+                .any(|p| p.a == 255 && p.r > 200 && p.g < 120 && p.b < 120)
+        );
     }
 }

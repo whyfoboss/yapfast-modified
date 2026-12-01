@@ -32,7 +32,11 @@ const REPLY: u64 = 19;
 const CHAT_INPUT_COMMAND: u64 = 20;
 const THREAD_STARTER_MESSAGE: u64 = 21;
 const CONTEXT_MENU_COMMAND: u64 = 23;
+const AUTO_MODERATION_ACTION: u64 = 24;
 const POLL_RESULT: u64 = 46;
+
+/// Discord's official system account user ID, used for safety/account DMs.
+pub const OFFICIAL_DISCORD_ID: &str = "643945264868098049";
 
 /// The reference of a forward, which carries a copy of the message it
 /// forwards in `message_snapshots`.
@@ -368,6 +372,20 @@ impl ThreadLink {
     }
 }
 
+/// Attachment/media kind carried by the original message of a reply, used to
+/// show a concise media icon and fallback label when the original has no text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyAttachment {
+    #[default]
+    None,
+    Image,
+    Video,
+    Audio,
+    File,
+    Sticker,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Reply {
     Message {
@@ -376,6 +394,8 @@ pub enum Reply {
         author_id: String,
         author: String,
         content: String,
+        #[serde(default)]
+        attachment: ReplyAttachment,
     },
     Deleted,
     /// Discord didn't look the original up, as in the MESSAGE_UPDATE that
@@ -387,6 +407,113 @@ pub enum Reply {
     },
 }
 
+fn classify_attachment_ext(name: &str) -> ReplyAttachment {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "svg" => ReplyAttachment::Image,
+        "mp4" | "webm" | "mov" | "mkv" | "avi" | "m4v" => ReplyAttachment::Video,
+        "mp3" | "ogg" | "opus" | "wav" | "flac" | "m4a" | "aac" => ReplyAttachment::Audio,
+        _ => ReplyAttachment::File,
+    }
+}
+
+fn reply_attachment_from_value(original: &Value) -> ReplyAttachment {
+    if original["sticker_items"]
+        .as_array()
+        .is_some_and(|list| !list.is_empty())
+        || original["stickers"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty())
+    {
+        return ReplyAttachment::Sticker;
+    }
+    if let Some(attachments) = original["attachments"].as_array()
+        && !attachments.is_empty()
+    {
+        let mut best = ReplyAttachment::File;
+        for att in attachments {
+            let ct = att["content_type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let is_voice = att["duration_secs"].is_number()
+                || original["flags"]
+                    .as_u64()
+                    .is_some_and(|flags| flags & (1 << 13) != 0);
+            let kind = if is_voice || ct.starts_with("audio/") {
+                ReplyAttachment::Audio
+            } else if ct.starts_with("video/") {
+                ReplyAttachment::Video
+            } else if ct.starts_with("image/")
+                || (att["width"].is_number() && att["height"].is_number())
+            {
+                ReplyAttachment::Image
+            } else {
+                classify_attachment_ext(att["filename"].as_str().unwrap_or_default())
+            };
+            match kind {
+                ReplyAttachment::Image => return ReplyAttachment::Image,
+                ReplyAttachment::Video if best == ReplyAttachment::File => best = kind,
+                ReplyAttachment::Audio if best == ReplyAttachment::File => best = kind,
+                _ => {}
+            }
+        }
+        return best;
+    }
+    if let Some(embeds) = original["embeds"].as_array()
+        && !embeds.is_empty()
+    {
+        for embed in embeds {
+            let kind = embed["type"].as_str().unwrap_or_default();
+            if matches!(kind, "image" | "gifv")
+                || embed["image"]["url"].is_string()
+                || embed["thumbnail"]["url"].is_string()
+            {
+                return ReplyAttachment::Image;
+            }
+            if kind == "video" || embed["video"]["url"].is_string() {
+                return ReplyAttachment::Video;
+            }
+        }
+        return ReplyAttachment::File;
+    }
+    ReplyAttachment::None
+}
+
+fn reply_attachment_from_message(original: &Message) -> ReplyAttachment {
+    if !original.attachments.is_empty() {
+        let mut best = ReplyAttachment::File;
+        for att in &original.attachments {
+            let kind = if att.shown == Shown::Sticker {
+                return ReplyAttachment::Sticker;
+            } else if att.voice_ms.is_some() {
+                ReplyAttachment::Audio
+            } else if att.video_url.is_some() {
+                ReplyAttachment::Video
+            } else if att.image {
+                return ReplyAttachment::Image;
+            } else {
+                classify_attachment_ext(&att.name)
+            };
+            if kind == ReplyAttachment::Image {
+                return ReplyAttachment::Image;
+            }
+            if best == ReplyAttachment::File {
+                best = kind;
+            }
+        }
+        return best;
+    }
+    if !original.embeds.is_empty() {
+        return ReplyAttachment::File;
+    }
+    ReplyAttachment::None
+}
+
 impl Reply {
     /// The quote of an original message as Discord sends it.
     pub fn of(original: &Value) -> Self {
@@ -395,6 +522,7 @@ impl Reply {
             author_id: original["author"]["id"].as_str().unwrap_or_default().into(),
             author: author_name(original).into(),
             content: original["content"].as_str().unwrap_or_default().into(),
+            attachment: reply_attachment_from_value(original),
         }
     }
 
@@ -405,6 +533,7 @@ impl Reply {
             author_id: original.author_id.clone(),
             author: original.author.clone(),
             content: original.content.clone(),
+            attachment: reply_attachment_from_message(original),
         }
     }
 }
@@ -733,6 +862,11 @@ pub fn parse(value: &Value) -> Option<Message> {
                 None => "started a call.".to_owned(),
             },
         ),
+        _ if (is_official(&value["author"]) || kind == AUTO_MODERATION_ACTION)
+            && has_message_payload(value) =>
+        {
+            None
+        }
         _ => return None,
     };
     let author = &value["author"];
@@ -1193,10 +1327,28 @@ fn author_name(message: &Value) -> &str {
         .unwrap_or("Discord user")
 }
 
-/// Whether a user object is one of Discord's own accounts: the `system` user,
-/// or one with the SYSTEM public flag (1 << 12).
+/// Whether a message carries visible text, embeds, components, or attachments
+/// when accepting official/automod message types beyond the standard ones.
+fn has_message_payload(value: &Value) -> bool {
+    !value["content"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+        || value["embeds"].as_array().is_some_and(|a| !a.is_empty())
+        || value["components"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        || value["attachments"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+}
+
+/// Whether a user object is one of Discord's own accounts: the official Discord
+/// system ID, the `system` user flag, or the SYSTEM public flag (`1 << 12`).
 pub fn is_official(user: &Value) -> bool {
-    user["system"].as_bool() == Some(true)
+    user["id"].as_str() == Some(OFFICIAL_DISCORD_ID)
+        || user["system"].as_bool() == Some(true)
         || user["public_flags"]
             .as_u64()
             .is_some_and(|flags| flags & (1 << 12) != 0)
@@ -1863,10 +2015,10 @@ impl Names {
             saved_changed |= dirty;
         }
         // Present when known, null when they aren't timed out; a time past
-        // is a timeout that ended.
+        // is a timeout that ended. A moderator's messages show it.
         if let Some(until) = member.get("communication_disabled_until") {
             let until = until.as_str().and_then(iso_ms);
-            changed(&mut self.timeouts, key, until);
+            learned |= changed(&mut self.timeouts, key, until);
         }
         // Present when known, null when they don't boost it.
         if let Some(since) = member.get("premium_since") {
@@ -2132,7 +2284,7 @@ impl Names {
 
     /// Whether a user is one of Discord's own accounts.
     pub fn is_official(&self, user: &str) -> bool {
-        id(user).is_some_and(|user| self.officials.contains(&user))
+        user == OFFICIAL_DISCORD_ID || id(user).is_some_and(|user| self.officials.contains(&user))
     }
 
     /// The server tag a user wears beside their name, if they do.
@@ -2643,7 +2795,8 @@ mod tests {
                 id: "9".into(),
                 author_id: "2".into(),
                 author: "ann".into(),
-                content: "hello".into()
+                content: "hello".into(),
+                attachment: ReplyAttachment::None,
             })
         );
         assert!(message.attachments[0].image);
@@ -3545,5 +3698,190 @@ mod tests {
             pruned_bytes.len(),
             input_bytes.len()
         );
+    }
+
+    #[test]
+    fn official_notices_and_automod_messages_parse_with_payload() {
+        assert!(is_official(&json!({"id": OFFICIAL_DISCORD_ID})));
+        assert!(!is_official(&json!({"id": "1400000000000000002"})));
+
+        let official = parse(&json!({
+            "id": "500",
+            "channel_id": "127",
+            "type": 44,
+            "author": {"id": OFFICIAL_DISCORD_ID, "username": "discord", "bot": true},
+            "content": "",
+            "timestamp": "2026-11-30T00:00:00Z",
+            "embeds": [{"type": "safety_policy_notice", "fields": [{"name": "header", "value": "Notice"}]}]
+        }))
+        .expect("official type 44 notice with embeds must parse");
+        assert_eq!(official.embeds.len(), 1);
+
+        let automod = parse(&json!({
+            "id": "501",
+            "channel_id": "11",
+            "type": AUTO_MODERATION_ACTION,
+            "author": {"id": "1", "username": "automod"},
+            "content": "",
+            "timestamp": "2026-11-30T00:00:00Z",
+            "embeds": [{"type": "auto_moderation_message", "description": "Blocked by AutoMod"}]
+        }))
+        .expect("AutoMod action message with embed must parse");
+        assert_eq!(
+            automod.embeds[0].description.as_deref(),
+            Some("Blocked by AutoMod")
+        );
+    }
+
+    #[test]
+    fn learn_member_records_and_updates_timeout_changes() {
+        let mut names = Names::default();
+        // Mark user "2" as already seen (so subsequent timeout updates bump `version()`).
+        names.learn_user(&json!({"id": "2", "username": "bob"}));
+        let before_version = names.version();
+        names.learn_member(
+            "10",
+            &json!({
+                "user": {"id": "2", "username": "bob"},
+                "roles": [],
+                "communication_disabled_until": "2099-01-01T00:00:00Z"
+            }),
+        );
+        let first_version = names.version();
+        assert!(first_version > before_version);
+        assert!(names.timed_out_until("10", "2").is_some());
+
+        // Clearing timeout bumps Names version as well.
+        names.learn_member(
+            "10",
+            &json!({
+                "user": {"id": "2", "username": "bob"},
+                "roles": [],
+                "communication_disabled_until": null
+            }),
+        );
+        assert!(names.version() > first_version);
+        assert!(names.timed_out_until("10", "2").is_none());
+    }
+
+    #[test]
+    fn reply_of_and_quoting_detect_attachment_kinds() {
+        let base_author = json!({"id": "2", "username": "ann"});
+
+        let photo = Reply::of(&json!({
+            "id": "10",
+            "author": base_author,
+            "content": "",
+            "attachments": [{"id": "a1", "filename": "pic.png", "content_type": "image/png", "width": 640, "height": 480}]
+        }));
+        assert_eq!(
+            photo,
+            Reply::Message {
+                id: "10".into(),
+                author_id: "2".into(),
+                author: "ann".into(),
+                content: String::new(),
+                attachment: ReplyAttachment::Image,
+            }
+        );
+
+        let sticker = Reply::of(&json!({
+            "id": "11",
+            "author": base_author,
+            "content": "",
+            "sticker_items": [{"id": "s1", "name": "wave", "format_type": 1}]
+        }));
+        assert!(matches!(
+            sticker,
+            Reply::Message {
+                attachment: ReplyAttachment::Sticker,
+                ..
+            }
+        ));
+
+        let video = Reply::of(&json!({
+            "id": "12",
+            "author": base_author,
+            "content": "",
+            "attachments": [{"id": "a2", "filename": "clip.mp4", "content_type": "video/mp4"}]
+        }));
+        assert!(matches!(
+            video,
+            Reply::Message {
+                attachment: ReplyAttachment::Video,
+                ..
+            }
+        ));
+
+        let audio = Reply::of(&json!({
+            "id": "13",
+            "author": base_author,
+            "content": "",
+            "flags": 1 << 13,
+            "attachments": [{"id": "a3", "filename": "voice-message.ogg", "duration_secs": 3.5}]
+        }));
+        assert!(matches!(
+            audio,
+            Reply::Message {
+                attachment: ReplyAttachment::Audio,
+                ..
+            }
+        ));
+
+        let file = Reply::of(&json!({
+            "id": "14",
+            "author": base_author,
+            "content": "",
+            "attachments": [{"id": "a4", "filename": "report.pdf", "content_type": "application/pdf"}]
+        }));
+        assert!(matches!(
+            file,
+            Reply::Message {
+                attachment: ReplyAttachment::File,
+                ..
+            }
+        ));
+
+        // Captioned photo keeps both text and Image attachment marker.
+        let captioned = Reply::of(&json!({
+            "id": "15",
+            "author": base_author,
+            "content": "look at this",
+            "attachments": [{"id": "a5", "filename": "cat.webp", "content_type": "image/webp"}]
+        }));
+        assert!(matches!(
+            captioned,
+            Reply::Message {
+                ref content,
+                attachment: ReplyAttachment::Image,
+                ..
+            } if content == "look at this"
+        ));
+
+        // Local Reply::quoting detects attachment kinds from parsed Message too.
+        let parsed = parse(&json!({
+            "id": "16",
+            "channel_id": "1",
+            "author": base_author,
+            "content": "",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "attachments": [{
+                "id": "a6",
+                "filename": "photo.png",
+                "url": "https://cdn/photo.png",
+                "proxy_url": "https://media/photo.png",
+                "content_type": "image/png",
+                "width": 100,
+                "height": 100
+            }]
+        }))
+        .unwrap();
+        assert!(matches!(
+            Reply::quoting(&parsed),
+            Reply::Message {
+                attachment: ReplyAttachment::Image,
+                ..
+            }
+        ));
     }
 }

@@ -63,6 +63,7 @@ export component ThreadPanel inherits Rectangle {
     property <int> bottom-index: -1;
     callback close;
     callback expand;
+    callback view-reactions(string, string);
     /// The More button, with where its menu opens.
     callback more(length, length);
     callback earlier;
@@ -167,7 +168,6 @@ export component ThreadPanel inherits Rectangle {
     changed bottom-index => { root.viewport(root.top-index, root.bottom-index); }
     property <int> count: root.messages.length;
     changed count => { thread-hover.clear(); root.viewport(root.top-index, root.bottom-index); }
-    property <int> view-tick;
 
     VerticalLayout {
         x: 1px; width: parent.width - 1px;
@@ -227,15 +227,17 @@ export component ThreadPanel inherits Rectangle {
                     property <length> body: (index == 0 ? col.padding-top + 42px : 0px) + (message.day != "" ? 26px : 0px);
                     property <length> tail: index == root.messages.length - 1 ? 20px : 0px;
                     property <length> view-y: self.y + thread-list.content-y;
-                    property <int> view-tick: root.view-tick;
                     function report-view() {
-                        if self.view-y <= 0px && self.view-y + self.height > 0px { root.top-index = index; }
-                        if self.view-y < thread-list.height && (self.view-y + self.height >= thread-list.height || index == root.messages.length - 1) { root.bottom-index = index; }
+                        if self.view-y <= 0px && self.view-y + self.height > 0px {
+                            if root.top-index != index { root.top-index = index; }
+                        }
+                        if self.view-y < thread-list.height && (self.view-y + self.height >= thread-list.height || index == root.messages.length - 1) {
+                            if root.bottom-index != index { root.bottom-index = index; }
+                        }
                     }
-                    init => { root.view-tick += 1; }
+                    init => { self.report-view(); }
                     changed view-y => { self.report-view(); }
                     changed height => { self.report-view(); }
-                    changed view-tick => { self.report-view(); }
                     height: col.preferred-height;
                     Rectangle {
                         y: parent.body; height: parent.height - parent.body - parent.tail;
@@ -302,6 +304,7 @@ export component ThreadPanel inherits Rectangle {
                                 open-thread(room) => { root.open-thread(room); }
                                 open-sticker(item, index, x, y, width, height) => { root.open-sticker(item, index, x, y, width, height); }
                                 react(item, key) => { root.react(item, key); }
+                                view-reactions(item, key) => { root.view-reactions(item, key); }
                                 retry(item) => { root.retry(item); }
                                 cancel-send(item) => { root.cancel-send(item); }
                                 dismiss-ephemeral(item) => { root.dismiss-ephemeral(item); }

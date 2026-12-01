@@ -103,6 +103,9 @@ pub(crate) use sealed::Key;
 pub(crate) use sealed::{new_key, read_key, write_key};
 
 static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Active account ID scoping account-specific cache files into
+/// `discord-accounts/<id>/`. `None` uses the legacy root layout.
+static ACCOUNT: Mutex<Option<String>> = Mutex::new(None);
 /// The login whose files are read and written: a hash of its token.
 static LOGIN: Mutex<Option<String>> = Mutex::new(None);
 /// The key they're encrypted with, while the credential store gives one.
@@ -162,6 +165,45 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Keeps the account in `file` from now on, and the rest beside it.
 pub fn keep_in(file: PathBuf) {
     *lock(&FILE) = Some(file);
+    prune_current_dirs();
+}
+
+/// Scopes account-specific cache files (`discord-account.json`, messages,
+/// profiles, previews, favorite GIFs, videos) to `user_id` under
+/// `<root>/discord-accounts/<user_id>/`. `None` selects the legacy root path.
+pub fn set_account(user_id: Option<&str>) {
+    let clean = user_id.and_then(valid_account_id).map(str::to_owned);
+    let changed = {
+        let mut slot = lock(&ACCOUNT);
+        if *slot == clean {
+            false
+        } else {
+            *slot = clean;
+            true
+        }
+    };
+    if changed {
+        let mut lists = lock(&LISTS);
+        lists.0 = None;
+        lists.1 = lists.1.wrapping_add(1);
+    }
+}
+
+fn valid_account_id(id: &str) -> Option<&str> {
+    let id = id.trim();
+    (!id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(id)
+}
+
+fn account_dir_for(root_file: &Path, user_id: &str) -> Option<PathBuf> {
+    let uid = valid_account_id(user_id)?;
+    Some(root_file.parent()?.join("discord-accounts").join(uid))
+}
+
+fn prune_current_dirs() {
     if let (Some(pictures), Some(gifs), Some(messages), Some(profiles), Some(videos)) = (
         pictures(),
         gifs(),
@@ -222,13 +264,25 @@ fn unsealed(files: impl Iterator<Item = PathBuf>, directories: [&Path; 2]) {
     }
 }
 
-fn file() -> Option<PathBuf> {
+fn root_file() -> Option<PathBuf> {
     lock(&FILE).clone()
+}
+
+fn file() -> Option<PathBuf> {
+    let root = root_file()?;
+    let account = lock(&ACCOUNT).clone();
+    match account
+        .as_deref()
+        .and_then(|uid| account_dir_for(&root, uid))
+    {
+        Some(dir) => Some(dir.join("discord-account.json")),
+        None => Some(root),
+    }
 }
 
 /// Public, account-independent game catalogue, stored beside the account cache.
 pub(crate) fn games_file() -> Option<PathBuf> {
-    Some(file()?.with_file_name("discord-games.json"))
+    Some(root_file()?.with_file_name("discord-games.json"))
 }
 
 /// The web client's build number as its page last gave it, public and the
@@ -254,11 +308,11 @@ pub(crate) fn keep_build_number(number: u64) {
 }
 
 fn build_number_file() -> Option<PathBuf> {
-    Some(file()?.with_file_name("discord-build-number"))
+    Some(root_file()?.with_file_name("discord-build-number"))
 }
 
 fn pictures() -> Option<PathBuf> {
-    Some(file()?.with_file_name("discord-pictures"))
+    Some(root_file()?.with_file_name("discord-pictures"))
 }
 
 fn previews() -> Option<PathBuf> {
@@ -301,15 +355,15 @@ pub fn keep_favorite_gifs(favorites: &[crate::gifs::Favorite]) {
 }
 
 fn gifs() -> Option<PathBuf> {
-    Some(file()?.with_file_name("discord-gifs"))
+    Some(root_file()?.with_file_name("discord-gifs"))
 }
 
 fn gif_home() -> Option<PathBuf> {
-    Some(file()?.with_file_name("discord-gif-home"))
+    Some(root_file()?.with_file_name("discord-gif-home"))
 }
 
 fn gif_home_answer_file() -> Option<PathBuf> {
-    Some(file()?.with_file_name("discord-gif-home.json"))
+    Some(root_file()?.with_file_name("discord-gif-home.json"))
 }
 
 /// How long the home Discord answered is shown before it is asked for again:
@@ -531,7 +585,7 @@ pub enum KeptGif<'a> {
 }
 
 fn sticker_packs_file() -> Option<PathBuf> {
-    Some(file()?.with_file_name("discord-sticker-packs.json"))
+    Some(root_file()?.with_file_name("discord-sticker-packs.json"))
 }
 
 /// How long Discord's default sticker packs, as it last answered them, are
@@ -1130,39 +1184,69 @@ fn prune(directory: &Path, size: u64, count: usize) {
     }
 }
 
-/// Deletes everything kept, as when unlinking.
-pub fn forget() {
-    for file in [
-        file(),
-        favorite_gifs_file(),
-        gif_home_answer_file(),
-        sticker_packs_file(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match std::fs::remove_file(&file) {
+/// Deletes everything kept for `user_id` without disturbing another active account.
+pub fn forget_account(user_id: &str) {
+    let active_matches = lock(&ACCOUNT).as_deref() == Some(user_id);
+    if active_matches {
+        forget();
+        return;
+    }
+    if let Some(dir) = root_file().and_then(|root| account_dir_for(&root, user_id)) {
+        match std::fs::remove_dir_all(&dir) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(%error, "could not delete the saved Discord account"),
+            Err(error) => tracing::warn!(%error, "could not delete kept Discord account files"),
         }
     }
-    for directory in [
-        pictures(),
-        previews(),
-        gifs(),
-        gif_home(),
-        messages_directory(),
-        profiles_directory(),
-        videos(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match std::fs::remove_dir_all(&directory) {
+}
+
+/// Deletes everything kept for the current account, as when unlinking.
+pub fn forget() {
+    let account_dir = {
+        let root = root_file();
+        let account = lock(&ACCOUNT).clone();
+        root.zip(account)
+            .and_then(|(root, uid)| account_dir_for(&root, &uid))
+    };
+    if let Some(dir) = account_dir {
+        match std::fs::remove_dir_all(&dir) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(%error, "could not delete kept Discord files"),
+            Err(error) => tracing::warn!(%error, "could not delete kept Discord account files"),
+        }
+    } else {
+        for file in [
+            file(),
+            favorite_gifs_file(),
+            gif_home_answer_file(),
+            sticker_packs_file(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match std::fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(%error, "could not delete the saved Discord account"),
+            }
+        }
+        for directory in [
+            pictures(),
+            previews(),
+            gifs(),
+            gif_home(),
+            messages_directory(),
+            profiles_directory(),
+            videos(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match std::fs::remove_dir_all(&directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(%error, "could not delete kept Discord files"),
+            }
         }
     }
     {

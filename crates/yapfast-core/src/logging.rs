@@ -20,6 +20,19 @@ pub fn init_to_stderr() {
         .try_init();
 }
 
+fn open_log_file(path: &Path, max_size: u64) -> std::io::Result<File> {
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > max_size) {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path);
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
 /// Logs to `path`, for a Yapfast started without a console, as from Windows'
 /// Explorer. Each start adds to it; one past [`LOG_FILE_SIZE`] starts over.
 /// Falls back to standard output when the file won't open.
@@ -27,16 +40,7 @@ pub fn init_to_file(path: &Path) {
     if let Some(directory) = path.parent() {
         let _ = std::fs::create_dir_all(directory);
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|file| {
-            if file.metadata()?.len() > LOG_FILE_SIZE {
-                file.set_len(0)?;
-            }
-            Ok(file)
-        });
+    let file = open_log_file(path, LOG_FILE_SIZE);
     let Ok(file) = file else {
         return init();
     };
@@ -84,6 +88,7 @@ fn filter() -> Targets {
     Targets::new()
         .with_target("yapfast", level)
         .with_target("yapfast_core", level)
+        .with_target("yapfast_discord", level)
         .with_target("yapfast_media", media)
         .with_target(
             "yapfast_channel",
@@ -98,7 +103,31 @@ fn filter() -> Targets {
             if std::env::var_os("YAPFAST_STREAM_LOG").is_some() {
                 LevelFilter::INFO
             } else {
-                LevelFilter::OFF
+                LevelFilter::WARN
             },
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn open_log_file_truncates_past_limit_and_appends_below_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("yapfast.log");
+        std::fs::write(&path, vec![b'a'; 128]).unwrap();
+
+        let mut file = open_log_file(&path, 64).unwrap();
+        file.write_all(b"fresh\n").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n");
+
+        let mut file = open_log_file(&path, 64).unwrap();
+        file.write_all(b"more\n").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\nmore\n");
+    }
 }

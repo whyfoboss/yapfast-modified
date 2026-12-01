@@ -157,7 +157,7 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
         .into_iter()
         .filter(|choice| developer_mode || *choice != MenuChoice::CopyId)
         .map(|choice| {
-            let (text, mut icon) = match choice {
+            let (text, mut icon): (String, &slint::Image) = match choice {
                 MenuChoice::Timeout => (
                     format!(
                         "{} {}",

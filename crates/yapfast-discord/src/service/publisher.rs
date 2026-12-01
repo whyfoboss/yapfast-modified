@@ -1,14 +1,19 @@
 //! Publishing snapshots of the account: the first change after a quiet
 //! spell goes out at once, and a burst of them together.
 
-use std::{pin::Pin, sync::Arc};
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
 
 use tokio::{
     sync::watch,
     time::{Duration, Instant, Sleep},
 };
 
-use super::{Snapshot, member_lists::MemberLists, tracker::Tracker};
+use super::{
+    SafetyState, Snapshot, apply_safety_state, member_lists::MemberLists, tracker::Tracker,
+};
 
 /// Snapshots go out at most this often.
 const PUBLISH_GAP: Duration = Duration::from_millis(100);
@@ -52,11 +57,17 @@ impl Publisher {
     }
 
     /// Publishes the account as it is now.
-    pub(super) fn publish(&mut self, tracker: &mut Tracker, lists: &MemberLists) {
+    pub(super) fn publish(
+        &mut self,
+        tracker: &mut Tracker,
+        lists: &MemberLists,
+        safety: &Arc<Mutex<SafetyState>>,
+    ) {
         let mut snapshot = tracker.snapshot();
         snapshot.listed = lists.listed();
         snapshot.listed_online = lists.listed_online();
         snapshot.presence_preview = self.snapshots.borrow().presence_preview.clone();
+        apply_safety_state(&mut snapshot, safety);
         self.snapshots.send_replace(Arc::new(snapshot));
         self.published = Instant::now();
         self.stale = false;

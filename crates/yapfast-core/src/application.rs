@@ -262,8 +262,37 @@ pub struct Pins {
     pub messages: Option<Result<Vec<ChatMessage>, String>>,
 }
 
+/// How many messages one page of Discord search results holds.
+pub const SEARCH_PAGE: u32 = 25;
+
+/// Highest offset Discord's message search API accepts (`offset <= 9975`).
+pub const SEARCH_MAX_OFFSET: u32 = 9_975;
+
+/// Highest 1-based page reachable within Discord's search offset limit.
+pub const SEARCH_MAX_PAGES: u32 = (SEARCH_MAX_OFFSET / SEARCH_PAGE) + 1;
+
+/// Bounded LRU page cache capacity per active search query.
+pub const SEARCH_PAGE_CACHE_CAP: usize = 5;
+
+/// Read-only Alt-hover preview of a server text channel's latest few messages.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PeekPreview {
+    pub room: String,
+    pub name: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub messages: Vec<ChatMessage>,
+}
+
+/// Bounded LRU cache capacity for Alt-hover channel peeks.
+pub const PEEK_CACHE_CAP: usize = 8;
+
+/// TTL (ms) before a cached channel peek refreshes from the server.
+pub const PEEK_CACHE_TTL_MS: u64 = 30_000;
+
 /// A search, while its results show: of a DM, or of a whole Discord server,
-/// which stays open while its channels do.
+/// which stays open while its channels do. Holds strictly one page (`<= 25`)
+/// of results plus a small bounded LRU cache of recently visited pages.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Search {
     /// Where it looks: a DM's room id, or a Discord server's id.
@@ -275,26 +304,98 @@ pub struct Search {
     pub bindings: Vec<chat::SearchUserBinding>,
     /// Monotonic generation identifying one distinct search submission.
     pub generation: u64,
-    /// How many messages it found in all, of which `results` are loaded,
-    /// the newest first.
+    /// Monotonic request id for the active HTTP page request (guards against
+    /// stale responses when switching pages rapidly).
+    pub active_request: u64,
+    /// How many messages it found in all.
     pub total: u32,
+    /// Currently displayed page of hits (`results.len() <= SEARCH_PAGE`).
     pub results: Vec<chat::SearchHit>,
-    pub jump_to: Option<u32>,
+    /// 1-based currently displayed page (`1..=total_pages()`).
+    pub page: u32,
+    /// 1-based page requested for the active HTTP fetch.
+    pub requested_page: u32,
+    /// Bumps whenever displayed page content switches, so the UI resets scroll.
+    pub page_revision: i32,
     pub jump_revision: i32,
     pub jump_hint: String,
-    /// Where the next page of results starts among them all.
-    pub next: u32,
     /// A page of results is on its way.
     pub loading: bool,
     pub error: Option<String>,
-    /// Items whose viewport preview fetch has already been queued in this session.
+    /// Items whose viewport preview fetch has already been queued on this page.
     pub preview_requested: HashSet<String>,
+    /// Bounded LRU cache `(page, hits)` for this query (most recently used at back).
+    pub page_cache: std::collections::VecDeque<(u32, Vec<chat::SearchHit>)>,
 }
 
 impl Search {
-    /// Found messages are still to load.
+    /// Total navigable pages (clamped to Discord's `offset <= 9975` limit).
+    pub fn total_pages(&self) -> u32 {
+        if self.total == 0 {
+            if self.results.is_empty() { 0 } else { 1 }
+        } else {
+            self.total.div_ceil(SEARCH_PAGE).min(SEARCH_MAX_PAGES)
+        }
+    }
+
+    /// Raw total pages before Discord's offset cap (used for clear user hints).
+    pub fn raw_total_pages(&self) -> u32 {
+        self.total.div_ceil(SEARCH_PAGE)
+    }
+
+    /// Expected Discord API `offset` for the currently requested page.
+    pub fn expected_offset(&self) -> u32 {
+        self.requested_page
+            .saturating_sub(1)
+            .saturating_mul(SEARCH_PAGE)
+    }
+
+    pub fn has_prev(&self) -> bool {
+        self.page > 1
+    }
+
+    pub fn has_next(&self) -> bool {
+        let total = self.total_pages();
+        total > 0 && self.page < total
+    }
+
+    /// Another page exists after the current one.
     pub fn more(&self) -> bool {
-        self.next < self.total
+        self.has_next()
+    }
+
+    /// Compact Discord-style pagination window (`None` = ellipsis, `Some(p)` = page).
+    /// Always at most 7 items so it fits inside the 420px search panel.
+    pub fn page_window(&self) -> Vec<Option<u32>> {
+        let total = self.total_pages();
+        if total <= 1 {
+            return Vec::new();
+        }
+        let current = self.page.clamp(1, total);
+        if total <= 7 {
+            return (1..=total).map(Some).collect();
+        }
+        let mut out = Vec::with_capacity(7);
+        out.push(Some(1));
+        if current <= 3 {
+            for p in 2..=4 {
+                out.push(Some(p));
+            }
+            out.push(None);
+        } else if current >= total - 2 {
+            out.push(None);
+            for p in (total - 3)..total {
+                out.push(Some(p));
+            }
+        } else {
+            out.push(None);
+            out.push(Some(current - 1));
+            out.push(Some(current));
+            out.push(Some(current + 1));
+            out.push(None);
+        }
+        out.push(Some(total));
+        out
     }
 }
 
@@ -441,6 +542,7 @@ pub enum Compose {
         item: String,
         author: String,
         body: String,
+        attachment: chat::ReplyAttachment,
         /// Whether the reply notifies the person it replies to.
         ping: bool,
     },
@@ -540,6 +642,17 @@ pub struct AppState {
     /// connected, and linking one, while that's under way.
     pub discord_linked: bool,
     pub discord_link: Option<DiscordLink>,
+    /// Saved Discord accounts on this device (non-secret metadata only).
+    #[cfg(feature = "discord")]
+    pub discord_accounts: Vec<yapfast_discord::token::SavedAccount>,
+    /// Modal dialog listing saved accounts to switch, add, or log out.
+    pub manage_accounts_open: bool,
+    /// True while the Manage Accounts modal is displaying the QR/token link flow.
+    pub manage_accounts_adding: bool,
+    /// Inline error shown in Manage Accounts when switching or removing fails.
+    pub manage_accounts_error: Option<String>,
+    /// True while switching accounts in the backend.
+    pub switching_account: bool,
     pub add_friend: Option<AddFriend>,
     /// A screen of the DM list open in place of a conversation.
     pub dm_screen: Option<DmScreen>,
@@ -616,6 +729,12 @@ pub struct AppState {
     pub online: bool,
     pub storage: Option<&'static str>,
     pub notice: Option<String>,
+    /// Per-room composer refusal message (e.g. AutoMod, 40004 restriction, slowmode).
+    pub composer_error: Option<(String, String)>,
+    /// Active account-level safety notice or messaging restriction from Discord.
+    pub account_restriction: Option<chat::AccountRestriction>,
+    /// User dismissed the current `account_restriction` banner for this session.
+    pub account_restriction_dismissed: bool,
     /// Shared with the networks' lists they're shown from.
     pub rooms: Vec<Arc<ChatRoom>>,
     pub servers: Vec<Arc<ChatServer>>,
@@ -658,6 +777,13 @@ pub struct AppState {
     pub messages: Arc<Vec<Arc<ChatMessage>>>,
     /// The selected room's joined members, by role and then name; `None` while loading.
     pub members: Option<Result<Vec<ChatMember>, &'static str>>,
+    /// Incremented whenever [`Self::members`] changes so the UI skips rebuilding
+    /// unchanged 500+ member rosters on unrelated refreshes.
+    pub members_version: u64,
+    /// Allowed role names for the currently selected locked/hidden channel (`No Access` view).
+    pub locked_roles: Vec<String>,
+    /// Active Alt-hover read-only preview of a channel in the sidebar.
+    pub peek: Option<PeekPreview>,
     /// A page of earlier history is on its way.
     pub loading_history: bool,
     /// The selected room's first message is loaded, so there's no earlier
@@ -925,7 +1051,12 @@ impl AppState {
         if !room.has_text() {
             false
         } else if room.network == Network::Discord {
-            self.discord_online && !room.locked && !room.read_only
+            self.discord_online
+                && !room.locked
+                && !room.read_only
+                && room
+                    .timed_out_until
+                    .is_none_or(|until| until <= crate::clock::now_ms())
         } else {
             self.preview || (self.trusted && room.encrypted)
         }
@@ -1915,6 +2046,8 @@ pub enum Action {
     StepImage(isize),
     CloseImage,
     DismissNotice,
+    DismissComposerError,
+    DismissAccountRestriction,
     /// Load the page of history before the selected room's oldest loaded
     /// message, as the timeline does when scrolled near its top, unless one
     /// is on its way or the first message is loaded.
@@ -2163,7 +2296,14 @@ pub enum Action {
     },
     /// Load the next page of the search's results.
     MoreResults,
+    /// Navigate directly to a 1-based page of search results (using LRU cache or one HTTP request).
+    SearchPage(u32),
+    /// Jump to a 1-based search page parsed from the quick page-jump input.
     SearchStartAt(String),
+    /// Alt-hover read-only preview of a server text channel (never marks read).
+    PeekChannel(String),
+    /// Dismiss any active Alt-hover channel preview.
+    ClosePeek,
     /// Open the picker that adds friends to the selected DM, look among
     /// them, choose a friend or unchoose them, add those chosen, or close it.
     OpenAddPeople,
@@ -2422,6 +2562,18 @@ pub enum Action {
     OpenDiscordCaptcha,
     CancelDiscordLink,
     UnlinkDiscord,
+    /// Open or close the Manage Accounts modal, start/cancel adding a secondary
+    /// Discord account, switch the active Discord account, or log out an account.
+    OpenManageAccounts,
+    CloseManageAccounts,
+    StartAddAccount,
+    CancelAddAccount,
+    SwitchDiscordAccount(String),
+    LogoutDiscordAccount(String),
+    /// Step to the previous (`-1`) or next (`+1`) selectable channel in the
+    /// current server/DM list, or server/DM home in the rail.
+    StepChannel(i32),
+    StepServer(i32),
     /// Open the custom status dialog, set the status, clear it, or close it.
     /// The emoji is a Unicode one or a custom one's `:name:`, which needs Nitro.
     OpenStatusEditor,
@@ -2587,10 +2739,27 @@ pub struct DiscordEmojiLists {
     pub reactions: Vec<String>,
 }
 
+#[cfg(feature = "discord")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiscordSessionGen(u64);
+
+#[cfg(feature = "discord")]
+impl Default for DiscordSessionGen {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
 #[derive(Default)]
 pub struct Application {
     pub state: AppState,
+    #[cfg(feature = "discord")]
+    discord_generation: DiscordSessionGen,
+    #[cfg(feature = "discord")]
+    next_discord_generation: DiscordSessionGen,
     search_request: u64,
+    peek_request: u64,
+    peek_cache: std::collections::VecDeque<(String, u64, Vec<ChatMessage>)>,
     next_report_request: u64,
     feed_asks: activity_panel::FeedAsks,
     /// The lists from Matrix; `state` shows them with Discord's.
@@ -2736,7 +2905,7 @@ const KEPT_PICTURES: usize = 256;
 /// Total decoded RGBA bytes of non-emoji pictures kept across channels and profiles.
 const KEPT_PICTURE_BYTES: usize = 10 * 1024 * 1024;
 /// Trim off-screen pictures on room switch, profile close, or search close above this size.
-const ROOM_SWITCH_TRIM_BYTES: usize = 3 * 1024 * 1024;
+const ROOM_SWITCH_TRIM_BYTES: usize = 1024 * 1024;
 /// A few banners can outweigh hundreds of avatars before the count limit trips.
 const LARGE_BANNER_BYTES: usize = 256 * 1024;
 const LARGE_BANNER_TRIM_BYTES: usize = 4 * 1024 * 1024;
@@ -3956,6 +4125,15 @@ impl Application {
                 {
                     return vec![];
                 }
+                if let Some(selected) = self.state.selected.as_deref()
+                    && self
+                        .state
+                        .composer_error
+                        .as_ref()
+                        .is_some_and(|(room, _)| room == selected)
+                {
+                    self.state.composer_error = None;
+                }
                 self.queue_action(item, |room, item| Command::Cancel { room, item })
             }
             Action::Stage(paths) => {
@@ -3989,6 +4167,14 @@ impl Application {
             }
             Action::DismissNotice => {
                 self.state.notice = None;
+                vec![]
+            }
+            Action::DismissComposerError => {
+                self.state.composer_error = None;
+                vec![]
+            }
+            Action::DismissAccountRestriction => {
+                self.state.account_restriction_dismissed = true;
                 vec![]
             }
             Action::Jump(item) => self.jump(item, false),
@@ -4159,7 +4345,10 @@ impl Application {
             Action::SearchViewport { start, end } => self.search_viewport(start, end),
             Action::MembersViewport { start, end } => self.members_viewport(start, end),
             Action::MoreResults => self.more_results(),
+            Action::SearchPage(page) => self.search_page(page),
             Action::SearchStartAt(position) => self.search_start_at(position),
+            Action::PeekChannel(room) => self.peek_channel(room),
+            Action::ClosePeek => self.close_peek(),
             Action::OpenAddPeople => self.open_add_people(),
             Action::AddPeopleQuery(query) => {
                 if let Some(picker) = &mut self.state.add_people {
@@ -4336,14 +4525,20 @@ impl Application {
                 change,
             } => self.change_member(place, user, change),
             Action::LinkDiscord => {
-                if self.state.preview || self.state.discord_linked || !cfg!(feature = "discord") {
+                if self.state.preview
+                    || (self.state.discord_linked && !self.state.manage_accounts_adding)
+                    || !cfg!(feature = "discord")
+                {
                     return vec![];
                 }
                 self.state.discord_link = Some(DiscordLink::Starting);
                 vec![Effect::LinkDiscord]
             }
             Action::LinkDiscordToken(token) => {
-                if self.state.preview || self.state.discord_linked || !cfg!(feature = "discord") {
+                if self.state.preview
+                    || (self.state.discord_linked && !self.state.manage_accounts_adding)
+                    || !cfg!(feature = "discord")
+                {
                     return vec![];
                 }
                 if token.trim().is_empty() {
@@ -4360,6 +4555,14 @@ impl Application {
                 Some(_) => vec![Effect::StopDiscordLink],
                 None => vec![],
             },
+            Action::OpenManageAccounts => self.open_manage_accounts(),
+            Action::CloseManageAccounts => self.close_manage_accounts(),
+            Action::StartAddAccount => self.start_add_account(),
+            Action::CancelAddAccount => self.cancel_add_account(),
+            Action::SwitchDiscordAccount(user_id) => self.switch_discord_account(user_id),
+            Action::LogoutDiscordAccount(user_id) => self.logout_discord_account(user_id),
+            Action::StepChannel(delta) => self.step_channel(delta),
+            Action::StepServer(delta) => self.step_server(delta),
             Action::UnlinkDiscord => {
                 if self.state.discord_linked && self.state.account.is_some() {
                     vec![Effect::Backend(Command::Discord(DiscordCommand::Unlink))]
@@ -4664,6 +4867,39 @@ impl Application {
 
     fn apply_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
+            #[cfg(feature = "discord")]
+            Event::DiscordScoped { generation, event } => {
+                if generation != self.discord_generation.0 {
+                    return vec![];
+                }
+                return self.apply_event(*event);
+            }
+            #[cfg(feature = "discord")]
+            Event::DiscordAccounts { accounts, active } => {
+                self.state.discord_accounts = accounts;
+                if let Some(active) = active
+                    && self.state.discord_user.is_none()
+                {
+                    self.state.discord_user = Some(active);
+                }
+                return vec![];
+            }
+            #[cfg(feature = "discord")]
+            Event::DiscordSwitched {
+                generation,
+                active,
+                accounts,
+            } => return self.discord_switched(generation, active, accounts),
+            #[cfg(feature = "discord")]
+            Event::DiscordSwitchFailed { error } => {
+                self.state.switching_account = false;
+                if self.state.manage_accounts_open {
+                    self.state.manage_accounts_error = Some(error);
+                } else {
+                    self.state.notice = Some(error);
+                }
+                return vec![];
+            }
             Event::InteractionModal(modal) => self.open_interaction_modal(modal),
             Event::InteractionFailed { nonce, reason } => {
                 self.interaction_answered(&nonce, Some(reason), false)
@@ -4850,6 +5086,7 @@ impl Application {
                 let listed = members.is_err() && matches!(self.state.members, Some(Ok(_)));
                 if self.state.selected.as_ref() == Some(&room) && !listed {
                     self.state.members = Some(members);
+                    self.state.members_version = self.state.members_version.wrapping_add(1);
                 }
             }
             Event::People {
@@ -4875,6 +5112,11 @@ impl Application {
             }
             Event::ThreadOpened { room, result } => self.thread_opened(room, result),
             Event::Pins { room, result } => self.pins_came(room, result),
+            Event::PeekHistory {
+                room,
+                request,
+                result,
+            } => self.peek_history_came(room, request, result),
             Event::GifCategories(result) => self.gif_categories_came(result),
             Event::Gifs { query, result } => self.gifs_came(query, result),
             Event::GifSuggestions { query, terms } => self.gif_suggestions_came(query, terms),
@@ -5236,6 +5478,39 @@ impl Application {
                     }
                     Err(error) => self.state.notice = Some(error.into()),
                 }
+            }
+            Event::SendRefused {
+                room,
+                body,
+                files,
+                reason,
+                ..
+            } => {
+                if self.state.sending.as_ref() == Some(&room) {
+                    self.state.sending = None;
+                }
+                if self.state.drafts.get(&room).is_none_or(String::is_empty) && !body.is_empty() {
+                    self.state.drafts.insert(room.clone(), body);
+                }
+                if self.state.staged.get(&room).is_none_or(Vec::is_empty) && !files.is_empty() {
+                    let limit = self
+                        .state
+                        .rooms
+                        .iter()
+                        .find(|listed| listed.id == room)
+                        .map_or(u64::MAX, |listed| listed.upload_limit);
+                    let mut restored = Vec::with_capacity(files.len());
+                    for file in files {
+                        if let Ok(mut staged) = chat::Staged::read(file.path, limit) {
+                            staged.spoiler = file.spoiler;
+                            restored.push(staged);
+                        }
+                    }
+                    if !restored.is_empty() {
+                        self.state.staged.insert(room.clone(), restored);
+                    }
+                }
+                self.state.composer_error = Some((room, reason));
             }
             Event::EditResult { room, item, result } => {
                 if self.state.sending.as_ref() == Some(&room) {

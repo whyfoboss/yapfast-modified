@@ -798,9 +798,7 @@ pub(super) fn share(
     stop: &AtomicBool,
     report: &mut dyn FnMut(super::Report),
 ) -> Result<bool> {
-    use super::{
-        Input, PREVIEW_HEIGHT, PREVIEW_WIDTH, Report, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH, fit,
-    };
+    use super::{Input, Report, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH, fit};
     const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
     let mut capture = Producer::start(source.clone(), sink.fps)?;
     let mut switching = None;
@@ -896,7 +894,7 @@ pub(super) fn share(
             let requested = sink.writer.preview_refresh_requested();
             let submit =
                 (new_picture || requested) && sink.writer.preview_ready(sink.last_local_preview);
-            let size = fit(size.0, size.1, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+            let size = fit(size.0, size.1, sink.preview_bounds.0, sink.preview_bounds.1);
             if let Err(error) = gpu_preview(
                 &mut local_preview,
                 frame,

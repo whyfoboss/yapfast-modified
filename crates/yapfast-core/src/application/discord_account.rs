@@ -199,7 +199,21 @@ impl Application {
         let Some(link) = &mut self.state.discord_link else {
             return vec![];
         };
+        let adding = self.state.manage_accounts_adding && self.state.discord_linked;
+        if let Progress::Verified(verified) = progress {
+            return match verified.save(!adding) {
+                Ok(saved) => self.linking(Progress::Linked(saved)),
+                Err(error) => self.linking(Progress::Failed(format!(
+                    "{} {error}",
+                    crate::clock::tr(
+                        "Couldn't save the account.",
+                        "Не удалось сохранить аккаунт."
+                    )
+                ))),
+            };
+        }
         match progress {
+            Progress::Verified(_) => unreachable!(),
             Progress::Code(address) => *link = DiscordLink::Code(address),
             Progress::Scanned(name) => *link = DiscordLink::Scanned(name),
             // The browser shows the captcha; the dialog says so and can
@@ -220,14 +234,43 @@ impl Application {
                 return vec![Effect::LinkDiscord];
             }
             Progress::Failed(error) => *link = DiscordLink::Failed(error),
-            Progress::Linked => {
+            Progress::Linked(saved) => {
                 self.state.discord_link = None;
                 self.state.discord_linked = true;
-                // A running Yapfast connects the account; one without Matrix
+                self.state.manage_accounts_adding = false;
+                self.state.manage_accounts_open = adding;
+                self.state.manage_accounts_error = None;
+                if let Some(account) = self
+                    .state
+                    .discord_accounts
+                    .iter_mut()
+                    .find(|a| a.id == saved.id)
+                {
+                    *account = saved.clone();
+                } else {
+                    self.state.discord_accounts.push(saved.clone());
+                }
+                if adding {
+                    return vec![];
+                }
+                // A running Yapfast switches or connects the account; one without Matrix
                 // signs in with it.
                 return if self.state.account.is_some() {
-                    vec![Effect::Backend(Command::Discord(DiscordCommand::Start))]
+                    if self.state.discord_user.is_some() || self.discord.is_some() {
+                        let next_gen = self.next_discord_generation.0.wrapping_add(1).max(2);
+                        self.next_discord_generation.0 = next_gen;
+                        self.state.switching_account = true;
+                        vec![Effect::Backend(Command::Discord(
+                            DiscordCommand::SwitchAccount {
+                                user_id: saved.id,
+                                generation: next_gen,
+                            },
+                        ))]
+                    } else {
+                        vec![Effect::Backend(Command::Discord(DiscordCommand::Start))]
+                    }
                 } else {
+                    let _ = saved;
                     self.start(chat::Start::Restore)
                 };
             }
@@ -458,6 +501,34 @@ impl Application {
         }
         self.state.discord_linked = true;
         self.state.discord_user = snapshot.user_id.clone();
+        let restriction = snapshot
+            .restriction
+            .as_ref()
+            .map(|r| chat::AccountRestriction {
+                kind: match r.kind {
+                    yapfast_discord::safety::RestrictionKind::UrgentSystemMessage => {
+                        chat::RestrictionKind::UrgentSystemMessage
+                    }
+                    yapfast_discord::safety::RestrictionKind::Quarantined => {
+                        chat::RestrictionKind::Quarantined
+                    }
+                    yapfast_discord::safety::RestrictionKind::LimitedAccess => {
+                        chat::RestrictionKind::LimitedAccess
+                    }
+                    yapfast_discord::safety::RestrictionKind::VerificationRequired => {
+                        chat::RestrictionKind::VerificationRequired
+                    }
+                    yapfast_discord::safety::RestrictionKind::Suspended => {
+                        chat::RestrictionKind::Suspended
+                    }
+                },
+                reason: r.reason.clone(),
+                expires_at_ms: r.expires_at_ms,
+            });
+        if self.state.account_restriction != restriction {
+            self.state.account_restriction = restriction;
+            self.state.account_restriction_dismissed = false;
+        }
         self.state.discord_presence =
             Some(snapshot.presence.clone()).filter(|presence| !presence.is_empty());
         self.state.discord_friends = snapshot.friends.clone();
@@ -702,6 +773,237 @@ impl Application {
             effects.extend(self.close_search());
         }
         effects.extend(self.show_lists());
+        effects
+    }
+
+    pub(super) fn open_manage_accounts(&mut self) -> Vec<Effect> {
+        if self.state.preview || !cfg!(feature = "discord") {
+            return vec![];
+        }
+        self.state.manage_accounts_open = true;
+        self.state.manage_accounts_adding = false;
+        self.state.manage_accounts_error = None;
+        vec![]
+    }
+
+    pub(super) fn close_manage_accounts(&mut self) -> Vec<Effect> {
+        self.state.manage_accounts_open = false;
+        self.state.manage_accounts_adding = false;
+        self.state.manage_accounts_error = None;
+        if self.state.discord_link.take().is_some() {
+            vec![Effect::StopDiscordLink]
+        } else {
+            vec![]
+        }
+    }
+
+    pub(super) fn start_add_account(&mut self) -> Vec<Effect> {
+        if self.state.preview || self.state.switching_account || !cfg!(feature = "discord") {
+            return vec![];
+        }
+        self.state.manage_accounts_open = true;
+        self.state.manage_accounts_adding = true;
+        self.state.manage_accounts_error = None;
+        if self.state.discord_link.take().is_some() {
+            vec![Effect::StopDiscordLink]
+        } else {
+            vec![]
+        }
+    }
+
+    pub(super) fn cancel_add_account(&mut self) -> Vec<Effect> {
+        self.state.manage_accounts_adding = false;
+        if self.state.discord_link.take().is_some() {
+            vec![Effect::StopDiscordLink]
+        } else {
+            vec![]
+        }
+    }
+
+    pub(super) fn switch_discord_account(&mut self, user_id: String) -> Vec<Effect> {
+        if self.state.preview
+            || self.state.switching_account
+            || !cfg!(feature = "discord")
+            || self.state.discord_user.as_deref() == Some(user_id.as_str())
+        {
+            self.state.manage_accounts_open = false;
+            return vec![];
+        }
+        #[cfg(feature = "discord")]
+        {
+            self.state.switching_account = true;
+            self.state.manage_accounts_error = None;
+            let next_gen = self.next_discord_generation.0.wrapping_add(1).max(2);
+            self.next_discord_generation.0 = next_gen;
+            vec![Effect::Backend(Command::Discord(
+                DiscordCommand::SwitchAccount {
+                    user_id,
+                    generation: next_gen,
+                },
+            ))]
+        }
+        #[cfg(not(feature = "discord"))]
+        {
+            let _ = user_id;
+            vec![]
+        }
+    }
+
+    pub(super) fn logout_discord_account(&mut self, user_id: String) -> Vec<Effect> {
+        if self.state.preview || self.state.switching_account || !cfg!(feature = "discord") {
+            return vec![];
+        }
+        #[cfg(feature = "discord")]
+        {
+            let was_active = self.state.discord_user.as_deref() == Some(user_id.as_str());
+            let generation = if was_active {
+                self.state.switching_account = true;
+                let next_gen = self.next_discord_generation.0.wrapping_add(1).max(2);
+                self.next_discord_generation.0 = next_gen;
+                next_gen
+            } else {
+                self.discord_generation.0
+            };
+            self.state.manage_accounts_error = None;
+            vec![Effect::Backend(Command::Discord(
+                DiscordCommand::RemoveAccount {
+                    user_id,
+                    generation,
+                },
+            ))]
+        }
+        #[cfg(not(feature = "discord"))]
+        {
+            let _ = user_id;
+            vec![]
+        }
+    }
+
+    #[cfg(feature = "discord")]
+    pub(super) fn discord_switched(
+        &mut self,
+        generation: u64,
+        active: Option<String>,
+        accounts: Vec<yapfast_discord::token::SavedAccount>,
+    ) -> Vec<Effect> {
+        self.discord_generation.0 = generation;
+        self.next_discord_generation.0 = self.next_discord_generation.0.max(generation);
+        self.state.switching_account = false;
+        self.state.manage_accounts_open = false;
+        self.state.manage_accounts_adding = false;
+        self.state.manage_accounts_error = None;
+        self.state.discord_link = None;
+        self.state.discord_accounts = accounts.clone();
+        self.state.discord_user = active.clone();
+        self.state.discord_linked = active.is_some();
+
+        // Clear all per-account UI, composer, and timeline state before returning to Home.
+        self.state.selected = None;
+        self.state.aside = None;
+        self.state.messages = Arc::default();
+        self.state.members = None;
+        self.state.members_version = self.state.members_version.wrapping_add(1);
+        self.state.typing.clear();
+        self.state.topic = None;
+        self.state.drafts.clear();
+        self.state.compose.clear();
+        self.state.staged.clear();
+        self.state.sending = None;
+        self.state.composer_error = None;
+        self.state.account_restriction = None;
+        self.state.account_restriction_dismissed = false;
+        self.state.account_profile = None;
+        self.state.status_editor = None;
+        self.state.new_dm = None;
+        self.state.pins = None;
+        self.state.add_people = None;
+        self.state.viewer = None;
+        self.state.video = None;
+        self.state.profile = None;
+        self.state.panel_profile = None;
+        self.state.role = None;
+        self.state.forwarding = None;
+        self.state.confirm_delete = None;
+        self.state.confirm_end_poll = None;
+        self.state.poll_draft = None;
+        self.state.edit_history = None;
+        if self
+            .state
+            .voice
+            .room
+            .as_deref()
+            .is_some_and(|room| Network::of(room) == Network::Discord)
+        {
+            self.state.voice.phase = voice::Phase::Disconnected;
+            self.state.voice.room = None;
+            self.state.voice.name.clear();
+            self.state.voice.participants.clear();
+            self.state.voice.sharing = None;
+            self.state.voice.watching.clear();
+            self.state.voice.reconnecting_watches.clear();
+            self.state.voice.link = None;
+            self.state.voice.soundboard = None;
+        }
+        self.state.threads = None;
+        self.state.forum = None;
+        self.state.new_thread = None;
+        self.state.new_post = None;
+        self.state.hovered_reaction = None;
+        self.state.reaction_tips.clear();
+        self.state.reactions = None;
+        self.state.nav_back.clear();
+        self.state.nav_forward.clear();
+        self.state.nav_walking = false;
+        self.state.first_unread = None;
+        self.state.seen = None;
+        self.state.pictures.clear();
+        self.requested_pictures.clear();
+        self.let_go_emoji.clear();
+        self.effect_pictures.clear();
+        self.server_icons_prefetched.clear();
+        self.searched.clear();
+        self.shown.clear();
+        self.last_selected.clear();
+        self.last_member_range = None;
+        self.pictured_timeline = Arc::default();
+        self.pictured_aside = Arc::default();
+        self.with_blocked = None;
+        self.pictures_kept = 0;
+        self.non_emoji_picture_bytes = 0;
+        self.pictures_kept_bytes = 0;
+        self.large_banner_arrivals = 0;
+        self.emoji_pictures = 0;
+        self.pending_open = None;
+        self.pending_aside = None;
+        self.first_message = None;
+        self.starting_dm = false;
+        self.pending_call = false;
+        self.pending_message = None;
+        self.sent_draft = None;
+        self.sent_files.clear();
+        self.search_request = self.search_request.wrapping_add(1);
+        self.next_report_request = self.next_report_request.wrapping_add(1);
+
+        self.state.navigation = Navigation::DirectMessages;
+        self.state.dm_screen = Some(DmScreen::Friends);
+        self.state.selection_version = self.state.selection_version.wrapping_add(1);
+
+        #[cfg(not(feature = "matrix"))]
+        if let Some(id) = &active
+            && let Some(acc) = accounts.iter().find(|a| &a.id == id)
+        {
+            self.state.account_name = Some(acc.name.clone());
+            self.state.account_username = Some(acc.username.clone());
+            self.state.account_avatar = acc.avatar.clone();
+            self.state.account_decoration = None;
+            self.state.account_nameplate = None;
+            self.state.account_status = Some("Connecting to Discord...".into());
+        }
+
+        let effects = self.forget_discord();
+        // forget_discord clears discord_linked/discord_user; restore switched target metadata.
+        self.state.discord_linked = active.is_some();
+        self.state.discord_user = active;
         effects
     }
 }

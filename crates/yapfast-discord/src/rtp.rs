@@ -545,6 +545,40 @@ pub struct Packet<'a> {
     pub payload: &'a [u8],
 }
 
+/// Reads the 16-bit transport-wide sequence number (one-byte extension `0xBE 0xDE`,
+/// ID [`TRANSPORT_SEQUENCE`] = 5, length 2) from a decrypted RTP packet.
+/// Returns `None` for packets without extensions or without a valid ID 5 entry.
+pub fn transport_sequence(packet: &[u8]) -> Option<u16> {
+    let first = *packet.first()?;
+    if first >> 6 != 2 || first & 0x10 == 0 || packet.len() < HEADER {
+        return None;
+    }
+    let ext_start = HEADER + usize::from(first & 0x0f) * 4;
+    let preamble = packet.get(ext_start..ext_start + 4)?;
+    if preamble[0] != 0xbe || preamble[1] != 0xde {
+        return None;
+    }
+    let words = u16::from_be_bytes([preamble[2], preamble[3]]);
+    let mut body = packet.get(ext_start + 4..ext_start + 4 + usize::from(words) * 4)?;
+    while let Some(&header) = body.first() {
+        if header == 0 {
+            body = &body[1..];
+            continue;
+        }
+        let id = header >> 4;
+        if id == 15 {
+            break;
+        }
+        let len = usize::from(header & 0x0f) + 1;
+        let data = body.get(1..1 + len)?;
+        if id == TRANSPORT_SEQUENCE && len == 2 {
+            return Some(u16::from_be_bytes([data[0], data[1]]));
+        }
+        body = &body[1 + len..];
+    }
+    None
+}
+
 /// Reads a decrypted RTP packet, skipping CSRCs, extensions and padding.
 pub fn parse(packet: &[u8]) -> Option<Packet<'_>> {
     let first = *packet.first()?;
@@ -583,8 +617,8 @@ pub struct Assembled {
 /// The largest frame put together, far above a 4K keyframe.
 const MAX_FRAME: usize = 8 << 20;
 
-/// Puts one SSRC's packets back together into frames. A frame missing a
-/// packet is dropped, and frames are dropped until the next keyframe.
+/// Puts one SSRC's packets back together into frames. Damaged frames are
+/// dropped. Live playback can offer subsequent intact frames to its decoder.
 pub struct Assembler {
     codec: Codec,
     frame: Vec<u8>,
@@ -646,14 +680,23 @@ impl Assembler {
     }
 
     pub fn push(&mut self, packet: &Packet) -> Pushed {
-        self.push_packet(packet, false)
+        self.push_packet(packet, false, false)
     }
 
-    pub(crate) fn push_for_decryption(&mut self, packet: &Packet) -> Pushed {
-        self.push_packet(packet, self.codec == Codec::Av1)
+    pub(crate) fn push_for_decryption(
+        &mut self,
+        packet: &Packet,
+        continue_playback: bool,
+    ) -> Pushed {
+        self.push_packet(packet, self.codec == Codec::Av1, continue_playback)
     }
 
-    fn push_packet(&mut self, packet: &Packet, keyframe_after_decryption: bool) -> Pushed {
+    fn push_packet(
+        &mut self,
+        packet: &Packet,
+        keyframe_after_decryption: bool,
+        continue_playback: bool,
+    ) -> Pushed {
         let gap = self
             .expected
             .is_some_and(|expected| expected != packet.sequence);
@@ -663,7 +706,7 @@ impl Assembler {
             if !gap {
                 self.expected = Some(packet.sequence.wrapping_add(1));
             }
-            self.waiting |= gap;
+            self.waiting |= gap && !continue_playback;
             return Pushed {
                 frame: None,
                 lost: gap,
@@ -674,7 +717,7 @@ impl Assembler {
         if self.timestamp != Some(packet.timestamp) {
             // The last frame never saw its marker.
             lost |= self.timestamp.is_some();
-            self.waiting |= lost;
+            self.waiting |= lost && !continue_playback;
             self.frame.clear();
             self.obu.clear();
             self.obu_open = false;
@@ -703,7 +746,7 @@ impl Assembler {
         }
         if !packet.marker {
             lost |= self.damaged;
-            self.waiting |= lost;
+            self.waiting |= lost && !continue_playback;
             return Pushed { frame: None, lost };
         }
         if self.codec == Codec::Av1 {
@@ -714,7 +757,7 @@ impl Assembler {
         let data = std::mem::take(&mut self.frame);
         self.timestamp = None;
         if self.damaged || data.is_empty() {
-            self.waiting = true;
+            self.waiting |= !continue_playback;
             return Pushed {
                 frame: None,
                 lost: true,
@@ -1243,6 +1286,7 @@ fn describe_rtcp(kind: u8, format: u8, packet: &[u8]) -> String {
                 .join("; ");
             format!("from {}: {blocks}", word(4).unwrap_or_default())
         }
+        (205, 15) => "twcc".into(),
         (206, 15) => remb(packet)
             .map(|(bitrate, ssrcs)| format!("{bitrate} bit/s for {ssrcs:?}"))
             .unwrap_or_default(),
@@ -1315,6 +1359,201 @@ pub fn remb_packet(sender: u32, ssrcs: &[u32], bitrate: u64) -> Vec<u8> {
         packet.extend_from_slice(&ssrc.to_be_bytes());
     }
     packet
+}
+
+/// Maximum packet statuses emitted in a single RTCP TWCC feedback message.
+const TWCC_MAX_REPORT_PACKETS: usize = 256;
+/// Drop stored TWCC arrival timestamps older than this window.
+const TWCC_MAX_HISTORY: std::time::Duration = std::time::Duration::from_secs(1);
+/// Hard cap on stored TWCC arrival entries to keep memory strictly bounded.
+const TWCC_MAX_STORED: usize = 512;
+/// Unwrap discontinuity threshold (e.g. SFU transport sequence reset).
+const TWCC_RESET_JUMP: i64 = 4096;
+
+/// Bounded accumulator and RTCP serializer for transport-wide congestion control
+/// feedback (`draft-holmer-rmcat-transport-wide-cc-extensions-01`, PT 205 / FMT 15).
+pub struct TwccFeedback {
+    epoch: std::time::Instant,
+    highest_seq: Option<i64>,
+    next_base_seq: Option<i64>,
+    new_min_seq: Option<i64>,
+    new_max_seq: Option<i64>,
+    received: std::collections::BTreeMap<i64, std::time::Instant>,
+    fb_pkt_count: u8,
+}
+
+impl TwccFeedback {
+    pub fn new(epoch: std::time::Instant) -> Self {
+        Self {
+            epoch,
+            highest_seq: None,
+            next_base_seq: None,
+            new_min_seq: None,
+            new_max_seq: None,
+            received: std::collections::BTreeMap::new(),
+            fb_pkt_count: 0,
+        }
+    }
+
+    /// Records the arrival time of a decrypted RTP packet carrying extension ID 5.
+    pub fn record(&mut self, seq: u16, arrived: std::time::Instant) {
+        self.prune_older_than(arrived);
+        let unwrapped = match self.highest_seq {
+            None => i64::from(seq),
+            Some(high) => {
+                let delta = i64::from(seq.wrapping_sub(high as u16) as i16);
+                let candidate = high + delta;
+                if delta.abs() > TWCC_RESET_JUMP {
+                    self.received.clear();
+                    self.highest_seq = None;
+                    self.next_base_seq = None;
+                    self.new_min_seq = None;
+                    self.new_max_seq = None;
+                    i64::from(seq)
+                } else {
+                    candidate
+                }
+            }
+        };
+        if self.highest_seq.is_none_or(|high| unwrapped > high) {
+            self.highest_seq = Some(unwrapped);
+        }
+        if self.next_base_seq.is_none() {
+            self.next_base_seq = Some(unwrapped);
+        }
+        self.received.entry(unwrapped).or_insert(arrived);
+        while self.received.len() > TWCC_MAX_STORED {
+            self.received.pop_first();
+        }
+        self.new_min_seq = Some(self.new_min_seq.map_or(unwrapped, |m| m.min(unwrapped)));
+        self.new_max_seq = Some(self.new_max_seq.map_or(unwrapped, |m| m.max(unwrapped)));
+    }
+
+    fn prune_older_than(&mut self, now: std::time::Instant) {
+        self.received
+            .retain(|_, arrived| now.saturating_duration_since(*arrived) <= TWCC_MAX_HISTORY);
+        if self.received.is_empty() {
+            self.next_base_seq = None;
+        }
+    }
+
+    /// Builds an unencrypted RTCP TWCC feedback packet (PT 205, FMT 15) if at least
+    /// one packet with extension ID 5 arrived since the previous call.
+    pub fn build_feedback(
+        &mut self,
+        sender_ssrc: u32,
+        media_ssrc: u32,
+        now: std::time::Instant,
+    ) -> Option<Vec<u8>> {
+        self.prune_older_than(now);
+        let (min_new, max_new) = (self.new_min_seq.take()?, self.new_max_seq.take()?);
+        let (&first_present, _) = self.received.first_key_value()?;
+        let (&last_present, _) = self.received.last_key_value()?;
+        let end = last_present.min(max_new).max(first_present);
+        let raw_start = self.next_base_seq.map_or(min_new, |next| next.min(min_new));
+        let min_allowed = end - (TWCC_MAX_REPORT_PACKETS as i64 - 1);
+        let start = raw_start.max(min_allowed).min(end);
+
+        let first_arrived = (start..=end).find_map(|seq| self.received.get(&seq).copied())?;
+        let first_tick = twcc_tick_250us(self.epoch, first_arrived);
+        let ref_time_64ms = first_tick.div_euclid(256);
+        let mut prev_tick = ref_time_64ms * 256;
+
+        let count = (end - start + 1) as usize;
+        let mut symbols = Vec::with_capacity(count);
+        let mut deltas = Vec::with_capacity(count * 2);
+        for seq in start..=end {
+            let Some(&arrived) = self.received.get(&seq) else {
+                symbols.push(0u8);
+                continue;
+            };
+            let tick = twcc_tick_250us(self.epoch, arrived);
+            let clamped = (tick - prev_tick).clamp(i64::from(i16::MIN), i64::from(i16::MAX));
+            prev_tick += clamped;
+            if (0..=255).contains(&clamped) {
+                symbols.push(1u8);
+                deltas.push(clamped as u8);
+            } else {
+                symbols.push(2u8);
+                deltas.extend_from_slice(&(clamped as i16).to_be_bytes());
+            }
+        }
+
+        let mut chunks = Vec::with_capacity(symbols.len().div_ceil(7));
+        let mut pos = 0;
+        while pos < symbols.len() {
+            let sym = symbols[pos];
+            let mut run = 1usize;
+            while pos + run < symbols.len() && symbols[pos + run] == sym && run < 0x1fff {
+                run += 1;
+            }
+            let remaining = symbols.len() - pos;
+            if run >= 7 || run == remaining {
+                chunks.push((u16::from(sym) << 13) | (run as u16));
+                pos += run;
+                continue;
+            }
+            let one_bit_len = remaining.min(14);
+            if symbols[pos..pos + one_bit_len].iter().all(|&s| s <= 1) {
+                let mut chunk = 0x8000u16;
+                for (bit, &s) in symbols[pos..pos + one_bit_len].iter().enumerate() {
+                    if s == 1 {
+                        chunk |= 1u16 << (13 - bit);
+                    }
+                }
+                chunks.push(chunk);
+                pos += one_bit_len;
+            } else {
+                let two_bit_len = remaining.min(7);
+                let mut chunk = 0xC000u16;
+                for (slot, &s) in symbols[pos..pos + two_bit_len].iter().enumerate() {
+                    chunk |= u16::from(s & 0x03) << (12 - slot * 2);
+                }
+                chunks.push(chunk);
+                pos += two_bit_len;
+            }
+        }
+
+        self.next_base_seq = Some(self.next_base_seq.map_or(end + 1, |next| next.max(end + 1)));
+
+        let unpadded_len = 20 + chunks.len() * 2 + deltas.len();
+        let pad_len = (4 - (unpadded_len % 4)) % 4;
+        let total_len = unpadded_len + pad_len;
+        let length_words_minus_one = (total_len / 4 - 1) as u16;
+        let first_byte = 0x80 | if pad_len > 0 { 0x20 } else { 0 } | 15;
+        let mut packet = Vec::with_capacity(total_len + 20);
+        packet.push(first_byte);
+        packet.push(205);
+        packet.extend_from_slice(&length_words_minus_one.to_be_bytes());
+        packet.extend_from_slice(&sender_ssrc.to_be_bytes());
+        packet.extend_from_slice(&media_ssrc.to_be_bytes());
+        packet.extend_from_slice(&(start as u16).to_be_bytes());
+        packet.extend_from_slice(&(count as u16).to_be_bytes());
+        let ref24 = (ref_time_64ms & 0x00ff_ffff) as u32;
+        packet.push((ref24 >> 16) as u8);
+        packet.push((ref24 >> 8) as u8);
+        packet.push(ref24 as u8);
+        packet.push(self.fb_pkt_count);
+        self.fb_pkt_count = self.fb_pkt_count.wrapping_add(1);
+        for chunk in chunks {
+            packet.extend_from_slice(&chunk.to_be_bytes());
+        }
+        packet.extend_from_slice(&deltas);
+        if pad_len > 0 {
+            packet.resize(total_len - 1, 0);
+            packet.push(pad_len as u8);
+        }
+        Some(packet)
+    }
+}
+
+fn twcc_tick_250us(epoch: std::time::Instant, arrived: std::time::Instant) -> i64 {
+    let us = if arrived >= epoch {
+        arrived.duration_since(epoch).as_micros() as i64
+    } else {
+        -(epoch.duration_since(arrived).as_micros() as i64)
+    };
+    us.div_euclid(250)
 }
 
 /// The video packets sent lately, unencrypted, to resend when a viewer
@@ -1467,6 +1706,9 @@ impl Held {
 /// and how many times, before the frames after it go to the assembler
 /// without it. Discord's servers are a few tens of milliseconds away.
 const GIVE_UP: std::time::Duration = std::time::Duration::from_millis(300);
+/// A running decoder can hide some losses. Leave time for two NACKs without
+/// holding all subsequent video for the longer startup repair window.
+const LIVE_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(150);
 const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(80);
 const ASKS: u32 = 3;
 /// Packets held at most while one is missing, about a second at 9 Mbit/s.
@@ -1601,6 +1843,18 @@ impl Reorder {
 
     /// The packets ready in sequence, and how many were given up on.
     pub fn ready(&mut self, now: std::time::Instant) -> (Vec<Held>, u64) {
+        self.ready_before(now, GIVE_UP)
+    }
+
+    pub(crate) fn ready_for_playback(&mut self, now: std::time::Instant) -> (Vec<Held>, u64) {
+        self.ready_before(now, LIVE_GIVE_UP)
+    }
+
+    fn ready_before(
+        &mut self,
+        now: std::time::Instant,
+        repair_window: std::time::Duration,
+    ) -> (Vec<Held>, u64) {
         let mut ready = vec![];
         let mut skipped = 0;
         while let Some(next) = self.next {
@@ -1615,7 +1869,7 @@ impl Reorder {
             let waited = self
                 .missing
                 .get(&next)
-                .is_none_or(|missing| now.duration_since(missing.since) >= GIVE_UP);
+                .is_none_or(|missing| now.duration_since(missing.since) >= repair_window);
             if !waited && self.held.len() < HELD {
                 break;
             }
@@ -2273,18 +2527,20 @@ mod tests {
         let mut packetizer = Packetizer::new(5, Codec::Av1);
         let mut assembler = Assembler::new(Codec::Av1);
         for packet in packetizer.packets(&units[0], 0, true) {
-            assembler.push_for_decryption(&parse(&packet).unwrap());
+            assembler.push_for_decryption(&parse(&packet).unwrap(), false);
         }
         let mut lost = packetizer.packets(&units[1], 3000, false);
         lost.pop();
         for packet in lost {
-            assembler.push_for_decryption(&parse(&packet).unwrap());
+            assembler.push_for_decryption(&parse(&packet).unwrap(), false);
         }
         let sent = packetizer.packets(&units[15], 6000, true);
         assert_eq!(parse(&sent[0]).unwrap().payload[0] & 0x88, 0x08);
-        let recovered = sent
-            .iter()
-            .find_map(|packet| assembler.push_for_decryption(&parse(packet).unwrap()).frame);
+        let recovered = sent.iter().find_map(|packet| {
+            assembler
+                .push_for_decryption(&parse(packet).unwrap(), false)
+                .frame
+        });
         assert!(recovered.is_some_and(|frame| frame.keyframe));
     }
 
@@ -2298,7 +2554,11 @@ mod tests {
             let packets = packetizer.packets(unit, index as u32 * 3000, false);
             let frame = packets
                 .iter()
-                .find_map(|packet| assembler.push_for_decryption(&parse(packet).unwrap()).frame)
+                .find_map(|packet| {
+                    assembler
+                        .push_for_decryption(&parse(packet).unwrap(), false)
+                        .frame
+                })
                 .expect("complete AV1 unit must reach decryption");
             assert!(!frame.keyframe, "the sender did not set the N bit");
             assert_eq!(
@@ -2845,5 +3105,222 @@ mod tests {
         let keyframe = [0, 0, 0, 1, 0x65, 4, 5, 6];
         let key_pkt = packetizer.packets(&keyframe, 9000, true).remove(0);
         assert!(assembler.push(&parse(&key_pkt).unwrap()).frame.is_some());
+    }
+
+    #[test]
+    fn extracts_transport_sequence_extension_without_breaking_plain_parse() {
+        // Packetizer includes extension ID 5 (2 bytes), ID 7, ID 11, and zero padding.
+        let mut packetizer = Packetizer::new(77, Codec::H264);
+        let pkts = packetizer.packets(&[0, 0, 0, 1, 0x65, 1, 2], 3000, true);
+        assert_eq!(transport_sequence(&pkts[0]), Some(1));
+        assert!(parse(&pkts[0]).is_some());
+
+        // Plain Opus packet with no extensions returns None for transport_sequence and still parses.
+        let opus = opus_packet(5, 10, 960, false, &[1, 2, 3]);
+        assert_eq!(transport_sequence(&opus), None);
+        assert_eq!(parse(&opus).unwrap().payload, &[1, 2, 3]);
+
+        // Extension ID 5 appearing after other extensions and 0-padding bytes.
+        let mut custom = vec![
+            0x90,
+            VP8,
+            0,
+            9,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            42, // RTP header with X=1
+            0xbe,
+            0xde,
+            0,
+            3, // one-byte ext, 3 words (12 bytes)
+            (1 << 4) | 2,
+            0xaa,
+            0xbb,
+            0xcc, // ID 1, len 3
+            0x00,
+            0x00, // zero padding
+            (3 << 4),
+            0x11, // ID 3, len 1
+            (TRANSPORT_SEQUENCE << 4) | 1,
+            0xfe,
+            0xed, // ID 5, len 2 -> 0xfeed
+            0x00, // trailing padding
+            0xde,
+            0xad, // payload
+        ];
+        assert_eq!(transport_sequence(&custom), Some(0xfeed));
+        assert_eq!(parse(&custom).unwrap().payload, &[0xde, 0xad]);
+
+        // Malformed ID 5 length (1 byte instead of 2) is ignored cleanly.
+        custom[24] = TRANSPORT_SEQUENCE << 4;
+        assert_eq!(transport_sequence(&custom), None);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DecodedTwcc {
+        sender_ssrc: u32,
+        media_ssrc: u32,
+        base_seq: u16,
+        ref_time_64ms: i32,
+        fb_pkt_count: u8,
+        /// `(seq, Option<arrival_us_relative_to_epoch>)`
+        statuses: Vec<(u16, Option<i64>)>,
+    }
+
+    fn decode_twcc(packet: &[u8]) -> DecodedTwcc {
+        assert_eq!(packet.len() % 4, 0, "TWCC must be 32-bit aligned");
+        assert!(packet.len() >= 20);
+        assert_eq!(packet[0] >> 6, 2, "RTCP version 2");
+        assert_eq!(packet[0] & 0x1f, 15, "TWCC FMT=15");
+        assert_eq!(packet[1], 205, "RTCP PT=205");
+        let length = u16::from_be_bytes([packet[2], packet[3]]);
+        assert_eq!((usize::from(length) + 1) * 4, packet.len());
+        let padded = packet[0] & 0x20 != 0;
+        let pad_len = if padded {
+            let p = usize::from(*packet.last().unwrap());
+            assert!((1..=3).contains(&p), "invalid padding length {p}");
+            p
+        } else {
+            0
+        };
+        let end = packet.len() - pad_len;
+
+        let sender_ssrc = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+        let media_ssrc = u32::from_be_bytes(packet[8..12].try_into().unwrap());
+        let base_seq = u16::from_be_bytes([packet[12], packet[13]]);
+        let count = usize::from(u16::from_be_bytes([packet[14], packet[15]]));
+        let raw_ref =
+            (u32::from(packet[16]) << 16) | (u32::from(packet[17]) << 8) | u32::from(packet[18]);
+        let ref_time_64ms = ((raw_ref << 8) as i32) >> 8;
+        let fb_pkt_count = packet[19];
+
+        let mut cursor = 20;
+        let mut symbols = Vec::with_capacity(count);
+        while symbols.len() < count {
+            let chunk = u16::from_be_bytes([packet[cursor], packet[cursor + 1]]);
+            cursor += 2;
+            if chunk & 0x8000 == 0 {
+                let sym = ((chunk >> 13) & 0x03) as u8;
+                let run = usize::from(chunk & 0x1fff);
+                for _ in 0..run {
+                    if symbols.len() < count {
+                        symbols.push(sym);
+                    }
+                }
+            } else if chunk & 0x4000 == 0 {
+                for bit in 0..14 {
+                    if symbols.len() < count {
+                        symbols.push(((chunk >> (13 - bit)) & 1) as u8);
+                    }
+                }
+            } else {
+                for slot in 0..7 {
+                    if symbols.len() < count {
+                        symbols.push(((chunk >> (12 - slot * 2)) & 0x03) as u8);
+                    }
+                }
+            }
+        }
+
+        let mut cur_tick = i64::from(ref_time_64ms) * 256;
+        let mut statuses = Vec::with_capacity(count);
+        for (idx, sym) in symbols.into_iter().enumerate() {
+            let seq = base_seq.wrapping_add(idx as u16);
+            match sym {
+                0 => statuses.push((seq, None)),
+                1 => {
+                    let delta = i64::from(packet[cursor]);
+                    cursor += 1;
+                    cur_tick += delta;
+                    statuses.push((seq, Some(cur_tick * 250)));
+                }
+                2 => {
+                    let delta = i64::from(i16::from_be_bytes([packet[cursor], packet[cursor + 1]]));
+                    cursor += 2;
+                    cur_tick += delta;
+                    statuses.push((seq, Some(cur_tick * 250)));
+                }
+                other => panic!("unexpected TWCC status symbol {other}"),
+            }
+        }
+        assert_eq!(
+            cursor, end,
+            "all delta bytes consumed exactly before padding"
+        );
+        DecodedTwcc {
+            sender_ssrc,
+            media_ssrc,
+            base_seq,
+            ref_time_64ms,
+            fb_pkt_count,
+            statuses,
+        }
+    }
+
+    #[test]
+    fn twcc_feedback_roundtrip_handles_order_gaps_wrap_negative_and_large_deltas() {
+        let epoch = std::time::Instant::now();
+        let at_us = |us: u64| epoch + std::time::Duration::from_micros(us);
+        let mut twcc = TwccFeedback::new(epoch);
+
+        // No packets recorded -> no feedback emitted.
+        assert!(twcc.build_feedback(10, 20, at_us(100_000)).is_none());
+
+        // 1) In-order run of 12 packets -> RLE chunk, exact 250us deltas, 32-bit alignment.
+        for i in 0..12u16 {
+            twcc.record(100 + i, at_us(10_000 + u64::from(i) * 2_000));
+        }
+        let fb0 = twcc
+            .build_feedback(10, 20, at_us(40_000))
+            .expect("first feedback");
+        let d0 = decode_twcc(&fb0);
+        assert_eq!(
+            (d0.sender_ssrc, d0.media_ssrc, d0.base_seq, d0.fb_pkt_count),
+            (10, 20, 100, 0)
+        );
+        assert_eq!(d0.statuses.len(), 12);
+        for i in 0..12u16 {
+            assert_eq!(
+                d0.statuses[usize::from(i)],
+                (100 + i, Some(10_000 + i64::from(i) * 2_000))
+            );
+        }
+        // Calling again with no new ID 5 packets emits nothing.
+        assert!(twcc.build_feedback(10, 20, at_us(140_000)).is_none());
+
+        // 2) u16 wrap-around (65534 -> 2), missing packet (0), negative delta (reordering),
+        //    and large positive delta (>= 64 ms = 256 * 250us).
+        let mut wrap_twcc = TwccFeedback::new(epoch);
+        wrap_twcc.record(65534, at_us(100_000));
+        wrap_twcc.record(65535, at_us(105_000)); // +5 ms (small)
+        // seq 0 missing!
+        wrap_twcc.record(1, at_us(102_000)); // -3 ms relative to 65535 (negative 2-byte delta!)
+        wrap_twcc.record(2, at_us(222_000)); // +120 ms relative to 1 (large 2-byte delta!)
+        let fb_wrap = wrap_twcc
+            .build_feedback(7, 88, at_us(230_000))
+            .expect("wrap feedback");
+        let dw = decode_twcc(&fb_wrap);
+        assert_eq!(dw.base_seq, 65534);
+        assert_eq!(dw.fb_pkt_count, 0);
+        assert_eq!(
+            dw.statuses,
+            vec![
+                (65534, Some(100_000)),
+                (65535, Some(105_000)),
+                (0, None),
+                (1, Some(102_000)),
+                (2, Some(222_000)),
+            ]
+        );
+
+        // 3) History older than 1 s is pruned cleanly.
+        let mut stale_twcc = TwccFeedback::new(epoch);
+        stale_twcc.record(50, at_us(1_000));
+        assert!(stale_twcc.build_feedback(7, 88, at_us(1_500_000)).is_none());
     }
 }

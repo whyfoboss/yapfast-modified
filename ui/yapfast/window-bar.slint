@@ -112,6 +112,7 @@ export component WindowBar inherits Rectangle {
     in property <string> place;
     in property <bool> focused;
     in property <bool> maximized;
+    in property <image> app-icon-image;
     callback move-window;
     callback minimize-window;
     callback maximize-window;
@@ -146,8 +147,15 @@ export component WindowBar inherits Rectangle {
             width: 16px;
             Rectangle {
                 width: 16px; height: 16px;
-                Rectangle { x: 4.4px; y: 7px; width: 7.2px; height: 2px; background: Theme.on-accent; }
-                Image { source: @image-url("../icons/logo.svg"); width: 16px; height: 16px; colorize: Theme.accent; }
+                if root.app-icon-image.width > 0: Image {
+                    source: root.app-icon-image; width: 16px; height: 16px; image-fit: contain;
+                }
+                if root.app-icon-image.width == 0: Rectangle {
+                    x: 4.4px; y: 7px; width: 7.2px; height: 2px; background: Theme.on-accent;
+                }
+                if root.app-icon-image.width == 0: Image {
+                    source: @image-url("../icons/logo.svg"); width: 16px; height: 16px; colorize: Theme.accent;
+                }
             }
         }
         label := Text {

@@ -19,6 +19,7 @@ use std::{
 
 use yapfast_core::{
     decode::{DECODES, Decoder, is_unsupported_format},
+    stream_worker::{Report, Worker},
     yapfast_discord::{
         opus,
         rtp::Codec,
@@ -26,6 +27,108 @@ use yapfast_core::{
         stream_connection::{Link, StreamReceiver},
     },
 };
+
+#[test]
+#[ignore = "set YAPFAST_STREAM_WORKER to the built Yapfast executable"]
+fn watched_video_keeps_showing_frames_after_unrepaired_packet_loss() {
+    assert!(std::env::var_os("YAPFAST_STREAM_WORKER").is_some());
+    let fake = DualStreamServer::start();
+    assert_video_continues(
+        &fake.server_for("1400000000000000066", "sess-stalled-hevc"),
+        "H265",
+    );
+    assert_video_continues(
+        &fake.server_for("1400000000000000044", "sess-lossy-h264"),
+        "H264",
+    );
+}
+
+fn assert_video_continues(server: &StreamServer, codec: &str) {
+    let (_worker, frames, mut reports) = Worker::watch(server, None, true, 0.0, false).unwrap();
+    let started = Instant::now();
+    let mut previous = None::<Instant>;
+    let mut largest_gap = Duration::ZERO;
+    let mut pictures_during_loss = std::collections::HashSet::new();
+    let mut stats_reports = 0;
+    while started.elapsed() < Duration::from_secs(5) {
+        if let Some(samples) = frames.take_stream(|_, _, pixels, _| {
+            // A repeated old picture would count as a publish but not as moving video.
+            pixels
+                .iter()
+                .step_by(67)
+                .fold(0u64, |hash, &byte| hash.rotate_left(5) ^ u64::from(byte))
+        }) {
+            let now = Instant::now();
+            if let Some(last) = previous.replace(now) {
+                largest_gap = largest_gap.max(now - last);
+            }
+            if (Duration::from_millis(2230)..Duration::from_secs(3)).contains(&started.elapsed()) {
+                pictures_during_loss.insert(samples);
+            }
+        }
+        while let Ok(report) = reports.try_recv() {
+            match report {
+                Report::Watching(stats) => {
+                    assert_eq!(stats.codec, codec);
+                    stats_reports += 1;
+                }
+                Report::WatchReconnecting
+                | Report::ReconnectWatch { .. }
+                | Report::Ended { .. } => {
+                    panic!("{codec} should keep playing in place: {report:?}");
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stats_reports >= 3);
+    let (min_distinct, max_gap_ms) = if codec == "H265" { (8, 450) } else { (2, 650) };
+    assert!(
+        pictures_during_loss.len() >= min_distinct,
+        "{codec} produced {} distinct pictures during loss, largest gap {largest_gap:?}",
+        pictures_during_loss.len()
+    );
+    assert!(
+        (Duration::from_millis(80)..Duration::from_millis(max_gap_ms)).contains(&largest_gap),
+        "{codec} gap after packet loss: {largest_gap:?}"
+    );
+}
+
+#[test]
+#[ignore = "set YAPFAST_STREAM_WORKER to the built Yapfast executable"]
+fn watched_video_reopens_when_packets_cannot_form_pictures() {
+    assert!(std::env::var_os("YAPFAST_STREAM_WORKER").is_some());
+    let fake = DualStreamServer::start();
+    let h264 = fake.server_for("1400000000000000055", "sess-stalled-h264");
+    let (h264_worker, _frames, mut reports) = Worker::watch(&h264, None, true, 0.0, false).unwrap();
+    let started = Instant::now();
+    let mut showing = false;
+    let reconnect = loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "H264 watch did not reconnect"
+        );
+        match reports.try_recv() {
+            Ok(Report::Streaming) => showing = true,
+            Ok(Report::ReconnectWatch { reason }) => break reason,
+            Ok(Report::Ended { error }) => panic!("H264 watch ended early: {error:?}"),
+            _ => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    assert!(showing && reconnect.contains("stalled"), "{reconnect}");
+    drop(h264_worker);
+
+    let (_worker, frames, _reports) = Worker::watch(&h264, None, true, 0.0, false).unwrap();
+    let reopened = Instant::now();
+    while frames.take_stream(|_, _, _, _| ()).is_none() {
+        assert!(
+            reopened.elapsed() < Duration::from_secs(3),
+            "fresh H264 watch stayed frozen"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 struct DualStreamServer {
     child: Child,

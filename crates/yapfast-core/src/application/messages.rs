@@ -275,12 +275,14 @@ impl Application {
         index: usize,
         (width, height): (u32, u32),
     ) -> Vec<Effect> {
-        let video = self
+        let playable = self
             .state
             .message(&item)
             .and_then(|message| message.attachments.get(index))
-            .is_some_and(|attachment| attachment.video || attachment.voice_ms.is_some());
-        let Some(room) = self.state.room_of(&item).cloned().filter(|_| video) else {
+            .is_some_and(|attachment| {
+                attachment.video || attachment.voice_ms.is_some() || attachment.is_audio()
+            });
+        let Some(room) = self.state.room_of(&item).cloned().filter(|_| playable) else {
             return vec![];
         };
         vec![Effect::Backend(Command::PlayVideo {
@@ -583,12 +585,15 @@ impl Application {
             item: item.clone(),
             unread,
         });
-        if self.state.preview
-            || self
-                .state
-                .messages
-                .iter()
-                .any(|message| message.item == item)
+        // An older around request can replace the visible timeline. Send the
+        // newer target to the backend even if the current rows already have it.
+        if !self.focusing
+            && (self.state.preview
+                || self
+                    .state
+                    .messages
+                    .iter()
+                    .any(|message| message.item == item))
         {
             return self.seek();
         }

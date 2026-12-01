@@ -228,9 +228,30 @@ fn split_artist_track(title: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Treats minor running-clock anchor jitter (< 2s) on an otherwise identical
+/// Returns true when two Listening activities have matching timestamp presence
+/// and negligible running-clock jitter (< 1.2s), while treating real seeks as distinct.
+pub(crate) fn same_effective_timestamps(old: &Value, new: &Value) -> bool {
+    let old_start = old["timestamps"]["start"].as_u64();
+    let new_start = new["timestamps"]["start"].as_u64();
+    let old_end = old["timestamps"]["end"].as_u64();
+    let new_end = new["timestamps"]["end"].as_u64();
+    let start_same = match (old_start, new_start) {
+        (Some(a), Some(b)) => a.abs_diff(b) < 1_200,
+        (None, None) => true,
+        _ => false,
+    };
+    let end_same = match (old_end, new_end) {
+        (Some(a), Some(b)) => a.abs_diff(b) < 1_500,
+        (None, None) => true,
+        _ => false,
+    };
+    start_same && end_same
+}
+
+/// Treats minor running-clock anchor jitter (< 1.2s) on an otherwise identical
 /// Listening activity as unchanged so loop-detector or SMTC/RPC rounding ticks
-/// do not exhaust Discord's 5-per-20s presence rate limit.
+/// do not exhaust Discord's 5-per-20s presence rate limit, while real seeks
+/// propagate immediately.
 pub(crate) fn same_effective_presence(previous: &Value, next: &Value) -> bool {
     if previous == next {
         return true;
@@ -270,21 +291,9 @@ pub(crate) fn same_effective_presence(previous: &Value, next: &Value) -> bool {
             if !same_fields {
                 return false;
             }
-            let (Some(old_start), Some(new_start)) = (
-                old["timestamps"]["start"].as_u64(),
-                new["timestamps"]["start"].as_u64(),
-            ) else {
-                return false;
-            };
-            let end_same = match (
-                old["timestamps"]["end"].as_u64(),
-                new["timestamps"]["end"].as_u64(),
-            ) {
-                (Some(a), Some(b)) => a.abs_diff(b) < 2_500,
-                (None, None) => true,
-                _ => false,
-            };
-            old_start.abs_diff(new_start) < 2_000 && end_same
+            old["timestamps"]["start"].is_u64()
+                && new["timestamps"]["start"].is_u64()
+                && same_effective_timestamps(old, new)
         })
 }
 
@@ -979,7 +988,7 @@ mod tests {
 
         let mut sought = base.clone();
         sought["activities"][0]["timestamps"] =
-            json!({"start": 1_800_000_003_000_u64, "end": 1_800_000_241_000_u64});
+            json!({"start": 1_800_000_001_500_u64, "end": 1_800_000_239_500_u64});
         assert!(!same_effective_presence(&base, &sought));
 
         let mut with_cover = jittered.clone();

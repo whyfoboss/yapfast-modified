@@ -27,10 +27,20 @@ pub const MAX_PACKET: usize = 64 * 1024;
 /// The most image addresses a client's images are kept for: a music player
 /// shows a new cover with each song, and replays should reuse them without
 /// another round trip.
-pub const KEPT_IMAGES: usize = 128;
+pub const KEPT_IMAGES: usize = 512;
 pub const MAX_CLIENTS: usize = 16;
 pub const WAIT: Duration = Duration::from_secs(15);
-const EXTERNAL_TIMEOUT: Duration = Duration::from_secs(6);
+const EXTERNAL_TIMEOUT: Duration = Duration::from_secs(4);
+/// Fast inline proxy probe budget for SoundCloud `-t500x500.` covers so broken
+/// renditions switch to pre-resolved `-t50x50.` before the first `OP 3`.
+const INLINE_PROBE_BUDGET: Duration = Duration::from_millis(150);
+/// Skip the synchronous inline proxy probe when `/external-assets` itself took
+/// longer than this so the resolved `500x500` cover still ships in the first `OP 3`.
+const INLINE_PROBE_SKIP_AFTER: Duration = Duration::from_millis(350);
+/// Maximum 429 cooldown for which a single background retry is scheduled.
+const EXTERNAL_RETRY_MAX_WAIT: Duration = Duration::from_secs(4);
+/// Background retry delay after an `/external-assets` timeout.
+const EXTERNAL_TIMEOUT_RETRY_DELAY: Duration = Duration::from_millis(800);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProxyProbe {
@@ -233,8 +243,14 @@ impl Drop for SoundCloudClientGuard {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ExternalOutcome {
+    Resolved(Option<String>),
+    RetryAfter(Duration),
+}
+
 type InFlightKey = (Option<&'static str>, String, String);
-type InFlightMap = HashMap<InFlightKey, watch::Receiver<Option<Option<String>>>>;
+type InFlightMap = HashMap<InFlightKey, watch::Receiver<Option<ExternalOutcome>>>;
 
 fn in_flight_external() -> &'static Mutex<InFlightMap> {
     static MAP: OnceLock<Mutex<InFlightMap>> = OnceLock::new();
@@ -259,15 +275,16 @@ impl Drop for InFlightGuard {
 /// Resolves external image URLs with process-wide in-flight deduplication and
 /// background completion, so slow earlier tracks never serialize newer tracks
 /// and concurrent requests for the same URL share one HTTP call.
+/// Returns `(resolved_assets, optional_background_retry_delay)`.
 async fn resolve_external_deduped<R: RpcResolver>(
     api: Arc<R>,
     client: String,
     urls: Vec<String>,
     corr_id: Option<u64>,
     variant: &'static str,
-) -> Option<Assets> {
+) -> (Option<Assets>, Option<Duration>) {
     if urls.is_empty() {
-        return None;
+        return (None, None);
     }
     let server = crate::client::test_server();
     let mut receivers = Vec::with_capacity(urls.len());
@@ -311,24 +328,43 @@ async fn resolve_external_deduped<R: RpcResolver>(
                 api.rpc_external_assets(&client_clone, &refs),
             )
             .await;
-            if attempt.is_err() {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+            // Retry once immediately only on transient transport errors; 429 and
+            // timeouts release `_artwork_pending` first and schedule a background retry.
+            if let Ok(Err(ref err)) = attempt
+                && err
+                    .chain()
+                    .all(|cause| !cause.is::<crate::api::RateLimitedError>())
+                && err.chain().any(|cause| cause.is::<reqwest::Error>())
+            {
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 attempt = tokio::time::timeout(
-                    EXTERNAL_TIMEOUT,
+                    Duration::from_secs(2),
                     api.rpc_external_assets(&client_clone, &refs),
                 )
                 .await;
             }
-            let (outcome, resolved) = match attempt {
+            let (outcome, resolved, retry_after) = match attempt {
                 Ok(Ok(value)) => match external_lookup(&value) {
                     Ok(mut assets) => {
                         assets.retain(|url, _| refs.contains(&url.as_str()));
-                        ("ok", Some(assets))
+                        ("ok", Some(assets), None)
                     }
-                    Err(_) => ("invalid_response", None),
+                    Err(_) => ("invalid_response", None, None),
                 },
-                Ok(Err(_)) => ("failed", None),
-                Err(_) => ("timeout", None),
+                Ok(Err(ref err)) => {
+                    if let Some(rl) = err
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<crate::api::RateLimitedError>())
+                    {
+                        let retry = (rl.0 <= EXTERNAL_RETRY_MAX_WAIT).then(|| {
+                            rl.0.clamp(Duration::from_millis(300), Duration::from_secs(3))
+                        });
+                        ("rate_limited", None, retry)
+                    } else {
+                        ("failed", None, None)
+                    }
+                }
+                Err(_) => ("timeout", None, Some(EXTERNAL_TIMEOUT_RETRY_DELAY)),
             };
             tracing::debug!(
                 target: "yapfast_media",
@@ -337,8 +373,9 @@ async fn resolve_external_deduped<R: RpcResolver>(
                 requested = to_fetch.len(),
                 resolved = resolved.as_ref().map_or(0, Assets::len),
                 elapsed_ms = started.elapsed().as_millis() as u64,
+                retry_ms = retry_after.map(|d| d.as_millis() as u64),
                 outcome,
-                "artwork_resolve_done"
+                "external_assets_done"
             );
             if let Some(ref batch) = resolved {
                 update_cached_client(&client_clone, |entry| {
@@ -346,8 +383,14 @@ async fn resolve_external_deduped<R: RpcResolver>(
                 });
             }
             for (url, tx) in senders {
-                let val = resolved.as_ref().and_then(|map| map.get(&url).cloned());
-                let _ = tx.send(Some(val));
+                let msg = if let Some(ref map) = resolved {
+                    ExternalOutcome::Resolved(map.get(&url).cloned())
+                } else if let Some(delay) = retry_after {
+                    ExternalOutcome::RetryAfter(delay)
+                } else {
+                    ExternalOutcome::Resolved(None)
+                };
+                let _ = tx.send(Some(msg));
             }
         });
     } else {
@@ -361,11 +404,18 @@ async fn resolve_external_deduped<R: RpcResolver>(
     }
 
     let mut out = Assets::new();
+    let mut retry_after: Option<Duration> = None;
     for (url, mut rx, _) in receivers {
         loop {
             if let Some(result) = rx.borrow_and_update().clone() {
-                if let Some(mp_key) = result {
-                    out.insert(url, mp_key);
+                match result {
+                    ExternalOutcome::Resolved(Some(mp_key)) => {
+                        out.insert(url, mp_key);
+                    }
+                    ExternalOutcome::Resolved(None) => {}
+                    ExternalOutcome::RetryAfter(delay) => {
+                        retry_after = Some(retry_after.map_or(delay, |prev| prev.max(delay)));
+                    }
                 }
                 break;
             }
@@ -374,7 +424,11 @@ async fn resolve_external_deduped<R: RpcResolver>(
             }
         }
     }
-    (!out.is_empty()).then_some(out)
+    if out.is_empty() {
+        (None, retry_after)
+    } else {
+        (Some(out), None)
+    }
 }
 
 /// Connection ID, its current activity, and whether the update only adds artwork.
@@ -757,14 +811,16 @@ fn start_soundcloud_proxy_probe<R: RpcResolver>(
                 update_cached_client(&client, |entry| {
                     entry.record_fallback(&raw_url, orig_url.clone());
                 });
-                let fallback = resolve_external_deduped(
-                    api,
-                    client,
-                    vec![orig_url],
-                    corr_id,
-                    "fallback_50x50",
-                )
-                .await;
+                let cached_fallback = load_cached_client(&client).external.get(&orig_url).cloned();
+                let fallback = if let Some(mp_key) = cached_fallback {
+                    let mut map = Assets::new();
+                    map.insert(orig_url, mp_key);
+                    Some(map)
+                } else {
+                    resolve_external_deduped(api, client, vec![orig_url], corr_id, "fallback_50x50")
+                        .await
+                        .0
+                };
                 (target, fallback)
             }
             ProxyProbe::Transient => (target, None),
@@ -868,11 +924,14 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
         .then(SoundCloudClientGuard::enter);
     let mut assets = cached.named.take();
     let mut images = cached.effective_external();
-    type ExternalFuture = Pin<Box<dyn Future<Output = (Value, Option<Assets>)> + Send>>;
+    type ExternalFuture = Pin<
+        Box<dyn Future<Output = (Value, Option<Assets>, Vec<String>, Option<Duration>)> + Send>,
+    >;
     type NamedFuture = Pin<Box<dyn Future<Output = (Value, Option<Assets>)> + Send>>;
     let mut external_task: Option<ExternalFuture> = None;
+    let mut retry_task: Option<NamedFuture> = None;
     let mut named_task: Option<NamedFuture> = None;
-    let mut probe_task: Option<ExternalFuture> = None;
+    let mut probe_task: Option<NamedFuture> = None;
     let mut artwork_input = None::<Value>;
     let mut active_input = None::<Value>;
     let mut last_soundcloud_input = None::<Value>;
@@ -886,24 +945,53 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                 tokio::select! {
                     biased;
                     result = &mut frame => break result?,
-                    (resolved_for, external) = async { external_task.as_mut().unwrap().await }, if external_task.is_some() => {
+                    (resolved_for, external, retry_addresses, retry_after) = async { external_task.as_mut().unwrap().await }, if external_task.is_some() => {
                         external_task = None;
                         let target = artwork_input.clone().unwrap_or(resolved_for);
                         if external.is_some() {
                             images = load_cached_client(&client).effective_external();
                         }
-                        if named_task.is_none() {
-                            artwork_input = None;
-                        }
                         let still_current = active_input.as_ref().is_some_and(|cur| same_track_target(cur, &target));
                         let paused_current = active_input.is_none()
                             && last_soundcloud_input.as_ref().is_some_and(|last| same_track_target(last, &target));
+                        let mut scheduled_retry = false;
+                        if external.is_none()
+                            && let Some(delay) = retry_after
+                            && retry_task.is_none()
+                            && !retry_addresses.is_empty()
+                            && (still_current || paused_current)
+                        {
+                            let api_retry = api.clone();
+                            let client_retry = client.clone();
+                            let retry_for = target.clone();
+                            let corr_id = target["details"]
+                                .as_str()
+                                .map(crate::own_activity::trace_track);
+                            retry_task = Some(Box::pin(async move {
+                                tokio::time::sleep(delay).await;
+                                let (resolved, _) = resolve_external_deduped(
+                                    api_retry,
+                                    client_retry,
+                                    retry_addresses,
+                                    corr_id,
+                                    "retry",
+                                )
+                                .await;
+                                (retry_for, resolved)
+                            }));
+                            scheduled_retry = true;
+                        }
                         if still_current
                             && let Some(current) = active_input.as_ref()
                             && let Ok(value) = normalize_activity(current, &client, &name, assets.as_ref(), &images, true)
                         {
                             if probe_task.is_none() {
                                 probe_task = start_soundcloud_proxy_probe(api.clone(), &client, &name, current, &value);
+                            }
+                            if probe_task.is_some() || scheduled_retry {
+                                artwork_input = Some(current.clone());
+                            } else if named_task.is_none() {
+                                artwork_input = None;
                             }
                             let mut marked = value;
                             if named_task.is_some() {
@@ -919,13 +1007,64 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                             if probe_task.is_none() {
                                 probe_task = start_soundcloud_proxy_probe(api.clone(), &client, &name, paused_in, &value);
                             }
+                            if probe_task.is_some() || scheduled_retry {
+                                artwork_input = Some(paused_in.clone());
+                            } else if named_task.is_none() {
+                                artwork_input = None;
+                            }
                             let _ = late_soundcloud_channel().send(Some(Arc::new(value)));
+                        } else if scheduled_retry {
+                            artwork_input = Some(target);
+                        } else if named_task.is_none() && probe_task.is_none() {
+                            artwork_input = None;
+                        }
+                    }
+                    (resolved_for, external) = async { retry_task.as_mut().unwrap().await }, if retry_task.is_some() => {
+                        retry_task = None;
+                        let target = artwork_input.clone().unwrap_or(resolved_for);
+                        if external.is_some() {
+                            images = load_cached_client(&client).effective_external();
+                            let still_current = active_input.as_ref().is_some_and(|cur| same_track_target(cur, &target));
+                            let paused_current = active_input.is_none()
+                                && last_soundcloud_input.as_ref().is_some_and(|last| same_track_target(last, &target));
+                            if still_current
+                                && let Some(current) = active_input.as_ref()
+                                && let Ok(value) = normalize_activity(current, &client, &name, assets.as_ref(), &images, true)
+                            {
+                                if probe_task.is_none() {
+                                    probe_task = start_soundcloud_proxy_probe(api.clone(), &client, &name, current, &value);
+                                }
+                                if probe_task.is_some() {
+                                    artwork_input = Some(current.clone());
+                                } else if external_task.is_none() && named_task.is_none() {
+                                    artwork_input = None;
+                                }
+                                updates.send((id, Some(Arc::new(value)), true)).await?;
+                            } else if paused_current
+                                && let Some(paused_in) = last_soundcloud_input.as_ref()
+                                && let Ok(value) = normalize_activity(paused_in, &client, &name, assets.as_ref(), &images, true)
+                                && (value["assets"]["large_image"].is_string() || value["assets"]["small_image"].is_string())
+                            {
+                                if probe_task.is_none() {
+                                    probe_task = start_soundcloud_proxy_probe(api.clone(), &client, &name, paused_in, &value);
+                                }
+                                if probe_task.is_some() {
+                                    artwork_input = Some(paused_in.clone());
+                                } else if external_task.is_none() && named_task.is_none() {
+                                    artwork_input = None;
+                                }
+                                let _ = late_soundcloud_channel().send(Some(Arc::new(value)));
+                            } else if external_task.is_none() && named_task.is_none() && probe_task.is_none() {
+                                artwork_input = None;
+                            }
+                        } else if external_task.is_none() && named_task.is_none() && probe_task.is_none() {
+                            artwork_input = None;
                         }
                     }
                     (resolved_for, named) = async { named_task.as_mut().unwrap().await }, if named_task.is_some() => {
                         named_task = None;
                         let target = artwork_input.clone().unwrap_or(resolved_for);
-                        if external_task.is_none() {
+                        if external_task.is_none() && retry_task.is_none() && probe_task.is_none() {
                             artwork_input = None;
                         }
                         if let Some(named) = named {
@@ -946,6 +1085,9 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                     }
                     (probed_for, fallback_external) = async { probe_task.as_mut().unwrap().await }, if probe_task.is_some() => {
                         probe_task = None;
+                        if external_task.is_none() && retry_task.is_none() && named_task.is_none() {
+                            artwork_input = None;
+                        }
                         if fallback_external.is_some() {
                             images = load_cached_client(&client).effective_external();
                             let still_current = active_input.as_ref().is_some_and(|cur| same_track_target(cur, &probed_for));
@@ -1027,10 +1169,14 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                     last_soundcloud_input = None;
                 }
 
-                // Keep an in-flight artwork lookup/probe running across a pause clear (`is_clear`)
-                // so a track paused before its cover finishes still receives its cover on pause.
+                // Keep an in-flight artwork lookup or proxy probe running across repeat
+                // ticks (same assets) and pause clears (`is_clear`) so a paused track still
+                // receives its resolved/fallback cover and repeat ticks never kill `probe_task`.
                 let same_artwork = eligible
-                    && (external_task.is_some() || named_task.is_some())
+                    && (external_task.is_some()
+                        || retry_task.is_some()
+                        || named_task.is_some()
+                        || probe_task.is_some())
                     && artwork_input
                         .as_ref()
                         .is_some_and(|old| old["assets"] == input["assets"]);
@@ -1038,6 +1184,7 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                     artwork_input = Some(input.clone());
                 } else if !is_clear {
                     external_task = None;
+                    retry_task = None;
                     named_task = None;
                     probe_task = None;
                     artwork_input = None;
@@ -1076,12 +1223,13 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                                 ?corr_id,
                                 artwork_cache = cache,
                                 arrival_ms,
-                                "rpc_track_received"
+                                "rpc_received"
                             );
                         }
                     }
                     let pictures = &input["assets"];
                     let mut addresses = Vec::new();
+                    let mut soundcloud_probe_pair = None;
                     let mut fetch_named = false;
                     for key in ["large_image", "small_image"] {
                         if let Some(image) = pictures[key]
@@ -1092,6 +1240,16 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                             if web_address(image, 512) {
                                 if !images.contains_key(image) {
                                     addresses.push(image.to_owned());
+                                    if key == "large_image"
+                                        && name.eq_ignore_ascii_case("SoundCloud")
+                                        && let Some(orig) = soundcloud_original_thumbnail(image)
+                                    {
+                                        if !images.contains_key(&orig) && !addresses.contains(&orig)
+                                        {
+                                            addresses.push(orig.clone());
+                                        }
+                                        soundcloud_probe_pair = Some((image.to_owned(), orig));
+                                    }
                                 }
                             } else if !snowflake(image) && !proxy_image(image) && assets.is_none() {
                                 fetch_named = true;
@@ -1106,11 +1264,64 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                         let api_ext = api.clone();
                         let client_ext = client.clone();
                         external_task = Some(Box::pin(async move {
-                            let resolved = resolve_external_deduped(
-                                api_ext, client_ext, addresses, corr_id, "primary",
+                            let ext_started = Instant::now();
+                            let (resolved, retry_after) = resolve_external_deduped(
+                                api_ext.clone(),
+                                client_ext.clone(),
+                                addresses.clone(),
+                                corr_id,
+                                "primary",
                             )
                             .await;
-                            (input_for_ext, resolved)
+                            // Probe SoundCloud `-t500x500.` inline within a short budget only when
+                            // `/external-assets` itself was fast, so slower lookups don't exceed
+                            // `ARTWORK_COALESCE` and split into two `OP 3` updates.
+                            if let Some((raw_500, orig_50)) = soundcloud_probe_pair
+                                && let Some(mp_500) =
+                                    resolved.as_ref().and_then(|map| map.get(&raw_500).cloned())
+                                && !load_cached_client(&client_ext).verified.contains(&mp_500)
+                            {
+                                if ext_started.elapsed() > INLINE_PROBE_SKIP_AFTER {
+                                    tracing::debug!(
+                                        target: "yapfast_media",
+                                        ?corr_id,
+                                        outcome = "skipped_slow_ext",
+                                        elapsed_ms = ext_started.elapsed().as_millis() as u64,
+                                        "artwork_inline_probe"
+                                    );
+                                } else {
+                                    let probe_started = Instant::now();
+                                    let outcome = match tokio::time::timeout(
+                                        INLINE_PROBE_BUDGET,
+                                        api_ext.probe_proxy_image(&mp_500),
+                                    )
+                                    .await
+                                    {
+                                        Ok(ProxyProbe::Available) => {
+                                            update_cached_client(&client_ext, |entry| {
+                                                entry.verified.insert(mp_500);
+                                            });
+                                            "available"
+                                        }
+                                        Ok(ProxyProbe::Missing) => {
+                                            update_cached_client(&client_ext, |entry| {
+                                                entry.record_fallback(&raw_500, orig_50);
+                                            });
+                                            "fallback_50x50"
+                                        }
+                                        Ok(ProxyProbe::Transient) => "transient",
+                                        Err(_) => "deferred",
+                                    };
+                                    tracing::debug!(
+                                        target: "yapfast_media",
+                                        ?corr_id,
+                                        outcome,
+                                        elapsed_ms = probe_started.elapsed().as_millis() as u64,
+                                        "artwork_inline_probe"
+                                    );
+                                }
+                            }
+                            (input_for_ext, resolved, addresses, retry_after)
                         }));
                     }
                     if fetch_named {
@@ -1136,6 +1347,9 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                     {
                         probe_task =
                             start_soundcloud_proxy_probe(api.clone(), &client, &name, input, norm);
+                        if probe_task.is_some() {
+                            artwork_input = Some(input.clone());
+                        }
                     }
                 }
                 let artwork_in_flight = external_task.is_some() || named_task.is_some();
@@ -1944,7 +2158,9 @@ mod tests {
         .unwrap();
         let _ = read(&mut ipc).await.unwrap();
 
-        // 2. Rewritten 500x500 URL whose proxy image returns 404 -> automatically falls back to 50x50!
+        // 2. Rewritten 500x500 URL whose proxy image returns 404 -> resolves [500x500, 50x50] in ONE
+        // HTTP call, probes 500x500 inline, and emits 50x50 directly without ever emitting broken 500x500!
+        let ext_before_legacy = resolver.external_calls.load(Ordering::SeqCst);
         write(
             &mut ipc,
             1,
@@ -1971,6 +2187,11 @@ mod tests {
         while let Ok(Some((_, Some(update), _))) =
             tokio::time::timeout(Duration::from_millis(250), updates_rx.recv()).await
         {
+            assert_ne!(
+                update["assets"]["large_image"],
+                "mp:external/fb/https/i1.sndcdn.com/artworks-legacy-t500x500.jpg",
+                "broken 500x500 cover must never be published when inline probe detects 404"
+            );
             if update["assets"]["large_image"]
                 == "mp:external/fb/https/i1.sndcdn.com/artworks-legacy-t50x50.jpg"
             {
@@ -1980,7 +2201,12 @@ mod tests {
         }
         assert!(
             saw_fallback_50,
-            "must replace broken 500x500 with resolved 50x50 cover"
+            "must replace broken 500x500 with pre-resolved 50x50 cover"
+        );
+        assert_eq!(
+            resolver.external_calls.load(Ordering::SeqCst),
+            ext_before_legacy + 1,
+            "500x500 and 50x50 fallback must share one /external-assets request"
         );
 
         // 3. Reconnect RPC pipe & send same 500x500 URL again -> immediate 0-HTTP-call cache hit to 50x50!
@@ -2040,5 +2266,352 @@ mod tests {
 
         drop(ipc2);
         let _ = task2.await;
+    }
+
+    #[tokio::test]
+    async fn repeat_set_activity_keeps_probe_task_and_429_clears_pending_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SlowProbeAndRateLimitApi {
+            external_calls: AtomicUsize,
+            probe_calls: AtomicUsize,
+        }
+
+        impl RpcResolver for SlowProbeAndRateLimitApi {
+            fn rpc_application<'a>(
+                &'a self,
+                _id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+                Box::pin(async { Ok(json!({"name": "SoundCloud"})) })
+            }
+
+            fn rpc_assets<'a>(
+                &'a self,
+                _id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+                Box::pin(async { Ok(json!([])) })
+            }
+
+            fn rpc_external_assets<'a>(
+                &'a self,
+                _id: &'a str,
+                urls: &'a [&'a str],
+            ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+                self.external_calls.fetch_add(1, Ordering::SeqCst);
+                let urls: Vec<String> = urls.iter().map(|u| (*u).to_owned()).collect();
+                Box::pin(async move {
+                    if urls.iter().any(|u| u.contains("rate-limited")) {
+                        return Err(anyhow::anyhow!(crate::api::RateLimitedError(
+                            Duration::from_secs(12)
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok(Value::Array(
+                        urls.into_iter()
+                            .map(|url| {
+                                let tail = url.rsplit('/').next().unwrap_or("art.jpg");
+                                json!({
+                                    "url": url,
+                                    "external_asset_path": format!("external/slow/https/i1.sndcdn.com/{tail}")
+                                })
+                            })
+                            .collect(),
+                    ))
+                })
+            }
+
+            fn probe_proxy_image<'a>(
+                &'a self,
+                mp_key: &'a str,
+            ) -> Pin<Box<dyn Future<Output = ProxyProbe> + Send + 'a>> {
+                let count = self.probe_calls.fetch_add(1, Ordering::SeqCst);
+                let missing = mp_key.contains("slowprobe-t500x500.jpg");
+                Box::pin(async move {
+                    // First inline probe exceeds 250ms budget so background `probe_task` takes over;
+                    // second (background) probe resolves at 160ms as Missing.
+                    let delay = if count == 0 { 320 } else { 160 };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    if missing {
+                        ProxyProbe::Missing
+                    } else {
+                        ProxyProbe::Available
+                    }
+                })
+            }
+        }
+
+        let client_id = "660770350251458592";
+        let resolver = Arc::new(SlowProbeAndRateLimitApi {
+            external_calls: AtomicUsize::new(0),
+            probe_calls: AtomicUsize::new(0),
+        });
+        let snapshot = Snapshot {
+            status: Status::Online,
+            user_id: Some("1".into()),
+            ..Default::default()
+        };
+        let (_snap_tx, snap_rx) = watch::channel(Arc::new(snapshot));
+        let (updates_tx, mut updates_rx) = mpsc::channel(32);
+        let (mut ipc, server) = tokio::io::duplex(8192);
+        let resolver_clone = resolver.clone();
+        let task = tokio::spawn(async move {
+            connection_with(server, resolver_clone, snap_rx, updates_tx, 11).await
+        });
+
+        write(
+            &mut ipc,
+            0,
+            &serde_json::to_vec(&json!({"v": 1, "client_id": client_id})).unwrap(),
+        )
+        .await
+        .unwrap();
+        let _ = read(&mut ipc).await.unwrap();
+
+        let send_slow = |nonce: &str, start: u64| {
+            json!({
+                "cmd": "SET_ACTIVITY",
+                "nonce": nonce,
+                "args": {
+                    "pid": 100,
+                    "activity": {
+                        "type": 2,
+                        "details": "Slow Probe Track",
+                        "state": "Artist",
+                        "timestamps": {"start": start, "end": start + 180_000},
+                        "assets": {"large_image": "https://i1.sndcdn.com/artworks-slowprobe-t500x500.jpg"}
+                    }
+                }
+            })
+        };
+
+        write(
+            &mut ipc,
+            1,
+            &serde_json::to_vec(&send_slow("p1", 1_800_000_000_000)).unwrap(),
+        )
+        .await
+        .unwrap();
+        let _ = read(&mut ipc).await.unwrap();
+        // Wait for initial pending + post-inline-budget 500x500 emission (when background `probe_task` starts):
+        let _ = updates_rx.recv().await.unwrap();
+        let (_, mid, _) = tokio::time::timeout(Duration::from_millis(450), updates_rx.recv())
+            .await
+            .expect("must emit after inline probe budget")
+            .unwrap();
+        assert_eq!(
+            mid.unwrap()["assets"]["large_image"],
+            "mp:external/slow/https/i1.sndcdn.com/artworks-slowprobe-t500x500.jpg"
+        );
+
+        // Send two repeat SET_ACTIVITY timeline ticks while `probe_task` is in flight:
+        // `same_artwork` MUST preserve `probe_task` instead of cancelling and restarting it!
+        for (nonce, start) in [("p2", 1_800_000_001_000), ("p3", 1_800_000_002_000)] {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            write(
+                &mut ipc,
+                1,
+                &serde_json::to_vec(&send_slow(nonce, start)).unwrap(),
+            )
+            .await
+            .unwrap();
+            let _ = read(&mut ipc).await.unwrap();
+        }
+
+        let mut saw_fallback = false;
+        while let Ok(Some((_, Some(update), _))) =
+            tokio::time::timeout(Duration::from_millis(350), updates_rx.recv()).await
+        {
+            if update["assets"]["large_image"]
+                == "mp:external/slow/https/i1.sndcdn.com/artworks-slowprobe-t50x50.jpg"
+            {
+                saw_fallback = true;
+                break;
+            }
+        }
+        assert!(
+            saw_fallback,
+            "background probe_task must survive repeat SET_ACTIVITY ticks and deliver 50x50"
+        );
+        // Only 2 probes total (1 timed-out inline + 1 background) and ONLY 1 external-assets call (50x50 pre-resolved!).
+        assert_eq!(resolver.probe_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(resolver.external_calls.load(Ordering::SeqCst), 1);
+
+        // 2. HTTP 429 on /external-assets clears `_artwork_pending` immediately with zero duplicate retry!
+        let ext_before_429 = resolver.external_calls.load(Ordering::SeqCst);
+        let t429 = Instant::now();
+        write(
+            &mut ipc,
+            1,
+            &serde_json::to_vec(&json!({
+                "cmd": "SET_ACTIVITY",
+                "nonce": "rl-1",
+                "args": {
+                    "pid": 100,
+                    "activity": {
+                        "type": 2,
+                        "details": "Limited Track",
+                        "state": "Artist",
+                        "assets": {"large_image": "https://i1.sndcdn.com/artworks-rate-limited.jpg"}
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let _ = read(&mut ipc).await.unwrap();
+        let (_, pending_429, _) = updates_rx.recv().await.unwrap();
+        assert_eq!(pending_429.unwrap()["_artwork_pending"], true);
+        let (_, cleared_429, _) =
+            tokio::time::timeout(Duration::from_millis(250), updates_rx.recv())
+                .await
+                .expect("429 must clear _artwork_pending immediately instead of stalling 12s")
+                .unwrap();
+        let cleared_429 = cleared_429.unwrap();
+        assert!(cleared_429.get("_artwork_pending").is_none());
+        assert_eq!(cleared_429["details"], "Limited Track");
+        assert!(t429.elapsed() < Duration::from_millis(250));
+        assert_eq!(
+            resolver.external_calls.load(Ordering::SeqCst),
+            ext_before_429 + 1,
+            "429 must not trigger a duplicate retry"
+        );
+
+        drop(ipc);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn short_429_clears_pending_immediately_and_retries_once_in_background() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ShortRateLimitResolver {
+            calls: AtomicUsize,
+        }
+
+        impl RpcResolver for ShortRateLimitResolver {
+            fn rpc_application<'a>(
+                &'a self,
+                _id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+                Box::pin(async { Ok(json!({"name": "SoundCloud"})) })
+            }
+
+            fn rpc_assets<'a>(
+                &'a self,
+                _id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+                Box::pin(async { Ok(json!([])) })
+            }
+
+            fn rpc_external_assets<'a>(
+                &'a self,
+                _id: &'a str,
+                urls: &'a [&'a str],
+            ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let urls: Vec<String> = urls.iter().map(|u| (*u).to_owned()).collect();
+                Box::pin(async move {
+                    if n == 0 {
+                        return Err(anyhow::anyhow!(crate::api::RateLimitedError(
+                            Duration::from_millis(300)
+                        )));
+                    }
+                    Ok(json!(
+                        urls.iter()
+                            .map(|url| {
+                                json!({
+                                    "url": url,
+                                    "external_asset_path": format!(
+                                        "external/retry/{}",
+                                        url.trim_start_matches("https://")
+                                    )
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    ))
+                })
+            }
+
+            fn probe_proxy_image<'a>(
+                &'a self,
+                _mp_key: &'a str,
+            ) -> Pin<Box<dyn Future<Output = ProxyProbe> + Send + 'a>> {
+                Box::pin(async { ProxyProbe::Available })
+            }
+        }
+
+        let client_id = "999000000000000098";
+        let resolver = Arc::new(ShortRateLimitResolver {
+            calls: AtomicUsize::new(0),
+        });
+        let snapshot = Snapshot {
+            status: Status::Online,
+            user_id: Some("1".into()),
+            ..Default::default()
+        };
+        let (_snap_tx, snap_rx) = watch::channel(Arc::new(snapshot));
+        let (updates_tx, mut updates_rx) = mpsc::channel(16);
+        let (mut ipc, server) = tokio::io::duplex(8192);
+        let resolver_clone = resolver.clone();
+        let task = tokio::spawn(async move {
+            connection_with(server, resolver_clone, snap_rx, updates_tx, 12).await
+        });
+
+        write(
+            &mut ipc,
+            0,
+            &serde_json::to_vec(&json!({"v": 1, "client_id": client_id})).unwrap(),
+        )
+        .await
+        .unwrap();
+        let _ = read(&mut ipc).await.unwrap();
+
+        let started = Instant::now();
+        write(
+            &mut ipc,
+            1,
+            &serde_json::to_vec(&json!({
+                "cmd": "SET_ACTIVITY",
+                "nonce": "short-rl",
+                "args": {
+                    "pid": 101,
+                    "activity": {
+                        "type": 2,
+                        "details": "Retryable Track",
+                        "state": "Artist",
+                        "assets": {"large_image": "https://i1.sndcdn.com/artworks-short-429.jpg"}
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let _ = read(&mut ipc).await.unwrap();
+
+        // First: pending emitted; then short 429 clears `_artwork_pending` immediately.
+        let (_, pending, _) = updates_rx.recv().await.unwrap();
+        assert_eq!(pending.unwrap()["_artwork_pending"], true);
+        let (_, cleared, _) = tokio::time::timeout(Duration::from_millis(200), updates_rx.recv())
+            .await
+            .expect("short 429 must clear _artwork_pending immediately")
+            .unwrap();
+        assert!(cleared.unwrap().get("_artwork_pending").is_none());
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        // Background retry fires after ~300ms and delivers the cover without staying orange forever.
+        let (_, retried, _) = tokio::time::timeout(Duration::from_millis(700), updates_rx.recv())
+            .await
+            .expect("background retry must deliver cover after 429 cooldown")
+            .unwrap();
+        assert_eq!(
+            retried.unwrap()["assets"]["large_image"],
+            "mp:external/retry/i1.sndcdn.com/artworks-short-429.jpg"
+        );
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+
+        drop(ipc);
+        let _ = task.await;
     }
 }

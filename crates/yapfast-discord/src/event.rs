@@ -138,6 +138,8 @@ events! {
     RelationshipUpdate = "RELATIONSHIP_UPDATE",
     RelationshipRemove = "RELATIONSHIP_REMOVE",
     PresenceUpdate = "PRESENCE_UPDATE",
+    /// This account's active sessions and their visible activities changed.
+    SessionsReplace = "SESSIONS_REPLACE",
     /// Large servers' voice states, channels and members until subscribed.
     PassiveUpdateV1 = "PASSIVE_UPDATE_V1",
     PassiveUpdateV2 = "PASSIVE_UPDATE_V2",
@@ -261,6 +263,7 @@ mod tests {
             ("RELATIONSHIP_UPDATE", Event::RelationshipUpdate),
             ("RELATIONSHIP_REMOVE", Event::RelationshipRemove),
             ("PRESENCE_UPDATE", Event::PresenceUpdate),
+            ("SESSIONS_REPLACE", Event::SessionsReplace),
             ("PASSIVE_UPDATE_V1", Event::PassiveUpdateV1),
             ("PASSIVE_UPDATE_V2", Event::PassiveUpdateV2),
             ("USER_UPDATE", Event::UserUpdate),

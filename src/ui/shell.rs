@@ -225,12 +225,14 @@ impl Shell {
         adapter.detach();
         drop(adapter);
         window.window().purge_caches();
+        crate::icon::detach_window_icons(&window);
         // A shown window keeps itself alive; hide it, then drop the last handle.
         let weak = window.as_weak();
         if let Err(error) = window.hide() {
             tracing::warn!(%error, "could not hide the window");
         }
         drop(window);
+        crate::icon::cleanup_window_icons();
         FOCUSED.set(false);
         super::SURFACE_PAUSED.set(false);
         i_slint_renderer_skia::yapfast_let_go_of_caches();
@@ -289,6 +291,11 @@ impl Shell {
     /// Opens the window on a conversation, as a clicked notification does.
     fn open_room(self: &Rc<Self>, room: String) {
         if let Some(window) = self.open() {
+            if room == super::updater::UPDATE_NOTIFICATION_ROOM {
+                window.set_settings_section(11);
+                window.set_settings_open(true);
+                return;
+            }
             window.set_settings_open(false);
             self.adapter
                 .borrow_mut()
@@ -480,6 +487,12 @@ impl Adapter {
         if window.get_window_title() != title.as_str() {
             window.set_window_title(title.into());
         }
+        let badge_count = if self.layout.taskbar_unread_badge.unwrap_or(true) {
+            unread_badge_count(&self.app.state.rooms)
+        } else {
+            0
+        };
+        crate::icon::set_unread_badge(window, badge_count);
     }
 
     /// The tray icon's unread dot, for a mention or an unread DM as Discord
@@ -495,6 +508,29 @@ impl Adapter {
             call: state.voice.active(),
         });
     }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        if let Some(window) = self.window.borrow_mut().take() {
+            crate::icon::detach_window_icons(&window);
+            drop(window);
+        }
+        crate::icon::cleanup_window_icons();
+    }
+}
+
+pub(super) fn unread_badge_count(rooms: &[std::sync::Arc<yapfast_core::chat::ChatRoom>]) -> u64 {
+    rooms
+        .iter()
+        .map(|room| {
+            if room.direct && !room.muted {
+                room.mentions.max(room.unread)
+            } else {
+                room.mentions
+            }
+        })
+        .sum()
 }
 
 /// Gives back memory freed with the window. On Linux glibc keeps freed heap

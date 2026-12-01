@@ -190,6 +190,29 @@ Unlinking a device, from Settings or by signing out of a build without Matrix,
 leaves any Discord call, ends the session with `POST /auth/logout`, and deletes
 its token.
 
+### Multiple accounts and isolation
+
+Yapfast supports multiple saved Discord accounts on the same device:
+
+- Saved account metadata lives in `<root>/discord-accounts.json` (`SavedAccount`
+  in `crates/yapfast-discord/src/token.rs`), while each account's token is
+  stored under its own OS credential key `discord-token:<user_id>` (legacy
+  single-account entries migrate atomically before the legacy entry is deleted).
+- Per-account Discord state (`discord-account.json`, `discord-messages/`,
+  `discord-profiles/`, `discord-previews/`, `discord-favorite-gifs.json`,
+  `discord-videos/`) is isolated under `<root>/discord-accounts/<user_id>/`,
+  while public CDN image/GIF caches remain shared at `<root>/`.
+- Switching accounts (`SwitchDiscordAccount` -> `SwitchAccount { user_id,
+  generation }` in `crates/yapfast-core/src/chat.rs`) gracefully leaves any
+  active Discord voice session first, drops the previous gateway connection,
+  switches cache scope, bumps the `DiscordSessionGen` epoch so stale events
+  from the prior session are discarded, and resets the workspace to Direct
+  Messages / Friends.
+- Access switching via the bottom-left account popover (`Switch Accounts >`
+  flyout) or the `Manage Accounts` modal (also linked from Settings → My Account).
+- `testing/fake_discord.ts` serves a second seeded account (`BOB_TOKEN` / `"Bob's
+  Workshop"`) for automated multi-account integration testing.
+
 ## Later
 
 In rough order. The browser covers these until then.

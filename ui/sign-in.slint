@@ -32,7 +32,7 @@ export component SignInScreen inherits Rectangle {
     ScrollView {
         y: 64px; height: parent.height - 64px;
         VerticalLayout {
-            padding: 24px; padding-top: 0px; spacing: 16px;
+            padding: root.width < 840px ? 16px : 24px; padding-top: 0px; spacing: 16px;
             alignment: center;
             min-height: root.height - 64px;
             if root.graphics-notice != "": HorizontalLayout {
@@ -42,14 +42,14 @@ export component SignInScreen inherits Rectangle {
             HorizontalLayout {
                 alignment: center;
                 Rectangle {
-                    max-width: 760px; horizontal-stretch: 1;
+                    max-width: 840px; horizontal-stretch: 1;
                     background: Theme.chat; border-radius: 12px;
                     drop-shadow-blur: 32px; drop-shadow-color: #00000066; drop-shadow-offset-y: 12px;
                     HorizontalLayout {
-                        padding: 32px; spacing: 32px;
+                        padding: root.width < 840px ? 20px : 32px; spacing: root.width < 840px ? 20px : 32px;
                         // A build without Matrix signs in by linking Discord.
                         if !root.matrix-build: VerticalLayout {
-                            spacing: 8px; horizontal-stretch: 1; min-width: 300px;
+                            spacing: 8px; horizontal-stretch: 1; min-width: 280px;
                             Text { text: I18n.t("Sign in to Yapfast", "Вход в Yapfast"); color: Theme.text; font-size: 26px; font-weight: 700; horizontal-alignment: center; }
                             Text { text: I18n.t("Link your Discord account with your phone.", "Привяжите аккаунт Discord с помощью телефона."); color: Theme.secondary; horizontal-alignment: center; wrap: word-wrap; }
                             Rectangle { height: 12px; }
@@ -66,7 +66,7 @@ export component SignInScreen inherits Rectangle {
                         if root.matrix-build: VerticalLayout {
                             property <int> focus-asked: root.sign-in-focus;
                             changed focus-asked => { username-field.focus-input(); }
-                            spacing: 8px; horizontal-stretch: 1; min-width: 300px;
+                            spacing: 8px; horizontal-stretch: 1; min-width: 280px;
                             Text { text: I18n.t("Sign in to Yapfast", "Вход в Yapfast"); color: Theme.text; font-size: 26px; font-weight: 700; horizontal-alignment: center; }
                             Text { text: I18n.t("Use your existing Matrix account.", "Войдите в существующий аккаунт Matrix."); color: Theme.secondary; horizontal-alignment: center; wrap: word-wrap; }
                             Rectangle { height: 12px; }
@@ -86,7 +86,8 @@ export component SignInScreen inherits Rectangle {
                         }
                         Rectangle { width: 1px; background: Theme.line; }
                         VerticalLayout {
-                            width: 220px; spacing: 12px; alignment: center;
+                            width: max(220px, preview-btn.min-width); horizontal-stretch: 0;
+                            spacing: 12px; alignment: center;
                             HorizontalLayout {
                                 alignment: center;
                                 Rectangle {
@@ -94,9 +95,12 @@ export component SignInScreen inherits Rectangle {
                                     Image { source: @image-url("icons/logo.svg"); width: 44px; height: 44px; colorize: Theme.accent; }
                                 }
                             }
-                            Text { text: I18n.t("Just looking?", "Просто посмотреть?"); color: Theme.text; font-size: 20px; font-weight: 700; horizontal-alignment: center; }
+                            Text { text: I18n.t("Just looking?", "Просто посмотреть?"); color: Theme.text; font-size: 20px; font-weight: 700; horizontal-alignment: center; wrap: word-wrap; }
                             Text { text: I18n.t("Try the layout with sample conversations. Nothing leaves this computer.", "Оцените интерфейс на тестовых беседах. Данные не покидают ваш компьютер."); color: Theme.secondary; font-size: 15px; horizontal-alignment: center; wrap: word-wrap; }
-                            ActionButton { text: I18n.t("Explore local preview", "Открыть локальный предпросмотр"); enabled: !root.busy; clicked => { root.explore-preview(); } }
+                            HorizontalLayout {
+                                alignment: center;
+                                preview-btn := ActionButton { text: I18n.t("Explore local preview", "Открыть локальный предпросмотр"); enabled: !root.busy; clicked => { root.explore-preview(); } }
+                            }
                         }
                     }
                 }

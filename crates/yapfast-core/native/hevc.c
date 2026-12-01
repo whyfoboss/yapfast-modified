@@ -56,8 +56,9 @@ struct yapfast_hevc *yapfast_hevc_new(unsigned threads) {
   }
   decoder->context->thread_count = (int)threads;
   decoder->context->max_pixels = (int64_t)MAX_SIDE * MAX_SIDE;
-  /* Show each frame as soon as it's decoded. */
-  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY;
+  /* Keep decoding complete pictures whose references went missing on RTP.
+   * The receiver requests a fresh keyframe to clear any concealment artifacts. */
+  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_OUTPUT_CORRUPT;
   if (avcodec_open2(decoder->context, hevc, NULL) < 0) {
     yapfast_hevc_free(decoder);
     return NULL;
@@ -87,6 +88,9 @@ static int drain_hevc_frames(AVCodecContext *context, AVFrame **latest, AVFrame 
 int yapfast_hevc_decode(struct yapfast_hevc *decoder, const unsigned char *data, size_t size,
                         struct yapfast_picture *picture) {
   if (size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) return -1;
+  /* The previous picture is valid only until this call. Return its buffer
+   * to the decoder before it draws another one. */
+  av_frame_unref(decoder->frame);
   /* FFmpeg's bitstream readers may read a little past the end. */
   size_t needed = size + AV_INPUT_BUFFER_PADDING_SIZE;
   if (decoder->padded_size < needed) {

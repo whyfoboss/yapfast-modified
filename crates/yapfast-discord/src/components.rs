@@ -33,6 +33,7 @@ const MEDIA_GALLERY: u64 = 12;
 const FILE: u64 = 13;
 const SEPARATOR: u64 = 14;
 const CONTAINER: u64 = 17;
+const LABEL: u64 = 18;
 
 /// The separator spacing that leaves a large gap.
 const LARGE: u64 = 2;
@@ -281,9 +282,68 @@ impl Parsed {
                     _ => None,
                 }
             }
-            // Content inventory entries, checkpoint cards and kinds newer
-            // than Yapfast, told of once for a run of them.
-            _ => (rows.last() != Some(&Row::Unknown)).then_some(Row::Unknown),
+            BUTTON => button(component).map(|button| Row::Buttons(vec![button])),
+            CONTAINER => {
+                let spoiler = spoiler || component["spoiler"].as_bool().unwrap_or(false);
+                for inner in component["components"].as_array().into_iter().flatten() {
+                    self.row(inner, spoiler, rows);
+                }
+                return;
+            }
+            LABEL => {
+                let label = component["label"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let description = component["description"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let combined = match (label, description) {
+                    (Some(l), Some(d)) => Some(format!("{l}\n{d}")),
+                    (Some(l), None) => Some(l.to_owned()),
+                    (None, Some(d)) => Some(d.to_owned()),
+                    (None, None) => None,
+                };
+                if let Some(text) = combined {
+                    rows.push(Row::Text { text, beside: None });
+                }
+                if component["component"].is_object() {
+                    self.row(&component["component"], spoiler, rows);
+                }
+                return;
+            }
+            // Extract text or nested components if an unknown container carries them;
+            // otherwise note once for a run of unrecognized components.
+            _ => {
+                let before_rows = rows.len();
+                let before_media = self.media.len();
+                for key in ["content", "label", "description"] {
+                    if let Some(text) = component[key]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        rows.push(Row::Text {
+                            text: text.to_owned(),
+                            beside: None,
+                        });
+                    }
+                }
+                for child in component["components"].as_array().into_iter().flatten() {
+                    self.row(child, spoiler, rows);
+                }
+                if component["component"].is_object() {
+                    self.row(&component["component"], spoiler, rows);
+                }
+                if component["accessory"].is_object() {
+                    self.row(&component["accessory"], spoiler, rows);
+                }
+                if rows.len() > before_rows || self.media.len() > before_media {
+                    return;
+                }
+                (rows.last() != Some(&Row::Unknown)).then_some(Row::Unknown)
+            }
         };
         rows.extend(row);
     }
@@ -642,5 +702,47 @@ mod tests {
                 .unwrap()
                 .contains("format=webp")
         );
+    }
+
+    #[test]
+    fn label_and_nested_container_render_content() {
+        let parsed = parse(&json!([
+            {
+                "type": 17,
+                "components": [
+                    {
+                        "type": 18,
+                        "label": "Notice Status",
+                        "description": "Read-only restriction details",
+                        "component": {"type": 10, "content": "Check Safety Hub."}
+                    },
+                    {
+                        "type": 17,
+                        "components": [
+                            {"type": 10, "content": "Nested detail."}
+                        ]
+                    },
+                    {"type": 2, "style": 5, "label": "Open", "url": "https://discord.com/safety"}
+                ]
+            }
+        ]));
+        assert_eq!(parsed.cards.len(), 1);
+        let rows = &parsed.cards[0].rows;
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            Row::Text { text, .. } if text.contains("Notice Status") && text.contains("Read-only restriction details")
+        )));
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            Row::Text { text, .. } if text == "Check Safety Hub."
+        )));
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            Row::Text { text, .. } if text == "Nested detail."
+        )));
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            Row::Buttons(buttons) if buttons.len() == 1 && buttons[0].label == "Open"
+        )));
     }
 }

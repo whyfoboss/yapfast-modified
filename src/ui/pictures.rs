@@ -98,11 +98,17 @@ pub(super) fn cached_picture(
 /// preview cache rather than living in every off-screen row.
 pub(super) fn refresh_avatar_sources(state: &AppState) {
     AVATAR_SOURCES.with_borrow_mut(|sources| {
-        *sources = state
-            .pictures
-            .iter()
-            .map(|(url, picture)| (url.clone(), Arc::downgrade(picture)))
-            .collect();
+        sources.retain(|url, weak| {
+            state
+                .pictures
+                .get(url)
+                .is_some_and(|picture| weak.as_ptr() == Arc::as_ptr(picture))
+        });
+        for (url, picture) in &state.pictures {
+            if !sources.contains_key(url) {
+                sources.insert(url.clone(), Arc::downgrade(picture));
+            }
+        }
     });
 }
 
@@ -292,6 +298,11 @@ const PREVIEW_CACHE_BYTES: usize = 3 * 1024 * 1024;
 
 impl Previews {
     fn image(&mut self, source: &Arc<Picture>, spoiler: bool) -> slint::Image {
+        // The normal decoder already owns a Slint pixel buffer. Rewrapping it
+        // is a reference-count increment and needs no second cache entry.
+        if !spoiler && let Some(pixels) = source.rgba.buffer::<SlintPixels>() {
+            return slint::Image::from_rgba8(pixels.0.clone());
+        }
         self.images
             .retain(|cached| cached.source.strong_count() > 0);
         self.bytes = self.images.iter().map(|cached| cached.bytes).sum();

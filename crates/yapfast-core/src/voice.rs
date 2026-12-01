@@ -167,6 +167,31 @@ pub struct StreamStats {
     pub resent: u64,
 }
 
+/// Decoded stream diagnostics for a watched Go Live stream, reported once a second.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct WatchStats {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub kbps: u32,
+}
+
+impl WatchStats {
+    /// Compact label for the viewer badge, e.g. `H264 · 1920x1080 · 60 FPS · 4.2 Mbps`.
+    pub fn format_label(&self) -> String {
+        let rate = if self.kbps >= 1000 {
+            format!("{:.1} Mbps", f64::from(self.kbps) / 1000.0)
+        } else {
+            format!("{} kbps", self.kbps)
+        };
+        format!(
+            "{} · {}×{} · {} FPS · {}",
+            self.codec, self.width, self.height, self.fps, rate
+        )
+    }
+}
+
 /// Reads the call's [`LinkStats`], which the call measures all along and
 /// the UI copies out only while it shows them.
 #[derive(Clone)]
@@ -249,6 +274,8 @@ pub struct State {
     pub watching: Vec<Watching>,
     /// User ids of watched streams currently reconnecting.
     pub reconnecting_watches: Vec<String>,
+    /// Latest decoded viewer diagnostics per watched stream user id.
+    pub watch_stats: std::collections::HashMap<String, WatchStats>,
     /// How the next screen share is sent.
     pub quality: StreamQuality,
     /// This account's camera, turned on or starting.
@@ -322,6 +349,7 @@ impl Default for State {
             sharing: None,
             watching: vec![],
             reconnecting_watches: vec![],
+            watch_stats: std::collections::HashMap::new(),
             quality: StreamQuality::default(),
             camera_phase: CameraPhase::Off,
             can_film: false,
@@ -361,6 +389,7 @@ impl State {
         self.sharing = None;
         self.watching.clear();
         self.reconnecting_watches.clear();
+        self.watch_stats.clear();
         self.camera_phase = CameraPhase::Off;
         self.can_film = false;
         self.link = None;

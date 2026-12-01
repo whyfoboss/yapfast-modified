@@ -659,10 +659,13 @@ pub fn finished(
         }
         (_, None) => {}
         (Done::Sent { nonce, result, .. }, Some(channel)) => {
-            if let Some(error) = channel.sent(&nonce, result) {
-                let _ = events.send(Event::RoomError {
+            if let Some(refusal) = channel.sent(&nonce, result) {
+                let _ = events.send(Event::SendRefused {
                     room,
-                    message: error,
+                    body: refusal.body,
+                    files: refusal.files,
+                    reason: refusal.reason,
+                    code: refusal.code,
                 });
             }
             changed = true;

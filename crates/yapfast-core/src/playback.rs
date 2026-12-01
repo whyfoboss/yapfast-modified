@@ -182,7 +182,8 @@ impl Playback {
                 | Report::ReconnectShare { .. }
                 | Report::ReconnectWatch { .. }
                 | Report::Preview { .. }
-                | Report::Screen { .. },
+                | Report::Screen { .. }
+                | Report::Watching(_),
             )) => {}
         }
         true

@@ -10,11 +10,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use serenity_voice_model::{Event, serialize_binary_event};
-use tokio::{
-    net::{TcpStream, UdpSocket},
-    time::timeout,
-};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use tokio::{net::UdpSocket, time::timeout};
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     dave::{Dave, Out},
@@ -33,6 +30,9 @@ pub(crate) const IO_TIMEOUT: Duration = Duration::from_millis(500);
 /// Upper bound on waiting for a voice gateway heartbeat ACK (`op 6`) so a
 /// half-open TCP/TLS socket is detected promptly even with long intervals.
 const HEARTBEAT_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+/// Target UDP socket receive/send buffer sizes for high-bitrate Go Live bursts.
+const UDP_RECV_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const UDP_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 /// Transient ICMP "port unreachable" errors that Windows delivers to the
 /// next receive on a connected UDP socket (`WSAECONNRESET` / `ConnectionRefused`).
@@ -89,7 +89,7 @@ fn heartbeat(milliseconds: f64) -> Duration {
     )
 }
 
-pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type Socket = crate::websocket::Socket;
 
 pub(crate) async fn send_json(ws: &mut Socket, op: u8, data: Value) -> Result<()> {
     let payload = json!({"op": op, "d": data}).to_string();
@@ -296,6 +296,13 @@ async fn discover_waiting(udp: &UdpSocket, ssrc: u32, wait: Duration) -> Result<
     })
 }
 
+/// Before discovery, sends configured UDP priming packets ([`crate::net`]) if enabled.
+async fn primed(udp: &UdpSocket) {
+    if let Some(prime) = crate::net::prime_setting() {
+        crate::net::prime(udp, &prime).await;
+    }
+}
+
 /// The address and port in an address discovery answer.
 fn discovered(answer: &[u8]) -> Result<(IpAddr, u16)> {
     let Some(answer) = answer.first_chunk::<74>() else {
@@ -417,7 +424,23 @@ impl Connection {
                 .map_or(ssrc.wrapping_add(2), |ssrc| ssrc as u32);
 
             let udp = UdpSocket::bind(if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+            let sock = socket2::SockRef::from(&udp);
+            if let Err(error) = sock.set_recv_buffer_size(UDP_RECV_BUFFER_BYTES) {
+                tracing::debug!(
+                    %error,
+                    bytes = UDP_RECV_BUFFER_BYTES,
+                    "could not raise UDP receive buffer size"
+                );
+            }
+            if let Err(error) = sock.set_send_buffer_size(UDP_SEND_BUFFER_BYTES) {
+                tracing::debug!(
+                    %error,
+                    bytes = UDP_SEND_BUFFER_BYTES,
+                    "could not raise UDP send buffer size"
+                );
+            }
             udp.connect((ip, port)).await?;
+            primed(&udp).await;
             let (address, port) = discover(&udp, ssrc).await?;
             send_json(
                 &mut ws,
@@ -950,5 +973,39 @@ mod tests {
             .unwrap();
         let len = recv_udp(&receiver, &mut buf).await.unwrap();
         assert_eq!(&buf[..len], b"hello");
+    }
+
+    #[tokio::test]
+    async fn priming_follows_the_setting() {
+        struct ResetPrime;
+        impl Drop for ResetPrime {
+            fn drop(&mut self) {
+                crate::net::set_prime(None);
+            }
+        }
+        let _reset = ResetPrime;
+        for on in [false, true] {
+            crate::net::set_prime(on.then(crate::net::Prime::drover));
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let udp = client(server.local_addr().unwrap()).await;
+            let started = std::time::Instant::now();
+            primed(&udp).await;
+            udp.send(&[0u8; 74]).await.unwrap();
+            let mut lengths = Vec::new();
+            let mut packet = [0u8; 1500];
+            loop {
+                let (length, _) = server.recv_from(&mut packet).await.unwrap();
+                lengths.push(length);
+                if length == 74 {
+                    break;
+                }
+            }
+            if on {
+                assert_eq!(lengths, [1, 1, 74]);
+                assert!(started.elapsed() >= crate::net::DROVER_DELAY);
+            } else {
+                assert_eq!(lengths, [74]);
+            }
+        }
     }
 }

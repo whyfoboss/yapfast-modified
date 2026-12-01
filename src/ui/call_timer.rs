@@ -7,11 +7,17 @@ use slint::{ComponentHandle, Timer, TimerMode};
 
 use super::{Adapter, YapfastWindow};
 
+/// How long a solo participant stays alone in a DM call before auto-leaving.
+pub(super) const SOLO_DM_LEAVE: Duration = Duration::from_secs(180);
+
 /// The call it's timing and when it connected.
 #[derive(Default)]
 pub(super) struct CallTimer {
     since: Option<(String, Instant)>,
     timer: Timer,
+    /// Room id of the solo DM call currently armed for auto-leave.
+    pub(super) solo_dm_room: Option<String>,
+    solo_dm_timer: Timer,
 }
 
 impl Adapter {
@@ -43,6 +49,41 @@ impl Adapter {
                     window.set_voice_time(elapsed(started.elapsed()).into());
                 }
             });
+    }
+
+    /// Arms a 3-minute auto-leave timer strictly while connected alone in a DM call;
+    /// cancels immediately when anyone joins, ringing starts, or the call ends.
+    pub(super) fn sync_solo_dm_leave(&mut self, window: &YapfastWindow) {
+        let solo_room = self
+            .app
+            .state
+            .solo_dm_call()
+            .then_some(self.app.state.voice.room.as_deref())
+            .flatten();
+        if self.call_timer.solo_dm_room.as_deref() == solo_room {
+            return;
+        }
+        self.call_timer.solo_dm_timer.stop();
+        self.call_timer.solo_dm_room = solo_room.map(str::to_owned);
+        if solo_room.is_some() {
+            let weak = window.as_weak();
+            let adapter = self.weak.clone();
+            self.call_timer
+                .solo_dm_timer
+                .start(TimerMode::SingleShot, SOLO_DM_LEAVE, move || {
+                    if let Some(window) = weak.upgrade() {
+                        window.invoke_leave_voice();
+                        let notice = super::i18n::tr(
+                            "Left the DM call after 3 minutes alone.",
+                            "Вы отключены от звонка в ЛС после 3 минут в одиночестве.",
+                        );
+                        if let Some(adapter) = adapter.upgrade() {
+                            adapter.borrow_mut().app.state.notice = Some(notice.to_owned());
+                        }
+                        window.set_notice(notice.into());
+                    }
+                });
+        }
     }
 }
 

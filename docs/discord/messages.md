@@ -974,7 +974,12 @@ immediately re-runs the saved query and user bindings in the current scope.
 ## Jumping to a message
 
 A reply's quote, a pin, a search result and the bar over the "New" divider
-jump to a message. A loaded one scrolls into view. Otherwise Yapfast asks for
+jump to a message. Once a message's visible row has been measured, the
+timeline brings its body near the vertical centre within the available
+scroll range. A message taller than the viewport aligns near the top.
+The unread divider has its own top-of-viewport placement. A new jump or
+manual scrolling supersedes settling from an older jump. When the target
+is outside the loaded window, Yapfast asks for
 `GET /channels/{id}/messages?around={id}&limit=50`, as Discord's client does,
 and the messages around it show in place of the timeline: a window of older
 messages, with "You're viewing older messages" and "Jump to present" in a bar
@@ -1133,6 +1138,28 @@ disabled bar in place of the box and its toolbar, with Discord's words "You do
 not have permission to send messages in this channel."
 A timed-out account keeps its own banner.
 
+When an active `POST /channels/{id}/messages` fails with a server refusal
+(such as `403`, `40004` temporary send disable, `40002` account verification,
+`200000` AutoMod block, or `20016` slowmode), the Discord session remains
+online, the composer restores the unsent draft and staged attachments (with
+spoiler flags), an inline error strip appears above the composer until dismissed
+or edited, and the failed timeline row keeps Discord's specific refusal message.
+
+## Official notices, account restrictions, and moderator timeouts
+
+- Discord's own system account (`643945264868098049`) is kept as a read-capable
+  DM (`official: true`, never flagged as an empty DM, message request, or spam),
+  rendering `safety_policy_notice` and `safety_system_notification` embeds,
+  fallback message payloads (including type 44), and v2 `Label` (type 18) and
+  nested `Container` (type 17) components.
+- Account safety flags in `READY` / `USER_UPDATE` or `40002` / `40004` send
+  refusals query `GET /safety-hub/@me` (`crates/yapfast-discord/src/safety.rs`)
+  and display a dismissible restriction banner above the chat view, showing an
+  expiration timestamp only when an active action carries one rather than
+  mistaking 90-day `max_expiration_time` retention for a timer.
+- Server moderators with `MODERATE_MEMBERS` who outrank a message author see a
+  red clock indicator beside that timed-out author's name in the timeline.
+
 ## Dates
 
 A day divider reads 12px semibold. With a 12-hour clock dates are month-first
@@ -1206,3 +1233,26 @@ fallback if loading fails or access is lost. Pending dialogs close on account
 change or logout and block/ignore stale responses when channel access disappears.
 Note: tested against `testing/fake_discord.ts`; submission against live Discord
 servers is unverified.
+
+## Paginated search, inline audio, reactions, and image zoom
+
+- **Paginated search**: `SearchPanel` keeps at most 25 results (`SEARCH_PAGE`)
+  in memory at once, jumping directly to any page (`offset = (page - 1) * 25`,
+  up to Discord's `9975` offset cap) with windowed page buttons, a direct
+  "Go to page" jump field, a 5-page LRU cache (stripping decoded attachment
+  previews while cached), out-of-order request rejection, and current-page
+  preservation on HTTP 429 or transient errors.
+- **Inline audio attachments**: `.mp3`, `.ogg`, `.wav`, `.flac`, `.opus`, and
+  `.m4a` attachments up to 50 MiB (`MAX_AUDIO_BYTES`) render inline play,
+  pause, stop, seek, mute, and volume controls in `FileCard`, lazily decoding
+  audio only on Play via the isolated `Playback` worker (`SOUND_ONLY` mode)
+  and releasing buffers on stop.
+- **View Reactions under timeout / read-only**: the message context menu
+  disables "View Reactions" when the conversation's composer is unavailable.
+  Reaction chips still offer the read-only list in conversations that can
+  show reactions. Timeouts prevent adding and removing reactions.
+- **Image viewer zoom and pan**: `ImageViewer` supports smooth zoom (`1.0x` to
+  `5.0x`, animated when `Looks.moving` is enabled) via mouse wheel,
+  double-click toggle (`1.0x` ↔ `2.25x`), `+`/`−`/`0` keys, top-bar zoom
+  controls, and left-drag panning clamped to image bounds; switching images
+  automatically resets zoom and pan.

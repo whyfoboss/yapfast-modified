@@ -194,7 +194,7 @@ impl Adapter {
             rows.push(SettingsRow {
                 heading: false,
                 text: text.into(),
-                icon: icon.clone(),
+                icon: icon.image().clone(),
                 id: section_id(section),
                 danger: false,
             });

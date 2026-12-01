@@ -3,16 +3,18 @@
 
 use std::{
     cmp::Ordering,
+    fmt,
     io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, Url};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, sync::watch};
 
 /// Fork GitHub repository serving release binaries.
 pub const REPO: &str = "whyfoboss/yapfast-modified";
@@ -357,7 +359,7 @@ pub fn parse_release_status(release: &Value, current_version: &str) -> Result<Up
 
 fn http_client_for_api(timeout: std::time::Duration) -> Result<Client> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    Client::builder()
+    crate::net::with_proxy(Client::builder())
         .user_agent(format!("yapfast-updater/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(12))
         .timeout(timeout)
@@ -371,7 +373,7 @@ fn http_client_for_download(
     #[cfg(test)] allow_localhost: bool,
 ) -> Result<Client> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    Client::builder()
+    crate::net::with_proxy(Client::builder())
         .user_agent(format!("yapfast-updater/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(12))
         .timeout(timeout)
@@ -503,25 +505,102 @@ pub fn verify_package_file(path: &Path, expected_sha256: &str, expected_size: u6
     Ok(())
 }
 
+/// Incremental byte progress emitted while streaming a release download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
+/// Error raised when an in-flight update download is cancelled by the user.
+#[derive(Debug)]
+pub struct DownloadCancelled;
+
+impl fmt::Display for DownloadCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("update download cancelled")
+    }
+}
+
+impl std::error::Error for DownloadCancelled {}
+
+/// RAII guard that removes a partial `.part` download file if dropped before disarming.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Streams `asset` to `dir`, enforcing fork origin, mandatory `size > 0`, PE `MZ` header,
 /// and mandatory SHA-256 verification.
 pub async fn download(asset: &ReleaseAsset, dir: &Path) -> Result<PathBuf> {
+    let (_tx, rx) = watch::channel(false);
+    download_with_progress(asset, dir, rx, |_| {}).await
+}
+
+/// Streams `asset` to `dir` while reporting throttled byte progress and supporting cancellation.
+pub async fn download_with_progress<F>(
+    asset: &ReleaseAsset,
+    dir: &Path,
+    cancel: watch::Receiver<bool>,
+    on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(DownloadProgress) + Send,
+{
     download_inner(
         asset,
         dir,
         true,
         #[cfg(test)]
         false,
+        cancel,
+        on_progress,
     )
     .await
 }
 
-async fn download_inner(
+async fn download_inner<F>(
     asset: &ReleaseAsset,
     dir: &Path,
     enforce_origin: bool,
     #[cfg(test)] allow_localhost: bool,
-) -> Result<PathBuf> {
+    mut cancel: watch::Receiver<bool>,
+    mut on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(DownloadProgress) + Send,
+{
+    if *cancel.borrow() {
+        return Err(anyhow::Error::new(DownloadCancelled));
+    }
     if enforce_origin && !allowed_release_asset_url(&asset.url) {
         bail!("refused update download URL outside whyfoboss/yapfast-modified releases");
     }
@@ -543,20 +622,23 @@ async fn download_inner(
         #[cfg(test)]
         allow_localhost,
     )?;
-    let mut response = client
-        .get(&asset.url)
-        .send()
-        .await
-        .context("could not start update download")?;
+    let mut response = tokio::select! {
+        biased;
+        _ = wait_cancel(&mut cancel) => return Err(anyhow::Error::new(DownloadCancelled)),
+        res = client.get(&asset.url).send() => res.context("could not start update download")?,
+    };
     if !response.status().is_success() {
         bail!("update download returned HTTP {}", response.status());
     }
-    if let Some(len) = response.content_length()
+    let progress_total = response.content_length();
+    if let Some(len) = progress_total
         && (len > MAX_DOWNLOAD_BYTES || len != asset.size)
     {
         bail!("update download Content-Length did not match release metadata");
     }
 
+    // Declare guard before `file` so `file` closes before `TempFileGuard::drop` deletes `.part`.
+    let mut temp_guard = TempFileGuard::new(temp_path.clone());
     let mut file = tokio::fs::File::create(&temp_path)
         .await
         .context("could not create temporary update file")?;
@@ -564,46 +646,64 @@ async fn download_inner(
     let mut total: u64 = 0;
     let mut header = [0u8; 2];
     let mut header_len = 0usize;
+    let mut last_report_at = Instant::now() - Duration::from_secs(1);
+    let mut last_report_bytes = 0u64;
+    on_progress(DownloadProgress {
+        downloaded: 0,
+        total: progress_total,
+    });
 
-    let stream_res: Result<()> = async {
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .context("failed while downloading update")?
-        {
-            total = total
-                .checked_add(chunk.len() as u64)
-                .filter(|&size| size <= MAX_DOWNLOAD_BYTES)
-                .context("update file exceeds safety limit")?;
-            if header_len < 2 {
-                let take = (2 - header_len).min(chunk.len());
-                header[header_len..header_len + take].copy_from_slice(&chunk[..take]);
-                header_len += take;
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_cancel(&mut cancel) => {
+                return Err(anyhow::Error::new(DownloadCancelled));
             }
-            hasher.update(&chunk);
-            file.write_all(&chunk)
-                .await
-                .context("failed while writing update file")?;
+            chunk = response.chunk() => {
+                chunk.context("failed while downloading update")?
+            }
+        };
+        let Some(chunk) = next else {
+            break;
+        };
+        total = total
+            .checked_add(chunk.len() as u64)
+            .filter(|&size| size <= MAX_DOWNLOAD_BYTES)
+            .context("update file exceeds safety limit")?;
+        if header_len < 2 {
+            let take = (2 - header_len).min(chunk.len());
+            header[header_len..header_len + take].copy_from_slice(&chunk[..take]);
+            header_len += take;
         }
-        Ok(())
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .context("failed while writing update file")?;
+        if total.saturating_sub(last_report_bytes) >= 64 * 1024
+            || last_report_at.elapsed() >= Duration::from_millis(100)
+        {
+            last_report_bytes = total;
+            last_report_at = Instant::now();
+            on_progress(DownloadProgress {
+                downloaded: total,
+                total: progress_total,
+            });
+        }
     }
-    .await;
-    if let Err(error) = stream_res {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(error);
-    }
+
+    on_progress(DownloadProgress {
+        downloaded: total,
+        total: progress_total,
+    });
 
     if total == 0 || header_len < 2 || header != *b"MZ" {
-        let _ = tokio::fs::remove_file(&temp_path).await;
         bail!("downloaded update is not a valid Windows executable");
     }
     if total != asset.size {
-        let _ = tokio::fs::remove_file(&temp_path).await;
         bail!("downloaded update size did not match release metadata");
     }
     let actual = format!("{:x}", hasher.finalize());
     if actual != expected_sha256 {
-        let _ = tokio::fs::remove_file(&temp_path).await;
         bail!("downloaded update SHA-256 verification failed");
     }
 
@@ -613,6 +713,7 @@ async fn download_inner(
     tokio::fs::rename(&temp_path, &final_path)
         .await
         .context("could not finalize downloaded update file")?;
+    temp_guard.disarm();
     Ok(final_path)
 }
 
@@ -812,10 +913,22 @@ mod tests {
         let dl_url = serve_once("200 OK", "application/octet-stream", payload.clone()).await;
         update.asset.url = dl_url;
         let dir = tempfile::tempdir().unwrap();
-        let path = download_inner(&update.asset, dir.path(), false, true)
-            .await
-            .unwrap();
+        let mut updates = Vec::new();
+        let (_tx, rx) = watch::channel(false);
+        let path = download_inner(&update.asset, dir.path(), false, true, rx, |p| {
+            updates.push(p)
+        })
+        .await
+        .unwrap();
         assert!(verify_package_file(&path, &sha, payload.len() as u64).is_ok());
+        assert!(!updates.is_empty());
+        assert_eq!(
+            updates.last().copied(),
+            Some(DownloadProgress {
+                downloaded: payload.len() as u64,
+                total: Some(payload.len() as u64),
+            })
+        );
 
         // 3. Tampering on disk fails pre-launch SHA-256 verification
         let mut tampered = payload.clone();
@@ -827,8 +940,9 @@ mod tests {
         let bad_dl_url = serve_once("200 OK", "application/octet-stream", tampered).await;
         update.asset.url = bad_dl_url;
         let dir2 = tempfile::tempdir().unwrap();
+        let (_tx2, rx2) = watch::channel(false);
         assert!(
-            download_inner(&update.asset, dir2.path(), false, true)
+            download_inner(&update.asset, dir2.path(), false, true, rx2, |_| {})
                 .await
                 .is_err()
         );
@@ -838,5 +952,100 @@ mod tests {
         let huge = vec![b' '; MAX_RELEASE_JSON_BYTES + 16];
         let huge_url = serve_once("200 OK", "application/json", huge).await;
         assert!(check_endpoint(&huge_url, "0.4.1", false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn download_supports_chunked_unknown_length_and_cancellation_cleanup() {
+        let mut payload = b"MZ\x90\x00".to_vec();
+        payload.resize(80 * 1024, b'U');
+        let sha = format!("{:x}", Sha256::digest(&payload));
+
+        // 1. Chunked transfer without Content-Length reports `total: None` and succeeds.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = payload.clone();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = socket.read(&mut req).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                for chunk in body.chunks(16 * 1024) {
+                    let hdr = format!("{:x}\r\n", chunk.len());
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(chunk).await;
+                    let _ = socket.write_all(b"\r\n").await;
+                }
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+            }
+        });
+        let asset = ReleaseAsset {
+            name: "Yapfast-0.9.1-windows-x64-setup.exe".into(),
+            url: format!("http://{addr}/chunked"),
+            size: payload.len() as u64,
+            sha256: sha.clone(),
+            is_installer: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut events = Vec::new();
+        let (_tx, rx) = watch::channel(false);
+        let out = download_inner(&asset, dir.path(), false, true, rx, |p| events.push(p))
+            .await
+            .unwrap();
+        assert!(verify_package_file(&out, &sha, payload.len() as u64).is_ok());
+        assert!(events.iter().any(|e| e.total.is_none()));
+        assert_eq!(
+            events.last().copied(),
+            Some(DownloadProgress {
+                downloaded: payload.len() as u64,
+                total: None,
+            })
+        );
+
+        // 2. Cancelling mid-stream deletes `.part` files and returns DownloadCancelled.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = socket.read(&mut req).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(hdr.as_bytes()).await;
+                let _ = socket.write_all(&payload[..16]).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let asset2 = ReleaseAsset {
+            url: format!("http://{addr}/slow"),
+            ..asset
+        };
+        let cancel_dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let tx_clone = tx.clone();
+        let err = download_inner(&asset2, cancel_dir.path(), false, true, rx, move |p| {
+            if p.downloaded > 0 {
+                let _ = tx_clone.send(true);
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.is::<DownloadCancelled>());
+        assert_eq!(std::fs::read_dir(cancel_dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn upstream_repo_urls_are_strictly_rejected() {
+        assert!(!allowed_release_asset_url(
+            "https://github.com/yapfast/yapfast/releases/download/v0.5.0/Yapfast-setup.exe"
+        ));
+        assert!(!allowed_url(
+            "https://github.com/yapfast/yapfast/releases/tag/v0.5.0"
+        ));
     }
 }

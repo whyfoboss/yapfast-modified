@@ -14,13 +14,105 @@ pub(super) struct PreviewCache {
 pub(super) const PREVIEW_CACHE_BYTES: usize = 4 * 1024 * 1024;
 pub(super) type SharedPreviews = Arc<Mutex<PreviewCache>>;
 
+/// Bounded number of search-hit attachment records retained across pages in
+/// one search session (active page + `SEARCH_PAGE_CACHE_CAP` cached pages).
+pub(super) const FOUND_SEARCH_CAP: usize =
+    (crate::application::SEARCH_PAGE_CACHE_CAP + 1) * crate::application::SEARCH_PAGE as usize;
+
 /// Attachment metadata retained for currently displayed search results and pins
 /// so opening thumbnails or saving files works even from unopened channels.
 #[derive(Default)]
 pub(super) struct FoundAttachments {
-    pub(super) search_request: u64,
+    pub(super) search_generation: u64,
+    pub(super) search_order: VecDeque<(String, String)>,
     pub(super) search: HashMap<(String, String), Vec<yapfast_discord::message::Attachment>>,
     pub(super) pins: HashMap<(String, String), Vec<yapfast_discord::message::Attachment>>,
+}
+
+impl FoundAttachments {
+    pub(super) fn begin_generation(&mut self, generation: u64) {
+        if generation > self.search_generation {
+            self.search_generation = generation;
+            self.search.clear();
+            self.search_order.clear();
+        }
+    }
+
+    pub(super) fn record_search(
+        &mut self,
+        generation: u64,
+        key: (String, String),
+        attachments: Vec<yapfast_discord::message::Attachment>,
+    ) {
+        if generation < self.search_generation {
+            return;
+        }
+        if generation > self.search_generation {
+            self.search_generation = generation;
+            self.search.clear();
+            self.search_order.clear();
+        }
+        if let Some(pos) = self
+            .search_order
+            .iter()
+            .position(|existing| existing == &key)
+        {
+            self.search_order.remove(pos);
+        }
+        self.search_order.push_back(key.clone());
+        self.search.insert(key, attachments);
+        while self.search_order.len() > FOUND_SEARCH_CAP {
+            if let Some(evicted) = self.search_order.pop_front() {
+                self.search.remove(&evicted);
+            }
+        }
+    }
+
+    pub(super) fn clear_search(&mut self) {
+        self.search.clear();
+        self.search.shrink_to_fit();
+        self.search_order.clear();
+        self.search_order.shrink_to_fit();
+        self.search_generation = self.search_generation.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod found_attachment_tests {
+    use super::*;
+
+    #[test]
+    fn found_attachments_retains_pages_in_same_generation_and_bounds_cap() {
+        let mut store = FoundAttachments::default();
+        store.begin_generation(1);
+        store.record_search(1, ("r".into(), "d:0".into()), Vec::new());
+        // Page 2 of the same generation preserves page 1 entries.
+        store.record_search(1, ("r".into(), "d:25".into()), Vec::new());
+        assert_eq!(store.search_generation, 1);
+        assert!(store.search.contains_key(&("r".into(), "d:0".into())));
+        assert!(store.search.contains_key(&("r".into(), "d:25".into())));
+
+        // Stale generation is ignored.
+        store.record_search(0, ("r".into(), "d:old".into()), Vec::new());
+        assert!(!store.search.contains_key(&("r".into(), "d:old".into())));
+
+        // Bounded to FOUND_SEARCH_CAP entries.
+        for i in 0..(FOUND_SEARCH_CAP + 10) {
+            store.record_search(1, ("r".into(), format!("d:cap:{i}")), Vec::new());
+        }
+        assert_eq!(store.search.len(), FOUND_SEARCH_CAP);
+        assert_eq!(store.search_order.len(), FOUND_SEARCH_CAP);
+
+        // New generation clears previous session.
+        store.begin_generation(2);
+        assert_eq!(store.search_generation, 2);
+        assert!(store.search.is_empty());
+
+        store.record_search(2, ("r".into(), "d:100".into()), Vec::new());
+        store.clear_search();
+        assert_eq!(store.search_generation, 3);
+        assert!(store.search.is_empty());
+    }
 }
 
 pub(super) type SharedFoundAttachments = Arc<Mutex<FoundAttachments>>;

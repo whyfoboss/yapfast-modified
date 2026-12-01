@@ -1,7 +1,7 @@
 import { ScrollView } from "scrollview.slint";
 import { Theme, ThemeStyle, Middle, Label, Popup, Twemoji, Looks, AnimConfig, I18n } from "theme.slint";
 import { ActionButton, IconButton, Avatar, TextField, MenuItem } from "controls.slint";
-import { DiscordBadge } from "discord.slint";
+import { DiscordBadge, DiscordLinkPanel } from "discord.slint";
 import { StatusDot } from "rail.slint";
 import { EmojiCell, EmojiFace } from "messages.slint";
 import { Choices } from "settings.slint";
@@ -1428,6 +1428,291 @@ export component ReportDialog inherits Rectangle {
                         danger: true;
                         enabled: root.report-can-submit-now && !root.report-submitting;
                         clicked => { root.submit-report(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export struct SavedAccountRow {
+    id: string,
+    name: string,
+    username: string,
+    initial: string,
+    tint: color,
+    picture-url: string,
+    active: bool,
+}
+
+export component ManageAccountsDialog inherits Rectangle {
+    in property <[SavedAccountRow]> accounts;
+    in property <bool> adding;
+    in property <bool> switching;
+    in property <string> error;
+    in property <int> link-phase;
+    in property <image> link-code;
+    in property <string> link-name;
+    in property <string> link-note;
+    in property <float> motion: 1;
+    callback close;
+    callback switch-account(string);
+    callback logout-account(string);
+    callback start-add;
+    callback cancel-add;
+    callback link-discord;
+    callback link-discord-token(string);
+    callback open-discord-captcha;
+    background: rgba(0, 0, 0, 0.65 * root.motion);
+    TouchArea { clicked => { root.close(); } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.close(); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
+        width: min(520px, root.width - 48px);
+        height: min(580px, root.height - 48px);
+        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
+        accessible-role: groupbox;
+        accessible-label: I18n.t("Manage Accounts", "Управление аккаунтами");
+        TouchArea { }
+        VerticalLayout {
+            padding: 20px; spacing: 14px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: I18n.t("Manage Accounts", "Управление аккаунтами");
+                    color: Theme.text; font-size: 18px; font-weight: 700;
+                    vertical-alignment: center; horizontal-stretch: 1;
+                }
+                IconButton {
+                    icon: @image-url("icons/x.svg");
+                    label: I18n.t("Close", "Закрыть"); size: 32px; glyph: 16px;
+                    clicked => { root.close(); }
+                }
+            }
+            if root.error != "": Rectangle {
+                border-radius: 6px;
+                background: Theme.danger.with-alpha(0.14);
+                border-width: 1px; border-color: Theme.danger.with-alpha(0.45);
+                HorizontalLayout {
+                    padding: 10px;
+                    Text { text: root.error; color: Theme.danger-text; font-size: 13px; wrap: word-wrap; }
+                }
+            }
+            if !root.adding: ScrollView {
+                vertical-stretch: 1;
+                content-height: acct-list.preferred-height;
+                acct-list := VerticalLayout {
+                    alignment: start; spacing: 8px;
+                    if root.accounts.length == 0: Text {
+                        text: I18n.t("No Discord accounts saved on this device yet.", "На этом устройстве пока нет сохранённых аккаунтов Discord.");
+                        color: Theme.muted; font-size: 13px; wrap: word-wrap;
+                    }
+                    for row in root.accounts: Rectangle {
+                        border-radius: 8px;
+                        background: row.active ? Theme.active : Theme.sunken;
+                        border-width: 1px; border-color: row.active ? Theme.accent.with-alpha(0.5) : Theme.line;
+                        HorizontalLayout {
+                            padding: 12px; spacing: 12px;
+                            Middle {
+                                Avatar { size: 38px; initial: row.initial; tint: row.tint; picture-url: row.picture-url; }
+                            }
+                            VerticalLayout {
+                                alignment: center; spacing: 2px; horizontal-stretch: 1;
+                                HorizontalLayout {
+                                    spacing: 6px; alignment: start;
+                                    Text { text: row.name; color: Theme.text; font-size: 14px; font-weight: 700; overflow: elide; }
+                                    if row.active: Rectangle {
+                                        border-radius: 4px; background: Theme.live.with-alpha(0.2);
+                                        height: 18px;
+                                        HorizontalLayout {
+                                            padding-left: 6px; padding-right: 6px;
+                                            Text { text: I18n.t("Active", "Активный"); color: Theme.live; font-size: 11px; font-weight: 700; vertical-alignment: center; }
+                                        }
+                                    }
+                                }
+                                if row.username != "": Text { text: "@" + row.username; color: Theme.muted; font-size: 12px; overflow: elide; }
+                            }
+                            if !row.active: Middle {
+                                ActionButton {
+                                    small: true; primary: true;
+                                    text: root.switching ? I18n.t("Switching...", "Перекл...") : I18n.t("Switch", "Выбрать");
+                                    enabled: !root.switching;
+                                    clicked => { root.switch-account(row.id); }
+                                }
+                            }
+                            Middle {
+                                IconButton {
+                                    icon: @image-url("icons/log-out.svg");
+                                    label: I18n.t("Log out", "Выйти"); size: 32px; glyph: 16px;
+                                    enabled: !root.switching;
+                                    clicked => { root.logout-account(row.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.adding: ScrollView {
+                vertical-stretch: 1;
+                content-height: link-box.preferred-height;
+                link-box := VerticalLayout {
+                    spacing: 12px; alignment: start;
+                    DiscordLinkPanel {
+                        phase: root.link-phase; code: root.link-code; name: root.link-name; note: root.link-note;
+                        begin => { root.link-discord(); }
+                        reopen => { root.open-discord-captcha(); }
+                        link-token(token) => { root.link-discord-token(token); }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                if !root.adding: ActionButton {
+                    primary: true; icon: @image-url("icons/user-plus.svg");
+                    text: I18n.t("Add Account", "Добавить аккаунт");
+                    enabled: !root.switching;
+                    clicked => { root.start-add(); }
+                }
+                if root.adding: ActionButton {
+                    ghost: true; icon: @image-url("icons/arrow-left.svg");
+                    text: I18n.t("Back to accounts", "К списку аккаунтов");
+                    clicked => { root.cancel-add(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                ActionButton {
+                    ghost: true;
+                    text: I18n.t("Close", "Закрыть");
+                    clicked => { root.close(); }
+                }
+            }
+        }
+    }
+}
+
+component ShortcutKeyChip inherits Rectangle {
+    in property <string> keys;
+    height: 24px; border-radius: 5px;
+    background: Theme.sunken; border-width: 1px; border-color: Theme.line;
+    HorizontalLayout {
+        padding-left: 8px; padding-right: 8px;
+        Text {
+            text: root.keys; color: Theme.text; font-size: 11px; font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component ShortcutItemRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> keys;
+    spacing: 8px; height: 28px;
+    Text {
+        text: root.label; color: Theme.secondary; font-size: 13px;
+        vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
+    }
+    Middle { ShortcutKeyChip { keys: root.keys; } }
+}
+
+export component ShortcutsDialog inherits Rectangle {
+    in property <float> motion: 1;
+    callback close;
+    background: rgba(0, 0, 0, 0.65 * root.motion);
+    TouchArea { clicked => { root.close(); } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.close(); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
+        width: min(720px, root.width - 48px);
+        height: min(560px, root.height - 48px);
+        background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: ThemeStyle.card-radius;
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
+        accessible-role: groupbox;
+        accessible-label: I18n.t("Keyboard Shortcuts", "Горячие клавиши");
+        TouchArea { }
+        VerticalLayout {
+            padding: 20px; spacing: 14px;
+            HorizontalLayout {
+                spacing: 8px;
+                Middle { Image { source: @image-url("icons/keyboard.svg"); width: 20px; height: 20px; colorize: Theme.accent; } }
+                Text {
+                    text: I18n.t("Keyboard Shortcuts", "Горячие клавиши");
+                    color: Theme.text; font-size: 18px; font-weight: 700;
+                    vertical-alignment: center; horizontal-stretch: 1;
+                }
+                IconButton {
+                    icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 32px; glyph: 16px;
+                    clicked => { root.close(); }
+                }
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                content-height: cols.preferred-height;
+                cols := HorizontalLayout {
+                    spacing: 20px; alignment: stretch;
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 14px; alignment: start;
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: I18n.t("NAVIGATION", "НАВИГАЦИЯ"); color: Theme.muted; font-size: 11px; font-weight: 700; letter-spacing: 0.6px; }
+                            ShortcutItemRow { label: I18n.t("Quick Switcher", "Быстрый переход"); keys: "Ctrl + K"; }
+                            ShortcutItemRow { label: I18n.t("Search in Channel", "Поиск в канале"); keys: "Ctrl + F"; }
+                            ShortcutItemRow { label: I18n.t("Previous / Next Channel", "Пред. / след. канал"); keys: "Alt + ↑ / ↓"; }
+                            ShortcutItemRow { label: I18n.t("Previous / Next Server", "Пред. / след. сервер"); keys: "Ctrl + Alt + ↑ / ↓"; }
+                            ShortcutItemRow { label: I18n.t("History Back / Forward", "Назад / вперёд"); keys: "Alt + ← / →"; }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: I18n.t("VOICE & AUDIO", "ГОЛОС И АУДИО"); color: Theme.muted; font-size: 11px; font-weight: 700; letter-spacing: 0.6px; }
+                            ShortcutItemRow { label: I18n.t("Toggle Mute", "Микрофон вкл/выкл"); keys: "Ctrl + Shift + M"; }
+                            ShortcutItemRow { label: I18n.t("Toggle Deafen", "Звук вкл/выкл"); keys: "Ctrl + Shift + D"; }
+                            ShortcutItemRow { label: I18n.t("Toggle Member List", "Список участников"); keys: "Ctrl + Shift + U"; }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 14px; alignment: start;
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: I18n.t("CHAT & BROWSING", "ЧАТ И СООБЩЕНИЯ"); color: Theme.muted; font-size: 11px; font-weight: 700; letter-spacing: 0.6px; }
+                            ShortcutItemRow { label: I18n.t("Mark Channel Read", "Прочитать канал"); keys: "Esc"; }
+                            ShortcutItemRow { label: I18n.t("Mark Server Read", "Прочитать сервер"); keys: "Shift + Esc"; }
+                            ShortcutItemRow { label: I18n.t("Emoji Picker (Composer)", "Выбор эмодзи (в поле ввода)"); keys: "Ctrl + E"; }
+                            ShortcutItemRow { label: I18n.t("GIF Picker (Composer)", "Выбор GIF (в поле ввода)"); keys: "Ctrl + G"; }
+                            ShortcutItemRow { label: I18n.t("Edit / Reply (Browsing)", "Редакт. / Ответить"); keys: "E / R"; }
+                            ShortcutItemRow { label: I18n.t("Thread / Pin / Forward / Copy", "Ветка / Закреп / Пересл. / Копир."); keys: "T / P / F / C"; }
+                            ShortcutItemRow { label: I18n.t("Delete Message (Browsing)", "Удалить сообщение"); keys: "Del / Backspace"; }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: I18n.t("APPLICATION", "ПРИЛОЖЕНИЕ"); color: Theme.muted; font-size: 11px; font-weight: 700; letter-spacing: 0.6px; }
+                            ShortcutItemRow { label: I18n.t("Toggle Inbox", "Открыть почту"); keys: "Ctrl + I"; }
+                            ShortcutItemRow { label: I18n.t("User Settings", "Настройки"); keys: "Ctrl + ,"; }
+                            ShortcutItemRow { label: I18n.t("Zoom In / Out / Reset", "Масштаб +/-/сброс"); keys: "Ctrl + +/-/0"; }
+                            ShortcutItemRow { label: I18n.t("Keyboard Shortcuts", "Шпаргалка клавиш"); keys: "Ctrl + /"; }
+                        }
                     }
                 }
             }

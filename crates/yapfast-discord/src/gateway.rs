@@ -21,19 +21,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::{
-    net::TcpStream,
     sync::{mpsc, watch},
     task::JoinHandle,
     time::{Instant, timeout},
 };
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
-    tungstenite::{
-        Message,
-        client::IntoClientRequest,
-        http::{HeaderValue, header},
-        protocol::frame::coding::CloseCode,
-    },
+use tokio_tungstenite::tungstenite::{
+    Message,
+    client::IntoClientRequest,
+    http::{HeaderValue, header},
+    protocol::frame::coding::CloseCode,
 };
 
 use crate::{client, event::Event, member_list, websocket};
@@ -262,7 +258,7 @@ impl Drop for Gateway {
     }
 }
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Socket = crate::websocket::Socket;
 
 /// Opens a gateway connection to `url`, as the web client does.
 async fn open(url: &str) -> Result<Socket> {
@@ -332,6 +328,10 @@ impl Gateway {
             presences: Limiter::new(PRESENCE_LIMIT, presence_window()),
             presence: None,
             last_presence: None,
+            confirmed_presence: None,
+            server_confirmed: false,
+            awaiting_confirm: false,
+            last_op3_written: None,
             resumes: 0,
         };
         connection.greeted().await?;
@@ -646,7 +646,32 @@ impl Limiter {
             _ => now,
         }
     }
+
+    /// Whether the current sliding window is full right now without mutating `sent`.
+    fn is_limited(&self, now: Instant) -> bool {
+        self.used(now) >= self.limit
+    }
+
+    /// Number of commands sent within the active sliding window.
+    fn used(&self, now: Instant) -> usize {
+        self.sent
+            .iter()
+            .filter(|sent| now.duration_since(**sent) < self.window)
+            .count()
+    }
+
+    /// Oldest timestamp still active inside the sliding window.
+    fn oldest_active(&self, now: Instant) -> Option<Instant> {
+        self.sent
+            .iter()
+            .copied()
+            .find(|sent| now.duration_since(*sent) < self.window)
+    }
 }
+
+/// Upper bound to wait for an in-flight RPC cover lookup so track text and its
+/// resolved `mp:external/...` cover ship together in one `OP 3` update.
+const ARTWORK_COALESCE: Duration = Duration::from_millis(800);
 
 pub(crate) fn soundcloud_track(presence: &Value) -> Option<&Value> {
     presence["activities"]
@@ -661,27 +686,133 @@ pub(crate) fn soundcloud_cover(track: &Value) -> bool {
         .is_some_and(|image| !image.is_empty())
 }
 
-// Artwork and clock corrections must leave room for a track change or pause.
-fn soundcloud_refresh(previous: &Value, next: &Value) -> bool {
-    let (Some(previous), Some(next)) = (
-        previous["activities"].as_array(),
-        next["activities"].as_array(),
-    ) else {
-        return false;
-    };
-    previous.len() == next.len()
-        && previous.iter().zip(next).all(|(old, new)| {
-            old == new
-                || (old["type"] == 2
-                    && new["type"] == 2
-                    && old["name"] == "SoundCloud"
-                    && new["name"] == "SoundCloud"
-                    && old["application_id"] == new["application_id"]
-                    && old["details"] == new["details"]
-                    && old["state"] == new["state"]
-                    && old["timestamps"].is_object() == new["timestamps"].is_object())
+fn primary_activity_identity(presence: &Value) -> Option<(u64, &str, Option<&str>, Option<&str>)> {
+    presence["activities"]
+        .as_array()?
+        .iter()
+        .find(|activity| activity["type"] != 4)
+        .and_then(|activity| {
+            Some((
+                activity["type"].as_u64()?,
+                activity["name"].as_str()?,
+                activity["application_id"].as_str(),
+                activity["details"].as_str(),
+            ))
         })
-        && next.iter().any(|activity| activity["name"] == "SoundCloud")
+}
+
+fn same_pending_activity(old: &Value, new: &Value) -> bool {
+    primary_activity_identity(old) == primary_activity_identity(new)
+}
+
+fn primary_activity_has_cover(presence: &Value) -> bool {
+    presence["activities"]
+        .as_array()
+        .and_then(|list| list.iter().find(|activity| activity["type"] != 4))
+        .is_some_and(|activity| {
+            activity["assets"]["large_image"]
+                .as_str()
+                .is_some_and(|image| !image.is_empty())
+        })
+}
+
+fn has_non_custom_activity(presence: &Value) -> bool {
+    presence["activities"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|activity| activity["type"] != 4))
+}
+
+/// Selects the effective visible presence for this account from Discord's
+/// `READY.sessions` / `SESSIONS_REPLACE` session list, accounting for multi-device
+/// sessions (`"all"` summary or desktop/web/mobile fallback).
+fn confirmed_presence_from_sessions(
+    sessions: &[Value],
+    own_session_id: Option<&str>,
+) -> Option<Value> {
+    if sessions.is_empty() {
+        return None;
+    }
+    let own = own_session_id.and_then(|id| {
+        sessions
+            .iter()
+            .find(|session| session["session_id"].as_str() == Some(id))
+    });
+    let all = sessions
+        .iter()
+        .find(|session| session["session_id"].as_str() == Some("all"));
+    let status = all
+        .or(own)
+        .or_else(|| sessions.first())
+        .and_then(|session| session["status"].as_str())
+        .unwrap_or("online");
+
+    let mut client_status = serde_json::Map::new();
+    for session in sessions {
+        if session["session_id"].as_str() == Some("all") {
+            continue;
+        }
+        let Some(client) = session["client_info"]["client"].as_str() else {
+            continue;
+        };
+        let Some(s) = session["status"].as_str() else {
+            continue;
+        };
+        if matches!(client, "desktop" | "web" | "mobile") && !matches!(s, "offline" | "invisible") {
+            client_status.insert(client.to_owned(), Value::String(s.to_owned()));
+        }
+    }
+
+    let has_activity = |session: &Value| {
+        session["activities"].as_array().is_some_and(|list| {
+            list.iter()
+                .any(|item| crate::activity::activity(item).is_some())
+        })
+    };
+    let client_rank = |session: &Value| match session["client_info"]["client"].as_str() {
+        Some("desktop") => 0_u8,
+        Some("web") => 1,
+        Some("mobile") => 2,
+        _ => 3,
+    };
+    let chosen = if own.is_some_and(has_activity) {
+        own
+    } else if all.is_some_and(has_activity) {
+        all
+    } else {
+        sessions
+            .iter()
+            .filter(|session| {
+                session["session_id"].as_str() != Some("all")
+                    && session["status"].as_str() != Some("offline")
+                    && has_activity(session)
+            })
+            .min_by_key(|session| client_rank(session))
+            .or(own)
+            .or(all)
+            .or_else(|| sessions.first())
+    };
+
+    let mut activities = chosen
+        .and_then(|session| session["activities"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    if !activities.iter().any(|item| item["type"] == 4)
+        && let Some(custom) = all
+            .into_iter()
+            .chain(own)
+            .chain(sessions.iter())
+            .filter_map(|session| session["activities"].as_array())
+            .flatten()
+            .find(|item| item["type"] == 4)
+    {
+        activities.push(custom.clone());
+    }
+
+    Some(json!({
+        "status": status,
+        "client_status": Value::Object(client_status),
+        "activities": Value::Array(activities),
+    }))
 }
 
 /// Strips internal `_artwork_pending` markers before comparing or writing
@@ -702,12 +833,16 @@ pub(crate) fn take_artwork_pending(presence: &mut Value) -> bool {
     pending
 }
 
-/// The activity written on this session and whether its replacement is waiting.
+/// The activity confirmed (or written on fallback peers) for this session.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PresencePreview {
     pub sent: Option<Arc<crate::activity::Activity>>,
     pub sent_presence: Option<Arc<Value>>,
     pub pending: bool,
+    /// True when `sent` / `sent_presence` reflects Discord's `READY.sessions` / `SESSIONS_REPLACE`.
+    pub server_confirmed: bool,
+    /// True only when an update is genuinely queued behind Discord's 5/20s limit.
+    pub rate_limited: bool,
 }
 
 fn preview_activity(presence: &Value) -> Option<crate::activity::Activity> {
@@ -715,6 +850,13 @@ fn preview_activity(presence: &Value) -> Option<crate::activity::Activity> {
         .as_array()?
         .iter()
         .find_map(crate::activity::activity)
+}
+
+struct PendingPresence {
+    queued_at: Instant,
+    due: Instant,
+    reason: &'static str,
+    data: Value,
 }
 
 /// One connection to the gateway, and the session it carries on.
@@ -737,34 +879,58 @@ struct Connection {
     /// Presence updates, which Discord allows 5 of in 20 seconds; the
     /// latest waits, replacing any before it, while that's used up.
     presences: Limiter,
-    presence: Option<(Instant, Value)>,
+    presence: Option<PendingPresence>,
     last_presence: Option<Value>,
+    /// Server-confirmed presence from `READY.sessions` / `SESSIONS_REPLACE`.
+    confirmed_presence: Option<Value>,
+    server_confirmed: bool,
+    awaiting_confirm: bool,
+    last_op3_written: Option<Instant>,
     /// Resumes tried since Discord last confirmed one.
     resumes: u32,
 }
 
 impl Connection {
+    fn visible_presence(&self) -> Option<&Value> {
+        if self.server_confirmed {
+            self.confirmed_presence.as_ref()
+        } else {
+            self.last_presence.as_ref()
+        }
+    }
+
     fn preview_pending(&self, next: &Value) {
         let candidate = preview_activity(next);
         let external = self.external_pending;
+        let awaiting = self.awaiting_confirm;
+        let rate_limited = self.presences.is_limited(Instant::now());
         self.preview.send_if_modified(|preview| {
-            let pending = external || preview.sent.as_deref() != candidate.as_ref();
-            std::mem::replace(&mut preview.pending, pending) != pending
+            let pending = external || awaiting || preview.sent.as_deref() != candidate.as_ref();
+            let changed_pending = std::mem::replace(&mut preview.pending, pending) != pending;
+            let changed_limited =
+                std::mem::replace(&mut preview.rate_limited, rate_limited) != rate_limited;
+            changed_pending || changed_limited
         });
     }
 
     fn preview_sent(&self) {
-        let sent = self.last_presence.as_ref().and_then(preview_activity);
-        let sent_presence = self.last_presence.as_ref().cloned().map(Arc::new);
+        let visible = self.visible_presence();
+        let sent = visible.and_then(preview_activity);
+        let sent_presence = visible.cloned().map(Arc::new);
         let pending = self.external_pending
+            || self.awaiting_confirm
             || self
                 .presence
                 .as_ref()
-                .is_some_and(|(_, next)| preview_activity(next) != sent);
+                .is_some_and(|next| preview_activity(&next.data) != sent);
+        let rate_limited = self.presence.is_some() && self.presences.is_limited(Instant::now());
+        let server_confirmed = self.server_confirmed;
         self.preview.send_if_modified(|preview| {
             if preview.sent.as_deref() == sent.as_ref()
                 && preview.sent_presence == sent_presence
                 && preview.pending == pending
+                && preview.server_confirmed == server_confirmed
+                && preview.rate_limited == rate_limited
             {
                 return false;
             }
@@ -772,6 +938,8 @@ impl Connection {
                 sent: sent.map(Arc::new),
                 sent_presence,
                 pending,
+                server_confirmed,
+                rate_limited,
             };
             true
         });
@@ -799,6 +967,8 @@ impl Connection {
                 sent: None,
                 sent_presence: None,
                 pending,
+                server_confirmed: self.server_confirmed,
+                rate_limited: false,
             });
             if let Err(error) = self.resume(lost).await {
                 let _ = events.send(Err(error));
@@ -819,48 +989,17 @@ impl Connection {
             let now = Instant::now();
             let free_at = self.limiter.free_at(now);
             let earliest_legal = self.presences.free_at(now).max(free_at);
-            let mut presence_at =
-                earliest_legal.max(self.presence.as_ref().map_or(now, |(due, _)| *due));
-            let mut due_reason = if self.presences.free_at(now) > now {
+            let presence_at =
+                earliest_legal.max(self.presence.as_ref().map_or(now, |pending| pending.due));
+            let due_reason = if self.presences.free_at(now) > now {
                 "rate_limit"
             } else if free_at > now {
                 "gateway_limit"
-            } else if presence_at > now {
-                "coalesce_artwork"
             } else {
-                "immediate"
+                self.presence
+                    .as_ref()
+                    .map_or("immediate", |pending| pending.reason)
             };
-            if self.presences.sent.len() == PRESENCE_LIMIT - 1
-                && let Some((_, pending)) = &self.presence
-                && let Some(previous) = &self.last_presence
-                && previous["status"] == pending["status"]
-                && previous["afk"] == pending["afk"]
-                && previous["since"] == pending["since"]
-                && soundcloud_refresh(previous, pending)
-                && let Some(oldest) = self.presences.sent.front()
-            {
-                let window_end = *oldest + self.presences.window;
-                let missing_first_cover = soundcloud_track(previous)
-                    .zip(soundcloud_track(pending))
-                    .is_some_and(|(old, new)| !soundcloud_cover(old) && soundcloud_cover(new));
-                if missing_first_cover {
-                    let settle = (self.presences.window / 16)
-                        .clamp(Duration::from_millis(350), Duration::from_millis(1200));
-                    let last_sent = self.presences.sent.back().copied().unwrap_or(now);
-                    let target = (last_sent + settle).min(window_end);
-                    if target > presence_at {
-                        presence_at = target;
-                        due_reason = "reserve_slot_settle";
-                    }
-                } else {
-                    let last_sent = self.presences.sent.back().copied().unwrap_or(now);
-                    let target = (last_sent + Duration::from_millis(450)).min(window_end);
-                    if target > presence_at {
-                        presence_at = target;
-                        due_reason = "reserve_slot_window";
-                    }
-                }
-            }
             tokio::select! {
                 () = tokio::time::sleep_until(self.next_heartbeat) => {
                     if !self.acked {
@@ -877,32 +1016,41 @@ impl Connection {
                     *held = None;
                 }
                 () = tokio::time::sleep_until(presence_at), if self.presence.is_some() && self.resumes == 0 => {
-                    if let Some((due, presence)) = self.presence.take() {
+                    if let Some(pending) = self.presence.take() {
                         let started = Instant::now();
-                        if let Err(error) = self.write(PRESENCE_UPDATE, &presence).await {
-                            self.presence = Some((due, presence));
+                        if let Err(error) = self.write(PRESENCE_UPDATE, &pending.data).await {
+                            self.presence = Some(pending);
                             self.preview_sent();
                             return Err(error);
                         }
-                        self.presences.sent.push_back(Instant::now());
-                        let soundcloud = soundcloud_track(&presence);
+                        let written_at = Instant::now();
+                        self.presences.sent.push_back(written_at);
+                        let slots_used = self.presences.used(written_at);
+                        self.last_op3_written = Some(written_at);
+                        if self.server_confirmed {
+                            self.awaiting_confirm = true;
+                        }
+                        let soundcloud = soundcloud_track(&pending.data);
                         tracing::debug!(target: "yapfast_media",
                             due_reason,
-                            overdue_ms = Instant::now().saturating_duration_since(due).as_millis() as u64,
+                            queued_ms = written_at.saturating_duration_since(pending.queued_at).as_millis() as u64,
+                            overdue_ms = written_at.saturating_duration_since(pending.due).as_millis() as u64,
+                            slots_used,
+                            slots_limit = PRESENCE_LIMIT,
                             corr_id = soundcloud.and_then(|track| track["details"].as_str()).map(crate::own_activity::trace_track),
                             write_ms = started.elapsed().as_millis() as u64,
                             paused = soundcloud.is_some_and(|track| crate::own_activity::is_paused_state(track["state"].as_str())),
                             has_cover = soundcloud.is_some_and(soundcloud_cover),
-                            "presence_written");
-                        self.last_presence = Some(presence);
+                            "op3_written");
+                        self.last_presence = Some(pending.data);
                         self.preview_sent();
                     }
                 }
                 command = commands.recv(), if held.is_none() => match command {
                     Some(Command::MarkPending(pending)) => {
                         self.external_pending = pending;
-                        if let Some((_, next)) = &self.presence {
-                            self.preview_pending(next);
+                        if let Some(next) = &self.presence {
+                            self.preview_pending(&next.data);
                         } else {
                             self.preview_sent();
                         }
@@ -919,24 +1067,70 @@ impl Connection {
                             self.preview_sent();
                             continue;
                         }
-                        // Hold briefly only when an uncached RPC cover is actively resolving,
-                        // so fast external-asset lookups travel in one presence update without
-                        // delaying cached covers, coverless tracks, pauses, resumes, or clears.
-                        let due = if artwork_pending {
-                            self.presence.as_ref().map_or_else(
-                                || now + Duration::from_millis(250),
-                                |(due, _)| *due,
-                            )
+                        let same_pending = self
+                            .presence
+                            .as_ref()
+                            .is_some_and(|pending| same_pending_activity(&pending.data, &data));
+                        let queued_at = if same_pending {
+                            self.presence.as_ref().map_or(now, |pending| pending.queued_at)
                         } else {
                             now
                         };
-                        let scheduled_due_ms = earliest_legal.max(due).saturating_duration_since(now).as_millis() as u64;
+                        let status_changed = self.last_presence.as_ref().is_some_and(|prev| {
+                            prev["status"] != data["status"]
+                                || prev["afk"] != data["afk"]
+                                || prev["since"] != data["since"]
+                        });
+                        let activity_churn = !status_changed
+                            && (has_non_custom_activity(&data)
+                                || self
+                                    .last_presence
+                                    .as_ref()
+                                    .is_some_and(has_non_custom_activity));
+                        let cover_attach = !artwork_pending
+                            && primary_activity_has_cover(&data)
+                            && self.last_presence.as_ref().is_some_and(|last| {
+                                same_pending_activity(last, &data)
+                                    && !primary_activity_has_cover(last)
+                            });
+                        let used = self.presences.used(now);
+                        let burst = if activity_churn
+                            && !cover_attach
+                            && self.presences.window >= Duration::from_secs(1)
+                        {
+                            match used {
+                                0..=1 => Duration::ZERO,
+                                2 => Duration::from_millis(250),
+                                3 => Duration::from_millis(350),
+                                _ => Duration::from_millis(500),
+                            }
+                        } else {
+                            Duration::ZERO
+                        };
+                        let mut burst_due = queued_at + burst;
+                        if used >= PRESENCE_LIMIT - 1
+                            && let Some(oldest) = self.presences.oldest_active(now)
+                        {
+                            burst_due = burst_due.min(oldest + self.presences.window);
+                        }
+                        let artwork_due = if artwork_pending {
+                            queued_at + ARTWORK_COALESCE
+                        } else {
+                            now
+                        };
+                        let due = burst_due.max(artwork_due).max(now);
+                        let scheduled_due_ms = earliest_legal
+                            .max(due)
+                            .saturating_duration_since(now)
+                            .as_millis() as u64;
                         let enqueue_reason = if self.presences.free_at(now) > now {
                             "rate_limit"
                         } else if free_at > now {
                             "gateway_limit"
-                        } else if artwork_pending {
+                        } else if artwork_pending && artwork_due >= burst_due {
                             "coalesce_artwork"
+                        } else if burst_due > now {
+                            "burst_debounce"
                         } else {
                             "immediate"
                         };
@@ -944,14 +1138,21 @@ impl Connection {
                             earliest_legal_ms = earliest_legal.saturating_duration_since(now).as_millis() as u64,
                             due_ms = scheduled_due_ms,
                             due_reason = enqueue_reason,
+                            slots_used = used,
                             replaces_pending = self.presence.is_some(),
+                            same_pending,
                             artwork_pending,
                             has_cover = soundcloud_track(&data).is_some_and(soundcloud_cover),
                             paused = soundcloud_track(&data).is_some_and(|track| crate::own_activity::is_paused_state(track["state"].as_str())),
                             corr_id = soundcloud_track(&data).and_then(|track| track["details"].as_str()).map(crate::own_activity::trace_track),
                             "presence_enqueued");
                         self.preview_pending(&data);
-                        self.presence = Some((due, data));
+                        self.presence = Some(PendingPresence {
+                            queued_at,
+                            due,
+                            reason: enqueue_reason,
+                            data,
+                        });
                     }
                     Some(Command::Send(op, data)) => {
                         if free_at > Instant::now() {
@@ -992,12 +1193,55 @@ impl Connection {
                             .as_str()
                             .filter(|url| secure(url))
                             .map(str::to_owned);
+                        if let Some(sessions) = data["sessions"].as_array()
+                            && let Some(confirmed) = confirmed_presence_from_sessions(
+                                sessions,
+                                self.session_id.as_deref(),
+                            )
+                        {
+                            self.server_confirmed = true;
+                            self.awaiting_confirm = false;
+                            self.confirmed_presence = Some(confirmed);
+                        }
                         self.preview_sent();
                     }
+                    Event::SessionsReplace => {
+                        if let Some(sessions) = data.as_array() {
+                            self.server_confirmed = true;
+                            self.awaiting_confirm = false;
+                            self.confirmed_presence = confirmed_presence_from_sessions(
+                                sessions,
+                                self.session_id.as_deref(),
+                            );
+                            let since_op3_ms = self
+                                .last_op3_written
+                                .map(|at| at.elapsed().as_millis() as u64);
+                            let confirmed = self.confirmed_presence.as_ref();
+                            let soundcloud = confirmed.and_then(soundcloud_track);
+                            let activities_count = confirmed
+                                .and_then(|presence| presence["activities"].as_array())
+                                .map_or(0, Vec::len);
+                            tracing::debug!(
+                                target: "yapfast_media",
+                                ?since_op3_ms,
+                                corr_id = soundcloud
+                                    .and_then(|track| track["details"].as_str())
+                                    .map(crate::own_activity::trace_track),
+                                paused = soundcloud.is_some_and(|track| {
+                                    crate::own_activity::is_paused_state(track["state"].as_str())
+                                }),
+                                has_cover = soundcloud.is_some_and(soundcloud_cover),
+                                activities_count,
+                                "sessions_replace_confirmed"
+                            );
+                            self.preview_sent();
+                        }
+                    }
                     Event::Resumed => {
-                        if let Some((due, _)) = &mut self.presence {
+                        if let Some(pending) = &mut self.presence {
                             // Give the updates accumulated during the interruption a turn.
-                            *due = (*due).max(Instant::now() + Duration::from_millis(150));
+                            pending.due =
+                                pending.due.max(Instant::now() + Duration::from_millis(150));
                         }
                         self.preview_sent();
                         tracing::info!("resumed the Discord gateway session");
@@ -1315,6 +1559,10 @@ mod tests {
             presences: Limiter::new(PRESENCE_LIMIT, presence_window()),
             presence: None,
             last_presence: None,
+            confirmed_presence: None,
+            server_confirmed: false,
+            awaiting_confirm: false,
+            last_op3_written: None,
             resumes: 0,
         };
         let message = json!({
@@ -1331,7 +1579,7 @@ mod tests {
 
     /// One connection, from Discord's side.
     struct Peer {
-        socket: WebSocketStream<TcpStream>,
+        socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
         sequence: u64,
         /// Heartbeats received and acknowledged.
         heartbeats: usize,
@@ -1800,7 +2048,7 @@ mod tests {
 
         let next = activity("New track", "new cover");
         gateway.update_presence(next.clone()).await.unwrap();
-        let command = timeout(Duration::from_millis(600), peer.command())
+        let command = timeout(Duration::from_millis(850), peer.command())
             .await
             .expect("the track change must go before the rate limit window expires");
         assert_eq!(command["d"], next);
@@ -1878,7 +2126,7 @@ mod tests {
         let (mut gateway, mut peer) = discord.session(SLOW_HEARTBEAT, limiter()).await;
         let mut preview = gateway.presence_preview();
 
-        // 1. Fast cover (<200ms): pending track + 35ms cover coalesce into ONE single PRESENCE_UPDATE!
+        // 1. Cold fast cover (~180ms, inside 480ms ARTWORK_COALESCE): pending track + cover coalesce into ONE OP 3!
         let fast_t0 = Instant::now();
         gateway
             .update_presence(json!({
@@ -1901,7 +2149,7 @@ mod tests {
                 .is_ok()
         );
 
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
         gateway
             .update_presence(json!({
                 "status": "online",
@@ -1942,7 +2190,7 @@ mod tests {
             fast_sent_ms
         );
 
-        // 2. Slow cover (>200ms): track text sends at ~200ms without cover, cover sends immediately on arrival.
+        // 2. Slow cover (>480ms): track text sends at ~480ms without cover, cover sends immediately on arrival.
         let slow_t0 = Instant::now();
         gateway
             .update_presence(json!({
@@ -1967,8 +2215,8 @@ mod tests {
         );
         assert!(text_cmd["d"]["activities"][0].get("assets").is_none());
         assert!(
-            (210..480).contains(&slow_text_ms),
-            "slow cover text must send right after 250ms window, got {slow_text_ms}ms"
+            (750..1100).contains(&slow_text_ms),
+            "slow cover text must send right after 800ms window, got {slow_text_ms}ms"
         );
 
         let cover_t0 = Instant::now();
@@ -1993,8 +2241,8 @@ mod tests {
             "mp:external/sig/https/i1.sndcdn.com/slow.jpg"
         );
         assert!(
-            cover_send_ms < 80,
-            "resolved cover must send without extra debounce, got {cover_send_ms}ms"
+            cover_send_ms < 450,
+            "resolved cover must send promptly after burst settle, got {cover_send_ms}ms"
         );
         let slow_sent = preview
             .wait_for(|state| {
@@ -2070,7 +2318,7 @@ mod tests {
     async fn settled_missing_cover_avoids_12s_hold_and_rapid_switches_track_earliest_legal_send() {
         let discord = Discord::new().await;
         let (socket, mut peer) = tokio::join!(open(&discord.url), discord.accept(SLOW_HEARTBEAT));
-        let (preview_tx, mut preview) = watch::channel(PresencePreview::default());
+        let (preview_tx, preview) = watch::channel(PresencePreview::default());
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
 
@@ -2092,6 +2340,10 @@ mod tests {
             presences: Limiter::new(PRESENCE_LIMIT, long_window),
             presence: None,
             last_presence: None,
+            confirmed_presence: None,
+            server_confirmed: false,
+            awaiting_confirm: false,
+            last_op3_written: None,
             resumes: 0,
         };
         let task = tokio::spawn(connection.run(commands_rx, events_tx));
@@ -2133,7 +2385,7 @@ mod tests {
         }
 
         // Nearly full window (4/5 used, 12,000ms remaining on window):
-        // Missing first cover for Track 3 arrives -> settles in ~750ms instead of waiting 12,000ms!
+        // Missing first cover for Track 3 arrives -> attaches immediately instead of waiting!
         let cover_enqueued = Instant::now();
         let with_cover = sc_card(
             "Track 3",
@@ -2141,28 +2393,16 @@ mod tests {
             Some("mp:external/sig/https/i1.sndcdn.com/track3.jpg"),
         );
         gateway.update_presence(with_cover.clone()).await.unwrap();
-        assert!(
-            preview
-                .wait_for(|s| {
-                    s.pending
-                        && s.sent.as_ref().is_some_and(|c| {
-                            c.details.as_deref() == Some("Track 3")
-                                && c.large_image.as_deref()
-                                    == Some("discord-app-icon:1090770350251458592")
-                        })
-                })
-                .await
-                .is_ok()
-        );
         let sent_cover = tokio::time::timeout(Duration::from_secs(2), peer.command())
             .await
-            .expect("settled missing cover must not wait out the 12-second window");
+            .expect("missing cover attachment must not wait out the 12-second window");
         let cover_actual_ms = cover_enqueued.elapsed().as_millis();
         assert_eq!(sent_cover["d"], with_cover);
         assert!(
-            (650..1300).contains(&cover_actual_ms),
-            "expected ~750ms settle instead of 12,000ms, got {cover_actual_ms}ms"
+            cover_actual_ms < 200,
+            "expected immediate cover attach instead of 12,000ms hold, got {cover_actual_ms}ms"
         );
+        let _ = preview;
         eprintln!(
             "[gateway-12s-check] 4/5 nearly-full window (12000ms left): earliest_legal=0ms, actual_send={}ms (saved ~{}ms)",
             cover_actual_ms,
@@ -2303,6 +2543,547 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(120), peer.command())
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn track_change_pause_and_seek_send_immediately_on_free_slot_and_flag_burst_limit() {
+        let discord = Discord::new().await;
+        let (mut gateway, mut peer) = discord.session(SLOW_HEARTBEAT, limiter()).await;
+        let mut preview = gateway.presence_preview();
+
+        let track = |title: &str, start: u64, end: u64, cover_pending: bool| {
+            let mut card = json!({
+                "type": 2,
+                "name": "SoundCloud",
+                "application_id": "1090770350251458592",
+                "details": title,
+                "state": "Artist",
+                "timestamps": {"start": start, "end": end}
+            });
+            if cover_pending {
+                card["_artwork_pending"] = json!(true);
+            }
+            json!({
+                "since": null,
+                "activities": [card],
+                "status": "online",
+                "afk": false
+            })
+        };
+
+        // 1. Track change with cold cover holds for 800ms ARTWORK_COALESCE, then sends cleanly if cover didn't arrive.
+        let t0 = Instant::now();
+        gateway
+            .update_presence(track("Track A", 1_800_000_000_000, 1_800_000_180_000, true))
+            .await
+            .unwrap();
+        let cmd = timeout(Duration::from_millis(1100), peer.command())
+            .await
+            .expect("track change with cold cover must dispatch after coalesce budget");
+        assert_eq!(cmd["d"]["activities"][0]["details"], "Track A");
+        let cold_ms = t0.elapsed().as_millis();
+        assert!(
+            (750..1100).contains(&cold_ms),
+            "cold track send expected ~800ms, got {cold_ms}ms"
+        );
+
+        // 2. Seek on the same track (used=1) sends immediately (< 80ms).
+        let t1 = Instant::now();
+        gateway
+            .update_presence(track(
+                "Track A",
+                1_800_000_030_000,
+                1_800_000_210_000,
+                false,
+            ))
+            .await
+            .unwrap();
+        let cmd = timeout(Duration::from_millis(100), peer.command())
+            .await
+            .expect("seek on free slot must dispatch immediately");
+        assert_eq!(
+            cmd["d"]["activities"][0]["timestamps"]["start"],
+            1_800_000_030_000_u64
+        );
+        assert!(t1.elapsed() < Duration::from_millis(80));
+
+        // 3. Pause (used=2) applies light 250ms burst debounce and dispatches cleanly.
+        let t2 = Instant::now();
+        let paused = json!({
+            "since": null,
+            "activities": [{
+                "type": 2,
+                "name": "SoundCloud",
+                "application_id": "1090770350251458592",
+                "details": "Track A",
+                "state": "Paused on 0:17"
+            }],
+            "status": "online",
+            "afk": false
+        });
+        gateway.update_presence(paused).await.unwrap();
+        let cmd = timeout(Duration::from_millis(450), peer.command())
+            .await
+            .expect("pause must dispatch after 250ms burst debounce");
+        assert_eq!(cmd["d"]["activities"][0]["state"], "Paused on 0:17");
+        assert!(cmd["d"]["activities"][0].get("timestamps").is_none());
+        assert!(t2.elapsed() < Duration::from_millis(450));
+
+        // 4. Fill remaining slots (used=3 -> 350ms, used=4 -> 500ms) -> 5th slot STILL sends within 650ms!
+        gateway
+            .update_presence(track(
+                "Track B",
+                1_800_000_000_000,
+                1_800_000_180_000,
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_millis(600), peer.command())
+                .await
+                .expect("4th slot track must dispatch")["d"]["activities"][0]["details"],
+            "Track B"
+        );
+
+        let t_seek_last = Instant::now();
+        gateway
+            .update_presence(track(
+                "Track B",
+                1_800_000_050_000,
+                1_800_000_230_000,
+                false,
+            ))
+            .await
+            .unwrap();
+        let cmd = timeout(Duration::from_millis(750), peer.command())
+            .await
+            .expect("seek on the 5th slot must dispatch after settle");
+        assert_eq!(
+            cmd["d"]["activities"][0]["timestamps"]["start"],
+            1_800_000_050_000_u64
+        );
+        assert!(t_seek_last.elapsed() < Duration::from_millis(750));
+
+        // 5. 6th update within the window genuinely hits Discord's 5/20s limit -> rate_limited=true, then clears once flushed.
+        gateway
+            .update_presence(track(
+                "Track C",
+                1_800_000_000_000,
+                1_800_000_180_000,
+                false,
+            ))
+            .await
+            .unwrap();
+        let limited = timeout(
+            Duration::from_millis(200),
+            preview.wait_for(|p| p.rate_limited),
+        )
+        .await
+        .expect("burst past 5/20s should mark rate_limited")
+        .unwrap()
+        .clone();
+        assert!(limited.rate_limited && limited.pending);
+        assert_eq!(
+            peer.command().await["d"]["activities"][0]["details"],
+            "Track C"
+        );
+        let cleared = timeout(
+            Duration::from_secs(1),
+            preview.wait_for(|p| !p.rate_limited && !p.pending),
+        )
+        .await
+        .expect("rate_limited must clear after flush")
+        .unwrap()
+        .clone();
+        assert!(!cleared.rate_limited);
+        assert_eq!(
+            cleared.sent.as_ref().unwrap().details.as_deref(),
+            Some("Track C")
+        );
+    }
+
+    #[tokio::test]
+    async fn burst_skip_collapses_intermediate_tracks_and_resets_artwork_deadline() {
+        let discord = Discord::new().await;
+        let (socket, mut peer) = tokio::join!(open(&discord.url), discord.accept(SLOW_HEARTBEAT));
+        let (preview_tx, _preview) = watch::channel(PresencePreview::default());
+        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let connection = Connection {
+            preview: preview_tx,
+            external_pending: false,
+            socket: socket.unwrap(),
+            inflater: Inflater::default(),
+            sequence: None,
+            interval: SLOW_HEARTBEAT,
+            next_heartbeat: Instant::now() + SLOW_HEARTBEAT,
+            acked: true,
+            token: "token".into(),
+            session_id: Some("session".into()),
+            resume_url: Some(discord.url.clone()),
+            limiter: limiter(),
+            presences: Limiter::new(PRESENCE_LIMIT, Duration::from_secs(20)),
+            presence: None,
+            last_presence: None,
+            confirmed_presence: None,
+            server_confirmed: false,
+            awaiting_confirm: false,
+            last_op3_written: None,
+            resumes: 0,
+        };
+        let task = tokio::spawn(connection.run(commands_rx, events_tx));
+        let mut gateway = Gateway {
+            presence_preview: watch::channel(PresencePreview::default()).1,
+            commands: commands_tx,
+            events: events_rx,
+            task,
+            members_held: HashMap::new(),
+        };
+
+        let track = |title: &str, cover: Option<&str>, pending: bool| {
+            let mut card = json!({
+                "type": 2,
+                "name": "SoundCloud",
+                "application_id": "1090770350251458592",
+                "details": title,
+                "state": "Artist",
+                "timestamps": {"start": 1_800_000_000_000_u64, "end": 1_800_000_180_000_u64}
+            });
+            if let Some(cover) = cover {
+                card["assets"] = json!({"large_image": cover});
+            }
+            if pending {
+                card["_artwork_pending"] = json!(true);
+            }
+            json!({"since": null, "activities": [card], "status": "online", "afk": false})
+        };
+
+        // First two switches use slots 1 & 2 cleanly (1 OP 3 each, immediately with cover).
+        for (title, cover) in [
+            ("Song 1", "mp:external/sig/https/i1.sndcdn.com/1.jpg"),
+            ("Song 2", "mp:external/sig/https/i1.sndcdn.com/2.jpg"),
+        ] {
+            gateway
+                .update_presence(track(title, None, true))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            gateway
+                .update_presence(track(title, Some(cover), false))
+                .await
+                .unwrap();
+            let sent = timeout(Duration::from_millis(200), peer.command())
+                .await
+                .expect("track with resolved cover must emit one OP 3 immediately");
+            assert_eq!(sent["d"]["activities"][0]["details"], title);
+            assert_eq!(sent["d"]["activities"][0]["assets"]["large_image"], cover);
+        }
+
+        // Now user rapidly clicks Next 6 times in ~600ms (used=2 triggers 250ms burst debounce):
+        // intermediate tracks must collapse and NEVER exhaust the 5/20s window!
+        let burst_t0 = Instant::now();
+        for idx in 3..=8 {
+            let title = format!("Burst {idx}");
+            gateway
+                .update_presence(track(&title, None, true))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Final track cover resolves 120ms later:
+        let final_cover = "mp:external/sig/https/i1.sndcdn.com/8.jpg";
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        gateway
+            .update_presence(track("Burst 8", Some(final_cover), false))
+            .await
+            .unwrap();
+
+        let final_sent = timeout(Duration::from_millis(500), peer.command())
+            .await
+            .expect("final burst track must ship promptly with cover instead of hitting 20s limit");
+        assert_eq!(final_sent["d"]["activities"][0]["details"], "Burst 8");
+        assert_eq!(
+            final_sent["d"]["activities"][0]["assets"]["large_image"],
+            final_cover
+        );
+        assert!(
+            burst_t0.elapsed() < Duration::from_millis(1_500),
+            "burst skip took too long: {}ms",
+            burst_t0.elapsed().as_millis()
+        );
+        // No stale intermediate track may leak afterward.
+        assert!(
+            timeout(Duration::from_millis(200), peer.command())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_replace_drives_confirmed_preview_even_when_discord_drops_cover_or_update() {
+        let discord = Discord::new().await;
+        let mut reconnects = Reconnects::default();
+        let (gateway, mut peer) = tokio::join!(
+            Gateway::connect_to(
+                &discord.url,
+                "token",
+                json!({"status": "online", "activities": []}),
+                &mut reconnects,
+                limiter(),
+            ),
+            async {
+                let mut peer = discord.accept(SLOW_HEARTBEAT).await;
+                assert_eq!(peer.command().await["op"], IDENTIFY);
+                peer.dispatch(
+                    "READY",
+                    json!({
+                        "session_id": "sess-own",
+                        "resume_gateway_url": discord.url,
+                        "sessions": [{
+                            "session_id": "sess-own",
+                            "status": "online",
+                            "activities": [],
+                            "client_info": {"client": "desktop", "os": "windows"}
+                        }]
+                    }),
+                )
+                .await;
+                peer
+            }
+        );
+        let (mut gateway, _) = gateway.unwrap();
+        let mut preview = gateway.presence_preview();
+
+        // READY with `sessions` establishes server_confirmed mode with empty activities.
+        let initial = preview
+            .wait_for(|p| p.server_confirmed && p.sent.is_none())
+            .await
+            .unwrap()
+            .clone();
+        assert!(initial.server_confirmed);
+        assert!(initial.sent.is_none());
+
+        // Write OP 3 for Track A with cover: until SESSIONS_REPLACE arrives, preview stays empty (no optimistic lie).
+        gateway
+            .update_presence(json!({
+                "status": "online",
+                "afk": false,
+                "since": null,
+                "activities": [{
+                    "type": 2,
+                    "name": "SoundCloud",
+                    "application_id": "1090770350251458592",
+                    "details": "Track A",
+                    "state": "Artist",
+                    "assets": {"large_image": "mp:external/sig/https/i1.sndcdn.com/a.jpg"}
+                }]
+            }))
+            .await
+            .unwrap();
+        let op3_a = peer.command().await;
+        assert_eq!(op3_a["d"]["activities"][0]["details"], "Track A");
+        let awaiting = preview.wait_for(|p| p.pending).await.unwrap().clone();
+        assert!(
+            awaiting.sent.is_none(),
+            "must not optimistically show Track A before SESSIONS_REPLACE confirms it"
+        );
+
+        // Discord confirms Track A WITHOUT large_image (e.g. stripped/rejected cover):
+        // preview must show Track A without external cover, matching other users' view.
+        peer.dispatch(
+            "SESSIONS_REPLACE",
+            json!([{
+                "session_id": "sess-own",
+                "status": "online",
+                "activities": [{
+                    "type": 2,
+                    "name": "SoundCloud",
+                    "application_id": "1090770350251458592",
+                    "details": "Track A",
+                    "state": "Artist"
+                }],
+                "client_info": {"client": "desktop", "os": "windows"}
+            }]),
+        )
+        .await;
+        let confirmed_a = preview
+            .wait_for(|p| {
+                !p.pending
+                    && p.sent
+                        .as_ref()
+                        .is_some_and(|a| a.details.as_deref() == Some("Track A"))
+            })
+            .await
+            .unwrap()
+            .clone();
+        assert_eq!(
+            confirmed_a.sent.as_ref().unwrap().large_image.as_deref(),
+            Some("discord-app-icon:1090770350251458592")
+        );
+
+        // Write OP 3 for Track B, but Discord drops it (no SESSIONS_REPLACE):
+        // preview stays on Track A rather than faking Track B!
+        gateway
+            .update_presence(json!({
+                "status": "online",
+                "afk": false,
+                "since": null,
+                "activities": [{
+                    "type": 2,
+                    "name": "SoundCloud",
+                    "application_id": "1090770350251458592",
+                    "details": "Track B",
+                    "state": "Artist",
+                    "assets": {"large_image": "mp:external/sig/https/i1.sndcdn.com/b.jpg"}
+                }]
+            }))
+            .await
+            .unwrap();
+        let op3_b = peer.command().await;
+        assert_eq!(op3_b["d"]["activities"][0]["details"], "Track B");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            preview.borrow().sent.as_ref().unwrap().details.as_deref(),
+            Some("Track A")
+        );
+
+        // Once Discord confirms Track B with cover via SESSIONS_REPLACE, preview flips immediately.
+        peer.dispatch(
+            "SESSIONS_REPLACE",
+            json!([
+                {
+                    "session_id": "all",
+                    "status": "online",
+                    "activities": [{
+                        "type": 2,
+                        "name": "SoundCloud",
+                        "application_id": "1090770350251458592",
+                        "details": "Track B",
+                        "state": "Artist",
+                        "assets": {"large_image": "mp:external/sig/https/i1.sndcdn.com/b.jpg"}
+                    }],
+                    "client_info": {"client": "unknown", "os": "other"}
+                },
+                {
+                    "session_id": "sess-own",
+                    "status": "online",
+                    "activities": [{
+                        "type": 2,
+                        "name": "SoundCloud",
+                        "application_id": "1090770350251458592",
+                        "details": "Track B",
+                        "state": "Artist",
+                        "assets": {"large_image": "mp:external/sig/https/i1.sndcdn.com/b.jpg"}
+                    }],
+                    "client_info": {"client": "desktop", "os": "windows"}
+                }
+            ]),
+        )
+        .await;
+        let confirmed_b = preview
+            .wait_for(|p| {
+                !p.pending
+                    && p.sent
+                        .as_ref()
+                        .is_some_and(|a| a.details.as_deref() == Some("Track B"))
+            })
+            .await
+            .unwrap()
+            .clone();
+        assert!(
+            confirmed_b
+                .sent
+                .as_ref()
+                .unwrap()
+                .large_image
+                .as_deref()
+                .is_some_and(|url| url.ends_with("/b.jpg"))
+        );
+    }
+
+    #[tokio::test]
+    async fn cover_attach_for_active_track_bypasses_burst_debounce() {
+        let discord = Discord::new().await;
+        let mut reconnects = Reconnects::default();
+        let (gateway, mut peer) = tokio::join!(
+            Gateway::connect_to(
+                &discord.url,
+                "token",
+                json!({"status": "online", "activities": []}),
+                &mut reconnects,
+                limiter(),
+            ),
+            async {
+                let mut peer = discord.accept(SLOW_HEARTBEAT).await;
+                assert_eq!(peer.command().await["op"], IDENTIFY);
+                peer.dispatch(
+                    "READY",
+                    json!({
+                        "session_id": "sess-cover",
+                        "resume_gateway_url": discord.url,
+                    }),
+                )
+                .await;
+                peer
+            }
+        );
+        let (mut gateway, _) = gateway.unwrap();
+
+        let track = |name: &str, cover: Option<&str>| {
+            let mut act = json!({
+                "type": 2,
+                "name": "SoundCloud",
+                "application_id": "1090770350251458592",
+                "details": name,
+                "state": "Artist",
+            });
+            if let Some(img) = cover {
+                act["assets"] = json!({"large_image": img});
+            }
+            json!({
+                "status": "online",
+                "afk": false,
+                "since": null,
+                "activities": [act],
+            })
+        };
+
+        // Use 2 slots in the 20s window so a normal track switch would incur 250ms burst debounce.
+        gateway
+            .update_presence(track("Warmup 1", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.command().await["d"]["activities"][0]["details"],
+            "Warmup 1"
+        );
+        gateway
+            .update_presence(track("Track Cover", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.command().await["d"]["activities"][0]["details"],
+            "Track Cover"
+        );
+
+        // Attaching a cover to the already-sent Track Cover must bypass burst debounce (< 120ms).
+        let started = Instant::now();
+        gateway
+            .update_presence(track(
+                "Track Cover",
+                Some("mp:external/sig/https/i1.sndcdn.com/cover.jpg"),
+            ))
+            .await
+            .unwrap();
+        let op3 = tokio::time::timeout(Duration::from_millis(150), peer.command())
+            .await
+            .expect("cover attachment must not be stalled by burst_debounce");
+        assert!(started.elapsed() < Duration::from_millis(150));
+        assert_eq!(
+            op3["d"]["activities"][0]["assets"]["large_image"],
+            "mp:external/sig/https/i1.sndcdn.com/cover.jpg"
         );
     }
 }

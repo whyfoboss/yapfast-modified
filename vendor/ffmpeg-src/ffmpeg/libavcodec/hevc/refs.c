@@ -495,6 +495,26 @@ static HEVCFrame *generate_missing_ref(HEVCContext *s, HEVCLayerContext *l, int 
     return frame;
 }
 
+/* A missing IDR can reset the picture order count while only pictures with
+ * higher counts remain in the DPB. With frame threading off, either side
+ * of the missing count can supply a decoded reference. */
+static HEVCFrame *nearby_reference(HEVCLayerContext *l, int poc)
+{
+    HEVCFrame *nearest = NULL;
+    int64_t distance = INT64_MAX;
+
+    for (int i = 0; i < FF_ARRAY_ELEMS(l->DPB); i++) {
+        HEVCFrame *ref = &l->DPB[i];
+        int64_t delta = FFABS((int64_t)ref->poc - poc);
+        if (!ref->f || ref == l->cur_frame || !ref->pps || ref->pps->sps != l->sps ||
+            (ref->flags & HEVC_FRAME_FLAG_UNAVAILABLE) || delta >= distance)
+            continue;
+        nearest = ref;
+        distance = delta;
+    }
+    return nearest;
+}
+
 /* add a reference with the given poc to the list and mark it as used in DPB */
 static int add_candidate_ref(HEVCContext *s, HEVCLayerContext *l,
                              RefPicList *rps, int list_idx,
@@ -521,9 +541,19 @@ static int add_candidate_ref(HEVCContext *s, HEVCLayerContext *l,
     }
 
     if (!ref) {
-        ref = generate_missing_ref(s, l, poc);
-        if (!ref)
-            return AVERROR(ENOMEM);
+        if (!IS_IRAP(s) && list_idx != ST_FOLL && list_idx != LT_FOLL &&
+            (s->avctx->flags & AV_CODEC_FLAG_LOW_DELAY) &&
+            (s->avctx->flags & AV_CODEC_FLAG_OUTPUT_CORRUPT) &&
+            !(s->avctx->active_thread_type & FF_THREAD_FRAME) &&
+            !s->avctx->hwaccel) {
+            ref = nearby_reference(l, poc);
+            if (!ref)
+                return AVERROR_INVALIDDATA;
+        } else {
+            ref = generate_missing_ref(s, l, poc);
+            if (!ref)
+                return AVERROR(ENOMEM);
+        }
     }
 
     list->list[list->nb_refs] = ref->poc;

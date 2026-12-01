@@ -339,7 +339,7 @@ impl<'a> Ranking<'a> {
         let person = room.person.as_deref().filter(|_| room.direct);
         let wanted = match only {
             Only::Everything => true,
-            Only::People => person.is_some(),
+            Only::People => room.direct,
             Only::Channels => !room.direct,
             Only::Text => !room.direct && !room.voice,
             Only::Voice => !room.direct && room.voice,
@@ -353,15 +353,42 @@ impl<'a> Ranking<'a> {
         match person {
             Some(person) => {
                 // People get more for being friends, and for a DM.
-                let friend = self
-                    .state
-                    .discord_friends
-                    .iter()
-                    .any(|friend| friend == person);
+                let friend_entry = self.state.friends.iter().find(|f| f.id == person);
+                let friend = friend_entry.is_some()
+                    || self
+                        .state
+                        .discord_friends
+                        .iter()
+                        .any(|friend| friend == person);
                 let boost = boost + if friend { 0.2 } else { 0.0 } + 0.1;
-                f64::from(person_score(&name, query)) * boost
+                let mut best = person_score(&name, query);
+                if let Some(f) = friend_entry {
+                    best = best.max(person_score(&f.name.to_lowercase(), query));
+                    if let Some(nick) = &f.nickname {
+                        best = best.max(person_score(&nick.to_lowercase(), query));
+                    }
+                }
+                f64::from(best) * boost
             }
-            None if room.direct => f64::from(name_score(&name, query)) * boost,
+            None if room.direct => {
+                // Group DMs match by group name OR any participant's name.
+                let mut best = name_score(&name, query);
+                for participant_id in &room.participants {
+                    if let Some(f) = self.state.friends.iter().find(|f| &f.id == participant_id) {
+                        best = best.max(person_score(&f.name.to_lowercase(), query));
+                        if let Some(nick) = &f.nickname {
+                            best = best.max(person_score(&nick.to_lowercase(), query));
+                        }
+                    } else if let Some(dm) =
+                        self.state.rooms.iter().find(|r| {
+                            r.direct && r.person.as_deref() == Some(participant_id.as_str())
+                        })
+                    {
+                        best = best.max(person_score(&dm.name.to_lowercase(), query));
+                    }
+                }
+                f64::from(best) * boost
+            }
             None => {
                 // A channel's server's name may hold words of it too.
                 let in_server = || {

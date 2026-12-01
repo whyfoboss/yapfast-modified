@@ -212,11 +212,11 @@ fn mix(
     }
     sounds.retain(|sound| sound.at < sound.samples.len());
     for (sample, total) in out.iter_mut().zip(sum) {
-        *sample = total
-            .round()
-            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        *sample = soft_clip(total);
     }
 }
+
+pub(crate) use crate::volume::soft_clip;
 
 /// RMS level in dBFS.
 fn decibels(samples: &[i16]) -> f32 {
@@ -481,6 +481,57 @@ impl Drop for GateMeter {
     }
 }
 
+/// Local microphone loopback to speakers for Voice Settings' Mic Test.
+/// Runs the microphone through the active call processing chain and plays it
+/// back locally without sending over the network; stops cleanly on drop.
+pub struct MicTest {
+    shared: Arc<MeterShared>,
+}
+
+impl MicTest {
+    pub fn start(microphone: Option<&str>, speaker: Option<&str>) -> Self {
+        let shared = Arc::new(MeterShared {
+            level: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
+            open: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            failed: AtomicBool::new(!AVAILABLE),
+        });
+        let microphone = microphone.map(str::to_owned);
+        let speaker = speaker.map(str::to_owned);
+        let worker = shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("yapfast-mic-test".into())
+            .spawn(move || {
+                if let Err(error) = loopback(microphone.as_deref(), speaker.as_deref(), &worker) {
+                    tracing::warn!(%error, "could not run microphone test loopback");
+                    worker.failed.store(true, Ordering::Relaxed);
+                }
+            });
+        if spawned.is_err() {
+            shared.failed.store(true, Ordering::Relaxed);
+        }
+        Self { shared }
+    }
+
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.shared.level.load(Ordering::Relaxed))
+    }
+
+    pub fn sending(&self) -> bool {
+        self.shared.open.load(Ordering::Relaxed)
+    }
+
+    pub fn failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for MicTest {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Frames waiting for the speakers; more than this and new ones are dropped.
 const QUEUE: usize = 4;
 /// What the speakers keep queued: three frames.
@@ -706,6 +757,39 @@ fn measure(microphone: Option<&str>, shared: &MeterShared) -> Result<()> {
             .open
             .store(processing.gate.is_open(), Ordering::Relaxed);
     }
+    Ok(())
+}
+
+fn loopback(microphone: Option<&str>, speaker: Option<&str>, shared: &MeterShared) -> Result<()> {
+    let mut input = open_microphone(microphone)?;
+    let mut output = LastingOutput::<i16>::open(
+        speaker,
+        "Yapfast mic test",
+        SAMPLE_RATE,
+        CHANNELS,
+        Some(SPEAKER_QUEUE),
+    )?;
+    let mut processing = Processing::new(None);
+    let mut block = [0i16; BLOCK];
+    let mut stereo = [0i16; BLOCK * 2];
+    let mut shown = f32::NEG_INFINITY;
+    while !shared.stop.load(Ordering::Relaxed) {
+        input.read(&mut block);
+        processing.block(&mut block);
+        shown = processing.level.max(shown - 0.9);
+        shared.level.store(shown.to_bits(), Ordering::Relaxed);
+        shared
+            .open
+            .store(processing.gate.is_open(), Ordering::Relaxed);
+        let speakers = crate::volume::speakers();
+        for (pair, &mono) in stereo.chunks_exact_mut(2).zip(block.iter()) {
+            let sample = soft_clip(f32::from(mono) * speakers);
+            pair[0] = sample;
+            pair[1] = sample;
+        }
+        output.write(&stereo);
+    }
+    output.drain();
     Ok(())
 }
 
@@ -941,10 +1025,9 @@ mod tests {
             mix(voices, volume, &mut Vec::new(), 1.0, &mut out);
             out
         };
-        assert_eq!(
-            mixed(&[(1, &loud), (2, &loud), (3, &quiet)], &as_they_come)[0],
-            i16::MAX
-        );
+        let loud_mix = mixed(&[(1, &loud), (2, &loud), (3, &quiet)], &as_they_come)[0];
+        assert!(loud_mix > 30_000);
+        assert_eq!(loud_mix, soft_clip(60_100.0));
         assert_eq!(mixed(&[(3, &quiet)], &as_they_come)[0], 100);
         assert!(mixed(&[], &as_they_come).iter().all(|sample| *sample == 0));
         // Each voice at its own volume.

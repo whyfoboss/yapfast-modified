@@ -1,21 +1,30 @@
 //! Starting Yapfast when the person signs in to their computer: a value in the
 //! registry's Run key on Windows, an XDG autostart entry on Linux. The entry is
 //! the setting, so one turned off in Task Manager, or a deleted file, shows as
-//! off in Settings too. It starts Yapfast with `--background`, in the tray.
+//! off in Settings too.
 
 use std::path::PathBuf;
 
 /// Whether this platform can start Yapfast at sign-in.
 pub const SUPPORTED: bool = cfg!(any(target_os = "linux", windows));
 
+/// How Yapfast starts when the person signs in to their computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Off,
+    Window,
+    Minimized,
+}
+
 /// The name the entry goes by: the Run key's value, and the Inno Setup
 /// installer's, which writes the same one.
 #[cfg(windows)]
 const NAME: &str = "Yapfast";
 
-/// Whether Yapfast starts when the person signs in.
-pub fn enabled() -> bool {
-    platform::enabled()
+/// How Yapfast starts when the person signs in.
+pub fn mode() -> Mode {
+    platform::mode()
 }
 
 /// Whether autostart is registered but disabled by Windows Task Manager / desktop config.
@@ -23,16 +32,16 @@ pub fn disabled_by_system() -> bool {
     platform::disabled_by_system()
 }
 
-/// Starts Yapfast at sign-in, or stops it.
-pub fn set(on: bool) -> std::io::Result<()> {
-    if on && is_ephemeral_run(std::env::args()) {
+/// Starts Yapfast at sign-in with `mode`, or stops it when `Mode::Off`.
+pub fn set(mode: Mode) -> std::io::Result<()> {
+    if mode != Mode::Off && is_ephemeral_run(std::env::args()) {
         return Err(std::io::Error::other(
             "Autostart cannot be changed during a preview or smoke-test run.",
         ));
     }
-    match on {
-        true => platform::write(&command()?),
-        false => platform::remove(),
+    match mode {
+        Mode::Off => platform::remove(),
+        Mode::Window | Mode::Minimized => platform::write(&command(mode)?),
     }
 }
 
@@ -42,8 +51,9 @@ pub fn refresh() {
     if !should_refresh_system_integrations(std::env::args()) {
         return;
     }
-    if enabled()
-        && let Err(error) = set(true)
+    let current = mode();
+    if current != Mode::Off
+        && let Err(error) = set(current)
     {
         tracing::warn!(%error, "could not update starting at sign-in");
     }
@@ -61,12 +71,15 @@ pub(crate) fn should_refresh_system_integrations(args: impl IntoIterator<Item = 
     })
 }
 
-/// What starts Yapfast in the tray, with the data folder this one uses.
-fn command() -> std::io::Result<Vec<String>> {
+/// What starts Yapfast in `mode`, with the data folder this one uses.
+fn command(mode: Mode) -> std::io::Result<Vec<String>> {
     let program = std::env::current_exe()?;
     #[cfg(target_os = "linux")]
     let program = crate::desktop_entry::appimage(&program).unwrap_or(program);
-    let mut command = vec![path_text(program)?, "--background".to_owned()];
+    let mut command = vec![path_text(program)?];
+    if mode == Mode::Minimized {
+        command.push("--minimized".to_owned());
+    }
     let arguments: Vec<String> = std::env::args().collect();
     if let Some(index) = arguments
         .iter()
@@ -77,6 +90,37 @@ fn command() -> std::io::Result<Vec<String>> {
         command.extend(["--data-dir".to_owned(), path_text(folder)?]);
     }
     Ok(command)
+}
+
+/// Infers `Mode::Minimized` vs `Mode::Window` from the first argument after the executable.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn command_mode(command: &str) -> Mode {
+    let command = command.trim_start();
+    if command.is_empty() {
+        return Mode::Off;
+    }
+    let arguments = if let Some(quoted) = command.strip_prefix('"') {
+        let mut escaped = false;
+        let end = quoted.find(|character| {
+            if escaped {
+                escaped = false;
+                return false;
+            }
+            escaped = character == '\\';
+            character == '"'
+        });
+        end.map_or("", |end| &quoted[end + 1..])
+    } else {
+        command
+            .find(char::is_whitespace)
+            .map_or("", |end| &command[end..])
+    };
+    match arguments.split_whitespace().next() {
+        Some("--minimized" | "\"--minimized\"" | "--background" | "\"--background\"") => {
+            Mode::Minimized
+        }
+        _ => Mode::Window,
+    }
 }
 
 pub(crate) fn path_text(path: PathBuf) -> std::io::Result<String> {
@@ -141,14 +185,15 @@ use windows as platform;
 mod linux {
     use std::path::{Path, PathBuf};
 
+    use super::{Mode, command_mode};
     use crate::desktop_entry;
 
-    pub fn enabled() -> bool {
-        config().is_some_and(|config| entry_enabled(&config))
+    pub fn mode() -> Mode {
+        config().map_or(Mode::Off, |config| entry_mode(&config))
     }
 
     pub fn disabled_by_system() -> bool {
-        config().is_some_and(|config| entry(&config).exists() && !entry_enabled(&config))
+        config().is_some_and(|config| entry(&config).exists() && entry_mode(&config) == Mode::Off)
     }
 
     pub fn write(command: &[String]) -> std::io::Result<()> {
@@ -179,15 +224,25 @@ mod linux {
 
     /// The entry is there and not turned off, as desktops turn one off
     /// without deleting it.
-    pub(super) fn entry_enabled(config: &Path) -> bool {
-        std::fs::read_to_string(entry(config)).is_ok_and(|entry| {
-            !entry.lines().any(|line| {
-                matches!(
-                    line.replace(' ', "").as_str(),
-                    "Hidden=true" | "X-GNOME-Autostart-enabled=false"
-                )
+    pub(super) fn entry_mode(config: &Path) -> Mode {
+        let Ok(entry) = std::fs::read_to_string(entry(config)) else {
+            return Mode::Off;
+        };
+        if entry.lines().any(|line| {
+            matches!(
+                line.replace(' ', "").as_str(),
+                "Hidden=true" | "X-GNOME-Autostart-enabled=false"
+            )
+        }) {
+            return Mode::Off;
+        }
+        entry
+            .lines()
+            .find_map(|line| {
+                let (key, command) = line.split_once('=')?;
+                (key.trim() == "Exec").then(|| command_mode(command))
             })
-        })
+            .unwrap_or(Mode::Off)
     }
 
     pub(super) fn write_entry(config: &Path, command: &[String]) -> std::io::Result<()> {
@@ -197,7 +252,7 @@ mod linux {
             .collect();
         let text = format!(
             "[Desktop Entry]\nType=Application\nName=Yapfast\n\
-             Comment=Starts Yapfast in the system tray when you sign in\n\
+             Comment=Starts Yapfast when you sign in\n\
              Exec={}\nIcon={}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
             exec.join(" "),
             crate::icon::APP_ID,
@@ -210,34 +265,38 @@ mod linux {
         use super::*;
 
         #[test]
-        fn writes_an_entry_that_starts_in_the_tray() {
+        fn writes_an_entry_that_starts_minimized() {
             let config = tempfile::tempdir().unwrap();
-            assert!(!entry_enabled(config.path()));
+            assert_eq!(entry_mode(config.path()), Mode::Off);
             let command = [
                 "/opt/Yapfast Builds/yapfast".to_owned(),
-                "--background".to_owned(),
+                "--minimized".to_owned(),
                 "--data-dir".to_owned(),
                 "/home/a/100% $data".to_owned(),
             ];
             write_entry(config.path(), &command).unwrap();
-            assert!(entry_enabled(config.path()));
+            assert_eq!(entry_mode(config.path()), Mode::Minimized);
             let text = std::fs::read_to_string(entry(config.path())).unwrap();
             assert!(text.contains(
-                r#"Exec="/opt/Yapfast Builds/yapfast" --background --data-dir "/home/a/100%% \$data""#
+                r#"Exec="/opt/Yapfast Builds/yapfast" --minimized --data-dir "/home/a/100%% \$data""#
             ));
             assert!(text.contains("Name=Yapfast\n"));
+
+            write_entry(config.path(), &["/opt/yapfast".to_owned()]).unwrap();
+            assert_eq!(entry_mode(config.path()), Mode::Window);
         }
 
         #[test]
         fn an_entry_a_desktop_turned_off_is_off() {
             let config = tempfile::tempdir().unwrap();
             write_entry(config.path(), &["yapfast".to_owned()]).unwrap();
+            assert_eq!(entry_mode(config.path()), Mode::Window);
             let path = entry(config.path());
             let text = std::fs::read_to_string(&path).unwrap();
             std::fs::write(&path, text.replace("enabled=true", "enabled=false")).unwrap();
-            assert!(!entry_enabled(config.path()));
+            assert_eq!(entry_mode(config.path()), Mode::Off);
             std::fs::write(&path, "[Desktop Entry]\nHidden=true\n").unwrap();
-            assert!(!entry_enabled(config.path()));
+            assert_eq!(entry_mode(config.path()), Mode::Off);
         }
     }
 }
@@ -246,6 +305,7 @@ mod linux {
 mod windows {
     use std::io;
 
+    use super::{Mode, command_mode};
     use windows_sys::Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR},
         System::Registry::{
@@ -259,12 +319,22 @@ mod windows {
     const APPROVED: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
-    pub fn enabled() -> bool {
-        let run = query(RUN, RRF_RT_REG_SZ);
+    pub fn mode() -> Mode {
+        let Some(run) = query(RUN, RRF_RT_REG_SZ) else {
+            return Mode::Off;
+        };
         // Its first byte is odd while Task Manager has the entry turned off.
         let off = query(APPROVED, RRF_RT_REG_BINARY)
             .is_some_and(|approved| approved.first().is_some_and(|byte| byte & 1 == 1));
-        run.is_some() && !off
+        if off {
+            return Mode::Off;
+        }
+        let command: Vec<u16> = run
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|unit| *unit != 0)
+            .collect();
+        command_mode(&String::from_utf16_lossy(&command))
     }
 
     pub fn disabled_by_system() -> bool {
@@ -375,13 +445,13 @@ mod windows {
         #[ignore = "writes the current user's Run key"]
         fn turns_on_and_off_as_task_manager_sees_it() {
             remove().unwrap();
-            assert!(!enabled());
+            assert_eq!(mode(), Mode::Off);
             write(&[
                 r"C:\Program Files\Yapfast\yapfast.exe".into(),
-                "--background".into(),
+                "--minimized".into(),
             ])
             .unwrap();
-            assert!(enabled());
+            assert_eq!(mode(), Mode::Minimized);
             let value = query(RUN, RRF_RT_REG_SZ).unwrap();
             let text: Vec<u16> = value
                 .chunks_exact(2)
@@ -390,7 +460,7 @@ mod windows {
                 .collect();
             assert_eq!(
                 String::from_utf16(&text).unwrap(),
-                r#""C:\Program Files\Yapfast\yapfast.exe" --background"#
+                r#""C:\Program Files\Yapfast\yapfast.exe" --minimized"#
             );
             // Task Manager turns it off with an odd first byte.
             let disabled = [3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -405,13 +475,17 @@ mod windows {
                 )
             };
             checked(status).unwrap();
-            assert!(!enabled());
+            assert_eq!(mode(), Mode::Off);
             assert!(super::disabled_by_system());
             write(&["yapfast.exe".into()]).unwrap();
             assert!(!super::disabled_by_system());
-            assert!(enabled(), "turning it on here turns it on in Task Manager");
+            assert_eq!(
+                mode(),
+                Mode::Window,
+                "turning it on here turns it on in Task Manager"
+            );
             remove().unwrap();
-            assert!(!enabled());
+            assert_eq!(mode(), Mode::Off);
             assert!(!super::disabled_by_system());
             assert!(query(APPROVED, RRF_RT_REG_BINARY).is_none());
         }
@@ -420,8 +494,10 @@ mod windows {
 
 #[cfg(not(any(target_os = "linux", windows)))]
 mod none {
-    pub fn enabled() -> bool {
-        false
+    use super::Mode;
+
+    pub fn mode() -> Mode {
+        Mode::Off
     }
 
     pub fn disabled_by_system() -> bool {
@@ -441,7 +517,32 @@ mod none {
 
 #[cfg(test)]
 mod tests {
-    use super::{windows_argument, windows_program};
+    use super::{Mode, command_mode, windows_argument, windows_program};
+
+    #[test]
+    fn reads_the_startup_mode_from_the_flag_after_the_program() {
+        assert_eq!(command_mode(""), Mode::Off);
+        assert_eq!(
+            command_mode(r#""C:\Program Files\Yapfast\yapfast.exe" --minimized"#),
+            Mode::Minimized,
+        );
+        assert_eq!(
+            command_mode(r#""C:\Program Files\Yapfast\yapfast.exe" --background"#),
+            Mode::Minimized,
+        );
+        assert_eq!(
+            command_mode(r#""/opt/Yapfast \"local\"/yapfast" --minimized --data-dir /tmp/data"#),
+            Mode::Minimized,
+        );
+        assert_eq!(
+            command_mode(r#"yapfast --data-dir "/tmp/ --minimized files""#),
+            Mode::Window,
+        );
+        assert_eq!(
+            command_mode(r#""C:\Program Files\Yapfast\yapfast.exe""#),
+            Mode::Window,
+        );
+    }
 
     #[test]
     fn quotes_windows_arguments_as_windows_splits_them() {

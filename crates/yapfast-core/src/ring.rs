@@ -4,7 +4,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -60,6 +60,63 @@ fn pattern(tone: Tone) -> Vec<f32> {
     samples
 }
 
+/// Plays one period of the built-in (or cached Discord) ringtone as a cancellable settings preview.
+pub fn preview(
+    tone: Tone,
+    volume: f32,
+    speaker: Option<&str>,
+) -> Option<crate::sounds::SoundPreview> {
+    crate::sounds::preview(
+        move || {
+            effective_tone(tone).unwrap_or_else(|| {
+                pattern(tone)
+                    .into_iter()
+                    .flat_map(|sample| {
+                        let pcm = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+                        [pcm, pcm]
+                    })
+                    .collect()
+            })
+        },
+        volume,
+        speaker,
+    )
+}
+
+static CUSTOM_TONES: RwLock<[Option<Arc<[i16]>>; 2]> = RwLock::new([None, None]);
+static DISCORD_SOUND_SET: AtomicBool = AtomicBool::new(false);
+
+const fn tone_slot(tone: Tone) -> usize {
+    match tone {
+        Tone::Incoming => 0,
+        Tone::Outgoing => 1,
+    }
+}
+
+/// Enables or disables using cached official Discord ring/ringback sounds when
+/// no theme/custom ringtone override is configured.
+pub fn set_discord_sound_set(on: bool) {
+    DISCORD_SOUND_SET.store(on, Ordering::Relaxed);
+}
+
+/// Registers or clears process-wide custom 48 kHz interleaved stereo PCM for a ringtone slot.
+pub fn set_custom_tone(tone: Tone, pcm: Option<Arc<[i16]>>) {
+    CUSTOM_TONES.write().unwrap_or_else(PoisonError::into_inner)[tone_slot(tone)] = pcm;
+}
+
+fn custom_tone(tone: Tone) -> Option<Arc<[i16]>> {
+    CUSTOM_TONES.read().unwrap_or_else(PoisonError::into_inner)[tone_slot(tone)].clone()
+}
+
+fn effective_tone(tone: Tone) -> Option<Arc<[i16]>> {
+    custom_tone(tone).or_else(|| {
+        DISCORD_SOUND_SET
+            .load(Ordering::Relaxed)
+            .then(|| crate::sounds::load_discord_ring_pcm(tone == Tone::Incoming))
+            .flatten()
+    })
+}
+
 /// Plays a tone over and over until dropped.
 pub struct Ringer {
     stop: Arc<AtomicBool>,
@@ -67,8 +124,18 @@ pub struct Ringer {
 
 impl Ringer {
     /// Starts ringing on `speaker`, a device id as in [`crate::voice::State`],
-    /// or the default output.
+    /// or the default output, using any registered custom or Discord tone for `tone`.
     pub fn start(tone: Tone, speaker: Option<&str>) -> Result<Self> {
+        Self::start_with_custom(tone, speaker, effective_tone(tone))
+    }
+
+    /// Starts ringing using `custom_pcm` (48 kHz interleaved stereo) when
+    /// provided and non-empty, or the synthesized [`Tone`] pattern otherwise.
+    pub fn start_with_custom(
+        tone: Tone,
+        speaker: Option<&str>,
+        custom_pcm: Option<Arc<[i16]>>,
+    ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let speaker = speaker.map(str::to_owned);
@@ -84,7 +151,10 @@ impl Ringer {
                     Some(Duration::from_millis(100)),
                 );
                 match output {
-                    Ok(output) => play(&pattern(tone), output, &stopped),
+                    Ok(output) => match custom_pcm.filter(|pcm| pcm.len() >= 2) {
+                        Some(pcm) => play_pcm_loop(&pcm, output, &stopped),
+                        None => play(&pattern(tone), output, &stopped),
+                    },
                     Err(error) => tracing::warn!(
                         error = format!("{error:#}"),
                         "could not open the speakers to ring"
@@ -121,6 +191,22 @@ fn play(pattern: &[f32], mut output: Output<i16>, stop: &AtomicBool) {
     }
 }
 
+fn play_pcm_loop(pcm: &[i16], mut output: Output<i16>, stop: &AtomicBool) {
+    let aligned_len = pcm.len() - (pcm.len() % 2);
+    if aligned_len < 2 {
+        return;
+    }
+    for chunk in pcm[..aligned_len].chunks(CHUNK * 2).cycle() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Err(error) = output.write(chunk) {
+            tracing::warn!(error = format!("{error:#}"), "stopped ringing");
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,5 +226,21 @@ mod tests {
                 "{tone:?} ends quiet"
             );
         }
+    }
+
+    #[test]
+    fn custom_tone_registry_sets_and_clears_slots() {
+        let sample: Arc<[i16]> = Arc::from([100i16, -100, 200, -200]);
+        set_custom_tone(Tone::Incoming, Some(sample.clone()));
+        set_custom_tone(Tone::Outgoing, Some(sample.clone()));
+        assert!(custom_tone(Tone::Incoming).is_some());
+        assert!(custom_tone(Tone::Outgoing).is_some());
+
+        set_custom_tone(Tone::Incoming, None);
+        assert!(custom_tone(Tone::Incoming).is_none());
+        assert!(custom_tone(Tone::Outgoing).is_some());
+
+        set_custom_tone(Tone::Outgoing, None);
+        assert!(custom_tone(Tone::Outgoing).is_none());
     }
 }

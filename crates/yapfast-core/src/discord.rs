@@ -682,6 +682,7 @@ fn dm_room(snapshot: &Snapshot, dm: &Conversation, premium: u8, me: &str) -> Cha
         voice: false,
         encrypted: false,
         members: dm.people as u64,
+        user_limit: 0,
         unread: u64::from(dm.unread),
         mentions: dm.mentions,
         muted: dm.muted,
@@ -753,6 +754,71 @@ fn dm_room(snapshot: &Snapshot, dm: &Conversation, premium: u8, me: &str) -> Cha
 }
 
 /// A server's channels to list, in Discord's order, and the server.
+#[cfg(feature = "discord")]
+fn visible_channel_name(name: &str, hidden: bool) -> String {
+    if hidden && (name.is_empty() || name == "___hidden___") {
+        "no-access".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Role names permitted to view a hidden Discord channel, sorted highest role first.
+#[cfg(feature = "discord")]
+pub fn hidden_channel_allowed_roles(
+    snapshot: &yapfast_discord::service::Snapshot,
+    room_id: &str,
+) -> Vec<String> {
+    const VIEW_CHANNEL: u64 = 1 << 10;
+    const ADMINISTRATOR: u64 = 1 << 3;
+    let Some((guild_id, channel_id)) = parse_room(room_id) else {
+        return Vec::new();
+    };
+    let Some(server) = snapshot.servers.iter().find(|s| s.id == guild_id) else {
+        return Vec::new();
+    };
+    let Some(channel) = server.channel(channel_id) else {
+        return Vec::new();
+    };
+    let mut allowed: Vec<(i64, String)> = Vec::new();
+    for overwrite in channel.overwrites.iter() {
+        if !overwrite.member
+            && overwrite.id != server.id
+            && overwrite.allow & VIEW_CHANNEL != 0
+            && let Some(name) = server.role_names.get(&overwrite.id)
+            && !name.is_empty()
+        {
+            let position = server
+                .role_positions
+                .get(&overwrite.id)
+                .copied()
+                .unwrap_or_default();
+            allowed.push((position, name.clone()));
+        }
+    }
+    if allowed.is_empty() {
+        for (role_id, &perms) in server.roles.iter() {
+            if role_id != &server.id
+                && perms & ADMINISTRATOR != 0
+                && let Some(name) = server.role_names.get(role_id)
+                && !name.is_empty()
+            {
+                let position = server
+                    .role_positions
+                    .get(role_id)
+                    .copied()
+                    .unwrap_or_default();
+                allowed.push((position, name.clone()));
+            }
+        }
+    }
+    allowed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut names: Vec<String> = allowed.into_iter().map(|(_, n)| n).collect();
+    names.dedup();
+    names.truncate(8);
+    names
+}
+
 #[cfg(feature = "discord")]
 fn server_rooms(
     snapshot: &Snapshot,
@@ -850,12 +916,13 @@ fn server_rooms(
         let category = category
             .map(|category| category.name.clone())
             .unwrap_or_default();
+        let hidden = marks.access == Access::Hidden;
         rooms.push(if voice {
             ChatRoom {
                 id: id.clone(),
                 network: Network::Discord,
                 capabilities: Network::Discord.capabilities(),
-                name: channel.name.clone(),
+                name: visible_channel_name(&channel.name, hidden),
                 direct: false,
                 voice: true,
                 // Its chat isn't end-to-end encrypted, as no Discord
@@ -865,6 +932,7 @@ fn server_rooms(
                     .voice
                     .get(&channel.id)
                     .map_or(0, |members| members.len() as u64),
+                user_limit: channel.user_limit,
                 unread: u64::from(marks.unread),
                 mentions: marks.mentions,
                 muted: marks.muted,
@@ -908,7 +976,7 @@ fn server_rooms(
                 id: id.clone(),
                 network: Network::Discord,
                 capabilities: Network::Discord.capabilities(),
-                name: channel.name.clone(),
+                name: visible_channel_name(&channel.name, hidden),
                 direct: false,
                 voice: false,
                 // Discord messages aren't end-to-end encrypted.
@@ -919,6 +987,7 @@ fn server_rooms(
                     .as_ref()
                     .filter(|(listed, _)| *listed == channel.id)
                     .map_or(0, |(_, count)| *count),
+                user_limit: 0,
                 unread: u64::from(marks.unread),
                 mentions: marks.mentions,
                 // Muted itself or through its category.
@@ -1072,6 +1141,7 @@ fn thread_room(
         encrypted: false,
         // Its member list is its channel's.
         members: 0,
+        user_limit: 0,
         unread: u64::from(thread.marks.unread),
         mentions: thread.marks.mentions,
         muted: thread.marks.muted,
@@ -1769,6 +1839,12 @@ async fn download(
                     if external_proxy {
                         tokio::time::sleep(Duration::from_millis(1200 * u64::from(tries))).await;
                     }
+                    continue;
+                } else if external_proxy && !retryable && tries == 1 {
+                    // Give Discord's media proxy one short retry on a cold first miss
+                    // before permanently blacklisting the cover URL.
+                    drop(turn);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
                 } else {
                     return Err(!retryable);

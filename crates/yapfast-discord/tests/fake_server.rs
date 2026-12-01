@@ -416,6 +416,34 @@ async fn a_running_av1_stream_recovers_when_keyframes_stop() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn rewatch_resets_existing_watch_without_spurious_stream_ended() {
+    let fixture =
+        Fixture::start("rewatch_resets_existing_watch_without_spurious_stream_ended").await;
+    let (_assigned, _call) = join_lounge(&fixture, Arc::new(Dropping::default())).await;
+    let bob = stream::key(&fixture.guild, &fixture.lounge, &fixture.bob);
+    let _first = fixture.discord.watch(&bob).await.unwrap();
+    let mut live = fixture.discord.voice_live();
+    let second = fixture.discord.rewatch(&bob).await.unwrap();
+    assert_eq!(second.stream_key, bob);
+    while let Ok(event) = live.try_recv() {
+        assert!(
+            !matches!(event, Live::StreamEnded { ref stream_key, .. } if stream_key == &bob),
+            "rewatch must swallow its own op 19 STREAM_DELETE echo: {event:?}"
+        );
+    }
+    tokio::task::spawn_blocking(move || {
+        let receiver = StreamReceiver::start(second, vec![Codec::H264, Codec::Vp8]).unwrap();
+        let frame = receiver
+            .next(WAIT)
+            .expect("rewatched stream delivers frames");
+        assert!(frame.keyframe);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
 async fn a_running_av1_stream_keeps_video_after_loss_before_keyframes() {
     let fixture =
         Fixture::start("a_running_av1_stream_keeps_video_after_loss_before_keyframes").await;
@@ -1550,6 +1578,127 @@ async fn plays_through_rpc(discord: &Discord, server: &str, directory: &std::pat
         "SoundCloud SMTC+RPC cold fast cover to gateway fixture: {} ms",
         fast_cold.elapsed().as_millis()
     );
+
+    // Full real-world switch: SMTC arrives with duration_ms=0, then real duration at +60ms,
+    // delayed RPC SET_ACTIVITY at +150ms, and 200ms /external-assets -> MUST cost EXACTLY 1 OP 3
+    // with full title + timeline + cover, confirmed back via SESSIONS_REPLACE!
+    let _ = control(server, "POST", "/_control/presence-history", "");
+    let switch_t0 = std::time::Instant::now();
+    let single_cover = "mp:external/fixture/https/example.com/delayed-200ms.png";
+    discord.set_music_playback(Some(yapfast_discord::own_activity::MusicPlayback {
+        soundcloud_source: true,
+        title: "Single Slot Track".into(),
+        artist: "One Shot".into(),
+        duration_ms: 0,
+        position_ms: 0,
+        start_ms: Some(1_800_000_000_000),
+    }));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    discord.set_music_playback(Some(yapfast_discord::own_activity::MusicPlayback {
+        soundcloud_source: true,
+        title: "Single Slot Track".into(),
+        artist: "One Shot".into(),
+        duration_ms: 180_000,
+        position_ms: 0,
+        start_ms: Some(1_800_000_000_000),
+    }));
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    send(
+        &mut music,
+        1,
+        send_track(json!({
+            "type": 2,
+            "details": "Single Slot Track",
+            "state": "One Shot",
+            "assets": {"large_image": "https://example.com/delayed-200ms.png", "small_image": ""}
+        })),
+    )
+    .await;
+    receive(&mut music).await;
+    presence_where(server, |p| {
+        shows(p, "Single Slot Track", Some(single_cover))
+            && p["activities"].as_array().is_some_and(|a| {
+                a.iter().any(|card| {
+                    card["details"] == "Single Slot Track"
+                        && card["timestamps"]["start"] == 1_800_000_000_000_u64
+                        && card["timestamps"]["end"] == 1_800_000_180_000_u64
+                })
+            })
+    })
+    .await;
+    snapshot_where(discord, |snapshot| {
+        snapshot.presence_preview.server_confirmed
+            && !snapshot.presence_preview.pending
+            && snapshot.presence_preview.sent.as_ref().is_some_and(|card| {
+                card.details.as_deref() == Some("Single Slot Track")
+                    && card
+                        .large_image
+                        .as_deref()
+                        .is_some_and(|url| url.ends_with("/delayed-200ms.png"))
+            })
+    })
+    .await;
+    let switch_history: Vec<Value> =
+        serde_json::from_str(&control(server, "GET", "/_control/presence-history", "")).unwrap();
+    assert_eq!(
+        switch_history.len(),
+        1,
+        "SMTC(dur=0 -> real) + delayed RPC(150ms) + external-assets(200ms) must cost EXACTLY 1 OP 3, got {}: {switch_history:?}",
+        switch_history.len()
+    );
+    eprintln!(
+        "SoundCloud full single-OP3 switch (SMTC dur=0->real + RPC + 200ms cover + SESSIONS_REPLACE): {} ms",
+        switch_t0.elapsed().as_millis()
+    );
+
+    // Pause with RPC clear followed 120ms later by SMTC Paused -> MUST cost 1 OP 3 with NO false clear!
+    let _ = control(server, "POST", "/_control/presence-history", "");
+    send(
+        &mut music,
+        1,
+        json!({"cmd":"SET_ACTIVITY","nonce":"single-pause-clear","args":{"pid":46}}),
+    )
+    .await;
+    receive(&mut music).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    discord.set_music_playback(Some(yapfast_discord::own_activity::MusicPlayback {
+        soundcloud_source: true,
+        title: "Single Slot Track".into(),
+        artist: "One Shot".into(),
+        duration_ms: 180_000,
+        position_ms: 33_000,
+        start_ms: None,
+    }));
+    presence_where(server, |p| {
+        p["activities"].as_array().is_some_and(|a| {
+            a.iter().any(|card| {
+                card["details"] == "Single Slot Track"
+                    && card["state"] == "Paused on 0:33"
+                    && card.get("timestamps").is_none()
+                    && card["assets"]["large_image"] == single_cover
+            })
+        })
+    })
+    .await;
+    snapshot_where(discord, |snapshot| {
+        snapshot.presence_preview.server_confirmed
+            && !snapshot.presence_preview.pending
+            && snapshot
+                .presence_preview
+                .sent
+                .as_ref()
+                .is_some_and(|card| card.state.as_deref() == Some("Paused on 0:33"))
+    })
+    .await;
+    let pause_history: Vec<Value> =
+        serde_json::from_str(&control(server, "GET", "/_control/presence-history", "")).unwrap();
+    assert_eq!(
+        pause_history.len(),
+        1,
+        "120ms SoundCloud pause must cost 1 OP 3 with no false clear, got {}: {pause_history:?}",
+        pause_history.len()
+    );
+
     send(
         &mut music,
         1,
@@ -3450,6 +3599,47 @@ async fn group_dm_search_scopes_participants_and_resolves_duplicate_names() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn paginated_server_search_fetches_direct_offsets_and_rejects_out_of_range() {
+    let Fixture {
+        _fake,
+        discord,
+        server,
+        snapshot,
+        ..
+    } = Fixture::start("paginated_server_search_fetches_direct_offsets_and_rejects_out_of_range")
+        .await;
+    let guild = snapshot.servers[0].id.clone();
+    control(
+        server,
+        "POST",
+        "/_control/seed-search?count=60&token=pagecheck",
+        "",
+    );
+
+    // Page 1 (offset 0): strictly <= 25 hits, total = 60, newest first (#60..=#36).
+    let p1 = discord.search(&guild, None, "pagecheck", 0).await.unwrap();
+    assert_eq!(p1.total, 60);
+    assert_eq!(p1.messages.len(), 25);
+    assert_eq!(p1.messages[0].content, "pagecheck #60");
+
+    // Direct jump to page 3 (offset 50) without fetching page 2: returns remaining 10 (#10..=#1).
+    let p3 = discord.search(&guild, None, "pagecheck", 50).await.unwrap();
+    assert_eq!(p3.total, 60);
+    assert_eq!(p3.messages.len(), 10);
+    assert_eq!(p3.messages[0].content, "pagecheck #10");
+    assert_eq!(p3.messages[9].content, "pagecheck #1");
+
+    // Offset past Discord's 9975 limit fails cleanly.
+    assert!(
+        discord
+            .search(&guild, None, "pagecheck", 10_000)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
 async fn makes_group_dms_and_answers_requests() {
     let Fixture {
         _fake,
@@ -4010,12 +4200,13 @@ async fn calls_and_goes_live() {
     assert!(frames.iter().all(|frame| frame.0 == Codec::H264));
     stream_codec(server, "vp8");
     discord.end_stream(&bob_stream);
-    let reason = live_where(&mut live, |event| match event {
-        Live::StreamEnded { stream_key, reason } if stream_key == bob_stream => Some(reason),
-        _ => None,
-    })
-    .await;
-    assert_eq!(reason.as_deref(), Some("user_requested"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while let Ok(event) = live.try_recv() {
+        assert!(
+            !matches!(event, Live::StreamEnded { ref stream_key, .. } if stream_key == &bob_stream),
+            "end_stream must swallow its own op 19 STREAM_DELETE echo: {event:?}"
+        );
+    }
 
     let mine = discord.go_live(&guild, &lounge).await.unwrap();
     assert_eq!(
@@ -8452,4 +8643,379 @@ async fn report_message_thread_starter_targets_parent_message() {
     let entry = &recorded["reports"][0];
     assert_eq!(entry["channel_id"], general);
     assert_eq!(entry["message_id"], welcome.id);
+}
+
+#[tokio::test]
+#[ignore = "needs testing/fake_discord.ts; run scripts/test-fake-discord"]
+async fn official_discord_safety_notices() {
+    let fixture = Fixture::start("official_discord_safety_notices").await;
+    let discord = &fixture.discord;
+    let server = fixture.server;
+
+    post_control(server, "/_control/official-notice", "");
+    let snapshot = snapshot_where(discord, |s| s.conversations.iter().any(|dm| dm.official)).await;
+    let dm = snapshot
+        .conversations
+        .iter()
+        .find(|dm| dm.official)
+        .expect("official Discord DM in conversations");
+    assert!(!dm.empty, "official DM must never show Wave empty state");
+    assert!(
+        !dm.request,
+        "official DM must never become a message request"
+    );
+    assert!(!dm.spam, "official DM must never become spam");
+
+    let page = discord
+        .history(PRIVATE, &dm.id, Span::Latest)
+        .await
+        .unwrap();
+    assert_eq!(page.messages.len(), 4);
+    assert!(page.messages.iter().any(|m| {
+        m.embeds
+            .iter()
+            .any(|e| e.title.as_deref() == Some("Account warning"))
+    }));
+    assert!(page.messages.iter().any(|m| {
+        m.embeds
+            .iter()
+            .any(|e| e.title.as_deref() == Some("Temporary chat restriction"))
+    }));
+    assert!(page.messages.iter().any(|m| {
+        m.embeds
+            .iter()
+            .any(|e| e.title.as_deref() == Some("Safety update"))
+    }));
+    assert!(page.messages.iter().any(|m| {
+        m.components.iter().any(|card| {
+            card.rows.iter().any(|row| {
+                matches!(
+                    row,
+                    yapfast_discord::components::Row::Text { text, .. }
+                        if text.contains("Notice Status")
+                )
+            })
+        })
+    }));
+}
+
+#[tokio::test]
+#[ignore = "needs testing/fake_discord.ts; run scripts/test-fake-discord"]
+async fn send_refusal_keeps_session_online() {
+    use yapfast_discord::api::{
+        AUTOMOD_BLOCKED, SEND_MESSAGES_TEMPORARILY_DISABLED, VERIFY_ACCOUNT, code, discord_message,
+    };
+
+    let fixture = Fixture::start("send_refusal_keeps_session_online").await;
+    let discord = &fixture.discord;
+    let server = fixture.server;
+    let guild = fixture.guild.as_str();
+    let general = fixture.general.as_str();
+    let _snapshot = snapshot_where(discord, |s| !s.servers.is_empty()).await;
+
+    let cases = [
+        (
+            403,
+            Some(SEND_MESSAGES_TEMPORARILY_DISABLED),
+            "Temporarily restricted from sending messages.",
+        ),
+        (
+            403,
+            Some(VERIFY_ACCOUNT),
+            "You need to verify your account.",
+        ),
+        (400, Some(AUTOMOD_BLOCKED), "Blocked by AutoMod filter."),
+        (403, None, "Channel prohibits external links."),
+    ];
+    for (index, (status, expected_code, message)) in cases.iter().enumerate() {
+        let payload = serde_json::json!({
+            "status": status,
+            "code": expected_code,
+            "message": message,
+        })
+        .to_string();
+        post_control(server, "/_control/send-refusal", &payload);
+        let nonce = format!("refuse-{index}");
+        let err = discord
+            .send(guild, general, "hello", sending(&nonce, None), vec![])
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), *expected_code);
+        assert_eq!(discord_message(&err), Some(*message));
+        assert_eq!(discord.snapshots().borrow().status, Status::Online);
+    }
+
+    post_control(server, "/_control/send-refusal", "");
+    let sent = discord
+        .send(
+            guild,
+            general,
+            "all clear",
+            sending("refuse-ok", None),
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.content, "all clear");
+    assert_eq!(discord.snapshots().borrow().status, Status::Online);
+
+    let with_action_expiry = serde_json::json!({
+        "hub": {
+            "account_standing": {"state": 400},
+            "classifications": [{
+                "id": "c2",
+                "description": "Temporary chat ban.",
+                "appeal_status": {"status": 0},
+                "actions": [{
+                    "id": "a2",
+                    "action_type": 1,
+                    "descriptions": ["Blocked for 24 hours."],
+                    "expires_at": "2099-01-02T00:00:00Z"
+                }]
+            }]
+        }
+    })
+    .to_string();
+    post_control(server, "/_control/safety-hub", &with_action_expiry);
+    discord.refresh_safety_hub().await;
+    let updated = snapshot_where(discord, |s| {
+        s.restriction
+            .as_ref()
+            .is_some_and(|r| r.expires_at_ms.is_some())
+    })
+    .await;
+    let updated = updated.restriction.as_ref().unwrap();
+    assert_eq!(
+        updated.kind,
+        yapfast_discord::safety::RestrictionKind::Suspended
+    );
+    assert_eq!(updated.reason.as_deref(), Some("Blocked for 24 hours."));
+    assert!(updated.expires_at_ms.is_some());
+}
+
+#[tokio::test]
+#[ignore = "needs testing/fake_discord.ts; run scripts/test-fake-discord"]
+async fn safety_hub_and_user_flags_restriction() {
+    use yapfast_discord::safety::{HAS_UNREAD_URGENT_MESSAGES, RestrictionKind};
+
+    let fixture = Fixture::start("safety_hub_and_user_flags_restriction").await;
+    let discord = &fixture.discord;
+    let server = fixture.server;
+    let _snapshot = snapshot_where(discord, |s| !s.servers.is_empty()).await;
+
+    // 90-day classification retention (`max_expiration_time`) without action expiry
+    // must NOT be presented as a countdown timer.
+    let no_action_expiry = serde_json::json!({
+        "flags": HAS_UNREAD_URGENT_MESSAGES,
+        "hub": {
+            "account_standing": {"state": 300},
+            "classifications": [{
+                "id": "c1",
+                "description": "Account standing limited.",
+                "max_expiration_time": "2099-03-01T00:00:00Z",
+                "appeal_status": {"status": 0},
+                "actions": [{"id": "a1", "action_type": 9, "descriptions": ["Messaging limited."]}]
+            }]
+        }
+    })
+    .to_string();
+    post_control(server, "/_control/safety-hub", &no_action_expiry);
+    let snapshot = snapshot_where(discord, |s| {
+        s.restriction
+            .as_ref()
+            .and_then(|r| r.reason.as_deref())
+            .is_some()
+    })
+    .await;
+    let restriction = snapshot.restriction.as_ref().unwrap();
+    assert_eq!(restriction.kind, RestrictionKind::LimitedAccess);
+    assert_eq!(restriction.reason.as_deref(), Some("Messaging limited."));
+    assert_eq!(restriction.expires_at_ms, None);
+}
+
+#[tokio::test]
+#[ignore = "needs testing/fake_discord.ts; run scripts/test-fake-discord"]
+async fn multi_account_alice_and_bob_sessions() {
+    let fixture = Fixture::start("multi_account_alice_and_bob_sessions").await;
+    let alice_snapshot = snapshot_where(&fixture.discord, |s| !s.servers.is_empty()).await;
+    assert_eq!(
+        alice_snapshot.user_id.as_deref(),
+        Some("1400000000000000001")
+    );
+    assert_eq!(
+        alice_snapshot.account.as_ref().map(|a| a.username.as_str()),
+        Some("alice")
+    );
+
+    // Connect secondary account Bob using BOB_TOKEN against the same fake server
+    // and verify GET /users/@me + Gateway READY isolate Bob's servers cleanly.
+    let bob_api = yapfast_discord::api::Api::new("yapfast-test-token-bob".into()).unwrap();
+    let bob_user = bob_api.me().await.unwrap();
+    assert_eq!(bob_user.id, "1400000000000000002");
+    assert_eq!(bob_user.username, "bob");
+
+    yapfast_discord::cache::set_account(Some(&bob_user.id));
+    let bob_discord = Discord::start("yapfast-test-token-bob".into()).unwrap();
+    let bob_snapshot = snapshot_where(&bob_discord, |s| !s.servers.is_empty()).await;
+    assert_eq!(bob_snapshot.user_id.as_deref(), Some("1400000000000000002"));
+    assert!(
+        bob_snapshot
+            .servers
+            .iter()
+            .any(|srv| srv.name == "Bob's Workshop")
+    );
+    assert!(!bob_snapshot.servers.iter().any(|srv| srv.name == "Server"));
+    drop(bob_discord);
+
+    // Switching back to Alice's token restores Alice's server list cleanly.
+    yapfast_discord::cache::set_account(Some("1400000000000000001"));
+    let alice_again = Discord::start(client::TEST_TOKEN.into()).unwrap();
+    let alice_again_snap = snapshot_where(&alice_again, |s| !s.servers.is_empty()).await;
+    assert_eq!(
+        alice_again_snap.user_id.as_deref(),
+        Some("1400000000000000001")
+    );
+    assert!(
+        alice_again_snap
+            .servers
+            .iter()
+            .any(|srv| srv.name == "Server")
+    );
+    yapfast_discord::cache::set_account(None);
+}
+
+#[tokio::test]
+#[ignore = "needs testing/fake_discord.ts; run scripts/test-fake-discord"]
+async fn connects_to_fake_discord_through_http_proxy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    struct ResetProxy;
+    impl Drop for ResetProxy {
+        fn drop(&mut self) {
+            yapfast_discord::net::set_proxy(None);
+        }
+    }
+    let _reset = ResetProxy;
+
+    let fixture = Fixture::start("connects_to_fake_discord_through_http_proxy").await;
+    let connect_count = Arc::new(AtomicUsize::new(0));
+    let http_count = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+
+    let connects = connect_count.clone();
+    let https = http_count.clone();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let connects = connects.clone();
+            let https = https.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if client.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    head.push(byte[0]);
+                    if head.len() > 16 * 1024 {
+                        return;
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let mut lines = head_str.split("\r\n");
+                let first = lines.next().unwrap_or_default();
+                let mut parts = first.split_whitespace();
+                let (method, target) = (
+                    parts.next().unwrap_or_default(),
+                    parts.next().unwrap_or_default(),
+                );
+                if method == "CONNECT" {
+                    connects.fetch_add(1, Ordering::Relaxed);
+                    let Ok(mut server) = TcpStream::connect(target).await else {
+                        return;
+                    };
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                } else if let Ok(url) = url::Url::parse(target) {
+                    https.fetch_add(1, Ordering::Relaxed);
+                    let host = url.host_str().unwrap_or("127.0.0.1");
+                    let port = url.port_or_known_default().unwrap_or(80);
+                    let Ok(mut server) = TcpStream::connect((host, port)).await else {
+                        return;
+                    };
+                    let mut path = url.path().to_owned();
+                    if let Some(q) = url.query() {
+                        path.push('?');
+                        path.push_str(q);
+                    }
+                    let mut out = format!("{method} {path} HTTP/1.1\r\n");
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                            if k.eq_ignore_ascii_case("proxy-connection")
+                                || k.eq_ignore_ascii_case("connection")
+                            {
+                                continue;
+                            }
+                        }
+                        out.push_str(line);
+                        out.push_str("\r\n");
+                    }
+                    out.push_str("Connection: close\r\n\r\n");
+                    if server.write_all(out.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        if client.read_exact(&mut body).await.is_err()
+                            || server.write_all(&body).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let _ = server.flush().await;
+                    let _ = tokio::io::copy(&mut server, &mut client).await;
+                }
+            });
+        }
+    });
+
+    let proxy = yapfast_discord::net::Proxy::parse(&format!("http://{proxy_addr}")).unwrap();
+    yapfast_discord::net::set_proxy(Some(proxy));
+    let api = yapfast_discord::api::Api::new(client::TEST_TOKEN.into()).unwrap();
+    let me = api.me().await.unwrap();
+    assert_eq!(me.id, "1400000000000000001");
+    let proxied = Discord::start(client::TEST_TOKEN.into()).unwrap();
+    let snap = snapshot_where(&proxied, |s| s.user_id.is_some() && !s.servers.is_empty()).await;
+    assert_eq!(snap.user_id.as_deref(), Some("1400000000000000001"));
+    assert!(
+        http_count.load(Ordering::Relaxed) >= 1,
+        "expected HTTP requests through proxy, saw {}",
+        http_count.load(Ordering::Relaxed)
+    );
+    assert!(
+        connect_count.load(Ordering::Relaxed) >= 1,
+        "expected WebSocket CONNECT tunnels through proxy, saw {}",
+        connect_count.load(Ordering::Relaxed)
+    );
+
+    drop(proxied);
+    proxy_task.abort();
+    drop(fixture);
 }

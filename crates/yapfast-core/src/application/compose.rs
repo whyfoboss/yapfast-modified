@@ -90,6 +90,14 @@ impl Application {
             return vec![];
         }
         self.state.drafts.insert(id.clone(), body.clone());
+        if self
+            .state
+            .composer_error
+            .as_ref()
+            .is_some_and(|(room, _)| room == &id)
+        {
+            self.state.composer_error = None;
+        }
         // An edit's text is not a new message; the saved draft stays as it was.
         if self.state.preview || matches!(self.state.compose.get(&id), Some(Compose::Edit { .. })) {
             vec![]
@@ -119,6 +127,7 @@ impl Application {
             item,
             author: message.author.clone(),
             body: chat::plain_snippet(&message.body),
+            attachment: chat::reply_attachment_of_message(message),
             ping: self.state.reply_ping,
         };
         if let Some(Compose::Edit { draft, .. }) = self.state.compose.insert(id.clone(), reply) {
@@ -296,7 +305,11 @@ impl Application {
                         own: true,
                         reply: match compose {
                             Some(Compose::Reply {
-                                item, author, body, ..
+                                item,
+                                author,
+                                body,
+                                attachment,
+                                ..
                             }) => Some(Reply {
                                 author,
                                 avatar: self
@@ -309,6 +322,7 @@ impl Application {
                                     .and_then(|original| original.color),
                                 body,
                                 item: Some(item),
+                                attachment,
                             }),
                             _ => None,
                         },
@@ -323,6 +337,14 @@ impl Application {
         }
         self.state.sending = Some(id.clone());
         self.state.notice = None;
+        if self
+            .state
+            .composer_error
+            .as_ref()
+            .is_some_and(|(room, _)| room == &id)
+        {
+            self.state.composer_error = None;
+        }
         self.state.mention_query = None;
         self.sent_draft = Some(draft);
         match compose {

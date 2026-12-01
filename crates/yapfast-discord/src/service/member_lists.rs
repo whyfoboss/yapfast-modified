@@ -54,6 +54,9 @@ pub(super) struct MemberLists {
     /// This account's presence as it last told Discord, which its row
     /// shows: Discord lists it online even while it's invisible.
     own: Presence,
+    /// This account's confirmed activities and subline from Discord's sessions.
+    own_activities: Option<crate::activity::Activities>,
+    own_activity: Option<String>,
 }
 
 impl MemberLists {
@@ -82,13 +85,23 @@ impl MemberLists {
             subscribed_ranges: HashMap::new(),
             stale: Box::pin(tokio::time::sleep(LIST_FRESH)),
             own,
+            own_activities: None,
+            own_activity: None,
         }
     }
 
-    /// Shows this account's row with the presence it just told Discord.
-    pub(super) fn own_presence(&mut self, tracker: &Tracker, presence: Presence) {
-        if self.own != presence {
-            self.own = presence;
+    /// Shows this account's row with the presence Discord confirmed for this account.
+    pub(super) fn own_presence(&mut self, tracker: &Tracker, presence: &Value) {
+        let status = Presence::parse(presence);
+        let activities = presence.get("activities").map(crate::activity::activities);
+        let activity = presence
+            .get("activities")
+            .and_then(crate::member_list::activity);
+        if self.own != status || self.own_activities != activities || self.own_activity != activity
+        {
+            self.own = status;
+            self.own_activities = activities;
+            self.own_activity = activity;
             self.publish(tracker);
             self.publish_group(tracker);
         }
@@ -445,6 +458,10 @@ impl MemberLists {
     fn show_own(&self, members: &mut [ListedMember], me: &str) {
         if let Some(member) = members.iter_mut().find(|member| member.user_id == me) {
             member.presence = self.own;
+            if let Some(activities) = &self.own_activities {
+                member.activities = activities.clone();
+                member.activity = self.own_activity.clone();
+            }
         }
     }
 
@@ -666,7 +683,7 @@ mod tests {
             _ => panic!("no member list"),
         };
         assert_eq!(presence(), Presence::Offline);
-        lists.own_presence(&tracker, Presence::Idle);
+        lists.own_presence(&tracker, &json!({"status": "idle"}));
         assert_eq!(presence(), Presence::Idle);
     }
 

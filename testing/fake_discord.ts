@@ -314,6 +314,11 @@
 // POST /_control/bob-away makes Bob idle with a custom status,
 // /_control/bob-mobile puts him online on his phone alone, and
 // /_control/bob-offline takes him offline.
+// POST /_control/official-notice posts synthetic Discord system notices (safety
+// embeds, type 44, and Label/Container v2 components) to Discord's official DM
+// (`643945264868098049`); POST /_control/send-refusal sets or clears an error
+// returned by POST /channels/{id}/messages; POST /_control/safety-hub sets
+// GET /safety-hub/@me and dispatches USER_UPDATE flags.
 // Alice has the Crew role, which only she has. `--unread N` sets how many of
 // #general's newest messages she hasn't read (default 5). POST
 // /_control/mentions makes Bob mention her in #general every way Discord
@@ -388,13 +393,23 @@ const env = args.env ? await readEnv(args.env) : undefined;
 let world: World | undefined;
 
 const TOKEN = "yapfast-test-token";
+const BOB_TOKEN = "yapfast-test-token-bob";
 // The login the API and gateway take, which POST /_control/refresh-token
 // changes through the next READY.
 let apiToken = TOKEN;
 let refreshingTo: string | null = null;
+
+function tokenOwner(auth: string | null | undefined): "alice" | "bob" | null {
+  if (auth === apiToken) return "alice";
+  if (auth === BOB_TOKEN) return "bob";
+  return null;
+}
 /** Whether Alice has Nitro: `--nitro`, or POST /_control/nitro, with ?off
  *  to take it away again, which tells her session with USER_UPDATE. */
 let nitro = args.nitro;
+let aliceFlags = 0;
+let sendRefusal: { status: number; body: Record<string, unknown> } | null = null;
+let safetyHubPayload: unknown = { account_standing: { state: 100 }, classifications: [] };
 const DISCORD_EPOCH = 1_420_070_400_000n;
 const HEARTBEAT_INTERVAL = 41_250;
 const CHAT_INTERVAL = 2_000;
@@ -666,6 +681,7 @@ let settings = Buffer.from(
 ).toString("base64");
 // The presence Alice's session last sent, if any.
 let alicePresence: unknown = null;
+let alicePresenceHistory: unknown[] = [];
 
 const HISTORY_START = Date.UTC(2026, 9, 1, 9, 0, 0);
 const JOINED_AT = "2026-09-01T09:00:00.000000+00:00";
@@ -2151,6 +2167,8 @@ type SocketData = {
    *  once `zlibStarted`. */
   zlib?: boolean;
   zlibStarted?: boolean;
+  /** True when the socket identified as secondary user Bob (`BOB_TOKEN`). */
+  isBob?: boolean;
   /** A remote login: the client's key, the nonce it must prove, and the code. */
   remoteAuth?: { key?: CryptoKey; nonce?: Uint8Array; fingerprint?: string; scanned?: boolean; timer?: Timer };
 };
@@ -2814,7 +2832,7 @@ if (args.folders && !env) {
   settings = Buffer.concat([Buffer.from(settings, "base64"), protoBytes(14, folders)]).toString("base64");
 }
 
-function ready(ws: Socket) {
+function ready(ws: Socket, initialPresence?: any) {
   const { user: _, ...alice } = member(users.alice);
   const own = (guild: string) => {
     const { user: _, ...mine } = memberIn(guild, users.alice);
@@ -2828,7 +2846,7 @@ function ready(ws: Socket) {
       verified: true,
       mfa_enabled: serverSettings.alice_mfa,
       premium_type: nitro ? 2 : 0,
-      flags: 0,
+      flags: aliceFlags,
       bot: false,
       phone: null,
       locale: "en-US",
@@ -2869,8 +2887,10 @@ function ready(ws: Socket) {
     sessions: [
       {
         session_id: ws.data.session,
-        status: "online",
-        activities: [],
+        status: initialPresence?.status ?? "online",
+        activities: Array.isArray(initialPresence?.activities)
+          ? initialPresence.activities
+          : [],
         client_info: { client: "web", os: "linux", version: 0 },
       },
     ],
@@ -2889,7 +2909,123 @@ function ready(ws: Socket) {
   };
 }
 
-function readySupplemental() {
+function bobReady(ws: Socket) {
+  const { user: _, ...bob } = member(users.bob);
+  const bobGuildId = "1400000000000000200";
+  const bobChannelId = "1400000000000000201";
+  return {
+    v: 9,
+    user: {
+      ...wireUser(users.bob),
+      email: "bob@example.org",
+      verified: true,
+      mfa_enabled: false,
+      premium_type: 0,
+      flags: 0,
+      bot: false,
+      phone: null,
+      locale: "en-US",
+      nsfw_allowed: true,
+    },
+    users: [users.alice, users.carol].map(wireUser),
+    guilds: [
+      {
+        id: bobGuildId,
+        properties: {
+          name: "Bob's Workshop",
+          icon: null,
+          banner: null,
+          splash: null,
+          owner_id: users.bob.id,
+          verification_level: 0,
+          default_message_notifications: 0,
+          explicit_content_filter: 0,
+          premium_tier: 0,
+          premium_subscription_count: 0,
+          features: [],
+        },
+        roles: [
+          {
+            id: bobGuildId,
+            name: "@everyone",
+            color: 0,
+            hoist: false,
+            position: 0,
+            permissions: String(0x0000000000000400n | 0x0000000000000800n | 0x0000000000010000n),
+            managed: false,
+            mentionable: false,
+          },
+        ],
+        channels: [
+          {
+            id: bobChannelId,
+            type: 0,
+            guild_id: bobGuildId,
+            name: "workshop-chat",
+            position: 0,
+            parent_id: null,
+            topic: "Bob's own workshop channel",
+            permission_overwrites: [],
+          },
+        ],
+        threads: [],
+        emojis: [],
+        stickers: [],
+        member_count: 1,
+      },
+    ],
+    merged_members: [[bob]],
+    read_state: { entries: [], partial: false, version: 1 },
+    user_guild_settings: { entries: [], partial: false, version: 1 },
+    private_channels: [
+      {
+        id: DM_BOB,
+        type: 1,
+        recipient_ids: [ALICE],
+        last_message_id: null,
+      },
+    ],
+    relationships: [{ id: ALICE, type: 1, user_id: ALICE, nickname: null }],
+    connected_accounts: [],
+    guild_join_requests: [],
+    experiments: [],
+    guild_experiments: [],
+    sessions: [
+      {
+        session_id: ws.data.session,
+        status: "online",
+        activities: [],
+        client_info: { client: "web", os: "linux", version: 0 },
+      },
+    ],
+    session_id: ws.data.session,
+    session_type: "normal",
+    resume_gateway_url: `${ws.data.origin.replace(/^http/, "ws")}`,
+    auth_session_id_hash: "fake-bob",
+    country_code: "US",
+    analytics_token: "fake",
+    api_code_version: 1,
+    notification_settings: { flags: 0 },
+    consents: { personalization: { consented: false } },
+    tutorial: null,
+    auth: {},
+  };
+}
+
+function readySupplemental(ws?: Socket) {
+  if (ws?.data.isBob) {
+    return {
+      guilds: [{ id: "1400000000000000200", voice_states: [], embedded_activities: [], activity_instances: [] }],
+      merged_members: [[]],
+      merged_presences: {
+        guilds: [[]],
+        friends: [{ user_id: ALICE, status: "online", activities: [] }],
+      },
+      lazy_private_channels: [],
+      disclose: [],
+      game_invites: [],
+    };
+  }
   if (world) return envReadySupplemental(world);
   const inServer = [...voice].filter(([, state]) => state.guild === GUILD);
   const inVoice = inServer.map(([id]) => id);
@@ -3200,23 +3336,30 @@ function gatewayMessage(ws: Socket, text: string) {
       send(ws, 11, null);
       break;
     case 2: // Identify
-      if (d.token !== apiToken) {
+      const owner = tokenOwner(d.token);
+      if (!owner) {
         console.error("gateway: identify with an unexpected token; closing");
         ws.close(4004, "Authentication failed.");
         return;
       }
+      ws.data.isBob = owner === "bob";
       ws.data.identified = true;
       sessionCounts.identifies++;
       const greet = () => {
         if (ws.readyState !== 1) return;
+        if (ws.data.isBob) {
+          send(ws, 0, bobReady(ws), "READY");
+          send(ws, 0, readySupplemental(ws), "READY_SUPPLEMENTAL");
+          return;
+        }
         if (refreshingTo) {
           apiToken = refreshingTo;
           refreshingTo = null;
-          send(ws, 0, { ...ready(ws), auth_token: apiToken }, "READY");
+          send(ws, 0, { ...ready(ws, d.presence), auth_token: apiToken }, "READY");
         } else {
-          send(ws, 0, ready(ws), "READY");
+          send(ws, 0, ready(ws, d.presence), "READY");
         }
-        send(ws, 0, readySupplemental(), "READY_SUPPLEMENTAL");
+        send(ws, 0, readySupplemental(ws), "READY_SUPPLEMENTAL");
         // Calls going on, as Yapfast's capabilities ask.
         for (const channel of calls.keys()) send(ws, 0, wireCall(channel), "CALL_CREATE");
       };
@@ -3230,8 +3373,9 @@ function gatewayMessage(ws: Socket, text: string) {
       // allow the handoff directly from that connection as well as parked.
       const previous = [...sockets].find(other => other !== ws && other.data.identified && other.data.session === d.session_id);
       const session = parked.get(d.session_id) ?? (previous ? { sequence: previous.data.sequence, missed: [] } : undefined);
-      if (d.token !== apiToken || !session || d.seq !== session.sequence) {
-        console.error(`gateway: can't resume ${d.session_id} at ${d.seq} (parked sequence ${session?.sequence}, token matches: ${d.token === apiToken})`);
+      const resumeOwner = tokenOwner(d.token);
+      if (!resumeOwner || !session || d.seq !== session.sequence) {
+        console.error(`gateway: can't resume ${d.session_id} at ${d.seq} (parked sequence ${session?.sequence}, token matches: ${!!resumeOwner})`);
         send(ws, 9, false);
         return;
       }
@@ -3251,7 +3395,24 @@ function gatewayMessage(ws: Socket, text: string) {
     }
     case 3: // Presence
       alicePresence = d;
+      alicePresenceHistory.push(d);
+      if (alicePresenceHistory.length > 64) alicePresenceHistory.shift();
       console.log(`gateway: presence ${JSON.stringify(d)}`);
+      if (!ws.data.isBob && ws.data.identified) {
+        const sessions = [
+          {
+            session_id: ws.data.session,
+            status: d?.status ?? "online",
+            activities: Array.isArray(d?.activities) ? d.activities : [],
+            client_info: { client: "web", os: "linux", version: 0 },
+          },
+        ];
+        for (const other of sockets) {
+          if (other.data.identified && !other.data.isBob && other.readyState === 1) {
+            send(other, 0, sessions, "SESSIONS_REPLACE");
+          }
+        }
+      }
       break;
     case 4: {
       // Voice state: Alice shows in the channel or DM call, and gets its voice server.
@@ -5639,6 +5800,7 @@ async function api(req: Request, path: string, origin: string): Promise<Response
     const body: any = await req.json().catch(() => ({}));
     const urls: string[] = Array.isArray(body.urls) ? body.urls : [];
     if (urls.some(url => url.endsWith("slow-artwork.png") || url.endsWith("slow-pause-artwork.png"))) await Bun.sleep(1500);
+    if (urls.some(url => url.endsWith("delayed-200ms.png"))) await Bun.sleep(200);
     if (urls.some(url => url.endsWith("/missing-artwork.png"))) return json({ message: "Unavailable" }, 503);
     return json(urls.map(url => ({ url, external_asset_path: `external/fixture/${url.replace("://", "/")}` })));
   }
@@ -5657,7 +5819,8 @@ async function api(req: Request, path: string, origin: string): Promise<Response
     tickets.delete(String(body.ticket));
     return json({ encrypted_token: await seal(key, TOKEN) });
   }
-  if (req.headers.get("authorization") !== apiToken) {
+  const owner = tokenOwner(req.headers.get("authorization"));
+  if (!owner) {
     return json({ message: "401: Unauthorized", code: 0 }, 401);
   }
   const url = new URL(req.url);
@@ -6361,7 +6524,14 @@ async function api(req: Request, path: string, origin: string): Promise<Response
   }
 
   if (method === "GET" && path === "/users/@me") {
-    return json({ ...wireUser(users.alice), email: world?.email ?? "alice@example.org", verified: true });
+    if (owner === "bob") {
+      return json({ ...wireUser(users.bob), email: "bob@example.org", verified: true, flags: 0 });
+    }
+    return json({ ...wireUser(users.alice), email: world?.email ?? "alice@example.org", verified: true, flags: aliceFlags });
+  }
+
+  if (method === "GET" && path === "/safety-hub/@me") {
+    return json(safetyHubPayload);
   }
 
   if ((m = path.match(/^\/channels\/(\d+)\/messages$/))) {
@@ -6387,6 +6557,7 @@ async function api(req: Request, path: string, origin: string): Promise<Response
       return json(page.map((message) => wireMessage(message, origin)));
     }
     if (method === "POST") {
+      if (sendRefusal) return json(sendRefusal.body, sendRefusal.status);
       const body: any = await req.json();
       if (!privates.has(m[1]!) && !aliceMay(11)) return json({ message: "Missing Permissions", code: 50013 }, 403);
       const thread = threads.get(m[1]!);
@@ -6736,6 +6907,9 @@ async function api(req: Request, path: string, origin: string): Promise<Response
       return json({ message: "Index not yet available. Try again later", code: 110000, documents_indexed: 0, retry_after: 0 }, 202);
     }
     const offset = Number(url.searchParams.get("offset") ?? 0);
+    if (!Number.isInteger(offset) || offset < 0 || offset > 9975) {
+      return json({ message: "Invalid Form Body", code: 50035 }, 400);
+    }
     const found = list.filter(searchFilter(url)).reverse();
     return json({
       analytics_id: "fake",
@@ -6913,6 +7087,9 @@ async function api(req: Request, path: string, origin: string): Promise<Response
       return json({ message: "Index not yet available. Try again later", code: 110000, documents_indexed: 0, retry_after: 0 }, 202);
     }
     const offset = Number(url.searchParams.get("offset") ?? 0);
+    if (!Number.isInteger(offset) || offset < 0 || offset > 9975) {
+      return json({ message: "Invalid Form Body", code: 50035 }, 400);
+    }
     const found = (asked.length ? asked : channels)
       .flatMap((id) => messages.get(id)!)
       .filter((message) => message.type === 0 || message.type === 19)
@@ -8243,14 +8420,74 @@ function unfurled(file: File, origin: string) {
   };
 }
 
-function postComponents(origin: string): string {
-  const now = Date.now();
+function ensureOfficialDm() {
   if (!privates.has(DM_SYSTEM)) {
     const channel: Private = { type: 1, recipients: [discordSystem] };
     privates.set(DM_SYSTEM, channel);
     messages.set(DM_SYSTEM, []);
     dispatch("CHANNEL_CREATE", wirePrivate(DM_SYSTEM, channel, "objects"));
   }
+}
+
+function postOfficialNotices(origin: string) {
+  const now = Date.now();
+  ensureOfficialDm();
+  const policy = post(DM_SYSTEM, discordSystem, "", now, {
+    embeds: () => [{
+      type: "safety_policy_notice",
+      fields: [
+        { name: "header", value: "Account warning" },
+        { name: "body", value: "One of your messages broke our community guidelines." },
+        { name: "client_version_message", value: "Review the notice below." },
+        { name: "learn_more_link", value: "https://discord.com/safety" },
+      ],
+    }],
+  });
+  dispatch("MESSAGE_CREATE", dispatched(policy, origin));
+  const systemNotification = post(DM_SYSTEM, discordSystem, "", now + 1, {
+    embeds: () => [{
+      type: "safety_system_notification",
+      fields: [
+        { name: "header", value: "Temporary chat restriction" },
+        { name: "body", value: "Sending messages is temporarily disabled for 1 day." },
+        { name: "timestamp", value: "2026-11-30T12:00:00+00:00" },
+      ],
+    }],
+  });
+  dispatch("MESSAGE_CREATE", dispatched(systemNotification, origin));
+  const typed44 = post(DM_SYSTEM, discordSystem, "", now + 2, {
+    type: 44,
+    embeds: () => [{
+      type: "safety_unknown_notice",
+      title: "Safety update",
+      description: "Your standing was updated.",
+    }],
+  });
+  dispatch("MESSAGE_CREATE", dispatched(typed44, origin));
+  const labeled = post(DM_SYSTEM, discordSystem, "", now + 3, {
+    flags: IS_COMPONENTS_V2,
+    components: () => [{
+      type: 17,
+      id: 1,
+      accent_color: 0xed4245,
+      components: [
+        {
+          type: 18,
+          id: 2,
+          label: "Notice Status",
+          description: "Read-only restriction details",
+          component: { type: 10, id: 3, content: "Appeal or check standing in Safety Hub." },
+        },
+        { type: 2, id: 4, style: 5, label: "Open Safety Hub", url: "https://discord.com/safety-hub" },
+      ],
+    }],
+  });
+  dispatch("MESSAGE_CREATE", dispatched(labeled, origin));
+}
+
+function postComponents(origin: string): string {
+  const now = Date.now();
+  ensureOfficialDm();
   const notice = post(DM_SYSTEM, discordSystem, "", now, {
     flags: IS_COMPONENTS_V2,
     components: (origin) => [
@@ -8974,6 +9211,11 @@ const server = Bun.serve<SocketData>({
     }
     if (path === "/_control/health") return new Response("ok\n");
     if (path === "/_control/presence") return Response.json(alicePresence);
+    if (req.method === "POST" && path === "/_control/presence-history") {
+      alicePresenceHistory = [];
+      return new Response("cleared\n");
+    }
+    if (path === "/_control/presence-history") return Response.json(alicePresenceHistory);
     if (req.method === "POST" && path === "/_control/bob-away") {
       // Bob goes idle with a custom status, as his friends hear it.
       presences[users.bob.id] = {
@@ -9573,6 +9815,15 @@ const server = Bun.serve<SocketData>({
       dispatch("CHANNEL_UPDATE", guild().channels.find((channel) => channel.id === GENERAL));
       return new Response("#general's topic changed\n");
     }
+    if (req.method === "POST" && path === "/_control/seed-search") {
+      const count = Math.min(200, Math.max(1, Number(url.searchParams.get("count") ?? 60)));
+      const token = url.searchParams.get("token") ?? "pagecheck";
+      const base = Date.now() - count * 1000;
+      for (let i = 0; i < count; i++) {
+        post(GENERAL, users.bob, `${token} #${i + 1}`, base + i * 1000);
+      }
+      return Response.json({ seeded: count, token });
+    }
     if (req.method === "POST" && path === "/_control/thread-reply") {
       const message = post(plans.id, users.carol, "Bringing the map", Date.now());
       dispatch("MESSAGE_CREATE", dispatched(message, url.origin));
@@ -9981,6 +10232,47 @@ const server = Bun.serve<SocketData>({
       clearInterval(chat);
       chat = undefined;
       return new Response("chat stopped\n");
+    }
+    if (req.method === "POST" && path === "/_control/official-notice") {
+      postOfficialNotices(origin);
+      return new Response("official notices posted\n");
+    }
+    if (req.method === "POST" && path === "/_control/send-refusal") {
+      const raw = (await req.text()).trim();
+      if (!raw) {
+        sendRefusal = null;
+        return new Response("send refusal cleared\n");
+      }
+      const body: any = JSON.parse(raw);
+      if (body.status === undefined && body.code === undefined && body.message === undefined) {
+        sendRefusal = null;
+        return new Response("send refusal cleared\n");
+      }
+      sendRefusal = {
+        status: Number(body.status ?? 403),
+        body: {
+          message: String(body.message ?? "Forbidden"),
+          ...(body.code !== undefined ? { code: body.code } : {}),
+          ...(body.retry_after !== undefined ? { retry_after: body.retry_after } : {}),
+        },
+      };
+      return new Response("send refusal configured\n");
+    }
+    if (req.method === "POST" && path === "/_control/safety-hub") {
+      const body: any = await req.json();
+      if (body.hub !== undefined) safetyHubPayload = body.hub;
+      if (typeof body.flags === "number") {
+        aliceFlags = body.flags;
+        dispatch("USER_UPDATE", {
+          ...wireUser(users.alice),
+          email: world?.email ?? "alice@example.org",
+          verified: true,
+          mfa_enabled: serverSettings.alice_mfa,
+          premium_type: nitro ? 2 : 0,
+          flags: aliceFlags,
+        });
+      }
+      return new Response("safety hub configured\n");
     }
     return unknown(req, path);
   },

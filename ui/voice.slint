@@ -28,6 +28,8 @@ export struct PersonRow {
     unwatched-index: int,
     /// Status message for this participant's stream.
     stream-status: string,
+    /// Decoded viewer diagnostics badge text, e.g. "H264 · 1920×1080 · 60 FPS · 4.2 Mbps".
+    stream-stats: string,
     /// Whether this participant's stream has decoded its first valid video frame.
     stream-ready: bool,
 }
@@ -311,6 +313,7 @@ component DockButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> on;
     callback clicked;
+    callback right-clicked(length, length);
     height: 32px;
     border-radius: ThemeStyle.spotify-dock ? 16px : ThemeStyle.night-chrome ? 3px : 8px;
     border-width: 0px;
@@ -335,6 +338,12 @@ component DockButton inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled; mouse-cursor: MouseCursor.pointer;
         clicked => { Tip.text = ""; root.clicked(); }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                Tip.text = "";
+                root.right-clicked(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
         changed has-hover => {
             if self.has-hover {
                 Tip.text = root.label; Tip.side = 0;
@@ -390,6 +399,8 @@ export component VoiceDock inherits Rectangle {
     callback open-share-menu(length, length);
     /// The soundboard, opened above this point in the window.
     callback open-soundboard(length, length);
+    /// Right-click soundboard volume popover at this point in the window.
+    callback open-soundboard-volume(length, length);
     /// The call's connection in detail, from where its status is.
     callback open-call-link(length, length, length, length);
     /// Shows the call's channel or DM.
@@ -510,8 +521,9 @@ export component VoiceDock inherits Rectangle {
             padding-left: 8px; spacing: 8px;
             if root.can-soundboard: DockButton {
                 horizontal-stretch: 1; enabled: root.voice-ready;
-                icon: @image-url("icons/soundboard.svg"); label: I18n.t("Open Soundboard", "Открыть звуковую панель");
+                icon: @image-url("icons/soundboard.svg"); label: I18n.t("Open Soundboard (right-click for volume)", "Открыть звуковую панель (ПКМ — громкость)");
                 clicked => { root.open-soundboard(self.absolute-position.x, self.absolute-position.y); }
+                right-clicked(x, y) => { root.open-soundboard-volume(x, y); }
             }
             if root.can-film: DockButton {
                 horizontal-stretch: 1; enabled: root.voice-ready; on: root.camera-on;
@@ -1277,6 +1289,17 @@ export component ParticipantGrid inherits Flickable {
             corners: stream.border-radius;
             status: stream.person.stream-status != "" ? stream.person.stream-status : root.watch-status;
         }
+        if stream.video-ready && stream.person.stream-stats != "" && stream.has-hover && !stream.in-strip: Rectangle {
+            x: 10px; y: 10px;
+            width: min(parent.width - 20px, stats-pill-text.preferred-width + 16px); height: 24px;
+            border-radius: 6px; background: #000000b3;
+            stats-pill-text := Text {
+                x: 8px; width: parent.width - 16px; height: parent.height;
+                text: stream.person.stream-stats;
+                color: #ffffff; font-size: 11px; font-weight: 600;
+                vertical-alignment: center; overflow: elide;
+            }
+        }
         if !stream.watched: VerticalLayout {
             alignment: center; spacing: 10px;
             Image { height: 30px; source: @image-url("icons/screen-share.svg"); image-fit: contain; colorize: Theme.muted; }
@@ -1477,6 +1500,8 @@ export component CallControls inherits HorizontalLayout {
     callback open-share-menu(length, length);
     /// The soundboard, opened above this point in the window.
     callback open-soundboard(length, length);
+    /// Right-click soundboard volume popover at this point in the window.
+    callback open-soundboard-volume(length, length);
     callback leave-voice;
     alignment: center; spacing: 12px; padding: 16px; padding-top: 8px;
     IconButton {
@@ -1506,9 +1531,10 @@ export component CallControls inherits HorizontalLayout {
     }
     if root.can-soundboard: IconButton {
         size: 52px; glyph: 22px; radius: 26px;
-        icon: @image-url("icons/soundboard.svg"); label: I18n.t("Open Soundboard", "Открыть звуковую панель"); tint: Theme.text;
+        icon: @image-url("icons/soundboard.svg"); label: I18n.t("Open Soundboard (right-click for volume)", "Открыть звуковую панель (ПКМ — громкость)"); tint: Theme.text;
         enabled: root.voice-ready; fill: Theme.raised;
         clicked => { root.open-soundboard(self.absolute-position.x, self.absolute-position.y); }
+        right-clicked(x, y) => { root.open-soundboard-volume(x, y); }
     }
     if root.can-film: IconButton {
         size: 52px; glyph: 22px; radius: 26px;
@@ -1894,6 +1920,7 @@ export component VolumeMenu inherits Rectangle {
     in property <string> volume-person;
     in property <string> volume-name;
     in property <bool> volume-live;
+    in property <int> volume-max: 200;
     in-out property <int> voice-volume;
     in-out property <int> stream-volume;
     out property <length> content-height: volume-content.preferred-height;
@@ -1909,6 +1936,7 @@ export component VolumeMenu inherits Rectangle {
         VolumeSlider {
             opacity: Popup.chunk-opacity(Popup.menu-phase(root.build, 0.4, root.build-above, 2));
             label: I18n.t("User volume", "Громкость пользователя");
+            maximum: root.volume-max;
             value <=> root.voice-volume;
             changed(volume) => { root.volume-changed(root.volume-person, false, volume, false); }
             committed(volume) => { root.volume-changed(root.volume-person, false, volume, true); }
@@ -1916,6 +1944,7 @@ export component VolumeMenu inherits Rectangle {
         if root.volume-live: VolumeSlider {
             opacity: Popup.chunk-opacity(Popup.menu-phase(root.build, 0.8, root.build-above, 2));
             label: I18n.t("Stream volume", "Громкость стрима");
+            maximum: root.volume-max;
             value <=> root.stream-volume;
             changed(volume) => { root.volume-changed(root.volume-person, true, volume, false); }
             committed(volume) => { root.volume-changed(root.volume-person, true, volume, true); }
@@ -1995,6 +2024,8 @@ export component Soundboard inherits MenuSurface {
     /// Why no sound can be played now, such as being deafened; empty when
     /// they can.
     in property <string> note;
+    in-out property <int> soundboard-volume: 100;
+    callback soundboard-volume-committed(int);
     callback play(string);
     callback preview(string);
     callback favorite(string, bool);
@@ -2002,7 +2033,7 @@ export component Soundboard inherits MenuSurface {
     property <length> row-height: 42px;
     property <length> gap: 6px;
     width: 372px;
-    height: min(440px, top.preferred-height + max(1, root.rows.length) * root.row-height + 10px);
+    height: min(488px, top.preferred-height + max(1, root.rows.length) * root.row-height + (root.extras ? 68px : 10px));
     background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 10px;
     drop-shadow-blur: Popup.shadow-blur(24px, root.build >= 0.999); drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
     clip: true;
@@ -2042,6 +2073,16 @@ export component Soundboard inherits MenuSurface {
                         favorite(on) => { root.favorite(sound.id, on); }
                     }
                 }
+            }
+        }
+        if root.extras: Rectangle { height: 1px; background: Theme.line; }
+        if root.extras: VerticalLayout {
+            padding-left: 14px; padding-right: 14px; padding-top: 8px; padding-bottom: 10px;
+            VolumeSlider {
+                label: I18n.t("Soundboard volume", "Громкость звуковой панели");
+                maximum: 100;
+                value <=> root.soundboard-volume;
+                committed(value) => { root.soundboard-volume-committed(value); }
             }
         }
     }

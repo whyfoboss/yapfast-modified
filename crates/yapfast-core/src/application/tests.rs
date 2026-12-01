@@ -1300,6 +1300,25 @@ fn stopped_transport_unblocks_retry_and_failed_logout_keeps_session() {
 }
 
 #[test]
+fn jumping_to_a_visible_message_supersedes_an_in_flight_history_jump() {
+    let mut app = connected();
+    app.apply(Event::Timeline {
+        room: "dm".into(),
+        messages: timeline(vec![ChatMessage {
+            id: "e:30".into(),
+            item: "e:30".into(),
+            ..Default::default()
+        }]),
+    });
+    app.dispatch(Action::Jump("e:10".into()));
+
+    assert!(matches!(
+        app.dispatch(Action::Jump("e:30".into())).as_slice(),
+        [Effect::Backend(Command::Around { room, item })] if room == "dm" && item == "e:30"
+    ));
+}
+
+#[test]
 fn jumping_shows_a_loaded_message_or_a_window_of_the_messages_around_it() {
     let mut app = connected();
     let message = |item: &str| ChatMessage {
@@ -5192,8 +5211,15 @@ fn links_discord_by_qr_code_and_unlinks_it() {
         app.dispatch(Action::OpenDiscordCaptcha).as_slice(),
         [Effect::OpenPage(opened)] if *opened == page
     ));
+    let alice_saved = yapfast_discord::token::SavedAccount {
+        id: "1".into(),
+        name: "Alice".into(),
+        username: "alice".into(),
+        avatar: None,
+    };
     assert!(matches!(
-        app.linking(Progress::Linked).as_slice(),
+        app.linking(Progress::Linked(alice_saved.clone()))
+            .as_slice(),
         [Effect::Backend(Command::Discord(DiscordCommand::Start))]
     ));
     assert_eq!(app.state.discord_link, None);
@@ -5225,14 +5251,17 @@ fn links_discord_by_qr_code_and_unlinks_it() {
         app.dispatch(Action::CancelDiscordLink).as_slice(),
         [Effect::StopDiscordLink]
     ));
-    assert!(app.linking(Progress::Linked).is_empty());
+    assert!(
+        app.linking(Progress::Linked(alice_saved.clone()))
+            .is_empty()
+    );
     assert!(!app.state.discord_linked);
 
     // Without a session, as in a build without Matrix, linking signs in.
     let mut app = Application::default();
     app.dispatch(Action::LinkDiscord);
     assert!(matches!(
-        app.linking(Progress::Linked).as_slice(),
+        app.linking(Progress::Linked(alice_saved)).as_slice(),
         [Effect::Start(chat::Start::Restore)]
     ));
     assert!(app.state.busy);
@@ -5260,8 +5289,14 @@ fn links_discord_by_token() {
     ));
     // Pasted again, it signs in as linking by QR code does.
     app.dispatch(Action::LinkDiscordToken("abc.def".into()));
+    let saved = yapfast_discord::token::SavedAccount {
+        id: "1".into(),
+        name: "Alice".into(),
+        username: "alice".into(),
+        avatar: None,
+    };
     assert!(matches!(
-        app.linking(Progress::Linked).as_slice(),
+        app.linking(Progress::Linked(saved)).as_slice(),
         [Effect::Start(chat::Start::Restore)]
     ));
     assert!(app.state.discord_linked);
@@ -7346,76 +7381,153 @@ fn a_dm_search_loads_its_results_a_page_at_a_time() {
     app.apply(found(1, 0, Ok((30, page(0, 25)))));
     let search = app.state.search.as_ref().unwrap();
     assert!(!search.loading && search.more());
-    assert_eq!((search.total, search.results.len()), (30, 25));
+    assert_eq!(
+        (
+            search.total,
+            search.page,
+            search.total_pages(),
+            search.results.len()
+        ),
+        (30, 1, 2, 25)
+    );
 
-    assert!(matches!(
-        app.dispatch(Action::MoreResults).as_slice(),
-        [Effect::Backend(Command::Discord(DiscordCommand::Search {
-            offset: 25,
-            ..
-        }))]
-    ));
+    // Page 2 loads in one request with offset=25 and replaces current page (<= 25 hits).
+    let effects = app.dispatch(Action::MoreResults);
+    let req2 = match effects.as_slice() {
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::Search {
+                request,
+                offset: 25,
+                ..
+            })),
+        ] => *request,
+        other => panic!(
+            "expected page 2 search request, got {} effects",
+            other.len()
+        ),
+    };
     assert!(
         app.dispatch(Action::MoreResults).is_empty(),
-        "one page at a time"
+        "already loading requested page"
     );
-    // A message sent meanwhile moves one already shown onto the next page.
-    app.apply(found(1, 25, Ok((51, page(24, 25)))));
+    app.apply(found(req2, 25, Ok((51, page(25, 25)))));
     let search = app.state.search.as_ref().unwrap();
-    assert_eq!(search.results.len(), 49, "each result shows once");
+    assert_eq!(
+        (search.page, search.total_pages(), search.results.len()),
+        (2, 3, 25)
+    );
     assert!(search.more());
-    app.dispatch(Action::MoreResults);
-    app.apply(found(1, 50, Err("Discord is busy.".into())));
+
+    // Rate-limit / error on page 3 keeps page 2 results and cache intact.
+    let effects = app.dispatch(Action::SearchPage(3));
+    let req3_err = match effects.as_slice() {
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::Search {
+                request,
+                offset: 50,
+                ..
+            })),
+        ] => *request,
+        other => panic!(
+            "expected page 3 search request, got {} effects",
+            other.len()
+        ),
+    };
+    app.apply(found(req3_err, 50, Err("Discord is busy (429).".into())));
     let search = app.state.search.as_ref().unwrap();
-    assert_eq!(search.error.as_deref(), Some("Discord is busy."));
-    assert_eq!(search.results.len(), 49, "a failed page keeps those found");
-    app.dispatch(Action::MoreResults);
-    app.apply(found(1, 50, Ok((51, page(49, 2)))));
-    assert!(
-        !app.state.search.as_ref().unwrap().more(),
-        "all 51 are there"
+    assert_eq!(search.error.as_deref(), Some("Discord is busy (429)."));
+    assert_eq!(
+        (search.page, search.results.len()),
+        (2, 25),
+        "a failed page keeps current page"
     );
 
-    app.dispatch(Action::Search("trip has:image".into()));
-    app.apply(found(1, 0, Ok((1, page(80, 1)))));
+    // Returning from page 2 -> page 1 hits LRU cache with ZERO HTTP requests.
+    assert!(
+        app.dispatch(Action::SearchPage(1)).is_empty(),
+        "page 1 served from LRU cache"
+    );
+    let search = app.state.search.as_ref().unwrap();
+    assert_eq!((search.page, search.results.len()), (1, 25));
+    assert_eq!(search.results[0].message.item, "d:0");
+
+    // Direct jump to far page 66 issues a single HTTP request with offset=(66-1)*25=1625.
+    let effects = app.dispatch(Action::Search("trip has:image".into()));
+    let q2_req = match effects.as_slice() {
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::Search {
+                request, offset: 0, ..
+            })),
+        ] => *request,
+        other => panic!(
+            "expected initial query request, got {} effects",
+            other.len()
+        ),
+    };
+    app.apply(found(req2, 0, Ok((1, page(80, 1)))));
     assert!(
         app.state.search.as_ref().unwrap().loading,
-        "a repeated query still waits for its own response"
+        "a stale response from an earlier search is ignored"
     );
-    app.apply(found(2, 0, Ok((55, page(0, 25)))));
+    app.apply(found(q2_req, 0, Ok((1650, page(0, 25)))));
     assert!(app.dispatch(Action::SearchStartAt("1".into())).is_empty());
-    assert_eq!(app.state.search.as_ref().unwrap().jump_to, Some(1));
-    assert!(matches!(
-        app.dispatch(Action::SearchStartAt("49".into())).as_slice(),
-        [Effect::Backend(Command::Discord(DiscordCommand::Search { offset: 25, query, .. }))]
-            if query == "trip has:image"
-    ));
-    assert_eq!(app.state.search.as_ref().unwrap().results.len(), 25);
-    assert!(app.apply(found(2, 25, Ok((55, page(25, 25))))).is_empty());
+    let effects = app.dispatch(Action::SearchStartAt("66".into()));
+    let p66_req = match effects.as_slice() {
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::Search {
+                request,
+                offset: 1625,
+                query,
+                ..
+            })),
+        ] if query == "trip has:image" => *request,
+        other => panic!(
+            "expected single direct jump request to offset=1625, got {} effects",
+            other.len()
+        ),
+    };
+    // Switching rapidly to page 40 supersedes page 66: late page 66 response is ignored.
+    let effects = app.dispatch(Action::SearchPage(40));
+    let p40_req = match effects.as_slice() {
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::Search {
+                request,
+                offset: 975,
+                ..
+            })),
+        ] => *request,
+        other => panic!(
+            "expected page 40 request at offset=975, got {} effects",
+            other.len()
+        ),
+    };
+    app.apply(found(p66_req, 1625, Ok((1650, page(1625, 25)))));
+    assert!(
+        app.state.search.as_ref().unwrap().loading,
+        "stale superseded page 66 response must be ignored"
+    );
+    app.apply(found(p40_req, 975, Ok((1650, page(975, 25)))));
     let search = app.state.search.as_ref().unwrap();
-    assert_eq!(search.jump_to, Some(49));
-    assert_eq!(search.results[48].message.item, "d:48");
+    assert_eq!((search.page, search.results.len()), (40, 25));
+    assert_eq!(search.results[0].message.item, "d:975");
 
-    assert!(matches!(
-        app.dispatch(Action::SearchStartAt("55".into())).as_slice(),
-        [Effect::Backend(Command::Discord(DiscordCommand::Search {
-            offset: 50,
-            ..
-        }))]
-    ));
-    app.apply(found(2, 50, Ok((55, page(50, 5)))));
+    // Returning 40 -> 1 is served from bounded LRU cache with zero HTTP requests.
+    assert!(app.dispatch(Action::SearchPage(1)).is_empty());
+    assert_eq!(
+        app.state.search.as_ref().unwrap().results[0].message.item,
+        "d:0"
+    );
+
+    // Page window stays compact (<= 7 items) with ellipses.
     let search = app.state.search.as_ref().unwrap();
-    assert_eq!(search.jump_to, Some(55));
-    assert_eq!(search.results[0].message.item, "d:0");
-    assert_eq!(search.results[54].message.item, "d:54");
-    assert_eq!(search.results.len(), 55);
+    assert!(search.page_window().len() <= 7);
 
-    for input in ["", "abc", "0", "-1", "56"] {
+    // Invalid page inputs set a validation hint and leave current page untouched.
+    for input in ["", "abc", "0", "-1", "67"] {
         assert!(app.dispatch(Action::SearchStartAt(input.into())).is_empty());
         let search = app.state.search.as_ref().unwrap();
-        assert_eq!(search.jump_to, None);
-        assert_eq!(search.jump_hint, "Enter a result number from 1 to 55");
-        assert_eq!(search.results.len(), 55);
+        assert_eq!(search.jump_hint, "Enter a page from 1 to 66");
+        assert_eq!(search.results.len(), 25);
     }
 
     app.dispatch(Action::Search(" ".into()));
@@ -8041,7 +8153,7 @@ fn search_images_in_unopened_channel_open_viewer_and_load_previews_lazily() {
         description: None,
     };
     let mut hits = Vec::new();
-    for i in 0..40 {
+    for i in 0..25 {
         hits.push(chat::SearchHit {
             room: "discord:10:13".into(),
             message: ChatMessage {
@@ -8084,7 +8196,7 @@ fn search_images_in_unopened_channel_open_viewer_and_load_previews_lazily() {
             .preview
             .is_some()
     );
-    app.dispatch(Action::SearchViewport { start: 25, end: 32 });
+    app.dispatch(Action::SearchViewport { start: 18, end: 25 });
     assert!(
         app.state.search.as_ref().unwrap().results[0]
             .message
@@ -8141,6 +8253,140 @@ fn search_images_in_unopened_channel_open_viewer_and_load_previews_lazily() {
     app.dispatch(Action::CloseImage);
     assert!(app.state.viewer.is_none());
     assert!(app.state.search_shown().is_some());
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn search_previews_work_on_page_2_and_when_returning_to_cached_page_1() {
+    let mut app = discord_server();
+    app.dispatch(Action::Navigate(Navigation::Server("discord:10".into())));
+    app.dispatch(Action::SelectRoom("discord:10:11".into()));
+    let img = |name: &str| chat::Attachment {
+        name: name.into(),
+        size: Some(100),
+        image: true,
+        dimensions: None,
+        preview: None,
+        preview_failed: false,
+        placement: chat::Placement::Message,
+        spoiler: false,
+        video: false,
+        gif: None,
+        url: Some(format!("https://cdn.discordapp.com/attachments/1/{name}").into()),
+        description: None,
+        voice_ms: None,
+        voice_waveform: None,
+    };
+    let make_page = |start: u32| -> Vec<chat::SearchHit> {
+        (start..start + 25)
+            .map(|i| chat::SearchHit {
+                room: "discord:10:13".into(),
+                message: ChatMessage {
+                    item: format!("d:{i}"),
+                    attachments: vec![img(&format!("img-{i}.png"))],
+                    ..message(&format!("d:{i}"), false)
+                },
+            })
+            .collect()
+    };
+
+    let effects = app.dispatch(Action::Search("has:image".into()));
+    let (generation, req1) = match effects.as_slice() {
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::Search {
+                generation,
+                request,
+                offset: 0,
+                ..
+            })),
+        ] => (*generation, *request),
+        _ => panic!("expected page 1 search command"),
+    };
+    assert_eq!(generation, req1);
+    app.apply(Event::Found {
+        request: req1,
+        offset: 0,
+        result: Ok((60, make_page(0))),
+    });
+    let _ = app.dispatch(Action::SearchViewport { start: 0, end: 4 });
+    app.apply(Event::SearchPreview {
+        request: generation,
+        item: "d:0".into(),
+        index: 0,
+        preview: Some(Arc::new(Picture::default())),
+    });
+    // Scroll far down on page 1 so d:0's preview is evicted before switching to page 2.
+    let _ = app.dispatch(Action::SearchViewport { start: 20, end: 25 });
+    assert!(
+        app.state.search.as_ref().unwrap().results[0]
+            .message
+            .attachments[0]
+            .preview
+            .is_none()
+    );
+
+    // Move to page 2: request increments, generation stays unchanged.
+    let p2_effects = app.dispatch(Action::SearchPage(2));
+    let (gen2, req2) = match p2_effects.as_slice() {
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::Search {
+                generation,
+                request,
+                offset: 25,
+                ..
+            })),
+        ] => (*generation, *request),
+        _ => panic!("expected page 2 search command"),
+    };
+    assert_eq!(gen2, generation);
+    assert_ne!(req2, req1);
+    app.apply(Event::Found {
+        request: req2,
+        offset: 25,
+        result: Ok((60, make_page(25))),
+    });
+    let vp2 = app.dispatch(Action::SearchViewport { start: 0, end: 3 });
+    assert!(matches!(
+        vp2.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::SearchPreviews { request, items }))]
+            if *request == generation && items.iter().any(|(_, item)| item == "d:25")
+    ));
+    app.apply(Event::SearchPreview {
+        request: generation,
+        item: "d:25".into(),
+        index: 0,
+        preview: Some(Arc::new(Picture::default())),
+    });
+    assert!(
+        app.state.search.as_ref().unwrap().results[0]
+            .message
+            .attachments[0]
+            .preview
+            .is_some()
+    );
+
+    // Return to page 1 from LRU page cache: zero HTTP search, generation unchanged,
+    // evicted d:0 preview re-requests with the same session generation.
+    assert!(app.dispatch(Action::SearchPage(1)).is_empty());
+    let vp1_again = app.dispatch(Action::SearchViewport { start: 0, end: 3 });
+    assert!(matches!(
+        vp1_again.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::SearchPreviews { request, items }))]
+            if *request == generation && items.iter().any(|(_, item)| item == "d:0")
+    ));
+    app.apply(Event::SearchPreview {
+        request: generation,
+        item: "d:0".into(),
+        index: 0,
+        preview: Some(Arc::new(Picture::default())),
+    });
+    assert!(
+        app.state.search.as_ref().unwrap().results[0]
+            .message
+            .attachments[0]
+            .preview
+            .is_some()
+    );
 }
 
 /// `app`'s Discord snapshot again, with its first server changed by `change`.
@@ -14384,6 +14630,7 @@ fn search_here_re_runs_saved_search_with_bindings_in_new_scope() {
                 place,
                 query,
                 bindings: b,
+                generation,
                 request,
                 offset,
             })),
@@ -14391,6 +14638,7 @@ fn search_here_re_runs_saved_search_with_bindings_in_new_scope() {
             assert_eq!(place, "discord:20");
             assert_eq!(query, "from:bob hello");
             assert_eq!(b, &bindings);
+            assert_eq!(*generation, *request);
             assert_eq!(*offset, 0);
             *request
         }
@@ -14786,4 +15034,883 @@ fn clicking_non_streaming_voice_participant_opens_profile_with_presence_and_keep
         Some("Listening to Spotify")
     );
     assert_eq!(view.profile.activities[0].name.as_ref(), "Spotify");
+}
+
+#[test]
+fn send_refused_restores_draft_and_staged_files_without_going_offline() {
+    let mut app = connected();
+    app.state.discord_online = true;
+    app.state.online = true;
+    let room = app.state.rooms[1].id.clone();
+    app.state.selected = Some(room.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("shot.png");
+    std::fs::write(&file_path, b"png").unwrap();
+
+    app.apply(Event::SendRefused {
+        room: room.clone(),
+        body: "unsent text".into(),
+        files: vec![chat::OutgoingFile {
+            path: file_path,
+            spoiler: true,
+        }],
+        reason: "Temporarily disabled.".into(),
+        code: Some(40004),
+    });
+
+    assert!(app.state.online);
+    assert!(app.state.discord_online);
+    assert_eq!(
+        app.state
+            .composer_error
+            .as_ref()
+            .map(|(r, err)| (r.as_str(), err.as_str())),
+        Some((room.as_str(), "Temporarily disabled."))
+    );
+    assert_eq!(app.state.draft(), "unsent text");
+    assert_eq!(app.state.staged().len(), 1);
+    assert_eq!(app.state.staged()[0].name, "shot.png");
+    assert!(app.state.staged()[0].spoiler);
+
+    app.dispatch(Action::DismissComposerError);
+    assert_eq!(app.state.composer_error, None);
+
+    app.apply(Event::SendRefused {
+        room: room.clone(),
+        body: "second try".into(),
+        files: Vec::new(),
+        reason: "Blocked by AutoMod.".into(),
+        code: Some(200000),
+    });
+    assert_eq!(
+        app.state
+            .composer_error
+            .as_ref()
+            .map(|(r, err)| (r.as_str(), err.as_str())),
+        Some((room.as_str(), "Blocked by AutoMod."))
+    );
+    app.dispatch(Action::SetDraft("edited".into()));
+    assert_eq!(app.state.composer_error, None);
+}
+
+#[test]
+fn timed_out_user_cannot_write_in_server_channel() {
+    let mut app = connected();
+    app.state.discord_online = true;
+    app.state.room_ready = true;
+    let now = crate::clock::now_ms();
+    let room = ChatRoom {
+        network: Network::Discord,
+        timed_out_until: Some(now + 120_000),
+        ..preview_room("discord:10:11", "general", false, 3)
+    };
+    app.state.rooms.push(room.clone().into());
+    app.state.selected = Some(room.id.clone());
+    assert!(!app.state.writable(&room));
+    assert!(!app.state.can_write());
+
+    let expired = ChatRoom {
+        timed_out_until: Some(now.saturating_sub(1_000)),
+        ..room
+    };
+    assert!(app.state.writable(&expired));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn multi_account_switch_filters_stale_events_and_resets_to_home() {
+    use yapfast_discord::{
+        service::{Account as DiscordAccount, Snapshot, Status},
+        token::SavedAccount,
+    };
+
+    let mut app = connected();
+    let alice = SavedAccount {
+        id: "100".into(),
+        name: "Alice".into(),
+        username: "alice".into(),
+        avatar: None,
+    };
+    let bob = SavedAccount {
+        id: "200".into(),
+        name: "Bob".into(),
+        username: "bob".into(),
+        avatar: None,
+    };
+    app.apply(Event::DiscordAccounts {
+        accounts: vec![alice.clone()],
+        active: Some("100".into()),
+    });
+    app.apply(Event::DiscordScoped {
+        generation: 1,
+        event: Box::new(discord_event(Snapshot {
+            status: Status::Online,
+            user_id: Some("100".into()),
+            account: Some(DiscordAccount {
+                name: "Alice".into(),
+                username: "alice".into(),
+                avatar: String::new(),
+                decoration: None,
+                nameplate: None,
+                premium_type: 0,
+                mfa_enabled: false,
+                has_email: false,
+                nsfw_allowed: false,
+                nsfw_commands_in_dms: false,
+            }),
+            ..Default::default()
+        })),
+    });
+    assert_eq!(app.state.discord_user.as_deref(), Some("100"));
+
+    // Navigate into a server room and set draft and composer error.
+    app.state.servers.push(Arc::new(ChatServer {
+        id: "discord:1".into(),
+        name: "Server".into(),
+        channels: vec!["discord:1:2".into()],
+        discord: true,
+        ..Default::default()
+    }));
+    app.state.rooms.push(Arc::new(ChatRoom {
+        network: Network::Discord,
+        ..preview_room("discord:1:2", "general", false, 0)
+    }));
+    app.dispatch(Action::Open("discord:1:2".into()));
+    assert_eq!(app.state.selected.as_deref(), Some("discord:1:2"));
+    app.dispatch(Action::SetDraft("alice draft".into()));
+    app.state.composer_error = Some(("discord:1:2".into(), "old error".into()));
+    assert_eq!(app.state.draft(), "alice draft");
+
+    let _ = app.dispatch(Action::OpenManageAccounts);
+    let _ = app.dispatch(Action::StartAddAccount);
+    assert!(app.state.manage_accounts_adding);
+    assert!(matches!(
+        app.dispatch(Action::LinkDiscord).as_slice(),
+        [Effect::LinkDiscord]
+    ));
+    assert!(
+        app.linking(crate::discord_link::Progress::Linked(bob.clone()))
+            .is_empty()
+    );
+    assert!(app.state.manage_accounts_open);
+    assert!(!app.state.manage_accounts_adding);
+    assert_eq!(app.state.discord_user.as_deref(), Some("100"));
+    assert_eq!(app.state.selected.as_deref(), Some("discord:1:2"));
+    assert_eq!(app.state.draft(), "alice draft");
+    assert_eq!(app.state.discord_accounts, [alice.clone(), bob.clone()]);
+
+    // Initiate switch to Bob -> SwitchAccount command with generation 2, while
+    // session 1 still stays valid if switching fails cleanly.
+    let effects = app.dispatch(Action::SwitchDiscordAccount("200".into()));
+    let next_gen = match effects.as_slice() {
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::SwitchAccount {
+                user_id,
+                generation,
+            })),
+        ] if user_id == "200" => *generation,
+        _ => panic!("expected SwitchAccount, got {} effect(s)", effects.len()),
+    };
+    assert_eq!(next_gen, 2);
+
+    // If backend refuses the switch (e.g. keyring read failure), session 1 stays active!
+    app.apply(Event::DiscordSwitchFailed {
+        error: "keyring read failed".into(),
+    });
+    assert!(!app.state.switching_account);
+    assert_eq!(app.state.discord_user.as_deref(), Some("100"));
+    app.apply(Event::DiscordScoped {
+        generation: 1,
+        event: Box::new(Event::Typing {
+            room: "discord:1:2".into(),
+            names: vec!["Carol".into()],
+        }),
+    });
+    assert_eq!(
+        app.state.typing.get("discord:1:2").map(Vec::as_slice),
+        Some(&["Carol".to_owned()][..])
+    );
+
+    // Now succeed switching to Bob -> resets drafts/composer/room and returns Home.
+    let effects = app.dispatch(Action::SwitchDiscordAccount("200".into()));
+    let next_gen = match effects.as_slice() {
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::SwitchAccount {
+                user_id,
+                generation,
+            })),
+        ] if user_id == "200" => *generation,
+        _ => panic!("expected SwitchAccount, got {} effect(s)", effects.len()),
+    };
+    assert_eq!(next_gen, 3);
+    app.apply(Event::DiscordSwitched {
+        generation: next_gen,
+        active: Some("200".into()),
+        accounts: vec![alice, bob],
+    });
+    assert_eq!(app.state.discord_user.as_deref(), Some("200"));
+    assert_eq!(app.state.navigation, Navigation::DirectMessages);
+    assert_eq!(app.state.dm_screen, Some(DmScreen::Friends));
+    assert_eq!(app.state.selected, None);
+    assert_eq!(app.state.draft(), "");
+    assert_eq!(app.state.composer_error, None);
+    assert!(app.state.typing.is_empty());
+
+    // Late event from old session generation 1 is dropped!
+    app.apply(Event::DiscordScoped {
+        generation: 1,
+        event: Box::new(discord_event(Snapshot {
+            status: Status::Online,
+            user_id: Some("100".into()),
+            friends: vec!["999".into()].into(),
+            ..Default::default()
+        })),
+    });
+    assert_eq!(app.state.discord_user.as_deref(), Some("200"));
+    assert!(app.state.discord_friends.is_empty());
+
+    // Matching generation 3 snapshot applies normally.
+    app.apply(Event::DiscordScoped {
+        generation: 3,
+        event: Box::new(discord_event(Snapshot {
+            status: Status::Online,
+            user_id: Some("200".into()),
+            friends: vec!["300".into()].into(),
+            ..Default::default()
+        })),
+    });
+    assert_eq!(app.state.discord_friends.as_ref(), &["300".to_owned()]);
+}
+
+#[test]
+fn step_channel_and_step_server_navigate_in_order() {
+    let mut app = connected();
+    app.state.servers = vec![
+        Arc::new(ChatServer {
+            id: "srv1".into(),
+            name: "One".into(),
+            icon: None,
+            discord: true,
+            channels: vec!["cat".into(), "c1".into(), "locked".into(), "c2".into()],
+            ..Default::default()
+        }),
+        Arc::new(ChatServer {
+            id: "srv2".into(),
+            name: "Two".into(),
+            icon: None,
+            discord: true,
+            channels: vec!["c3".into()],
+            ..Default::default()
+        }),
+    ];
+    app.state.rooms = vec![
+        Arc::new(ChatRoom {
+            direct: true,
+            ..preview_room("dm1", "Bob", true, 0)
+        }),
+        Arc::new(preview_room("c1", "general", false, 0)),
+        Arc::new(ChatRoom {
+            locked: true,
+            ..preview_room("locked", "secret", false, 0)
+        }),
+        Arc::new(preview_room("c2", "random", false, 0)),
+        Arc::new(preview_room("c3", "lobby", false, 0)),
+    ];
+    app.state.navigation = Navigation::DirectMessages;
+    app.dispatch(Action::StepServer(1));
+    assert_eq!(app.state.navigation, Navigation::Server("srv1".into()));
+    assert_eq!(app.state.selected.as_deref(), Some("c1"));
+    app.dispatch(Action::StepChannel(1));
+    assert_eq!(app.state.selected.as_deref(), Some("c2"));
+    app.dispatch(Action::StepChannel(-1));
+    assert_eq!(app.state.selected.as_deref(), Some("c1"));
+    app.dispatch(Action::StepServer(1));
+    assert_eq!(app.state.navigation, Navigation::Server("srv2".into()));
+    app.dispatch(Action::StepServer(-1));
+    assert_eq!(app.state.navigation, Navigation::Server("srv1".into()));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn multi_account_switch_clears_voice_and_resets_to_dm_friends() {
+    use yapfast_discord::{
+        service::{Account as DiscordAccount, Snapshot, Status},
+        token::SavedAccount,
+    };
+
+    let mut app = connected();
+    let alice = SavedAccount {
+        id: "100".into(),
+        name: "Alice".into(),
+        username: "alice".into(),
+        avatar: None,
+    };
+    let bob = SavedAccount {
+        id: "200".into(),
+        name: "Bob".into(),
+        username: "bob".into(),
+        avatar: None,
+    };
+    app.apply(Event::DiscordAccounts {
+        accounts: vec![alice.clone(), bob.clone()],
+        active: Some("100".into()),
+    });
+    app.apply(Event::DiscordScoped {
+        generation: 1,
+        event: Box::new(discord_event(Snapshot {
+            status: Status::Online,
+            user_id: Some("100".into()),
+            account: Some(DiscordAccount {
+                name: "Alice".into(),
+                username: "alice".into(),
+                avatar: String::new(),
+                decoration: None,
+                nameplate: None,
+                premium_type: 0,
+                mfa_enabled: false,
+                has_email: false,
+                nsfw_allowed: false,
+                nsfw_commands_in_dms: false,
+            }),
+            ..Default::default()
+        })),
+    });
+    app.state.navigation = Navigation::Server("srv1".into());
+    app.state.selected = Some("discord:1:2".into());
+    app.state.voice.room = Some("discord:1:9".into());
+    app.state.voice.phase = crate::voice::Phase::Connected;
+    app.dispatch(Action::OpenManageAccounts);
+    assert!(app.state.manage_accounts_open);
+
+    let effects = app.dispatch(Action::SwitchDiscordAccount("200".into()));
+    assert!(app.state.switching_account);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::SwitchAccount { user_id, generation: 2 }))]
+            if user_id == "200"
+    ));
+
+    app.apply(Event::DiscordSwitched {
+        generation: 2,
+        active: Some("200".into()),
+        accounts: vec![alice, bob],
+    });
+    assert!(!app.state.switching_account);
+    assert!(!app.state.manage_accounts_open);
+    assert!(app.state.voice.room.is_none());
+    assert_eq!(app.state.voice.phase, crate::voice::Phase::Disconnected);
+    assert_eq!(app.state.navigation, Navigation::DirectMessages);
+    assert_eq!(app.state.dm_screen, Some(DmScreen::Friends));
+    assert!(app.state.selected.is_none());
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn block_d_peek_cache_ttl_and_no_read_receipt() {
+    let mut app = discord_server();
+    app.dispatch(Action::Navigate(Navigation::Server("discord:10".into())));
+    app.dispatch(Action::SelectRoom("discord:10:11".into()));
+
+    // Peeking an unselected readable text channel emits ONLY PeekHistory (never Open/MarkRead).
+    let effects = app.dispatch(Action::PeekChannel("discord:10:12".into()));
+    let req = match effects.as_slice() {
+        [Effect::Backend(Command::Discord(DiscordCommand::PeekHistory { room, request }))]
+            if room == "discord:10:12" =>
+        {
+            *request
+        }
+        other => panic!(
+            "expected single PeekHistory effect, got {} effects",
+            other.len()
+        ),
+    };
+    assert!(app.state.peek.as_ref().unwrap().loading);
+
+    // Stale response ignored.
+    app.apply(Event::PeekHistory {
+        room: "discord:10:12".into(),
+        request: req.wrapping_sub(1),
+        result: Ok(vec![message("d:stale", false)]),
+    });
+    assert!(app.state.peek.as_ref().unwrap().loading);
+
+    // Real response populates <= 5 messages and caches them.
+    app.apply(Event::PeekHistory {
+        room: "discord:10:12".into(),
+        request: req,
+        result: Ok((0..7).map(|i| message(&format!("d:{i}"), false)).collect()),
+    });
+    let peek = app.state.peek.as_ref().unwrap();
+    assert!(!peek.loading);
+    assert_eq!(peek.messages.len(), 5);
+    assert_eq!(peek.messages[0].item, "d:2");
+
+    // Closing and re-peeking within TTL serves from LRU cache with ZERO HTTP effects.
+    app.dispatch(Action::ClosePeek);
+    assert!(app.state.peek.is_none());
+    let cached = app.dispatch(Action::PeekChannel("discord:10:12".into()));
+    assert!(
+        cached.is_empty(),
+        "repeat peek within TTL must hit LRU cache"
+    );
+    assert_eq!(app.state.peek.as_ref().unwrap().messages.len(), 5);
+
+    // DMs also support read-only Alt-hover Peek without opening or sending read receipts.
+    let template = (*app.state.rooms[0]).clone();
+    app.state.rooms.push(Arc::new(ChatRoom {
+        id: "discord:@me:dm9".into(),
+        network: Network::Discord,
+        capabilities: Network::Discord.capabilities(),
+        name: "Carol".into(),
+        direct: true,
+        person: Some("u9".into()),
+        unread: 2,
+        ..template
+    }));
+    let dm_effects = app.dispatch(Action::PeekChannel("discord:@me:dm9".into()));
+    assert!(matches!(
+        dm_effects.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::PeekHistory { room, .. }))]
+            if room == "discord:@me:dm9"
+    ));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn block_d_quick_switcher_searches_dms_and_group_participants() {
+    let mut app = connected();
+    let template = (*app.state.rooms[0]).clone();
+    app.state.friends = vec![chat::Friend {
+        id: "u2".into(),
+        name: "Robert".into(),
+        nickname: Some("bobby_dev".into()),
+        avatar: None,
+        presence: None,
+        activity: None,
+        activities: Default::default(),
+    }];
+    app.state.rooms = vec![
+        Arc::new(ChatRoom {
+            id: "discord:@me:dm1".into(),
+            network: Network::Discord,
+            capabilities: Network::Discord.capabilities(),
+            name: "Robert".into(),
+            direct: true,
+            person: Some("u2".into()),
+            participants: vec!["u2".into()],
+            ..template.clone()
+        }),
+        Arc::new(ChatRoom {
+            id: "discord:@me:grp1".into(),
+            network: Network::Discord,
+            capabilities: Network::Discord.capabilities(),
+            name: "Weekend Squad".into(),
+            direct: true,
+            person: None,
+            participants: vec!["u1".into(), "u2".into()],
+            ..template
+        }),
+    ];
+    app.dispatch(Action::ToggleSwitcher);
+    app.dispatch(Action::SearchSwitcher("@bobby".into()));
+    let ids: Vec<String> = app
+        .state
+        .switcher_places()
+        .into_iter()
+        .map(|p| match p {
+            Place::Room(r) => r.id.clone(),
+            Place::Server(s) => s.id.clone(),
+        })
+        .collect();
+    assert!(
+        ids.contains(&"discord:@me:dm1".to_owned()),
+        "1:1 DM matches friend nickname"
+    );
+    assert!(
+        ids.contains(&"discord:@me:grp1".to_owned()),
+        "group DM matches participant nickname under @"
+    );
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn block_d_hidden_channel_sanitizes_name_and_lists_allowed_roles() {
+    use yapfast_discord::{
+        marked::{ChannelMarks, MarkedServer, ServerMarks},
+        ready::{self, Access},
+        service::{Snapshot, Status},
+    };
+    let server = ready::server(&serde_json::json!({
+        "id": "50",
+        "owner_id": "99",
+        "properties": {"name": "Guild", "default_message_notifications": 1},
+        "roles": [
+            {"id": "50", "name": "@everyone", "position": 0, "permissions": "0"},
+            {"id": "51", "name": "Moderators", "position": 5, "permissions": "0"}
+        ],
+        "channels": [
+            {
+                "id": "500",
+                "type": 0,
+                "name": "___hidden___",
+                "position": 0,
+                "permission_overwrites": [
+                    {"id": "50", "type": 0, "allow": "0", "deny": "1024"},
+                    {"id": "51", "type": 0, "allow": "1024", "deny": "0"}
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+    let marked = MarkedServer::marked(server, ServerMarks::default(), |_| ChannelMarks {
+        access: Access::Hidden,
+        ..Default::default()
+    });
+    let snapshot = Snapshot {
+        status: Status::Online,
+        servers: vec![marked],
+        ..Default::default()
+    };
+    let (rooms, _) = crate::discord::index(&snapshot, true);
+    let hidden = rooms.iter().find(|r| r.id == "discord:50:500").unwrap();
+    assert_eq!(hidden.name, "no-access");
+    assert!(hidden.locked);
+    assert_eq!(
+        crate::discord::hidden_channel_allowed_roles(&snapshot, "discord:50:500"),
+        vec!["Moderators".to_owned()]
+    );
+}
+
+#[test]
+fn block_d3_audio_attachment_eligibility_and_play_video_dispatch() {
+    let mut app = connected();
+    app.state.selected = Some("discord:10:11".into());
+    app.state.messages = Arc::new(vec![Arc::new(ChatMessage {
+        item: "d:100".into(),
+        attachments: vec![
+            chat::Attachment {
+                voice_ms: None,
+                voice_waveform: None,
+                name: "track.FLAC".into(),
+                size: Some(4 * 1024 * 1024),
+                image: false,
+                dimensions: None,
+                preview: None,
+                preview_failed: false,
+                placement: chat::Placement::Message,
+                spoiler: false,
+                video: false,
+                gif: None,
+                url: Some(Arc::from("https://cdn.example/track.flac")),
+                description: None,
+            },
+            chat::Attachment {
+                voice_ms: None,
+                voice_waveform: None,
+                name: "huge.wav".into(),
+                size: Some(chat::MAX_AUDIO_BYTES + 1),
+                image: false,
+                dimensions: None,
+                preview: None,
+                preview_failed: false,
+                placement: chat::Placement::Message,
+                spoiler: false,
+                video: false,
+                gif: None,
+                url: Some(Arc::from("https://cdn.example/huge.wav")),
+                description: None,
+            },
+            chat::Attachment {
+                voice_ms: None,
+                voice_waveform: None,
+                name: "readme.txt".into(),
+                size: Some(512),
+                image: false,
+                dimensions: None,
+                preview: None,
+                preview_failed: false,
+                placement: chat::Placement::Message,
+                spoiler: false,
+                video: false,
+                gif: None,
+                url: Some(Arc::from("https://cdn.example/readme.txt")),
+                description: None,
+            },
+        ],
+        ..message("d:100", false)
+    })]);
+    assert!(app.state.messages[0].attachments[0].is_audio());
+    assert!(
+        !app.state.messages[0].attachments[1].is_audio(),
+        "exceeds 50 MiB cap"
+    );
+    assert!(
+        !app.state.messages[0].attachments[2].is_audio(),
+        "not an audio extension"
+    );
+
+    let play = app.dispatch(Action::PlayVideo {
+        item: "d:100".into(),
+        index: 0,
+        width: 1,
+        height: 1,
+    });
+    assert!(
+        matches!(
+            play.as_slice(),
+            [Effect::Backend(Command::PlayVideo { index: 0, .. })]
+        ),
+        "playable audio attachment dispatches lazy PlayVideo command"
+    );
+    assert!(
+        app.dispatch(Action::PlayVideo {
+            item: "d:100".into(),
+            index: 1,
+            width: 1,
+            height: 1,
+        })
+        .is_empty(),
+        "oversized audio attachment is rejected"
+    );
+    assert!(
+        app.dispatch(Action::PlayVideo {
+            item: "d:100".into(),
+            index: 2,
+            width: 1,
+            height: 1,
+        })
+        .is_empty(),
+        "non-audio file is rejected"
+    );
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn block_d3_400_percent_volume_and_soft_clip_safety() {
+    use crate::volume::{self, Kind};
+    let _extended = volume::with_extended_test_lock(true);
+    let gain_400 = volume::from_slider(400.0);
+    assert!(gain_400 > 7.5 && gain_400 <= volume::MAX_VOICE);
+    volume::set(Kind::Voice, "block-d3-user", gain_400);
+    volume::set(Kind::Stream, "block-d3-user", gain_400);
+    assert!((volume::get(Kind::Voice, "block-d3-user") - gain_400).abs() < 1e-3);
+    assert!((volume::get(Kind::Stream, "block-d3-user") - gain_400).abs() < 1e-3);
+    assert!((volume::to_slider(volume::get(Kind::Voice, "block-d3-user")) - 400.0).abs() < 0.5);
+    assert!((volume::to_slider(volume::get(Kind::Stream, "block-d3-user")) - 400.0).abs() < 0.5);
+    // Turning Extended Volume off clamps both voice and stream to 200% (MAX).
+    volume::set_extended(false);
+    assert_eq!(volume::get(Kind::Voice, "block-d3-user"), volume::MAX);
+    assert_eq!(volume::get(Kind::Stream, "block-d3-user"), volume::MAX);
+    volume::set(Kind::Voice, "block-d3-user", 1.0);
+    volume::set(Kind::Stream, "block-d3-user", Kind::Stream.default_gain());
+
+    // Below knee (85% full scale): completely transparent.
+    assert_eq!(crate::discord_audio::soft_clip(12_000.0), 12_000);
+    assert_eq!(crate::discord_audio::soft_clip(-12_000.0), -12_000);
+    // Extreme 400% boost saturates smoothly without wrapping or exceeding i16 bounds.
+    let boosted = crate::discord_audio::soft_clip(30_000.0 * gain_400);
+    assert!(boosted > 30_000);
+    let boosted_neg = crate::discord_audio::soft_clip(-30_000.0 * gain_400);
+    assert!(boosted_neg < -30_000);
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn block_d3_voice_user_limit_and_watch_stats_and_solo_dm_call() {
+    use yapfast_discord::{
+        marked::{ChannelMarks, MarkedServer, ServerMarks},
+        ready,
+        service::{Snapshot, Status},
+    };
+    let server = ready::server(&serde_json::json!({
+        "id": "60",
+        "owner_id": "99",
+        "properties": {"name": "VoiceGuild", "default_message_notifications": 1},
+        "roles": [{"id": "60", "name": "@everyone", "position": 0, "permissions": "0"}],
+        "channels": [
+            {"id": "601", "type": 2, "name": "Duo", "position": 0, "user_limit": 2},
+            {"id": "602", "type": 2, "name": "Open", "position": 1, "user_limit": 0}
+        ]
+    }))
+    .unwrap();
+    let marked = MarkedServer::marked(server, ServerMarks::default(), |_| ChannelMarks::default());
+    let snapshot = Snapshot {
+        status: Status::Online,
+        servers: vec![marked],
+        ..Default::default()
+    };
+    let (rooms, _) = crate::discord::index(&snapshot, false);
+    assert_eq!(
+        rooms
+            .iter()
+            .find(|r| r.id == "discord:60:601")
+            .unwrap()
+            .user_limit,
+        2
+    );
+    assert_eq!(
+        rooms
+            .iter()
+            .find(|r| r.id == "discord:60:602")
+            .unwrap()
+            .user_limit,
+        0
+    );
+
+    // WatchStats formatting
+    let stats_mbps = crate::voice::WatchStats {
+        codec: "H264".into(),
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        kbps: 4200,
+    };
+    assert_eq!(
+        stats_mbps.format_label(),
+        "H264 · 1920×1080 · 60 FPS · 4.2 Mbps"
+    );
+    let stats_kbps = crate::voice::WatchStats {
+        codec: "AV1".into(),
+        width: 1280,
+        height: 720,
+        fps: 30,
+        kbps: 850,
+    };
+    assert_eq!(
+        stats_kbps.format_label(),
+        "AV1 · 1280×720 · 30 FPS · 850 kbps"
+    );
+
+    // Solo DM call detection
+    let mut app = connected();
+    let template = (*app.state.rooms[0]).clone();
+    app.state.discord_user = Some("me".into());
+    app.state.rooms = vec![
+        Arc::new(ChatRoom {
+            id: "discord:@me:dm9".into(),
+            network: Network::Discord,
+            capabilities: Network::Discord.capabilities(),
+            name: "Friend".into(),
+            direct: true,
+            ..template.clone()
+        }),
+        Arc::new(ChatRoom {
+            id: "discord:60:601".into(),
+            network: Network::Discord,
+            capabilities: Network::Discord.capabilities(),
+            name: "Duo".into(),
+            direct: false,
+            voice: true,
+            ..template
+        }),
+    ];
+    app.state.voice.phase = crate::voice::Phase::Connected;
+    app.state.voice.room = Some("discord:@me:dm9".into());
+    app.state.voice.participants = vec![crate::voice::Participant {
+        id: "me".into(),
+        user: "Me".into(),
+        person: "me".into(),
+        local: true,
+        muted: false,
+        deafened: false,
+        server_muted: false,
+        server_deafened: false,
+        speaking: false,
+        connected: true,
+        problem: None,
+        avatar: None,
+        color: None,
+        streaming: false,
+        video: None,
+    }];
+    assert!(app.state.solo_dm_call(), "solo connected in DM call");
+
+    // Server voice channel is NOT a solo DM call.
+    app.state.voice.room = Some("discord:60:601".into());
+    assert!(!app.state.solo_dm_call());
+
+    // Back in DM call, once a remote participant connects, no longer solo.
+    app.state.voice.room = Some("discord:@me:dm9".into());
+    app.state
+        .voice
+        .participants
+        .push(crate::voice::Participant {
+            id: "other".into(),
+            user: "Other".into(),
+            person: "other".into(),
+            local: false,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            speaking: false,
+            connected: true,
+            problem: None,
+            avatar: None,
+            color: None,
+            streaming: false,
+            video: None,
+        });
+    assert!(!app.state.solo_dm_call());
+}
+
+#[test]
+fn block_d3_view_reactions_opens_under_timeout_and_readonly_but_blocks_remove() {
+    let mut app = connected();
+    let template = (*app.state.rooms[0]).clone();
+    let now = crate::clock::now_ms();
+    app.state.rooms = vec![Arc::new(ChatRoom {
+        id: "discord:10:11".into(),
+        network: Network::Discord,
+        capabilities: Network::Discord.capabilities(),
+        name: "announcements".into(),
+        direct: false,
+        read_only: true,
+        reacts: chat::Reacts::None,
+        timed_out_until: Some(now + 120_000),
+        ..template
+    })];
+    app.state.selected = Some("discord:10:11".into());
+    app.state.messages = Arc::new(vec![Arc::new(ChatMessage {
+        item: "d:50".into(),
+        reactions: vec![chat::Reaction {
+            key: "🔥".into(),
+            count: 3,
+            mine: true,
+        }],
+        ..message("d:50", false)
+    })]);
+
+    let effects = app.dispatch(Action::ShowReactions {
+        item: "d:50".into(),
+        key: None,
+    });
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Backend(Command::Reactors { .. })]
+        ),
+        "View Reactions must still fetch reactors under timeout and read-only"
+    );
+    let win = app.state.reactions.as_ref().expect("Reactions dialog open");
+    assert!(win.timed_out);
+    assert!(!win.can_remove);
+
+    // Inject self into loaded reactors and verify removal is blocked while timed out.
+    app.state
+        .reactions
+        .as_mut()
+        .unwrap()
+        .people
+        .push(chat::Reactor {
+            id: "me".into(),
+            name: "Me".into(),
+            username: "me".into(),
+            avatar: String::new(),
+            me: true,
+        });
+    assert!(
+        app.dispatch(Action::RemoveReactor("me".into())).is_empty(),
+        "timed-out user cannot remove reaction from View Reactions"
+    );
 }

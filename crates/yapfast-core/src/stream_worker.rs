@@ -131,6 +131,9 @@ pub enum Job {
         /// Sibling `Worker::play` process id whose audio is captured into the stream.
         #[serde(default)]
         include_audio_pid: Option<u32>,
+        /// Publish the local preview at up to the shared stream's resolution.
+        #[serde(default)]
+        enhanced_preview: bool,
     },
     /// Receives and decodes the stream at `server`, writing pictures that
     /// fit `width` by `height` to the frames file at `frames`.
@@ -393,6 +396,8 @@ pub enum Report {
     ReconnectWatch { reason: String },
     /// Sharing: how the stream goes out, once a second while it's live.
     Sending(StreamStats),
+    /// Watching: decoded viewer diagnostics, once a second while pictures flow.
+    Watching(crate::voice::WatchStats),
     /// Sharing: a preview of the stream for Discord to show, a JPEG as a
     /// data URI. The first comes once a picture isn't black, then one every
     /// 5 minutes, as Discord's client sends them.
@@ -486,8 +491,14 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
             effort,
             hardware,
             include_audio_pid,
+            enhanced_preview,
         } => {
             let fps = fps.clamp(1, 60);
+            let preview_bounds = if enhanced_preview {
+                (width, height)
+            } else {
+                (PREVIEW_WIDTH, PREVIEW_HEIGHT)
+            };
             let sink = Sink {
                 writer: Writer::open(&frames)?,
                 controls: received,
@@ -498,6 +509,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
                 fps,
                 effort,
                 hardware,
+                preview_bounds,
                 started: Instant::now(),
                 streaming: false,
                 preview_due: None,
@@ -593,6 +605,7 @@ struct Sink {
     fps: u32,
     effort: Effort,
     hardware: bool,
+    preview_bounds: (u32, u32),
     started: Instant,
     streaming: bool,
     /// When the stream's next preview is due: from when it starts.
@@ -696,8 +709,8 @@ impl Sink {
             let (width, height) = fit(
                 picture.width(),
                 picture.height(),
-                PREVIEW_WIDTH,
-                PREVIEW_HEIGHT,
+                self.preview_bounds.0,
+                self.preview_bounds.1,
             );
             self.writer
                 .write_video(as_i420(picture), width, height, &mut self.rgba_scratch);
@@ -1036,10 +1049,6 @@ struct Sound {
     controls: channel::Receiver<Control>,
 }
 
-const WATCH_STAGE1_KEYFRAME: Duration = Duration::from_secs(3);
-const WATCH_STAGE2_PIPELINE_RESET: Duration = Duration::from_secs(6);
-const WATCH_STAGE3_RECONNECT: Duration = Duration::from_secs(12);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StallAction {
     RequestKeyframe,
@@ -1047,14 +1056,11 @@ enum StallAction {
     ReconnectWatch,
 }
 
-/// Three-stage recovery monitor for a watched stream whose video output stalls:
-/// 1. Request PLI + FIR at 3 s
-/// 2. Reset decoder, RTP reorder/assembler, and sink wants at 6 s
-/// 3. Escalate to transparent watch reconnect (`Report::ReconnectWatch`) at 12 s
-///    when video packets/errors or active stream audio indicate a real freeze
-///    rather than an idle paused stream.
+/// Escalates from requesting a keyframe to resetting video and then reopening
+/// the watch. Startup and audio-only gaps get more time for codec negotiation
+/// and the sender's static-screen keepalive.
 struct WatchStallMonitor {
-    stall_started_at: Option<Instant>,
+    stall: Option<(Instant, bool)>,
     baseline: (u64, u64, u64),
     stage: u8,
     paused: bool,
@@ -1063,7 +1069,7 @@ struct WatchStallMonitor {
 impl WatchStallMonitor {
     fn new(_now: Instant, telemetry: (u64, u64, u64)) -> Self {
         Self {
-            stall_started_at: None,
+            stall: None,
             baseline: telemetry,
             stage: 0,
             paused: false,
@@ -1071,7 +1077,7 @@ impl WatchStallMonitor {
     }
 
     fn note_picture(&mut self, _now: Instant, telemetry: (u64, u64, u64)) {
-        self.stall_started_at = None;
+        self.stall = None;
         self.baseline = telemetry;
         self.stage = 0;
     }
@@ -1079,7 +1085,7 @@ impl WatchStallMonitor {
     fn set_paused(&mut self, paused: bool, telemetry: (u64, u64, u64)) {
         if self.paused != paused || paused {
             self.paused = paused;
-            self.stall_started_at = None;
+            self.stall = None;
             self.baseline = telemetry;
             self.stage = 0;
         }
@@ -1093,7 +1099,7 @@ impl WatchStallMonitor {
         telemetry: (u64, u64, u64),
     ) -> Option<StallAction> {
         if self.paused {
-            self.stall_started_at = None;
+            self.stall = None;
             self.baseline = telemetry;
             self.stage = 0;
             return None;
@@ -1101,26 +1107,32 @@ impl WatchStallMonitor {
         let video_delta = telemetry.0.saturating_sub(self.baseline.0);
         let audio_delta = telemetry.1.saturating_sub(self.baseline.1);
         let errors_delta = telemetry.2.saturating_sub(self.baseline.2);
-        // Treat the stream as stalled when video frames/packets, decoder/transport
-        // errors, or active stream audio (while not paused) arrive without decoded
-        // pictures. Truly idle static screens (no traffic) and paused streams stay quiet.
-        let suspected = frames_fed_since_picture > 0
-            || video_delta > 0
-            || errors_delta > 0
-            || (shown && audio_delta > 0);
-        if !suspected {
-            self.stall_started_at = None;
+        let stalled_video = frames_fed_since_picture > 0 || video_delta > 0;
+        if !(stalled_video || errors_delta > 0 || shown && audio_delta > 0) {
+            self.stall = None;
             return None;
         }
-        let started = *self.stall_started_at.get_or_insert(now);
+        let active_video_stall = shown && stalled_video;
+        let (keyframe, reset, reconnect) = if active_video_stall {
+            (1, 3, 5)
+        } else {
+            (3, 6, 12)
+        };
+        let (started, was_active_video_stall) =
+            *self.stall.get_or_insert((now, active_video_stall));
+        if was_active_video_stall != active_video_stall {
+            self.stall = Some((now, active_video_stall));
+            self.stage = 0;
+            return None;
+        }
         let stalled_for = now.saturating_duration_since(started);
-        if self.stage < 1 && stalled_for >= WATCH_STAGE1_KEYFRAME {
+        if self.stage < 1 && stalled_for >= Duration::from_secs(keyframe) {
             self.stage = 1;
             Some(StallAction::RequestKeyframe)
-        } else if self.stage < 2 && stalled_for >= WATCH_STAGE2_PIPELINE_RESET {
+        } else if self.stage < 2 && stalled_for >= Duration::from_secs(reset) {
             self.stage = 2;
             Some(StallAction::ResetPipeline)
-        } else if self.stage < 3 && stalled_for >= WATCH_STAGE3_RECONNECT {
+        } else if self.stage < 3 && stalled_for >= Duration::from_secs(reconnect) {
             self.stage = 3;
             Some(StallAction::ReconnectWatch)
         } else {
@@ -1154,6 +1166,7 @@ fn watch(
         .ok()
     });
     let mut decoder: Option<Decoder> = None;
+    let mut decoder_has_picture = false;
     let mut waiting = true;
     // A frame that doesn't fit scales through this, a picture of the size
     // shown; one that does goes straight into the shared frame.
@@ -1169,7 +1182,21 @@ fn watch(
     stall.set_paused(paused, receiver.telemetry());
     let (mut input, mut published) = (0u64, 0u64);
     let mut frames_fed_since_picture = 0u32;
+    let mut stats_at = started;
+    let mut stats_frames = 0u32;
+    let mut stats_bytes = 0u64;
     while !stop.load(Ordering::Relaxed) {
+        while let Ok(control) = sound.controls.try_recv() {
+            match control {
+                Control::Hear(hearing) => sound.hearing.store(hearing, Ordering::Relaxed),
+                Control::Volume(volume) => sound.volume.set(volume),
+                Control::StreamPaused(paused) => {
+                    receiver.set_paused(paused);
+                    stall.set_paused(paused, receiver.telemetry());
+                }
+                _ => {}
+            }
+        }
         let now = Instant::now();
         let telemetry = receiver.telemetry();
         match stall.poll(now, shown, frames_fed_since_picture, telemetry) {
@@ -1189,9 +1216,13 @@ fn watch(
                     target: "yapfast_stream",
                     frames_fed = frames_fed_since_picture,
                     codec = ?decoder.as_ref().map(|d| d.codec()),
-                    "watched stream video stalled (stage 2); resetting decoder and RTP pipeline"
+                    "watched stream video stalled (stage 2); resetting RTP pipeline"
                 );
-                decoder = None;
+                // Preserve parameter sets when the decoder was starved of input.
+                if frames_fed_since_picture > 0 {
+                    decoder = None;
+                }
+                decoder_has_picture = false;
                 waiting = true;
                 frames_fed_since_picture = 0;
                 receiver.reset_video_pipeline();
@@ -1205,7 +1236,7 @@ fn watch(
                     "watched stream video froze with active media (stage 3); requesting watch reconnect"
                 );
                 report(Report::ReconnectWatch {
-                    reason: "Video stream stalled while audio stayed active".into(),
+                    reason: "Video stream stalled without producing frames".into(),
                 });
                 return Ok(());
             }
@@ -1215,17 +1246,6 @@ fn watch(
             tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64,
                 input, published, failures, waiting, codec = ?decoder.as_ref().map(|decoder| decoder.codec()), "stream decoder status");
             measured = Instant::now();
-        }
-        while let Ok(control) = sound.controls.try_recv() {
-            match control {
-                Control::Hear(hearing) => sound.hearing.store(hearing, Ordering::Relaxed),
-                Control::Volume(volume) => sound.volume.set(volume),
-                Control::StreamPaused(paused) => {
-                    receiver.set_paused(paused);
-                    stall.set_paused(paused, receiver.telemetry());
-                }
-                _ => {}
-            }
         }
         match receiver.link() {
             Link::Connecting if shown && !reconnecting_reported => {
@@ -1247,6 +1267,7 @@ fn watch(
         let Some(frame) = receiver.next(Duration::from_millis(100)) else {
             continue;
         };
+        stats_bytes = stats_bytes.saturating_add(frame.data.len() as u64);
         let codec_changed = decoder
             .as_ref()
             .is_none_or(|decoder| decoder.codec() != frame.codec);
@@ -1255,12 +1276,14 @@ fn watch(
         }
         if codec_changed {
             decoder = Some(Decoder::new(frame.codec)?);
+            decoder_has_picture = false;
         }
         waiting = false;
         input += 1;
         frames_fed_since_picture = frames_fed_since_picture.saturating_add(1);
         let picture = match decoder.as_mut().unwrap().decode(&frame.data) {
             Ok(Some(picture)) => {
+                decoder_has_picture = true;
                 consecutive_failures = 0;
                 frames_fed_since_picture = 0;
                 receiver.note_decoded();
@@ -1282,11 +1305,15 @@ fn watch(
                 }
                 if crate::decode::is_unsupported_format(&error) {
                     decoder = None;
+                    decoder_has_picture = false;
                     waiting = true;
                     receiver.reject_codec();
                     continue;
                 }
-                if frame.codec != Codec::H264 || consecutive_failures >= 3 {
+                // Keep the reference pictures while complete frames can still
+                // arrive. The stall monitor resets a decoder that stays stuck.
+                if !decoder_has_picture && (frame.codec != Codec::H264 || consecutive_failures >= 3)
+                {
                     decoder = None;
                     waiting = true;
                 }
@@ -1314,6 +1341,29 @@ fn watch(
                 width, height, codec = ?frame.codec, "stream first frame");
         }
         published += 1;
+        stats_frames = stats_frames.saturating_add(1);
+        let stats_elapsed = now_picture.saturating_duration_since(stats_at);
+        if stats_elapsed >= Duration::from_secs(1) {
+            let elapsed_ms = stats_elapsed.as_millis().max(1) as u64;
+            let fps = ((u64::from(stats_frames) * 1000 + elapsed_ms / 2) / elapsed_ms) as u32;
+            let kbps = (stats_bytes.saturating_mul(8) / elapsed_ms) as u32;
+            let codec = match frame.codec {
+                Codec::H264 => "H264",
+                Codec::H265 => "H265",
+                Codec::Vp8 => "VP8",
+                Codec::Av1 => "AV1",
+            };
+            report(Report::Watching(crate::voice::WatchStats {
+                codec: codec.into(),
+                width,
+                height,
+                fps,
+                kbps,
+            }));
+            stats_at = now_picture;
+            stats_frames = 0;
+            stats_bytes = 0;
+        }
         if gap >= Duration::from_secs(1) && published > 1 {
             tracing::info!(target: "yapfast_stream", gap_ms = gap.as_millis() as u64,
                 elapsed_ms = started.elapsed().as_millis() as u64, published,
@@ -1954,9 +2004,22 @@ mod base64_pixels {
 /// choice, on until the UI says.
 static HARDWARE: AtomicBool = AtomicBool::new(true);
 
+/// Whether streams started from now on publish local previews at full stream resolution.
+static ENHANCED_PREVIEW: AtomicBool = AtomicBool::new(false);
+
 /// Encodes streams started from now on with the GPU's encoder, or not.
 pub fn set_hardware_encoding(on: bool) {
     HARDWARE.store(on, Ordering::Relaxed);
+}
+
+/// Shows local Go Live previews at full stream resolution and FPS from the next stream.
+pub fn set_enhanced_live_preview(on: bool) {
+    ENHANCED_PREVIEW.store(on, Ordering::Relaxed);
+}
+
+/// Whether enhanced local Go Live preview quality is enabled for the next stream.
+pub fn enhanced_live_preview() -> bool {
+    ENHANCED_PREVIEW.load(Ordering::Relaxed)
 }
 
 /// Yapfast's handle on a running worker. Dropping it stops the worker.
@@ -2047,9 +2110,14 @@ impl Worker {
         include_audio_pid: Option<u32>,
     ) -> Result<(Self, Frames, mpsc::UnboundedReceiver<Report>)> {
         let source = picked(source);
-        let frames = Frames::create_i420(PREVIEW_WIDTH, PREVIEW_HEIGHT)?;
-        frames.set_preview_visible(false);
+        let enhanced_preview = ENHANCED_PREVIEW.load(Ordering::Relaxed);
         let (width, height) = bounds(quality.resolution);
+        let frames = if enhanced_preview {
+            Frames::create_i420(width, height)?
+        } else {
+            Frames::create_i420(PREVIEW_WIDTH, PREVIEW_HEIGHT)?
+        };
+        frames.set_preview_visible(false);
         let job = Job::Share {
             source,
             frames: frames.path().context("the video frames file has no name")?,
@@ -2063,6 +2131,7 @@ impl Worker {
             },
             hardware: HARDWARE.load(Ordering::Relaxed),
             include_audio_pid,
+            enhanced_preview,
         };
         let (worker, reports) = Self::start(&job)?;
         Ok((worker, frames, reports))
@@ -2562,6 +2631,7 @@ mod tests {
             fps: 30,
             effort: Effort::Light,
             hardware: true,
+            preview_bounds: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
             started: Instant::now(),
             streaming: false,
             preview_due: None,
@@ -2599,6 +2669,7 @@ mod tests {
             fps: 30,
             effort: Effort::Light,
             hardware: false,
+            preview_bounds: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
             started: Instant::now(),
             streaming: true,
             preview_due: Some(Instant::now()),
@@ -2640,6 +2711,7 @@ mod tests {
             fps: 30,
             effort: Effort::Light,
             hardware: false,
+            preview_bounds: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
             started: Instant::now(),
             streaming: false,
             preview_due: None,
@@ -2678,6 +2750,37 @@ mod tests {
             "{first:?}"
         );
         assert_eq!(first[3], 255);
+
+        let full_frames = Frames::create(SHARE_WIDTH, SHARE_HEIGHT).unwrap();
+        let (_full_controls, full_received) = channel::channel();
+        let mut full_sink = Sink {
+            writer: Writer::open(&full_frames.path().unwrap()).unwrap(),
+            controls: full_received,
+            server: None,
+            sound: false,
+            include_audio_pid: None,
+            video: None,
+            fps: 30,
+            effort: Effort::Light,
+            hardware: false,
+            preview_bounds: (SHARE_WIDTH, SHARE_HEIGHT),
+            started: Instant::now(),
+            streaming: false,
+            preview_due: None,
+            last_local_preview: None,
+            thumbnail: None,
+            lost: None,
+            rgba_scratch: Vec::new(),
+        };
+        let mut full_picture = I420Buffer::new(SHARE_WIDTH, SHARE_HEIGHT);
+        full_picture.data_mut().0.fill(126);
+        full_picture.data_mut().1.fill(128);
+        full_picture.data_mut().2.fill(128);
+        full_sink.frame(&mut full_picture).unwrap();
+        assert_eq!(
+            full_frames.take(|w, h, _| (w, h)),
+            Some((SHARE_WIDTH, SHARE_HEIGHT))
+        );
     }
 
     #[test]
@@ -2694,6 +2797,7 @@ mod tests {
             fps: 30,
             effort: Effort::Light,
             hardware: false,
+            preview_bounds: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
             started: Instant::now(),
             streaming: false,
             preview_due: None,
@@ -2729,6 +2833,7 @@ mod tests {
             fps: 30,
             effort: Effort::Light,
             hardware: false,
+            preview_bounds: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
             started: Instant::now(),
             streaming: false,
             preview_due: None,
@@ -2761,6 +2866,7 @@ mod tests {
             fps: 30,
             effort: Effort::Light,
             hardware: false,
+            preview_bounds: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
             started: Instant::now(),
             streaming: false,
             preview_due: Some(Instant::now()),
@@ -2808,6 +2914,7 @@ mod tests {
             effort: Effort::Light,
             hardware: false,
             include_audio_pid: None,
+            enhanced_preview: false,
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -2858,6 +2965,7 @@ mod tests {
             effort: Effort::Light,
             hardware: false,
             include_audio_pid: None,
+            enhanced_preview: false,
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -2994,6 +3102,7 @@ mod tests {
                 effort: Effort::Light,
                 hardware: false,
                 include_audio_pid: None,
+                enhanced_preview: false,
             };
             let (input, mut feed) = std::io::pipe().unwrap();
             writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -3048,6 +3157,7 @@ mod tests {
             effort: Effort::Light,
             hardware: false,
             include_audio_pid: None,
+            enhanced_preview: false,
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -3084,6 +3194,7 @@ mod tests {
             effort: Effort::Light,
             hardware: false,
             include_audio_pid: None,
+            enhanced_preview: false,
         };
         let mut reports = Vec::new();
         let input = format!("{}\n", serde_json::to_string(&gone).unwrap());
@@ -3192,23 +3303,23 @@ mod tests {
             "first suspected tick only starts the stall clock"
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_secs(2), true, 0, (18, 20, 0)),
+            monitor.poll(t_static + Duration::from_millis(900), true, 0, (18, 20, 0)),
             None
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_secs(3), true, 0, (20, 20, 0)),
+            monitor.poll(t_static + Duration::from_secs(1), true, 0, (20, 20, 0)),
             Some(StallAction::RequestKeyframe)
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_secs(4), true, 0, (25, 20, 0)),
+            monitor.poll(t_static + Duration::from_millis(2900), true, 0, (25, 20, 0)),
             None
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_secs(6), true, 0, (30, 20, 0)),
+            monitor.poll(t_static + Duration::from_secs(3), true, 0, (30, 20, 0)),
             Some(StallAction::ResetPipeline)
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_secs(12), true, 0, (40, 20, 0)),
+            monitor.poll(t_static + Duration::from_secs(5), true, 0, (40, 20, 0)),
             Some(StallAction::ReconnectWatch)
         );
 
@@ -3221,24 +3332,24 @@ mod tests {
             "decoder Ok(None) stall starts at t1"
         );
         assert_eq!(
-            monitor.poll(t1 + Duration::from_secs(3), true, 5, (40, 20, 0)),
+            monitor.poll(t1 + Duration::from_secs(1), true, 5, (40, 20, 0)),
             Some(StallAction::RequestKeyframe)
         );
 
-        // Active stream audio with completely silent video (and not paused) escalates cleanly.
+        // Audio and an isolated transport error without video use the slower recovery.
         let t2 = t1 + Duration::from_secs(10);
         monitor.note_picture(t2, (50, 100, 0));
         assert_eq!(monitor.poll(t2, true, 0, (50, 110, 0)), None);
         assert_eq!(
-            monitor.poll(t2 + Duration::from_secs(3), true, 0, (50, 160, 0)),
+            monitor.poll(t2 + Duration::from_secs(3), true, 0, (50, 160, 1)),
             Some(StallAction::RequestKeyframe)
         );
         assert_eq!(
-            monitor.poll(t2 + Duration::from_secs(6), true, 0, (50, 210, 0)),
+            monitor.poll(t2 + Duration::from_secs(6), true, 0, (50, 210, 1)),
             Some(StallAction::ResetPipeline)
         );
         assert_eq!(
-            monitor.poll(t2 + Duration::from_secs(12), true, 0, (50, 310, 0)),
+            monitor.poll(t2 + Duration::from_secs(12), true, 0, (50, 310, 1)),
             Some(StallAction::ReconnectWatch)
         );
 
@@ -3249,14 +3360,31 @@ mod tests {
             monitor.poll(t3 + Duration::from_secs(15), true, 3, (80, 500, 5)),
             None
         );
-        // Unpausing starts with a fresh baseline and requires a full 3 s stall before Stage 1.
+        // Unpausing starts with a fresh baseline and requires a full video stall before Stage 1.
         monitor.set_paused(false, (80, 500, 5));
         assert_eq!(
             monitor.poll(t3 + Duration::from_secs(16), true, 0, (85, 510, 5)),
             None
         );
         assert_eq!(
-            monitor.poll(t3 + Duration::from_secs(19), true, 0, (90, 520, 5)),
+            monitor.poll(t3 + Duration::from_secs(17), true, 0, (90, 520, 5)),
+            Some(StallAction::RequestKeyframe)
+        );
+
+        // Audio during a static screen must not age the timer for a new video stall.
+        let t4 = t3 + Duration::from_secs(30);
+        monitor.note_picture(t4, (90, 520, 5));
+        assert_eq!(monitor.poll(t4, true, 0, (90, 530, 5)), None);
+        assert_eq!(
+            monitor.poll(t4 + Duration::from_secs(3), true, 0, (90, 580, 5)),
+            Some(StallAction::RequestKeyframe)
+        );
+        assert_eq!(
+            monitor.poll(t4 + Duration::from_secs(4), true, 0, (91, 610, 5)),
+            None
+        );
+        assert_eq!(
+            monitor.poll(t4 + Duration::from_secs(5), true, 0, (95, 660, 6)),
             Some(StallAction::RequestKeyframe)
         );
     }

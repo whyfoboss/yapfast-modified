@@ -130,7 +130,13 @@ fn card_width(row: &MessageRow, font_size: f32) -> i32 {
         0
     };
     let reply = if row.has_reply {
-        34 + text_width(&row.reply_author, 12.0) + text_width(&row.reply_body, 12.0)
+        34 + text_width(&row.reply_author, 12.0)
+            + text_width(&row.reply_body, 12.0)
+            + if row.reply_attachment.is_empty() {
+                0
+            } else {
+                20
+            }
     } else {
         0
     };
@@ -150,6 +156,30 @@ fn card_width(row: &MessageRow, font_size: f32) -> i32 {
         .max(attachments)
         .max(reactions)
         .max(60)
+}
+
+pub(super) fn reply_attachment_code(kind: yapfast_core::chat::ReplyAttachment) -> &'static str {
+    use yapfast_core::chat::ReplyAttachment;
+    match kind {
+        ReplyAttachment::None => "",
+        ReplyAttachment::Image => "image",
+        ReplyAttachment::Video => "video",
+        ReplyAttachment::Audio => "audio",
+        ReplyAttachment::File => "file",
+        ReplyAttachment::Sticker => "sticker",
+    }
+}
+
+pub(super) fn reply_attachment_fallback(kind: yapfast_core::chat::ReplyAttachment) -> &'static str {
+    use yapfast_core::chat::ReplyAttachment;
+    match kind {
+        ReplyAttachment::None => "",
+        ReplyAttachment::Image => super::i18n::tr("Click to see image", "Изображение"),
+        ReplyAttachment::Video => super::i18n::tr("Click to see video", "Видео"),
+        ReplyAttachment::Audio => super::i18n::tr("Click to see audio", "Аудио"),
+        ReplyAttachment::File => super::i18n::tr("Click to see attachment", "Вложение"),
+        ReplyAttachment::Sticker => super::i18n::tr("Click to see sticker", "Стикер"),
+    }
 }
 
 /// Shows `messages` in `model`, which shows `rows`, built for `shown`. A row
@@ -544,20 +574,23 @@ pub(super) fn plain_with_links(body: &str) -> Option<slint::StyledText> {
         .and_then(|markdown| slint::StyledText::from_markdown(&markdown).ok())
 }
 
-/// Scrolls the timeline to the message at `index`: a third of the way down, highlighted
-/// for a moment where `lit`, else to the top, as for the first unread message. The
-/// list builds rows as they come into view, so the row settles its place a few times
-/// as those around it measure.
+/// Shows and highlights a reply target, or puts the first unread message at the
+/// top. The list builds rows as they come into view, so their positions can
+/// change while the jump settles.
 pub(super) fn show_message(window: &YapfastWindow, index: usize, item: &str, lit: bool) {
     // At once, so the list stops following the newest message before anything
     // else scrolls it.
-    window.invoke_show_message(i32::try_from(index).unwrap_or(i32::MAX), item.into(), lit);
+    let request =
+        window.invoke_show_message(i32::try_from(index).unwrap_or(i32::MAX), item.into(), lit);
     let shown: SharedString = item.into();
-    for delay in [0, 30, 100, 250, 500] {
+    const FINAL_PASS: u64 = 560;
+    for delay in [0, 60, 160, 320, FINAL_PASS] {
         let weak = window.as_weak();
         let shown = shown.clone();
         slint::Timer::single_shot(Duration::from_millis(delay), move || {
             if let Some(window) = weak.upgrade()
+                && window.get_jump_request() == request
+                && window.get_jump_settling()
                 && window.get_jump_item() == shown
             {
                 // History may have loaded above it since.
@@ -571,8 +604,15 @@ pub(super) fn show_message(window: &YapfastWindow, index: usize, item: &str, lit
         });
     }
     let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(FINAL_PASS + 80), move || {
+        if let Some(window) = weak.upgrade() {
+            window.invoke_finish_jump(request);
+        }
+    });
+    let weak = window.as_weak();
     slint::Timer::single_shot(Duration::from_millis(2500), move || {
         if let Some(window) = weak.upgrade()
+            && window.get_jump_request() == request
             && window.get_jump_item() == shown
         {
             window.set_jump_item(SharedString::default());
@@ -792,6 +832,7 @@ pub(super) fn message_row_within_with_role_colors(
                 FileCell {
                     index: index as i32,
                     voice: attachment.voice_ms.is_some(),
+                    audio: attachment.is_audio(),
                     waveform: attachment
                         .voice_waveform
                         .as_deref()
@@ -834,26 +875,42 @@ pub(super) fn message_row_within_with_role_colors(
             )),
         })
         .collect();
-    let (delivery, can_retry) = match message.delivery {
-        Delivery::Sent => ("", false),
-        Delivery::Sending => (super::i18n::tr("Sending...", "Отправка..."), false),
+    let (delivery, can_retry): (String, bool) = match message.delivery {
+        Delivery::Sent => (String::new(), false),
+        Delivery::Sending => (
+            super::i18n::tr("Sending...", "Отправка...").to_owned(),
+            false,
+        ),
         Delivery::Waiting => (
             super::i18n::tr(
                 "Not sent yet. Yapfast sends it when the connection returns.",
                 "Ещё не отправлено. Yapfast отправит сообщение при восстановлении связи.",
-            ),
+            )
+            .to_owned(),
             false,
         ),
-        Delivery::Failed if message.item.starts_with("c:") => {
-            (super::i18n::tr("Not sent.", "Не отправлено."), true)
+        Delivery::Failed => {
+            let text = match message
+                .delivery_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(reason) => format!(
+                    "{} {reason}",
+                    super::i18n::tr("Not sent:", "Не отправлено:")
+                ),
+                None if message.item.starts_with("c:") => {
+                    super::i18n::tr("Not sent.", "Не отправлено.").to_owned()
+                }
+                None => super::i18n::tr(
+                    "Not sent. The server refused this message.",
+                    "Не отправлено. Сервер отклонил это сообщение.",
+                )
+                .to_owned(),
+            };
+            (text, true)
         }
-        Delivery::Failed => (
-            super::i18n::tr(
-                "Not sent. The server refused this message.",
-                "Не отправлено. Сервер отклонил это сообщение.",
-            ),
-            true,
-        ),
     };
     let reply_author = message
         .reply
@@ -887,6 +944,9 @@ pub(super) fn message_row_within_with_role_colors(
             Default::default()
         },
         has_color: role_colors && message.color.is_some(),
+        author_timed_out: message
+            .author_timed_out_until
+            .is_some_and(|until| until > yapfast_core::clock::now_ms()),
         bot: message.bot,
         app_id: message
             .application_id
@@ -949,7 +1009,21 @@ pub(super) fn message_row_within_with_role_colors(
         reply_body: message
             .reply
             .as_ref()
-            .map(|reply| reply.body.clone())
+            .map(|reply| {
+                if reply.body.trim().is_empty()
+                    && reply.attachment != yapfast_core::chat::ReplyAttachment::None
+                {
+                    reply_attachment_fallback(reply.attachment).to_owned()
+                } else {
+                    reply.body.clone()
+                }
+            })
+            .unwrap_or_default()
+            .into(),
+        reply_attachment: message
+            .reply
+            .as_ref()
+            .map(|reply| reply_attachment_code(reply.attachment))
             .unwrap_or_default()
             .into(),
         reply_item: message
@@ -1079,6 +1153,7 @@ pub(super) fn message_row_within_with_role_colors(
             tint: Default::default(),
             color: Default::default(),
             has_color: false,
+            author_timed_out: false,
             bot: false,
             forwarded: false,
             body: blocked_msg.into(),

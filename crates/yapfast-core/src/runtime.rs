@@ -17,6 +17,8 @@ impl BackgroundRuntime {
     pub fn new() -> std::io::Result<Self> {
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(4)
+            .thread_keep_alive(std::time::Duration::from_secs(5))
             .thread_name("yapfast-network")
             .enable_all()
             .build()?;
@@ -46,6 +48,10 @@ impl BackgroundRuntime {
 
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
+    }
+
+    pub fn handle(&self) -> tokio::runtime::Handle {
+        self.runtime.handle().clone()
     }
 }
 

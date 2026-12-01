@@ -11,20 +11,42 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         LazyLock, RwLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 
 use tokio::sync::watch;
 
-/// Twice as loud, as Discord allows.
+/// Twice as loud, for default per-user/stream limits, microphone and speakers.
 pub const MAX: f32 = 2.0;
+/// Up to 400% on Discord's slider curve (+18 dB ≈ 7.94x gain) when Extended Volume is enabled.
+pub const MAX_VOICE: f32 = 8.0;
+/// Alias for the 400% extended boost cap shared by both voice and stream playback.
+pub const MAX_EXTENDED: f32 = MAX_VOICE;
 
-/// The gain of a slider at `value`, from 0 to 200, as Discord's volume
-/// sliders map it: below 100 on a power curve, `(value / 100)^2.8`, so 50 is
-/// about -17 dB; above it 6 dB more for each 100, so 200 is about twice as
-/// loud. A linear slider made everything loud: 40 on Discord's is 0.077, not
-/// 0.4.
+/// Transparent up to 85% full scale; smoothly saturates peaks above that knee
+/// so boosting quiet voices or streams up to 400% avoids harsh hard-clipping buzz.
+pub fn soft_clip(total: f32) -> i16 {
+    const LIMIT: f32 = 32767.0;
+    const KNEE: f32 = LIMIT * 0.85;
+    const HEADROOM: f32 = LIMIT - KNEE;
+    let abs = total.abs();
+    let limited = if abs <= KNEE {
+        total
+    } else {
+        let excess = abs - KNEE;
+        total.signum() * (KNEE + HEADROOM * (excess / (excess + HEADROOM)))
+    };
+    limited
+        .round()
+        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+}
+
+/// The gain of a slider at `value`, from 0 to 400 (voice) or 200 (stream/devices),
+/// as Discord's volume sliders map it: below 100 on a power curve, `(value / 100)^2.8`,
+/// so 50 is about -17 dB; above it 6 dB more for each 100, so 200 is about twice as
+/// loud and 400 is +18 dB (~7.94x). A linear slider made everything loud: 40 on
+/// Discord's is 0.077, not 0.4.
 pub fn from_slider(value: f32) -> f32 {
     let share = value.max(0.0) / 100.0;
     if share < 1.0 {
@@ -62,6 +84,12 @@ impl Kind {
             Kind::Stream => 0.18,
         }
     }
+
+    pub fn max_gain(self) -> f32 {
+        match self {
+            Kind::Voice | Kind::Stream => MAX_EXTENDED,
+        }
+    }
 }
 
 /// The volumes chosen, voices' then streams', by person; looked up by
@@ -72,6 +100,31 @@ static MUTED: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(RwLock::default)
 /// Those whose soundboard sounds this account doesn't hear.
 static SOUNDBOARD_MUTED: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(RwLock::default);
 static CHANGED: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
+/// Whether the Extended Volume plugin unlocks 400% boost for voice and stream audio.
+static EXTENDED: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables 400% extended boost for per-user voice and streams,
+/// notifying active audio mixers immediately so gains clamp or unlock live.
+pub fn set_extended(enabled: bool) {
+    if EXTENDED.swap(enabled, Ordering::Relaxed) != enabled {
+        CHANGED.send_modify(|changes| *changes += 1);
+    }
+}
+
+/// Whether the Extended Volume plugin (400% boost) is currently enabled.
+pub fn extended() -> bool {
+    EXTENDED.load(Ordering::Relaxed)
+}
+
+/// Maximum effective linear gain allowed right now for per-user voice and streams.
+pub fn effective_max_gain() -> f32 {
+    if extended() { MAX_EXTENDED } else { MAX }
+}
+
+/// Maximum slider percentage allowed right now for per-user voice and streams.
+pub fn effective_max_slider() -> i32 {
+    if extended() { 400 } else { 200 }
+}
 
 /// The microphone's and the speakers' gains in every call, as f32 bits.
 static MICROPHONE: AtomicU32 = AtomicU32::new(1f32.to_bits());
@@ -83,7 +136,7 @@ fn volumes(kind: Kind) -> &'static RwLock<HashMap<String, f32>> {
 
 /// Sets how loud `person` sounds; the default gain forgets the choice.
 pub fn set(kind: Kind, person: &str, volume: f32) {
-    let volume = volume.clamp(0.0, MAX);
+    let volume = volume.clamp(0.0, kind.max_gain());
     {
         let mut volumes = volumes(kind).write().unwrap();
         if (volume - kind.default_gain()).abs() < f32::EPSILON {
@@ -95,7 +148,7 @@ pub fn set(kind: Kind, person: &str, volume: f32) {
     CHANGED.send_modify(|changes| *changes += 1);
 }
 
-/// How loud `person` sounds, as chosen.
+/// How loud `person` sounds, safely clamped to [`effective_max_gain`].
 pub fn get(kind: Kind, person: &str) -> f32 {
     volumes(kind)
         .read()
@@ -103,6 +156,7 @@ pub fn get(kind: Kind, person: &str) -> f32 {
         .get(person)
         .copied()
         .unwrap_or(kind.default_gain())
+        .min(effective_max_gain())
 }
 
 /// Mutes `person`'s voice for this account alone, keeping their volume
@@ -181,6 +235,26 @@ pub fn changes() -> watch::Receiver<u64> {
 }
 
 #[cfg(test)]
+pub(crate) struct ExtendedTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for ExtendedTestGuard {
+    fn drop(&mut self) {
+        set_extended(false);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_extended_test_lock(enabled: bool) -> ExtendedTestGuard {
+    static EXTENDED_SET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = EXTENDED_SET.lock().unwrap_or_else(|e| e.into_inner());
+    set_extended(enabled);
+    ExtendedTestGuard { _lock: lock }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -189,6 +263,7 @@ mod tests {
 
     #[test]
     fn remembers_each_persons_voice_and_stream() {
+        let _extended = with_extended_test_lock(false);
         let mut changes = changes();
         set(Kind::Voice, "volume-test-1", 0.5);
         set(Kind::Stream, "volume-test-1", 3.0);
@@ -198,7 +273,7 @@ mod tests {
         assert_eq!(
             get(Kind::Stream, "volume-test-1"),
             MAX,
-            "at most twice as loud"
+            "at most twice as loud when Extended Volume is off"
         );
         assert_eq!(
             get(Kind::Voice, "volume-test-2"),
@@ -208,6 +283,46 @@ mod tests {
         set(Kind::Voice, "volume-test-1", 1.0);
         assert_eq!(get(Kind::Voice, "volume-test-1"), 1.0);
         assert!(changes.has_changed().unwrap());
+    }
+
+    #[test]
+    fn extended_volume_unlocks_400_percent_for_voice_and_stream_and_clamps_when_disabled() {
+        let _speakers = SPEAKERS_SET.lock().unwrap();
+        let _extended = with_extended_test_lock(true);
+        set_speakers(1.0);
+        assert_eq!(effective_max_slider(), 400);
+        assert_eq!(effective_max_gain(), MAX_EXTENDED);
+
+        let boost_350 = from_slider(350.0);
+        let boost_400 = from_slider(400.0);
+        assert!(boost_350 > MAX && boost_350 < MAX_EXTENDED);
+        assert!(boost_400 > 7.9 && boost_400 <= MAX_EXTENDED);
+
+        set(Kind::Voice, "ext-vol-user", boost_350);
+        set(Kind::Stream, "ext-vol-user", boost_400);
+        assert!((get(Kind::Voice, "ext-vol-user") - boost_350).abs() < 1e-4);
+        assert!((get(Kind::Stream, "ext-vol-user") - boost_400).abs() < 1e-4);
+        assert!((heard(Kind::Stream, "ext-vol-user") - boost_400).abs() < 1e-4);
+
+        let mut watch = changes();
+        watch.mark_unchanged();
+        set_extended(false);
+        assert!(
+            watch.has_changed().unwrap(),
+            "turning off notifies active mixers"
+        );
+        assert_eq!(effective_max_slider(), 200);
+        assert_eq!(get(Kind::Voice, "ext-vol-user"), MAX);
+        assert_eq!(get(Kind::Stream, "ext-vol-user"), MAX);
+        assert_eq!(heard(Kind::Voice, "ext-vol-user"), MAX);
+        assert_eq!(heard(Kind::Stream, "ext-vol-user"), MAX);
+
+        // Soft limiter stays transparent below the knee and saturates smoothly at 400%.
+        assert_eq!(soft_clip(10_000.0), 10_000);
+        assert_eq!(soft_clip(-10_000.0), -10_000);
+        let peak = soft_clip(30_000.0 * boost_400);
+        assert!(peak > 30_000 && peak < i16::MAX);
+        assert_eq!(soft_clip(-30_000.0 * boost_400), -peak);
     }
 
     #[test]

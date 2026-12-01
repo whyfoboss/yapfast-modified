@@ -3,7 +3,7 @@ import { Theme, ThemeStyle, Middle, Popup, Looks, AnimConfig, Tip, I18n } from "
 import { Avatar, MenuItem, StatusText, StyledName, ServerTagChip, AccountLook } from "../controls.slint";
 import { ProfileData, ProfileBadge, ProfileBadgeRow, BadgeTipCard, ProfileTheme } from "../people.slint";
 import { StatusDot } from "../rail.slint";
-import { StatusOption } from "../dialogs.slint";
+import { StatusOption, SavedAccountRow } from "../dialogs.slint";
 
 component AccountImageEdit inherits FocusScope {
     in property <bool> banner;
@@ -79,12 +79,22 @@ export component AccountPopover inherits Rectangle {
     };
     in-out property <bool> expanded;
     in property <length> available-height: 100000px;
+    in property <bool> has-discord-accounts;
+    in-out property <bool> switcher-flyout-open;
+    in-out property <bool> switch-row-hovered;
+    changed has-discord-accounts => {
+        if !self.has-discord-accounts {
+            root.switcher-flyout-open = false;
+            root.switch-row-hovered = false;
+        }
+    }
     callback choose(string);
     callback custom-status;
     callback edit-profile;
     callback settings;
     callback copy-id;
     callback game-duration-due;
+    callback toggle-switcher-flyout;
     property <string> presence-label: root.status == "idle" ? I18n.t("Idle", "Не активен") : root.status == "dnd" ? I18n.t("Do Not Disturb", "Не беспокоить") : root.status == "invisible" ? I18n.t("Invisible", "Невидимка") : I18n.t("Online", "В сети");
     background: root.themed
         ? @linear-gradient(180deg, root.theme-start 0%, ProfileTheme.wash(root.profile.theme-secondary, root.light) 100%)
@@ -221,7 +231,7 @@ export component AccountPopover inherits Rectangle {
                     border-width: ThemeStyle.night-chrome ? 1px : 0px; border-color: Theme.line;
                     VerticalLayout {
                         padding: 8px; spacing: 4px;
-                        MenuItem { build: root.enter-amount; build-position: 0.65; build-above: root.opens-above; height: 40px; text: I18n.t("Edit Profile", "Редактировать профиль"); icon: @image-url("../icons/pencil.svg"); clicked => { root.edit-profile(); } }
+                        MenuItem { build: root.enter-amount; build-position: 0.65; build-above: root.opens-above; height: 40px; text: I18n.t("Edit Profile", "Редактировать профиль"); icon: @image-url("../icons/pencil.svg"); hovered => { root.switcher-flyout-open = false; } clicked => { root.edit-profile(); } }
                         Rectangle { height: 1px; background: Theme.line; }
                         Rectangle {
                             height: 40px; border-radius: 4px;
@@ -243,7 +253,11 @@ export component AccountPopover inherits Rectangle {
                                     if event.text == " " || event.text == "\n" { root.expanded = !root.expanded; return accept; }
                                     return reject;
                                 }
-                                status-touch := TouchArea { mouse-cursor: pointer; clicked => { root.expanded = !root.expanded; } }
+                                status-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    changed has-hover => { if self.has-hover { root.switcher-flyout-open = false; } }
+                                    clicked => { root.expanded = !root.expanded; }
+                                }
                             }
                         }
                         if root.expanded: VerticalLayout {
@@ -258,7 +272,7 @@ export component AccountPopover inherits Rectangle {
                                 clicked => { root.choose(option.key); }
                             }
                         }
-                        MenuItem { build: root.enter-amount; build-position: 0.81; build-above: root.opens-above; height: 40px; text: root.has-custom-status ? I18n.t("Change custom status", "Изменить свой статус") : I18n.t("Set a custom status", "Задать свой статус"); icon: @image-url("../icons/smile-plus.svg"); clicked => { root.custom-status(); } }
+                        MenuItem { build: root.enter-amount; build-position: 0.81; build-above: root.opens-above; height: 40px; text: root.has-custom-status ? I18n.t("Change custom status", "Изменить свой статус") : I18n.t("Set a custom status", "Задать свой статус"); icon: @image-url("../icons/smile-plus.svg"); hovered => { root.switcher-flyout-open = false; } clicked => { root.custom-status(); } }
                     }
                 }
                 Rectangle {
@@ -267,8 +281,47 @@ export component AccountPopover inherits Rectangle {
                     border-width: ThemeStyle.night-chrome ? 1px : 0px; border-color: Theme.line;
                     VerticalLayout {
                         padding: 8px; spacing: 4px;
-                        if root.user-id != "": MenuItem { build: root.enter-amount; build-position: 0.92; build-above: root.opens-above; height: 40px; text: I18n.t("Copy User ID", "Копировать ID пользователя"); icon: @image-url("../icons/copy.svg"); clicked => { root.copy-id(); } }
-                        MenuItem { build: root.enter-amount; build-position: 1.0; build-above: root.opens-above; height: 40px; text: I18n.t("User Settings", "Настройки пользователя"); icon: @image-url("../icons/settings.svg"); clicked => { root.settings(); } }
+                        if root.user-id != "": MenuItem { build: root.enter-amount; build-position: 0.92; build-above: root.opens-above; height: 40px; text: I18n.t("Copy User ID", "Копировать ID пользователя"); icon: @image-url("../icons/copy.svg"); hovered => { root.switcher-flyout-open = false; } clicked => { root.switcher-flyout-open = false; root.copy-id(); } }
+                        if root.has-discord-accounts: Rectangle {
+                            opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.96, root.opens-above, 0));
+                            height: 40px; border-radius: 4px;
+                            background: (switch-touch.has-hover || root.switcher-flyout-open) ? Theme.overlay.with-alpha(0.09) : transparent;
+                            accessible-role: button;
+                            accessible-label: I18n.t("Switch Accounts", "Сменить аккаунт");
+                            accessible-action-default => { root.toggle-switcher-flyout(); }
+                            switch-touch := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                changed has-hover => {
+                                    root.switch-row-hovered = self.has-hover;
+                                    if self.has-hover {
+                                        root.switcher-flyout-open = true;
+                                    }
+                                }
+                                clicked => { root.toggle-switcher-flyout(); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 8px; padding-right: 8px; spacing: 8px;
+                                Middle {
+                                    Image {
+                                        source: @image-url("../icons/users.svg"); width: 16px; height: 16px;
+                                        colorize: (switch-touch.has-hover || root.switcher-flyout-open) ? Theme.text : Theme.secondary;
+                                    }
+                                }
+                                Text {
+                                    text: I18n.t("Switch Accounts", "Сменить аккаунт");
+                                    color: (switch-touch.has-hover || root.switcher-flyout-open) ? Theme.text : Theme.secondary;
+                                    font-size: 14px; font-weight: 500;
+                                    vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
+                                }
+                                Middle {
+                                    Image {
+                                        source: @image-url("../icons/chevron-right.svg"); width: 14px; height: 14px;
+                                        colorize: Theme.muted;
+                                    }
+                                }
+                            }
+                        }
+                        MenuItem { build: root.enter-amount; build-position: 1.0; build-above: root.opens-above; height: 40px; text: I18n.t("User Settings", "Настройки пользователя"); icon: @image-url("../icons/settings.svg"); hovered => { root.switcher-flyout-open = false; } clicked => { root.switcher-flyout-open = false; root.settings(); } }
                     }
                 }
             }
@@ -292,6 +345,101 @@ export component AccountPopover inherits Rectangle {
         badge-label := Text {
             x: 10px; width: parent.width - 20px; overflow: elide;
             text: root.hovered-badge.description; color: Theme.text; font-size: 14px; font-weight: 700;
+        }
+    }
+}
+
+export component AccountSwitcherFlyout inherits Rectangle {
+    in property <[SavedAccountRow]> accounts;
+    in property <bool> switching;
+    property <int> hovered-row: -1;
+    property <bool> bg-hovered: false;
+    property <bool> manage-hovered: false;
+    callback hover-changed(bool);
+    callback switch-account(string);
+    callback manage-accounts;
+    function emit-hover() {
+        root.hover-changed(root.bg-hovered || root.manage-hovered || root.hovered-row >= 0);
+    }
+    width: 250px;
+    height: min(320px, flyout-col.preferred-height);
+    background: ThemeStyle.night-chrome ? Theme.sidebar : Theme.raised;
+    border-radius: ThemeStyle.night-chrome ? 4px : 8px;
+    border-width: 1px; border-color: Theme.edge;
+    drop-shadow-blur: 20px;
+    drop-shadow-color: #00000066;
+    drop-shadow-offset-y: 6px;
+    flyout-touch := TouchArea {
+        changed has-hover => {
+            root.bg-hovered = self.has-hover;
+            root.emit-hover();
+        }
+    }
+    flyout-col := VerticalLayout {
+        padding: 8px; spacing: 4px; alignment: start;
+        Text {
+            text: I18n.t("ACCOUNTS", "АККАУНТЫ");
+            color: Theme.muted; font-size: 11px; font-weight: 700; letter-spacing: 0.6px;
+        }
+        for row[idx] in root.accounts: Rectangle {
+            height: 36px; border-radius: 5px;
+            background: row.active ? Theme.active : row-touch.has-hover ? Theme.overlay.with-alpha(0.09) : transparent;
+            row-touch := TouchArea {
+                enabled: !row.active && !root.switching;
+                mouse-cursor: (!row.active && !root.switching) ? MouseCursor.pointer : default;
+                changed has-hover => {
+                    if self.has-hover {
+                        root.hovered-row = idx;
+                    } else if root.hovered-row == idx {
+                        root.hovered-row = -1;
+                    }
+                    root.emit-hover();
+                }
+                clicked => { root.switch-account(row.id); }
+            }
+            HorizontalLayout {
+                padding-left: 6px; padding-right: 6px; spacing: 8px;
+                Middle { Avatar { size: 22px; initial: row.initial; tint: row.tint; picture-url: row.picture-url; } }
+                Text {
+                    text: row.name; color: Theme.text; font-size: 13px;
+                    font-weight: row.active ? 700 : 500;
+                    vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                }
+                if row.active: Middle {
+                    Image { source: @image-url("../icons/check.svg"); width: 14px; height: 14px; colorize: Theme.live; }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.line; }
+        Rectangle {
+            height: 34px; border-radius: 4px;
+            background: manage-touch.has-hover ? Theme.overlay.with-alpha(0.09) : transparent;
+            accessible-role: button;
+            accessible-label: I18n.t("Manage Accounts", "Управление аккаунтами");
+            accessible-action-default => { root.manage-accounts(); }
+            manage-touch := TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                changed has-hover => {
+                    root.manage-hovered = self.has-hover;
+                    root.emit-hover();
+                }
+                clicked => { root.manage-accounts(); }
+            }
+            HorizontalLayout {
+                padding-left: 8px; padding-right: 8px; spacing: 8px;
+                Middle {
+                    Image {
+                        source: @image-url("../icons/user-plus.svg"); width: 16px; height: 16px;
+                        colorize: manage-touch.has-hover ? Theme.text : Theme.secondary;
+                    }
+                }
+                Text {
+                    text: I18n.t("Manage Accounts", "Управление аккаунтами");
+                    color: manage-touch.has-hover ? Theme.text : Theme.secondary;
+                    font-size: 13px; font-weight: 500;
+                    vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                }
+            }
         }
     }
 }

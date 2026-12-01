@@ -707,10 +707,20 @@ impl Style {
         focus_only_input_borders: false,
     };
 
+    #[cfg(test)]
     pub fn apply(&self, window: &YapfastWindow) {
+        self.apply_with_font(window, None);
+    }
+
+    /// Applies scalar style tokens, optionally overriding `font-family` with a
+    /// dynamic user/theme font family name.
+    pub fn apply_with_font(&self, window: &YapfastWindow, font_override: Option<&str>) {
         let style = window.global::<yapfast_ui::ThemeStyle>();
-        if style.get_font_family().as_str() != self.font_family {
-            style.set_font_family(self.font_family.into());
+        let font = font_override
+            .filter(|f| !f.trim().is_empty())
+            .unwrap_or(self.font_family);
+        if style.get_font_family().as_str() != font {
+            style.set_font_family(font.into());
         }
         if (style.get_panel_radius() - self.panel_radius).abs() > f32::EPSILON {
             style.set_panel_radius(self.panel_radius);
@@ -862,6 +872,13 @@ impl Style {
         if style.get_focus_only_input_borders() != self.focus_only_input_borders {
             style.set_focus_only_input_borders(self.focus_only_input_borders);
         }
+    }
+
+    /// Returns a copy layered with bounded theme package geometry overrides.
+    pub fn with_overrides(&self, overrides: &super::theme_pkg::StyleOverrides) -> Self {
+        let mut copy = *self;
+        overrides.apply_to(&mut copy);
+        copy
     }
 }
 
@@ -1702,6 +1719,58 @@ pub fn hex(colour: Color) -> String {
     }
 }
 
+/// Converts a Slint `Color` to `(hue 0..360, sat 0..1, val 0..1, alpha 0..1)`.
+pub fn rgb_to_hsva(c: Color) -> (f32, f32, f32, f32) {
+    let r = f32::from(c.red()) / 255.0;
+    let g = f32::from(c.green()) / 255.0;
+    let b = f32::from(c.blue()) / 255.0;
+    let a = f32::from(c.alpha()) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let h = if delta <= 1e-6 {
+        0.0
+    } else if (max - r).abs() <= 1e-6 {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if (max - g).abs() <= 1e-6 {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    let s = if max <= 1e-6 { 0.0 } else { delta / max };
+    (
+        h.clamp(0.0, 360.0),
+        s.clamp(0.0, 1.0),
+        max.clamp(0.0, 1.0),
+        a.clamp(0.0, 1.0),
+    )
+}
+
+/// Converts `(hue 0..360, sat 0..1, val 0..1, alpha 0..1)` to a Slint `Color`.
+pub fn hsva_to_rgb(h: f32, s: f32, v: f32, a: f32) -> Color {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let a = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    Color::from_argb_u8(
+        a,
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
 /// One of the person's own themes, as a layout keeps it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Custom {
@@ -1712,6 +1781,25 @@ pub struct Custom {
     /// any it doesn't name, such as one added since it was saved.
     pub base: &'static str,
     pub theme: Theme,
+    pub author: String,
+    pub description: String,
+    pub base_ui_theme: Option<String>,
+    pub style_overrides: super::theme_pkg::StyleOverrides,
+}
+
+impl Default for Custom {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            base: BUILT_IN[0].id,
+            theme: YAP,
+            author: String::new(),
+            description: String::new(),
+            base_ui_theme: None,
+            style_overrides: super::theme_pkg::StyleOverrides::default(),
+        }
+    }
 }
 
 /// A custom theme in `layout.json`: each colour as text, by its name in
@@ -1724,6 +1812,10 @@ struct Stored {
     base: String,
     dark: Option<bool>,
     colours: std::collections::BTreeMap<String, String>,
+    author: String,
+    description: String,
+    base_ui_theme: Option<String>,
+    style_overrides: super::theme_pkg::StyleOverrides,
 }
 
 impl From<Stored> for Custom {
@@ -1749,6 +1841,12 @@ impl From<Stored> for Custom {
             name: stored.name,
             base: base.id,
             theme,
+            author: stored.author,
+            description: stored.description,
+            base_ui_theme: stored
+                .base_ui_theme
+                .filter(|id| find_ui_theme(id).is_some()),
+            style_overrides: stored.style_overrides.sanitized(),
         }
     }
 }
@@ -1766,6 +1864,10 @@ impl From<&Custom> for Stored {
             base: custom.base.to_owned(),
             dark: Some(custom.theme.dark),
             colours,
+            author: custom.author.clone(),
+            description: custom.description.clone(),
+            base_ui_theme: custom.base_ui_theme.clone(),
+            style_overrides: custom.style_overrides.sanitized(),
         }
     }
 }
@@ -1883,29 +1985,114 @@ impl Theme {
     }
 }
 
+/// Localized short description for a built-in palette.
+fn palette_description(id: &str) -> &'static str {
+    match id {
+        "yap" => super::i18n::tr(
+            "Graphite surfaces with warm marigold accent",
+            "Графитовые панели и тёплый золотой акцент",
+        ),
+        "onyx" => super::i18n::tr(
+            "Pure black OLED contrast and white ink",
+            "Чистый чёрный OLED-контраст и белый текст",
+        ),
+        "bonfire" => super::i18n::tr(
+            "Classic dark slate with blurple buttons",
+            "Классический тёмный сланец и сине-фиолетовый акцент",
+        ),
+        "dark-plus" => super::i18n::tr(
+            "Soft matte grey with lavender controls",
+            "Мягкий матовый серый с лавандовыми кнопками",
+        ),
+        "discord-night" => super::i18n::tr(
+            "Deep monochrome night surfaces",
+            "Глубокие монохромные ночные поверхности",
+        ),
+        "spotify-discord" => super::i18n::tr(
+            "Charcoal background with signature green",
+            "Угольный фон с фирменным зелёным акцентом",
+        ),
+        "midnight" => super::i18n::tr(
+            "Deep navy ink and cyan highlights",
+            "Глубокий тёмно-синий с голубыми акцентами",
+        ),
+        "system24" => super::i18n::tr(
+            "Terminal black with sharp emerald frame",
+            "Чёрный терминал с чётким изумрудным акцентом",
+        ),
+        "catppuccin-mocha" => super::i18n::tr(
+            "Warm espresso pastel dark palette",
+            "Тёплая пастельная тёмная палитра Mocha",
+        ),
+        "dracula" => super::i18n::tr(
+            "Purple-tinted dark theme with vivid pink",
+            "Тёмная тема с фиолетовым оттенком и розовым акцентом",
+        ),
+        "nord" => super::i18n::tr(
+            "Muted arctic blues and polar slate",
+            "Сдержанные арктические синие тона Nord",
+        ),
+        "gruvbox-dark" => super::i18n::tr(
+            "Retro warm earth tones and amber ink",
+            "Тёплые ретро-тона и янтарные акценты",
+        ),
+        "tokyo-night" => super::i18n::tr(
+            "Neon dusk indigo for long sessions",
+            "Вечернее неоновое индиго Tokyo Night",
+        ),
+        "catppuccin-latte" => super::i18n::tr(
+            "Balanced bright light pastel palette",
+            "Сбалансированная светлая пастельная палитра",
+        ),
+        "rose-pine-dawn" => super::i18n::tr(
+            "Soft warm cream paper with rose ink",
+            "Мягкая кремовая бумага с розовым акцентом",
+        ),
+        "sakura" => super::i18n::tr(
+            "Light blossom theme with coral highlights",
+            "Светлая тема с нежно-розовыми акцентами",
+        ),
+        _ => "",
+    }
+}
+
 /// Appearance's cards: each theme's name and the colours its preview draws
 /// with, the built-in ones first.
 pub fn cards(custom: &[Custom]) -> ModelRc<yapfast_ui::ThemeCard> {
-    let card = |id: &str, name: &str, custom: bool, theme: &Theme| yapfast_ui::ThemeCard {
-        id: id.into(),
-        name: name.into(),
-        custom,
-        rail: theme.rail,
-        sidebar: theme.sidebar,
-        chat: theme.chat,
-        raised: theme.raised,
-        accent: theme.accent,
-        text: theme.text,
-        muted: theme.muted,
+    let card = |id: &str, name: &str, description: &str, custom: bool, theme: &Theme| {
+        yapfast_ui::ThemeCard {
+            id: id.into(),
+            name: name.into(),
+            description: description.into(),
+            custom,
+            rail: theme.rail,
+            sidebar: theme.sidebar,
+            chat: theme.chat,
+            raised: theme.raised,
+            accent: theme.accent,
+            text: theme.text,
+            muted: theme.muted,
+        }
     };
     let cards: Vec<_> = BUILT_IN
         .iter()
-        .map(|built_in| card(built_in.id, built_in.name, false, &built_in.theme))
-        .chain(
-            custom
-                .iter()
-                .map(|custom| card(&custom.id, &custom.name, true, &custom.theme)),
-        )
+        .map(|built_in| {
+            card(
+                built_in.id,
+                built_in.name,
+                palette_description(built_in.id),
+                false,
+                &built_in.theme,
+            )
+        })
+        .chain(custom.iter().map(|custom| {
+            let desc = if custom.description.trim().is_empty() {
+                super::i18n::tr("Custom theme", "Пользовательская тема")
+            } else {
+                custom.description.as_str()
+            };
+            card(&custom.id, &custom.name, desc, true, &custom.theme)
+        }))
         .collect();
     ModelRc::new(VecModel::from(cards))
 }
@@ -1932,10 +2119,38 @@ pub fn ui_theme_cards() -> ModelRc<yapfast_ui::UiThemeCard> {
                 "system24" => super::i18n::tr("TUI Grid", "TUI-сетка"),
                 _ => ui.tagline,
             };
+            let description = match ui.id {
+                "default" => super::i18n::tr(
+                    "Balanced native layout, compact spacing",
+                    "Сбалансированная компоновка без лишних рамок",
+                ),
+                "dark-plus" => super::i18n::tr(
+                    "Card messages, subtle borders, pill accents",
+                    "Карточки сообщений, мягкие рамки и капсулы",
+                ),
+                "discord-night" => super::i18n::tr(
+                    "Ultra-flat dark chrome with inset composer",
+                    "Ультраплоский ночной стиль с углублённым вводом",
+                ),
+                "spotify-discord" => super::i18n::tr(
+                    "Rounded media aesthetic with bottom dock",
+                    "Округлая медиа-эстетика с нижней панелью",
+                ),
+                "midnight" => super::i18n::tr(
+                    "Floating rounded panels with open gaps",
+                    "Отдельные скруглённые панели с отступами",
+                ),
+                "system24" => super::i18n::tr(
+                    "Monochrome boxed TUI with square scrollbars",
+                    "Монохромная TUI-сетка и угловатые скроллбары",
+                ),
+                _ => "",
+            };
             yapfast_ui::UiThemeCard {
                 id: ui.id.into(),
                 name: name.into(),
                 tagline: tagline.into(),
+                description: description.into(),
                 style_kind: index as i32,
                 rail: palette.rail,
                 sidebar: palette.sidebar,
@@ -1963,6 +2178,11 @@ pub struct Editor {
     pub editing: Option<String>,
     pub base: &'static str,
     pub theme: Theme,
+    pub author: String,
+    pub description: String,
+    pub base_ui_theme: String,
+    pub style_overrides: super::theme_pkg::StyleOverrides,
+    pub selected_colour: usize,
     rows: Rc<VecModel<yapfast_ui::ThemeColour>>,
 }
 
@@ -1972,9 +2192,26 @@ impl Editor {
             editing,
             base,
             theme,
+            author: String::new(),
+            description: String::new(),
+            base_ui_theme: UI_THEMES[0].id.to_owned(),
+            style_overrides: super::theme_pkg::StyleOverrides::default(),
+            selected_colour: 0,
             rows: Rc::default(),
         };
         editor.fill();
+        editor
+    }
+
+    pub fn from_custom(custom: &Custom) -> Self {
+        let mut editor = Self::new(Some(custom.id.clone()), custom.base, custom.theme);
+        editor.author = custom.author.clone();
+        editor.description = custom.description.clone();
+        editor.base_ui_theme = custom
+            .base_ui_theme
+            .clone()
+            .unwrap_or_else(|| UI_THEMES[0].id.to_owned());
+        editor.style_overrides = custom.style_overrides.sanitized();
         editor
     }
 
@@ -2025,6 +2262,30 @@ impl Editor {
             }
             _ => false,
         }
+    }
+
+    /// Updates row `index` from HSV + Alpha sliders and synchronizes its hex text.
+    pub fn set_hsva(&mut self, index: usize, h: f32, s: f32, v: f32, a: f32) -> bool {
+        let colour = hsva_to_rgb(h, s, v, a);
+        let Some(mut row) = self.rows.row_data(index) else {
+            return false;
+        };
+        row.colour = colour;
+        row.hex = hex(colour).into();
+        row.wrong = false;
+        self.rows.set_row_data(index, row);
+        match self.theme.colour_mut(index) {
+            Some(slot) if *slot != colour => {
+                *slot = colour;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Effective Slint style combining chosen `base_ui_theme` and overrides.
+    pub fn effective_style(&self) -> Style {
+        ui_style(Some(self.base_ui_theme.as_str())).with_overrides(&self.style_overrides)
     }
 
     /// Whether every field holds a colour.

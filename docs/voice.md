@@ -222,13 +222,15 @@ the one it watches, plays the call's join or leave an octave higher, quicker
 and quieter, as Discord's client sounds a stream's viewers; a call sound at the
 same moment wins, and a stream starting or ending makes no viewer sound.
 
-`sounds.rs` makes each sound as it plays. The six sets are New Kalimba, the
-default, Felt piano, Soft marimba, Mellow Rhodes, Glow and Flute, all in F
-major pentatonic so any two sound well together. Felt piano, Soft marimba,
-Mellow Rhodes and Glow are synthesized; New Kalimba and Flute play the same
-notes on one recorded note each, made with ElevenLabs' sound generator and kept
-as 24 kHz samples in `crates/yapfast-core/sounds/`, played faster or slower for
-each note. They play on the call's speakers through `audio_io.rs`, on Linux and
+`sounds.rs` makes each sound as it plays. The seven sets are New Kalimba, the
+default, Felt piano, Soft marimba, Mellow Rhodes, Glow, Flute and Discord. The
+first six are in F major pentatonic so any two sound well together (Felt piano,
+Soft marimba, Mellow Rhodes and Glow are synthesized; New Kalimba and Flute play
+the same notes on one recorded note each, made with ElevenLabs' sound generator
+and kept as 24 kHz samples in `crates/yapfast-core/sounds/`, played faster or
+slower for each note), while Discord synthesizes Discord-style multi-voice cues
+for all twelve call, stream and notification events on demand with zero idle
+memory. They play on the call's speakers through `audio_io.rs`, on Linux and
 Windows, like ringing. Settings › Sounds chooses the set and the volume, from
 0% to 200%. A slider's percentage becomes a gain by its square, which spreads
 the quiet settings along more of it. At 100%, the default, the loudest sounds
@@ -263,8 +265,14 @@ and left it showing another device once the list changed. Yapfast calls'
 own audio goes through WebRTC's device module, which these don't cover.
 
 Right-clicking someone in a call, in the sidebar or on their tile, sets how
-loud they sound from 0% to 200%, and their stream's sound too while they're
-live. A drag snaps to 100% near it. The sliders follow Discord's, read from its
+loud they sound from 0% to 200% by default, and their stream's sound too while
+they're live. Enabling the **Extended Volume** plugin in Settings › Plugins
+(`extended_volume_plugin` in `layout.json`, off by default) unlocks both User
+and Stream volume up to 400% (`8.0×` / `+18 dB`) with a transparent-knee
+`soft_clip` limiter on voice and stream audio, adding a `200%` tick and snap
+point alongside `100%` on the volume slider. When Extended Volume is turned off,
+both UI sliders and effective playback gain are clamped back to 200%. A drag
+snaps to 100% (and 200% when extended) near it. The sliders follow Discord's, read from its
 web client: below 100% the gain is `(slider / 100)^2.8`, so 50% is about −17 dB
 and 40% a gain of 0.077; above it each 100% adds 6 dB (`volume::from_slider`).
 A linear slider had a music bot at 4% to sound as Discord's 40% did. A
@@ -434,3 +442,27 @@ python3 testing/test_voice_reliability.py --report .local/voice-reliability.json
 
 Yapfast keeps the homeserver address the user entered, so a login response
 can't move it to another address, such as an unchecked plain-HTTP one.
+
+## Fork voice quality-of-life additions
+
+- **Mic Test (`VoiceSettings`)**: "Let's Check" runs a local loopback thread
+  (`discord_audio::MicTest`) through the active voice processing chain
+  (suppressor, leveling, microphone/speaker volume) straight to local speakers
+  with a live level bar. Starting Mic Test during an active call temporarily
+  deafens the call and automatically restores the previous deafen state when
+  testing stops or Voice Settings closes.
+- **400% per-user voice volume & soft limiter**: `VolumeMenu` allows raising
+  another participant's voice slider up to `400%` (`volume::MAX_VOICE = 8.0`),
+  while `discord_audio::mix` applies a transparent-knee soft clipper
+  (`soft_clip`, linear up to 85% full scale) to prevent harsh digital clipping.
+- **In-call Soundboard volume**: Right-clicking the Soundboard button in
+  `VoiceDock` or `CallControls` opens a quick Soundboard volume slider
+  (`0%..100%`), also accessible at the foot of the `Soundboard` popover.
+- **Voice channel `user_limit` & solo DM auto-leave**: Voice channels with a
+  Discord `user_limit > 0` display a compact `N / limit` pill in the sidebar.
+  A connected DM call with no remote participants and no active ringing arms a
+  single 3-minute auto-leave timer (`SOLO_DM_LEAVE`) that cancels immediately if
+  another participant joins or the call ends.
+- **Hide server voice activity**: **Settings → Discord** includes a per-device
+  switch (`layout.hide_voice_activity`) hiding which server voice channel
+  friends are in from the DM list and Friends screen.

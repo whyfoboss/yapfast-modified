@@ -262,14 +262,18 @@ export component ReactionToggle inherits Rectangle {
     in property <bool> enabled;
     in property <string> emoji-font;
     callback clicked;
+    callback view-reactions;
     min-width: chip.preferred-width; height: 28px; border-radius: 8px;
     background: root.mine ? Theme.accent-soft : Theme.raised;
     border-width: 1px;
-    border-color: root.mine ? Theme.accent.with-alpha(0.7) : pointer.has-hover && root.enabled ? Theme.overlay.with-alpha(0.15) : transparent;
+    border-color: root.mine ? Theme.accent.with-alpha(0.7) : pointer.has-hover && (root.enabled || root.item != "") ? Theme.overlay.with-alpha(0.15) : transparent;
     accessible-role: button;
-    accessible-label: root.key + ", " + root.count + (root.mine ? I18n.t(", including you. Remove your reaction", ", включая вас. Убрать реакцию") : I18n.t(". Add this reaction", ". Поставить реакцию"));
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.clicked(); } }
+    accessible-label: root.key + ", " + root.count + (!root.enabled ? I18n.t(". View reactions", ". Посмотреть реакции") : root.mine ? I18n.t(", including you. Remove your reaction", ", включая вас. Убрать реакцию") : I18n.t(". Add this reaction", ". Поставить реакцию"));
+    accessible-enabled: root.enabled || root.item != "";
+    accessible-action-default => {
+        if root.enabled { root.clicked(); }
+        else if root.item != "" { root.view-reactions(); }
+    }
     chip := HorizontalLayout {
         padding-left: 8px; padding-right: 9px; spacing: 6px;
         Text { text: Twemoji.text(root.label); font-family: root.emoji-font; font-size: 16px; vertical-alignment: center; }
@@ -277,8 +281,17 @@ export component ReactionToggle inherits Rectangle {
     }
     property <bool> tip-shown: root.item != "" && ReactionHover.item == root.item && ReactionHover.key == root.key;
     pointer := TouchArea {
-        enabled: root.enabled; mouse-cursor: MouseCursor.pointer;
-        clicked => { root.clicked(); }
+        enabled: root.enabled || root.item != "";
+        mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            if root.enabled { root.clicked(); }
+            else if root.item != "" { root.view-reactions(); }
+        }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down && root.item != "" {
+                root.view-reactions();
+            }
+        }
         changed has-hover => { if root.tip-shown { ReactionHover.on-chip = self.has-hover; } }
     }
     // Discord's client waits half a second before it shows who reacted.
@@ -523,7 +536,7 @@ component VideoCell inherits Rectangle {
 }
 
 /// A file, or an image without a preview, as a card.
-export struct FileCell { index: int, name: string, detail: string, voice: bool, waveform: [float], duration: string }
+export struct FileCell { index: int, name: string, detail: string, voice: bool, audio: bool, waveform: [float], duration: string }
 /// A block of a message's or card's text, as Discord's client lays them
 /// out: Markdown (0), a heading (1 to 3), subtext (4) or fenced code (5).
 /// Slint's Markdown draws none but the first. A `quoted` block is behind a
@@ -748,6 +761,8 @@ export struct MessageRow {
     sender: string,
     /// The author's Discord role colour, when they have one.
     color: color, has-color: bool,
+    /// Author is currently timed out in this server, shown only to moderators.
+    author-timed-out: bool,
     /// The author is a Discord bot or webhook: tagged after their name.
     bot: bool,
     /// The server tag the author wears by their name, and its badge's address.
@@ -775,7 +790,7 @@ export struct MessageRow {
     notice: string,
     /// Forwarded on Discord: the body, files and embeds are the original's.
     forwarded: bool,
-    reply-author: string, reply-body: string, reply-initial: string, reply-tint: color, reply-color: color, reply-has-color: bool, reply-picture: image, has-reply: bool,
+    reply-author: string, reply-body: string, reply-attachment: string, reply-initial: string, reply-tint: color, reply-color: color, reply-has-color: bool, reply-picture: image, has-reply: bool,
     /// The original message's item; clicking the reply jumps to it.
     reply-item: string,
     /// An app's answer, without a reply: the line above it says who used
@@ -1423,6 +1438,7 @@ export component MessageMenu inherits Rectangle {
     in property <bool> can-start-thread;
     callback start-thread(string);
     callback view-thread(string);
+    in property <bool> can-view-reactions: root.composer-enabled;
     callback view-reactions(string);
     callback copy-image(string, int);
     callback save-attachment(string, int);
@@ -1487,7 +1503,8 @@ export component MessageMenu inherits Rectangle {
         if !root.menu-message.deleted && root.menu-message.reactions.length > 0: MenuItem {
             build: root.enter-amount; build-position: (self.absolute-position.y - menu-content.absolute-position.y) / max(1px, menu-content.height - self.height); build-above: root.opens-above;
             text: I18n.t("View Reactions", "Посмотреть реакции"); icon: @image-url("icons/smile.svg");
-            clicked => { root.view-reactions(root.menu-message.item); }
+            disabled: !root.can-view-reactions;
+            clicked => { if root.can-view-reactions { root.view-reactions(root.menu-message.item); } }
         }
         if !root.menu-message.deleted && root.menu-message.has-edit-history: MenuItem {
             build: root.enter-amount; build-position: (self.absolute-position.y - menu-content.absolute-position.y) / max(1px, menu-content.height - self.height); build-above: root.opens-above;
@@ -1698,7 +1715,8 @@ export component MessageStickers inherits HorizontalLayout {
 export component FileCard inherits HorizontalLayout {
     in property <FileCell> file;
     in property <string> item;
-    property <bool> active: root.file.voice && VideoPlayer.item == root.item && VideoPlayer.index == root.file.index;
+    property <bool> playable: root.file.voice || root.file.audio;
+    property <bool> active: self.playable && VideoPlayer.item == root.item && VideoPlayer.index == root.file.index;
     in property <bool> preview;
     /// The message's delivery state, empty once it's sent.
     in property <string> delivery;
@@ -1713,10 +1731,12 @@ export component FileCard inherits HorizontalLayout {
         border-radius: ThemeStyle.subtle-control-borders ? ThemeStyle.card-radius : 8px;
         file-card := HorizontalLayout {
             padding: 12px; padding-right: 8px; spacing: 12px;
-            if !root.file.voice: Image { source: @image-url("icons/file.svg"); width: 30px; image-fit: contain; colorize: Theme.accent; }
-            if root.file.voice: IconButton {
+            if !root.playable: Image { source: @image-url("icons/file.svg"); width: 30px; image-fit: contain; colorize: Theme.accent; }
+            if root.playable: IconButton {
                 icon: root.active && VideoPlayer.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
-                label: root.active && VideoPlayer.playing ? I18n.t("Pause voice message", "Пауза голосового сообщения") : I18n.t("Play voice message", "Воспроизвести голосовое сообщение");
+                label: root.file.voice
+                    ? (root.active && VideoPlayer.playing ? I18n.t("Pause voice message", "Пауза голосового сообщения") : I18n.t("Play voice message", "Воспроизвести голосовое сообщение"))
+                    : (root.active && VideoPlayer.playing ? I18n.t("Pause audio", "Пауза аудио") : I18n.t("Play audio", "Воспроизвести аудио"));
                 enabled: !root.preview && root.delivery == "";
                 clicked => {
                     if root.active && !VideoPlayer.ended && VideoPlayer.error == "" { VideoPlayer.toggle(); }
@@ -1724,18 +1744,26 @@ export component FileCard inherits HorizontalLayout {
                 }
             }
             if root.active && !VideoPlayer.ended && VideoPlayer.error == "": IconButton {
-                icon: @image-url("icons/circle-stop.svg"); label: I18n.t("Stop voice message", "Остановить голосовое сообщение");
+                icon: @image-url("icons/circle-stop.svg");
+                label: root.file.voice ? I18n.t("Stop voice message", "Остановить голосовое сообщение") : I18n.t("Stop audio", "Остановить аудио");
                 clicked => { VideoPlayer.stop(); }
             }
             VerticalLayout {
-                alignment: center; horizontal-stretch: 1;
+                alignment: center; horizontal-stretch: 1; spacing: root.file.audio ? 4px : 0px;
                 Text { text: root.file.name; color: Theme.text; font-weight: 500; overflow: elide; }
-                if root.file.voice: waveform := Rectangle {
-                    height: 24px;
+                if root.playable: waveform := Rectangle {
+                    height: root.file.voice ? 24px : 16px;
                     property <float> played: root.active ? VideoPlayer.progress : 0;
                     if root.file.waveform.length == 0: Rectangle {
-                        y: parent.height / 2 - 1px; height: 2px; background: Theme.muted;
-                        Rectangle { width: parent.width * waveform.played; background: Theme.text; }
+                        y: parent.height / 2 - (root.file.audio ? 2px : 1px);
+                        height: root.file.audio ? 4px : 2px;
+                        border-radius: root.file.audio ? 2px : 0px;
+                        background: root.file.audio ? Theme.field : Theme.muted;
+                        Rectangle {
+                            x: 0px; width: parent.width * waveform.played; height: parent.height;
+                            border-radius: parent.border-radius;
+                            background: root.file.audio ? Theme.accent : Theme.text;
+                        }
                     }
                     if root.file.waveform.length > 0: HorizontalLayout {
                         spacing: 2px;
@@ -1749,24 +1777,28 @@ export component FileCard inherits HorizontalLayout {
                     }
                     TouchArea {
                         enabled: root.active && VideoPlayer.duration > 0 && VideoPlayer.error == "";
-                        mouse-cursor: MouseCursor.pointer;
+                        mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
                         clicked => { VideoPlayer.seek(clamp(self.mouse-x / self.width, 0, 1)); }
                     }
                 }
-                if root.file.voice: Label {
-                    text: root.active ? (VideoPlayer.error != "" ? VideoPlayer.error : VideoPlayer.loading ? I18n.t("Loading…", "Загрузка…") : VideoPlayer.time) : root.file.duration;
+                if root.playable: Label {
+                    text: root.active
+                        ? (VideoPlayer.error != "" ? VideoPlayer.error : VideoPlayer.loading ? I18n.t("Loading…", "Загрузка…") : VideoPlayer.time)
+                        : root.file.voice ? root.file.duration : root.file.detail;
                 }
                 if root.active && VideoPlayer.sound && VideoPlayer.error == "": VolumeSlider {
-                    label: I18n.t("Voice message volume", "Громкость голосового сообщения");
+                    label: root.file.voice ? I18n.t("Voice message volume", "Громкость голосового сообщения") : I18n.t("Audio volume", "Громкость аудио");
                     maximum: 100;
                     value: VideoPlayer.muted ? 0 : round(VideoPlayer.volume * 100);
                     changed(value) => { VideoPlayer.change-volume(value / 100.0); }
                 }
-                if !root.file.voice && root.file.detail != "": Label { text: root.file.detail; }
+                if !root.playable && root.file.detail != "": Label { text: root.file.detail; }
             }
             if root.active && VideoPlayer.error == "": IconButton {
                 icon: VideoPlayer.muted ? @image-url("icons/volume-x.svg") : @image-url("icons/volume-2.svg");
-                label: VideoPlayer.muted ? I18n.t("Unmute voice message", "Включить звук голосового") : I18n.t("Mute voice message", "Выключить звук голосового");
+                label: root.file.voice
+                    ? (VideoPlayer.muted ? I18n.t("Unmute voice message", "Включить звук голосового") : I18n.t("Mute voice message", "Выключить звук голосового"))
+                    : (VideoPlayer.muted ? I18n.t("Unmute audio", "Включить звук аудио") : I18n.t("Mute audio", "Выключить звук аудио"));
                 clicked => { VideoPlayer.mute(!VideoPlayer.muted); }
             }
             IconButton {
@@ -2429,16 +2461,53 @@ export component ImageViewer inherits Rectangle {
     property <string> menu-link;
     property <length> menu-x;
     property <length> menu-y;
+    // Smooth media zoom (1.0x..5.0x) and pan state; automatically resets on image change.
+    in-out property <float> zoom-target: 1.0;
+    property <float> zoom: root.zoom-target;
+    animate zoom { duration: Looks.moving ? 140ms : 0ms; easing: ease-out-quart; }
+    property <length> pan-x: 0px;
+    property <length> pan-y: 0px;
+    property <length> pan-start-x: 0px;
+    property <length> pan-start-y: 0px;
+    property <string> zoom-key: root.viewer-item + ":" + root.viewer-index;
+    changed zoom-key => { root.reset-zoom(); }
+    public function reset-zoom() {
+        root.zoom-target = 1.0;
+        root.pan-x = 0px;
+        root.pan-y = 0px;
+    }
+    function apply-zoom(next: float) {
+        let clamped = clamp(next, 1.0, 5.0);
+        if clamped <= 1.01 {
+            root.reset-zoom();
+        } else {
+            let max-x = max(0px, (viewer-keys.base-width * clamped - root.width) / 2 + 64px);
+            let max-y = max(0px, (viewer-keys.base-height * clamped - root.height) / 2 + 64px);
+            root.zoom-target = clamped;
+            root.pan-x = clamp(root.pan-x, -max-x, max-x);
+            root.pan-y = clamp(root.pan-y, -max-y, max-y);
+        }
+    }
     background: #000000e6;
     accessible-role: groupbox;
     accessible-label: I18n.t("Image viewer", "Просмотр изображения");
-    TouchArea { clicked => { root.close-image(); } }
+    TouchArea {
+        clicked => { root.close-image(); }
+        scroll-event(event) => {
+            if event.delta-y > 0px { root.apply-zoom(root.zoom-target * 1.18); return accept; }
+            if event.delta-y < 0px { root.apply-zoom(root.zoom-target / 1.18); return accept; }
+            return reject;
+        }
+    }
     viewer-keys := FocusScope {
         init => { self.focus(); }
         key-pressed(event) => {
             if event.text == Key.Escape { root.close-image(); return accept; }
             if event.text == Key.LeftArrow && root.viewer-position != "" { root.step-image(-1); return accept; }
             if event.text == Key.RightArrow && root.viewer-position != "" { root.step-image(1); return accept; }
+            if event.text == "+" || event.text == "=" { root.apply-zoom(root.zoom-target * 1.25); return accept; }
+            if event.text == "-" || event.text == "_" { root.apply-zoom(root.zoom-target / 1.25); return accept; }
+            if event.text == "0" { root.reset-zoom(); return accept; }
             return reject;
         }
         // Shown at full size, shrunk to fit beside the bars and arrows.
@@ -2447,13 +2516,37 @@ export component ImageViewer inherits Rectangle {
         property <length> natural-width: max(1, root.viewer-width) * 1px;
         property <length> natural-height: max(1, root.viewer-height) * 1px;
         property <float> scale: min(1, min(self.room-width / self.natural-width, self.room-height / self.natural-height));
+        property <length> base-width: self.natural-width * self.scale;
+        property <length> base-height: self.natural-height * self.scale;
         Picture {
-            width: viewer-keys.natural-width * viewer-keys.scale; height: viewer-keys.natural-height * viewer-keys.scale;
-            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            width: viewer-keys.base-width * root.zoom; height: viewer-keys.base-height * root.zoom;
+            x: (parent.width - self.width) / 2 + root.pan-x; y: (parent.height - self.height) / 2 + root.pan-y;
             still: root.viewer-image; frames: root.viewer-frames; delays: root.viewer-delays; image-fit: contain;
             accessible-role: image; accessible-label: root.viewer-name;
             TouchArea {
+                mouse-cursor: root.zoom-target > 1.01 ? (self.pressed ? MouseCursor.grabbing : MouseCursor.pointer) : MouseCursor.pointer;
+                double-clicked => {
+                    if root.zoom-target > 1.05 { root.reset-zoom(); }
+                    else { root.apply-zoom(2.25); }
+                }
+                scroll-event(event) => {
+                    if event.delta-y > 0px { root.apply-zoom(root.zoom-target * 1.18); return accept; }
+                    if event.delta-y < 0px { root.apply-zoom(root.zoom-target / 1.18); return accept; }
+                    return reject;
+                }
+                moved => {
+                    if self.pressed && root.zoom-target > 1.01 {
+                        let max-x = max(0px, (viewer-keys.base-width * root.zoom-target - root.width) / 2 + 64px);
+                        let max-y = max(0px, (viewer-keys.base-height * root.zoom-target - root.height) / 2 + 64px);
+                        root.pan-x = clamp(root.pan-start-x + (self.mouse-x - self.pressed-x), -max-x, max-x);
+                        root.pan-y = clamp(root.pan-start-y + (self.mouse-y - self.pressed-y), -max-y, max-y);
+                    }
+                }
                 pointer-event(event) => {
+                    if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                        root.pan-start-x = root.pan-x;
+                        root.pan-start-y = root.pan-y;
+                    }
                     if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                         root.menu-link = root.attachment-link(root.viewer-item, root.viewer-index);
                         root.menu-x = self.absolute-position.x + self.mouse-x - root.absolute-position.x;
@@ -2469,6 +2562,55 @@ export component ImageViewer inherits Rectangle {
                 alignment: center; horizontal-stretch: 1;
                 Text { text: root.viewer-name; color: #ffffff; font-size: 15px; font-weight: 700; overflow: elide; }
                 if root.viewer-position != "": Text { text: root.viewer-position; color: #ffffffb3; font-size: 13px; }
+            }
+            Middle {
+                Rectangle {
+                    height: 30px; width: zoom-controls.preferred-width; border-radius: 15px; background: #00000099;
+                    zoom-controls := HorizontalLayout {
+                        padding-left: 6px; padding-right: 6px; spacing: 2px; alignment: center;
+                        Rectangle {
+                            width: 24px; height: 24px; border-radius: 12px;
+                            background: zoom-out-touch.has-hover ? #ffffff26 : transparent;
+                            Text { text: "−"; color: root.zoom-target > 1.01 ? #ffffff : #ffffff66; font-size: 15px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            zoom-out-touch := TouchArea {
+                                enabled: root.zoom-target > 1.01;
+                                mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+                                clicked => { root.apply-zoom(root.zoom-target / 1.25); }
+                            }
+                            accessible-role: button; accessible-label: I18n.t("Zoom out", "Уменьшить");
+                            accessible-enabled: root.zoom-target > 1.01;
+                            accessible-action-default => { root.apply-zoom(root.zoom-target / 1.25); }
+                        }
+                        Rectangle {
+                            height: 24px; width: zoom-pct.preferred-width + 10px; border-radius: 12px;
+                            background: zoom-reset-touch.has-hover ? #ffffff26 : transparent;
+                            zoom-pct := Text {
+                                text: round(root.zoom-target * 100) + "%";
+                                color: #ffffff; font-size: 12px; font-weight: 700;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                            zoom-reset-touch := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.reset-zoom(); }
+                            }
+                            accessible-role: button; accessible-label: I18n.t("Reset zoom", "Сбросить масштаб");
+                            accessible-action-default => { root.reset-zoom(); }
+                        }
+                        Rectangle {
+                            width: 24px; height: 24px; border-radius: 12px;
+                            background: zoom-in-touch.has-hover ? #ffffff26 : transparent;
+                            Text { text: "+"; color: root.zoom-target < 4.99 ? #ffffff : #ffffff66; font-size: 15px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            zoom-in-touch := TouchArea {
+                                enabled: root.zoom-target < 4.99;
+                                mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+                                clicked => { root.apply-zoom(root.zoom-target * 1.25); }
+                            }
+                            accessible-role: button; accessible-label: I18n.t("Zoom in", "Увеличить");
+                            accessible-enabled: root.zoom-target < 4.99;
+                            accessible-action-default => { root.apply-zoom(root.zoom-target * 1.25); }
+                        }
+                    }
+                }
             }
             if !root.preview: Middle {
                 IconButton {
@@ -2648,6 +2790,7 @@ export component MessageContent inherits VerticalLayout {
     callback open-select(string, string);
     callback open-thread(string);
     callback react(string, string);
+    callback view-reactions(string, string);
     callback retry(string);
     callback cancel-send(string);
     /// "Dismiss message" under an answer only this account sees.
@@ -2732,6 +2875,17 @@ export component MessageContent inherits VerticalLayout {
                         color: message.reply-has-color ? message.reply-color : Theme.secondary;
                         font-size: 14px; font-weight: ClientStyle.enabled ? 400 : 700; vertical-alignment: center;
                     }
+                    if message.reply-attachment != "": Middle {
+                        Image {
+                            width: 14px; height: 14px; image-fit: contain;
+                            source: message.reply-attachment == "image" ? @image-url("icons/image.svg")
+                                : message.reply-attachment == "sticker" ? @image-url("icons/sticker.svg")
+                                : message.reply-attachment == "video" ? @image-url("icons/video.svg")
+                                : message.reply-attachment == "audio" ? @image-url("icons/music.svg")
+                                : @image-url("icons/file.svg");
+                            colorize: reply-touch.has-hover ? Theme.text : ClientStyle.enabled ? Theme.secondary : Theme.muted;
+                        }
+                    }
                     Text {
                         text: message.reply-body; font-size: ClientStyle.enabled ? 13px : 14px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                         color: reply-touch.has-hover ? Theme.text : ClientStyle.enabled ? Theme.secondary : Theme.muted;
@@ -2782,6 +2936,25 @@ export component MessageContent inherits VerticalLayout {
                 spacing: 8px;
                 // Discord's name line is 22px tall, a little over the text's.
                 padding-bottom: ClientStyle.enabled ? 2px : 0px;
+                if message.author-timed-out: Middle {
+                    Rectangle {
+                        width: 16px; height: 16px;
+                        Image { source: @image-url("icons/clock.svg"); width: 14px; height: 14px; image-fit: contain; colorize: Theme.danger; }
+                        TouchArea {
+                            property <string> tip: I18n.t(
+                                "This is only visible to moderators and indicates this user is timed out.",
+                                "Это видно только модераторам и означает, что пользователю выдан таймаут."
+                            );
+                            changed has-hover => {
+                                if self.has-hover {
+                                    Tip.text = self.tip; Tip.side = 0;
+                                    Tip.x = self.absolute-position.x + self.width / 2;
+                                    Tip.y = self.absolute-position.y;
+                                } else if Tip.text == self.tip { Tip.text = ""; }
+                            }
+                        }
+                    }
+                }
                 Rectangle {
                     min-width: author-name.min-width; preferred-width: ClientStyle.enabled || message.name-style.length > 0 ? author-plain.preferred-width : author-name.preferred-width;
                     preferred-height: author-name.preferred-height; horizontal-stretch: 0;
@@ -2944,6 +3117,7 @@ export component MessageContent inherits VerticalLayout {
                     item: message.item; key: reaction.key; label: reaction.label; count: reaction.count; mine: reaction.mine; emoji-font: root.emoji-font;
                     enabled: message.can-react && root.reactions-enabled;
                     clicked => { root.react(message.item, reaction.key); }
+                    view-reactions => { root.view-reactions(message.item, reaction.key); }
                 }
             }
             if message.delivery != "" && !message.delivery-sending: HorizontalLayout {

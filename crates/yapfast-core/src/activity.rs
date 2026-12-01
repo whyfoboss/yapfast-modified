@@ -62,7 +62,8 @@ pub struct MediaTrack {
 }
 
 /// User configuration rule for a specific game/application.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct GameActivityRule {
     pub executable: String,
     pub name: String,

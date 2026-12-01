@@ -3,10 +3,10 @@ import { SettingsNavigation } from "yapfast/settings-nav.slint";
 import { ClientStyle } from "yapfast/style.slint";
 import { ComboBox } from "std-widgets.slint";
 import { ScrollView } from "scrollview.slint";
-import { Theme, ThemeStyle, AnimConfig, Middle, Label, Tip, Popup, Looks, I18n } from "theme.slint";
-import { ActionButton, IconButton, Avatar, SensitivitySlider, VolumeSlider, TextField, StatusText, AccountLook, PictureStore } from "controls.slint";
+import { Theme, ThemeStyle, AnimConfig, Middle, Label, Tip, Popup, PopupMotion, Looks, I18n } from "theme.slint";
+import { ActionButton, IconButton, Avatar, SensitivitySlider, VolumeSlider, TextField, StatusText, AccountLook, PictureStore, Motion } from "controls.slint";
 import { DiscordLinkPanel } from "discord.slint";
-import { ChannelRow } from "rail.slint";
+import { ChannelRow, LiquidAccentBar } from "rail.slint";
 import { Soundboard, SoundRow } from "voice.slint";
 import { ActivityCard, ActivityRow } from "people.slint";
 
@@ -231,6 +231,7 @@ export component SettingsFrame inherits Rectangle {
     in property <image> account-picture;
     in property <bool> with-discord;
     in property <bool> may-edit-profile;
+    in property <string> update-badge-version;
     callback edit-profile;
     /// Room below the section, for a bar over its bottom.
     in property <length> bottom: 56px;
@@ -241,6 +242,8 @@ export component SettingsFrame inherits Rectangle {
     /// Where the section's column starts and how wide it is, for such a bar.
     out property <length> content-x: content.x;
     out property <length> content-width: content.width;
+    out property <length> body-width: max(0px, min(root.discord-layout ? 696px : 660px,
+        scroll.visible-width - page.padding-left - page.padding-right));
     callback chose(int);
     callback close;
     /// Takes the keys back, for Escape, once what had them is gone.
@@ -260,29 +263,71 @@ export component SettingsFrame inherits Rectangle {
                 selected: root.selected; with-discord: root.with-discord;
                 account-name: root.account-name; account-initial: root.account-initial;
                 account-tint: root.account-tint; account-picture: root.account-picture;
+                update-badge-version: root.update-badge-version;
                 may-edit-profile: root.may-edit-profile;
                 chose(id) => { root.chose(id); }
                 edit-profile => { root.edit-profile(); }
             }
-            if !root.discord-layout: Rectangle {
+            if !root.discord-layout: frame-rail := Rectangle {
                 background: Theme.sidebar; horizontal-stretch: 0; min-width: 232px;
+                property <bool> liquid-nav: ThemeStyle.flat-monolith && Looks.better-animations && Looks.moving;
+                property <length> liquid-x: 16px;
+                property <length> liquid-y: 0px;
+                property <length> liquid-h: 0px;
+                property <bool> liquid-has: false;
                 HorizontalLayout {
                     alignment: end;
-                    VerticalLayout {
-                        width: 232px; padding: 16px; padding-top: 56px; spacing: 2px; alignment: start;
-                        for row[index] in root.rows: VerticalLayout {
-                            if row.heading && row.text != "": HorizontalLayout {
-                                padding-left: 8px; padding-bottom: 6px; padding-top: index == 0 ? 0px : 16px;
-                                SettingsHeading { text: row.text; overflow: elide; }
+                    frame-nav-canvas := Rectangle {
+                        width: 232px;
+                        VerticalLayout {
+                            padding: 16px; padding-top: 56px; spacing: 2px; alignment: start;
+                            for row[index] in root.rows: VerticalLayout {
+                                if row.heading && row.text != "": HorizontalLayout {
+                                    padding-left: 8px; padding-bottom: 6px; padding-top: index == 0 ? 0px : 16px;
+                                    SettingsHeading { text: row.text; overflow: elide; }
+                                }
+                                if row.heading && row.text == "": VerticalLayout {
+                                    padding-left: 8px; padding-right: 8px; padding-top: 12px; padding-bottom: 12px;
+                                    Rectangle { height: 1px; background: Theme.line; }
+                                }
+                                if !row.heading: Rectangle {
+                                    height: 34px;
+                                    ChannelRow {
+                                        width: parent.width; height: 34px; text: row.text; icon: row.icon; danger: row.danger;
+                                        selected: root.selected == row.id;
+                                        suppress-selected-bar: frame-rail.liquid-nav;
+                                        selected-bounds(x, y, h) => {
+                                            frame-rail.liquid-x = x - frame-nav-canvas.absolute-position.x;
+                                            frame-rail.liquid-y = y - frame-nav-canvas.absolute-position.y;
+                                            frame-rail.liquid-h = h;
+                                            frame-rail.liquid-has = true;
+                                        }
+                                        clicked => { root.chose(row.id); }
+                                    }
+                                    if row.id == 11 && root.update-badge-version != "": Rectangle {
+                                        x: parent.width - self.width - 8px;
+                                        y: (parent.height - self.height) / 2;
+                                        height: 18px; border-radius: 9px;
+                                        background: Theme.accent;
+                                        HorizontalLayout {
+                                            padding-left: 6px; padding-right: 6px;
+                                            Text {
+                                                text: "v" + root.update-badge-version;
+                                                color: Theme.on-accent; font-size: 10px; font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            if row.heading && row.text == "": VerticalLayout {
-                                padding-left: 8px; padding-right: 8px; padding-top: 12px; padding-bottom: 12px;
-                                Rectangle { height: 1px; background: Theme.line; }
-                            }
-                            if !row.heading: ChannelRow {
-                                text: row.text; icon: row.icon; danger: row.danger;
-                                selected: root.selected == row.id; clicked => { root.chose(row.id); }
-                            }
+                        }
+                        LiquidAccentBar {
+                            width: parent.width; height: parent.height;
+                            target-x: frame-rail.liquid-x;
+                            target-y: frame-rail.liquid-y;
+                            target-height: frame-rail.liquid-h;
+                            has-target: frame-rail.liquid-has;
+                            active: frame-rail.liquid-nav;
                         }
                     }
                 }
@@ -370,6 +415,7 @@ export component SettingsScreen inherits Rectangle {
     /// 3 notifications, 4 Discord, 5 sounds, 6 advanced, 7 appearance,
     /// 8 game activity, 9 about, 10 keybinds.
     in-out property <int> settings-section;
+    out property <length> body-width: frame.body-width;
     in property <bool> discord-build;
     in property <bool> preview;
     /// How far it's open, from 0 to 1; see PopupMotion.
@@ -379,6 +425,13 @@ export component SettingsScreen inherits Rectangle {
     in property <color> account-tint;
     in property <image> account-picture;
     in property <bool> may-edit-profile;
+    in property <string> update-badge-version;
+    in property <bool> shortcuts-open;
+    changed shortcuts-open => {
+        if !self.shortcuts-open {
+            frame.focus-keys();
+        }
+    }
     callback close;
     callback edit-profile;
     callback refresh-devices;
@@ -387,6 +440,7 @@ export component SettingsScreen inherits Rectangle {
         { heading: true, text: I18n.t("SETTINGS", "НАСТРОЙКИ") },
         { text: I18n.t("My account", "Моя учётная запись"), icon: @image-url("icons/user.svg"), id: 0 },
         { text: I18n.t("Appearance", "Внешний вид"), icon: @image-url("icons/palette.svg"), id: 7 },
+        { text: I18n.t("Accessibility", "Доступность"), icon: @image-url("icons/eye.svg"), id: 12 },
         { text: I18n.t("Voice & video", "Голос и видео"), icon: @image-url("icons/headphones.svg"), id: 1 },
         { text: I18n.t("Keybinds", "Горячие клавиши"), icon: @image-url("icons/keyboard.svg"), id: 10 },
         { text: I18n.t("Messages", "Сообщения"), icon: @image-url("icons/message-circle.svg"), id: 2 },
@@ -402,6 +456,7 @@ export component SettingsScreen inherits Rectangle {
         { heading: true, text: I18n.t("SETTINGS", "НАСТРОЙКИ") },
         { text: I18n.t("My account", "Моя учётная запись"), icon: @image-url("icons/user.svg"), id: 0 },
         { text: I18n.t("Appearance", "Внешний вид"), icon: @image-url("icons/palette.svg"), id: 7 },
+        { text: I18n.t("Accessibility", "Доступность"), icon: @image-url("icons/eye.svg"), id: 12 },
         { text: I18n.t("Voice & video", "Голос и видео"), icon: @image-url("icons/headphones.svg"), id: 1 },
         { text: I18n.t("Keybinds", "Горячие клавиши"), icon: @image-url("icons/keyboard.svg"), id: 10 },
         { text: I18n.t("Messages", "Сообщения"), icon: @image-url("icons/message-circle.svg"), id: 2 },
@@ -416,16 +471,18 @@ export component SettingsScreen inherits Rectangle {
         motion: root.motion;
         margin: ClientStyle.enabled ? 144px : ClientStyle.settings-margin;
         close => { root.close(); }
-        SettingsFrame {
+        frame := SettingsFrame {
             discord-layout: ClientStyle.enabled;
             page-title: root.settings-section == 0 ? I18n.t("My Account", "Моя учётная запись") : root.settings-section == 1 ? I18n.t("Voice & Video", "Голос и видео")
                 : root.settings-section == 2 ? I18n.t("Messages", "Сообщения") : root.settings-section == 3 ? I18n.t("Notifications", "Уведомления")
                 : root.settings-section == 4 ? "Discord" : root.settings-section == 5 ? I18n.t("Sounds", "Звуки")
                 : root.settings-section == 6 ? I18n.t("Advanced", "Расширенные") : root.settings-section == 7 ? I18n.t("Appearance", "Внешний вид")
                 : root.settings-section == 9 ? I18n.t("Plugins", "Плагины") : root.settings-section == 10 ? I18n.t("Keybinds", "Горячие клавиши")
-                : root.settings-section == 11 ? I18n.t("About", "О программе") : I18n.t("Game Activity", "Игровая активность");
+                : root.settings-section == 11 ? I18n.t("About", "О программе") : root.settings-section == 12 ? I18n.t("Accessibility", "Доступность")
+                : I18n.t("Game Activity", "Игровая активность");
             account-name: root.account-name; account-initial: root.account-initial;
             account-tint: root.account-tint; account-picture: root.account-picture;
+            update-badge-version: root.update-badge-version;
             with-discord: root.discord-build && !root.preview;
             may-edit-profile: root.may-edit-profile;
             edit-profile => { root.edit-profile(); }
@@ -459,6 +516,7 @@ export component AccountSettings inherits VerticalLayout {
     callback retry-sync;
     callback set-custom-status;
     callback edit-profile;
+    callback manage-accounts;
     callback sign-out;
     spacing: 16px;
     SettingsTitle { text: I18n.t("My account", "Моя учётная запись"); }
@@ -488,6 +546,10 @@ export component AccountSettings inherits VerticalLayout {
         if root.discord-linked: ActionButton {
             text: root.has-custom-status ? I18n.t("Change custom status", "Изменить свой статус") : I18n.t("Set a custom status", "Задать свой статус"); icon: @image-url("icons/smile-plus.svg");
             clicked => { root.set-custom-status(); }
+        }
+        if root.discord-linked: ActionButton {
+            text: I18n.t("Manage Accounts", "Аккаунты"); icon: @image-url("icons/users.svg");
+            clicked => { root.manage-accounts(); }
         }
         ActionButton {
             text: root.preview ? I18n.t("Back to sign in", "Назад ко входу") : I18n.t("Sign out", "Выйти"); icon: @image-url("icons/log-out.svg");
@@ -533,7 +595,7 @@ component KeyRecorder inherits HorizontalLayout {
 /// A keybind on the Keybinds page: its action's place in the page's list,
 /// its keys' name or "", what the action does, and what the desktop did with
 /// it, while the desktop runs keybinds.
-export struct KeybindRow { action: int, keys: string, description: string, desktop: string }
+export struct KeybindRow { action: int, keys: string, description: string, desktop: string, enabled: bool }
 
 // Settings: keybinds, as Discord's Keybinds page.
 export component KeybindSettings inherits VerticalLayout {
@@ -548,6 +610,8 @@ export component KeybindSettings inherits VerticalLayout {
     callback action-chosen(int, int);
     /// Starts or stops recording a row's keys.
     callback record(int, bool);
+    callback toggle-enabled(int, bool);
+    callback open-shortcuts-help;
     spacing: 16px;
     HorizontalLayout {
         spacing: 16px;
@@ -557,6 +621,7 @@ export component KeybindSettings inherits VerticalLayout {
     Label { text: root.note != "" ? root.note : I18n.t("Keybinds mute, deafen or talk from any app. Add one, choose what it does, and record its keys.", "Горячие клавиши выключают микрофон или звук из любого приложения. Добавьте комбинацию, выберите действие и запишите клавиши."); }
     for row[index] in root.rows: Rectangle {
         border-radius: 8px; background: Theme.sunken;
+        opacity: row.enabled ? 1.0 : 0.6;
         accessible-role: groupbox; accessible-label: I18n.t("Keybind ", "Комбинация ") + (index + 1);
         VerticalLayout {
             padding: 16px; spacing: 12px;
@@ -582,15 +647,51 @@ export component KeybindSettings inherits VerticalLayout {
                     }
                 }
                 VerticalLayout {
-                    alignment: start;
-                    IconButton {
-                        icon: @image-url("icons/x.svg"); label: I18n.t("Remove Keybind", "Удалить клавишу"); size: 32px; glyph: 16px;
-                        clicked => { root.remove(index); }
+                    alignment: start; spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px; alignment: end;
+                        Middle {
+                            Rectangle {
+                                width: toggle-face.width; height: toggle-face.height;
+                                toggle-face := SettingsToggle { checked: row.enabled; enabled: true; hovered: toggle-touch.has-hover; focused: false; }
+                                toggle-touch := TouchArea {
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => { root.toggle-enabled(index, !row.enabled); }
+                                }
+                            }
+                        }
+                        IconButton {
+                            icon: @image-url("icons/x.svg"); label: I18n.t("Remove Keybind", "Удалить клавишу"); size: 32px; glyph: 16px;
+                            clicked => { root.remove(index); }
+                        }
                     }
                 }
             }
             Label { text: row.description; }
             if row.desktop != "": Label { text: row.desktop; }
+        }
+    }
+    Rectangle { height: 1px; background: Theme.line; }
+    VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            SettingsHeading { text: I18n.t("DEFAULT KEYBINDS", "СТАНДАРТНЫЕ КОМБИНАЦИИ"); vertical-alignment: center; horizontal-stretch: 1; }
+            ActionButton {
+                small: true; ghost: true;
+                icon: @image-url("icons/keyboard.svg");
+                text: I18n.t("All shortcuts (Ctrl+/)", "Все сочетания (Ctrl+/)");
+                clicked => { root.open-shortcuts-help(); }
+            }
+        }
+        Rectangle {
+            border-radius: 8px; background: Theme.sunken; border-width: 1px; border-color: Theme.line;
+            VerticalLayout {
+                padding: 12px; spacing: 6px;
+                Text { text: "Ctrl+K — " + I18n.t("Quick switcher", "Быстрый переход") + "   |   Ctrl+F — " + I18n.t("Search channel", "Поиск") + "   |   Ctrl+I — " + I18n.t("Inbox", "Почта"); color: Theme.secondary; font-size: 12px; wrap: word-wrap; }
+                Text { text: "Alt+↑/↓ — " + I18n.t("Switch channel", "Смена канала") + "   |   Ctrl+Alt+↑/↓ — " + I18n.t("Switch server", "Смена сервера") + "   |   Ctrl+, — " + I18n.t("Settings", "Настройки"); color: Theme.secondary; font-size: 12px; wrap: word-wrap; }
+                Text { text: "Ctrl+Shift+M/D/U — " + I18n.t("Mute / Deafen / Members", "Микрофон / Звук / Участники") + "   |   Esc / Shift+Esc — " + I18n.t("Mark read", "Отметить прочитанным"); color: Theme.secondary; font-size: 12px; wrap: word-wrap; }
+            }
         }
     }
 }
@@ -611,6 +712,10 @@ export component VoiceSettings inherits VerticalLayout {
     in-out property <bool> camera-testing;
     in property <image> camera-preview;
     in property <string> camera-note;
+    in-out property <bool> mic-testing;
+    in property <float> mic-test-level: -100;
+    in property <bool> mic-test-sending;
+    in property <string> mic-test-note;
     in-out property <bool> unmute-on-join;
     in-out property <bool> level-voice;
     /// What suppresses noise in Discord calls: 0 DeepFilterNet, 1 RNNoise, 2
@@ -699,6 +804,37 @@ export component VoiceSettings inherits VerticalLayout {
         }
     }
     if root.microphones.length == 0 && root.speakers.length == 0: Label { text: I18n.t("No audio devices found. Connect one, then refresh.", "Аудиоустройства не найдены. Подключите устройство и обновите список."); }
+    if root.discord: VerticalLayout {
+        spacing: 8px;
+        SettingsHeading { text: I18n.t("MIC TEST", "ПРОВЕРКА МИКРОФОНА"); }
+        HorizontalLayout {
+            spacing: 12px;
+            ActionButton {
+                text: root.mic-testing ? I18n.t("Stop Testing", "Остановить проверку") : I18n.t("Let's Check", "Проверить микрофон");
+                primary: !root.mic-testing; danger: root.mic-testing; small: true;
+                enabled: root.microphones.length > 0 && root.speakers.length > 0;
+                clicked => { root.mic-testing = !root.mic-testing; }
+            }
+            Middle {
+                horizontal-stretch: 1;
+                Rectangle {
+                    height: 10px; border-radius: 5px; background: Theme.field; clip: true;
+                    property <float> pct: root.mic-testing ? clamp((root.mic-test-level + 100.0) / 100.0, 0.0, 1.0) : 0.0;
+                    Rectangle {
+                        x: 0px; y: 0px; width: parent.width * parent.pct; height: parent.height;
+                        border-radius: 5px;
+                        background: root.mic-test-sending ? Theme.live : Theme.accent;
+                        animate width { duration: Looks.moving ? 60ms : 0ms; }
+                    }
+                }
+            }
+        }
+        Label {
+            text: root.mic-test-note != "" ? root.mic-test-note
+                : root.mic-testing ? I18n.t("Speak into your microphone to hear yourself back. Active calls are temporarily deafened while testing.", "Скажите что-нибудь в микрофон, чтобы услышать себя. Звук активного звонка временно заглушён на время проверки.")
+                : I18n.t("Loop your processed microphone back to your speakers locally to check volume and noise suppression.", "Локально воспроизводит ваш обработанный микрофон в динамиках для проверки громкости и шумоподавления.");
+        }
+    }
     HorizontalLayout {
         spacing: 16px;
         VerticalLayout {
@@ -889,6 +1025,7 @@ export struct UiThemeCard {
     id: string,
     name: string,
     tagline: string,
+    description: string,
     style-kind: int,
     rail: color,
     sidebar: color,
@@ -909,6 +1046,7 @@ export struct UiThemeCard {
 export struct ThemeCard {
     id: string,
     name: string,
+    description: string,
     /// One of the person's own, which can be edited.
     custom: bool,
     rail: color,
@@ -918,6 +1056,14 @@ export struct ThemeCard {
     accent: color,
     text: color,
     muted: color,
+}
+
+/// A configurable custom audio slot row in Settings -> Sounds.
+export struct CustomSoundRow {
+    index: int,
+    name: string,
+    configured: bool,
+    detail: string,
 }
 
 /// A colour in the theme editor: its name, the colour, and its field's text,
@@ -934,7 +1080,10 @@ export struct ThemeColour {
 component UiThemeTile inherits Rectangle {
     in property <UiThemeCard> card;
     in property <bool> current;
+    in property <bool> reviewing;
     callback choose();
+    clip: true;
+    preferred-height: 208px;
     border-radius: 10px;
     border-width: root.current || focus.has-focus ? 2px : 1px;
     border-color: root.current || focus.has-focus ? Theme.accent : ThemeStyle.accent-headings && pointer.has-hover ? Theme.accent : pointer.has-hover ? Theme.faint : Theme.line;
@@ -945,14 +1094,11 @@ component UiThemeTile inherits Rectangle {
         property <length> r: root.card.panel-radius > 0px ? min(6px, max(2px, root.card.panel-radius * 0.45)) : 0px;
         property <length> bw: root.card.border-width > 0px ? 1px : 0px;
         property <color> rim: root.card.muted.with-alpha(0.35);
-        x: 8px + Popup.hover-shift(pointer.has-hover) * 0.4;
-        y: 8px + Popup.hover-lift(pointer.has-hover);
-        width: parent.width - 16px; height: 80px;
+        x: 10px;
+        y: 10px;
+        width: parent.width - 20px; height: 80px;
         border-radius: 6px; clip: true;
         background: self.g > 0px ? root.card.rail.darker(0.4) : root.card.chat;
-        transform-scale: Popup.hover-row-scale(pointer.has-hover);
-        animate x, y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
-        animate transform-scale { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: AnimConfig.hover-style == 5 ? ease-out-back : ease-out-expo; }
         if Popup.hover-accent-sweep(true): Rectangle {
             x: (parent.width - self.width) / 2; y: parent.height - 2px; height: 2px; z: 5;
             width: Popup.hover-accent-sweep(pointer.has-hover) ? parent.width - 12px : 0px;
@@ -1091,7 +1237,7 @@ component UiThemeTile inherits Rectangle {
         }
     }
     HorizontalLayout {
-        x: 10px; y: preview.y + preview.height + 6px; width: parent.width - 20px; height: 32px; spacing: 6px;
+        x: 10px; y: 97px; width: parent.width - 20px; height: 63px; spacing: 6px;
         VerticalLayout {
             alignment: center; spacing: 1px; horizontal-stretch: 1;
             Text {
@@ -1099,11 +1245,25 @@ component UiThemeTile inherits Rectangle {
                 font-weight: root.current ? 700 : 600; overflow: elide;
             }
             Text {
-                text: root.card.tagline; color: Theme.muted; font-size: 11px; overflow: elide;
+                text: root.card.tagline; color: Theme.accent; font-size: 11px; overflow: elide;
+            }
+            Text {
+                text: root.card.description; color: Theme.muted; font-size: 11px; wrap: word-wrap;
             }
         }
         if root.current: Middle {
             Image { width: 16px; height: 16px; source: @image-url("icons/check.svg"); colorize: Theme.accent; image-fit: contain; }
+        }
+    }
+    Rectangle {
+        x: 10px; y: parent.height - 40px; width: parent.width - 20px; height: 30px;
+        border-radius: 6px; border-width: 1px;
+        border-color: focus.has-focus || pointer.has-hover ? Theme.accent : Theme.line;
+        background: pointer.pressed || root.reviewing ? Theme.active : Theme.raised;
+        Text {
+            text: root.reviewing ? I18n.t("Reviewing", "Открыто") : I18n.t("Review & Try", "Обзор и тест");
+            horizontal-alignment: center; vertical-alignment: center;
+            color: Theme.text; font-size: 12px; font-weight: 600;
         }
     }
     focus := FocusScope {
@@ -1116,7 +1276,7 @@ component UiThemeTile inherits Rectangle {
         }
         pointer := TouchArea {
             mouse-cursor: MouseCursor.pointer;
-            clicked => { root.choose(); }
+            clicked => { focus.focus(); root.choose(); }
         }
     }
 }
@@ -1178,14 +1338,20 @@ component ThemeTile inherits Rectangle {
             Rectangle { x: parent.width - 10px; width: 6px; height: 6px; border-radius: 3px; background: root.card.accent; }
         }
     }
-    HorizontalLayout {
-        x: 10px; y: preview.y + preview.height + 6px; width: parent.width - 20px - (root.card.custom ? 26px : 0px); height: 24px; spacing: 6px;
-        Text {
-            text: root.card.name; color: root.current ? Theme.text : Theme.secondary; font-size: 14px;
-            font-weight: root.current ? 700 : 500; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+    VerticalLayout {
+        x: 10px; y: preview.y + preview.height + 6px; width: parent.width - 20px - (root.card.custom ? 26px : 0px); height: 42px; spacing: 1px; alignment: center;
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: root.card.name; color: root.current ? Theme.text : Theme.secondary; font-size: 14px;
+                font-weight: root.current ? 700 : 500; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+            }
+            if root.current: Image {
+                width: 16px; source: @image-url("icons/check.svg"); colorize: Theme.accent; image-fit: contain;
+            }
         }
-        if root.current: Image {
-            width: 16px; source: @image-url("icons/check.svg"); colorize: Theme.accent; image-fit: contain;
+        if root.card.description != "": Text {
+            text: root.card.description; color: Theme.muted; font-size: 11px; overflow: elide;
         }
     }
     focus := FocusScope {
@@ -1208,21 +1374,27 @@ component ThemeTile inherits Rectangle {
     }
 }
 
-// A colour in the theme editor: a swatch, its name, and its hex in a field
-// that says when it holds no colour.
+// A colour in the theme editor: a clickable swatch (opens in the HSV+Alpha
+// picker), its name, and its hex in a field that says when it holds no colour.
 component ThemeColourRow inherits HorizontalLayout {
     in property <ThemeColour> colour;
+    in property <bool> selected;
     callback edited(string);
+    callback select();
     spacing: 10px;
     Middle {
         Rectangle {
             width: 28px; height: 28px; border-radius: 6px; background: root.colour.colour;
-            border-width: 1px; border-color: Theme.line;
+            border-width: root.selected ? 2px : 1px; border-color: root.selected ? Theme.accent : Theme.line;
+            TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                clicked => { root.select(); }
+            }
         }
     }
     VerticalLayout {
         alignment: center; horizontal-stretch: 1;
-        Text { text: root.colour.name; color: Theme.text; font-size: 14px; overflow: elide; }
+        Text { text: root.colour.name; color: root.selected ? Theme.accent : Theme.text; font-weight: root.selected ? 700 : 400; font-size: 14px; overflow: elide; }
         if root.colour.wrong: Text { text: I18n.t("Not a colour", "Некорректный цвет"); color: Theme.danger; font-size: 12px; overflow: elide; }
     }
     Middle {
@@ -1235,29 +1407,169 @@ component ThemeColourRow inherits HorizontalLayout {
     }
 }
 
-// Settings: the window's colours, from the themes Yapfast comes with and the
-// person's own. A click shows one at once. New theme opens the editor, whose
-// changes show at once too; Save keeps them, Cancel restores the theme from
-// before.
+component HsvBar inherits VerticalLayout {
+    in property <string> label;
+    in property <string> shown;
+    in property <float> value;
+    in property <bool> rainbow;
+    in property <color> track-a: transparent;
+    in property <color> track-b: transparent;
+    callback changed(float);
+    spacing: 4px;
+    HorizontalLayout {
+        Text { text: root.label; color: Theme.secondary; font-size: 12px; font-weight: 600; horizontal-stretch: 1; }
+        Text { text: root.shown; color: Theme.text; font-size: 12px; font-weight: 600; }
+    }
+    track := Rectangle {
+        height: 16px;
+        Rectangle {
+            y: 3px; width: parent.width; height: 10px; border-radius: 5px;
+            border-width: 1px; border-color: Theme.line;
+            background: root.rainbow
+                ? @linear-gradient(90deg, #ff0000 0%, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000 100%)
+                : @linear-gradient(90deg, root.track-a 0%, root.track-b 100%);
+        }
+        Rectangle {
+            x: clamp(root.value, 0.0, 1.0) * max(0px, parent.width - 12px);
+            y: 1px; width: 12px; height: 14px; border-radius: 6px;
+            background: #ffffff; border-width: 2px; border-color: Theme.sunken;
+        }
+        TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            pointer-event(event) => {
+                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                    root.changed(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0));
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.changed(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0));
+                }
+            }
+        }
+    }
+}
+
+component CustomSoundSlots inherits VerticalLayout {
+    in property <[CustomSoundRow]> rows;
+    in property <bool> enabled: true;
+    callback pick(int);
+    callback play(int);
+    callback reset(int);
+    spacing: 6px;
+    for row in root.rows: Rectangle {
+        border-radius: 6px; background: Theme.sunken; border-width: 1px; border-color: Theme.line;
+        HorizontalLayout {
+            padding: 8px; spacing: 8px;
+            VerticalLayout {
+                horizontal-stretch: 1; spacing: 1px; alignment: center;
+                Text { text: row.name; color: Theme.text; font-size: 13px; font-weight: row.configured ? 600 : 400; overflow: elide; }
+                Text { text: row.detail; color: row.configured ? Theme.accent : Theme.muted; font-size: 11px; overflow: elide; }
+            }
+            Middle {
+                ActionButton {
+                    width: 94px; small: true; text: I18n.t("Choose...", "Выбрать...");
+                    enabled: root.enabled;
+                    clicked => { root.pick(row.index); }
+                }
+            }
+            Middle {
+                IconButton {
+                    icon: @image-url("icons/play.svg"); label: I18n.t("Play ", "Прослушать: ") + row.name;
+                    enabled: root.enabled;
+                    clicked => { root.play(row.index); }
+                }
+            }
+            Middle {
+                IconButton {
+                    icon: @image-url("icons/restore.svg"); label: I18n.t("Reset ", "Сбросить: ") + row.name;
+                    enabled: root.enabled && row.configured;
+                    clicked => { root.reset(row.index); }
+                }
+            }
+        }
+    }
+}
+
+// Settings: Appearance hub with Installed themes & font, Marketplace (with 30s
+// preview trial), Import/Export sharing, and interactive theme builder.
 export component AppearanceSettings inherits VerticalLayout {
     callback preferences-changed();
+    in property <length> available-width;
+    in-out property <int> active-tab: 0;
+    in property <bool> discord-build;
     in-out property <bool> show-nameplates;
     in-out property <int> language: 0;
     in property <[UiThemeCard]> ui-themes;
     in property <string> ui-theme-id: "default";
     in property <[ThemeCard]> themes;
     in property <string> theme-id;
-    /// The editor, while it's open: the colours, the name, whether the theme
-    /// is dark, and whether it edits a saved theme rather than making one,
-    /// from the theme at start-index among the starts.
+    /// Fonts (populated lazily when Appearance opens).
+    in property <[string]> available-fonts;
+    in property <int> ui-font-index;
+    in property <string> ui-font-name;
+    in property <string> font-error;
+    callback choose-ui-font(int);
+    callback pick-custom-font();
+    callback reset-ui-font();
+    /// Marketplace & 30s trial preview.
+    in property <[UiThemeCard]> marketplace-themes;
+    in-out property <string> marketplace-query;
+    in property <string> review-theme-id;
+    in property <string> review-theme-name;
+    in property <string> review-theme-description;
+    callback refresh-marketplace();
+    callback marketplace-search(string);
+    callback review-marketplace-theme(string);
+    callback trial-marketplace-theme(string);
+    callback close-marketplace-review();
+    /// Import & Export JSON / URL.
+    in-out property <string> import-theme-url;
+    in-out property <string> import-theme-text;
+    in property <string> theme-io-status;
+    in property <string> theme-io-error;
+    callback export-current-theme();
+    callback copy-current-theme();
+    callback import-theme-file();
+    callback paste-theme-clipboard();
+    callback import-theme-from-text(string);
+    callback import-theme-from-url(string);
+    /// The editor, while it's open: colours, metadata, style overrides & HSV+Alpha picker.
     in property <bool> editor;
     in property <[ThemeColour]> colours;
     in-out property <string> theme-name;
     in-out property <bool> theme-dark;
+    in property <string> editor-font-name;
+    in property <bool> editor-font-set;
+    in property <[CustomSoundRow]> editor-sounds;
+    in property <string> editor-media-error;
+    callback pick-editor-font;
+    callback reset-editor-font;
+    callback pick-editor-sound(int);
+    callback play-editor-sound(int);
+    callback reset-editor-sound(int);
     in property <bool> editing-saved;
     in property <[string]> starts;
     in property <int> start-index;
     in property <bool> can-save;
+    in-out property <string> theme-author;
+    in-out property <string> theme-description;
+    in property <[string]> theme-base-ui-options;
+    in property <int> theme-base-ui-index;
+    in-out property <int> override-panel-radius;
+    in-out property <int> override-card-radius: 12;
+    in-out property <int> override-button-radius: 6;
+    in-out property <int> override-panel-gap;
+    in-out property <bool> override-compact;
+    in-out property <bool> override-dividers: true;
+    in property <int> selected-colour-index;
+    in property <string> selected-colour-name;
+    in property <color> selected-colour-value;
+    in property <string> selected-colour-hex;
+    in property <float> picker-h;
+    in property <float> picker-s;
+    in property <float> picker-v;
+    in property <float> picker-a: 1.0;
     callback choose-ui-theme(string);
     callback choose-theme(string);
     callback new-theme();
@@ -1268,37 +1580,64 @@ export component AppearanceSettings inherits VerticalLayout {
     callback save-theme();
     callback cancel-theme();
     callback delete-theme();
+    callback theme-author-edited(string);
+    callback theme-description-edited(string);
+    callback theme-base-ui-chosen(int);
+    callback theme-style-override-changed(int, int, int, int, bool, bool);
+    callback reset-theme-style-overrides();
+    callback select-theme-colour(int);
+    callback theme-colour-hsva-changed(int, float, float, float, float);
+    callback export-editor-theme();
     /// The desktop draws the window's title bar; offered where Yapfast can
     /// draw its own.
     in-out property <bool> system-title-bar;
     in property <bool> title-bar-choice;
     callback title-bar-toggled();
+    /// Application & tray icon customization (`0` FollowTheme, `1` Default, `2` Theme, `3` Custom).
+    in property <int> app-icon-mode;
+    in property <string> app-icon-theme-id;
+    in property <image> app-icon-preview;
+    in property <bool> tray-uses-app-icon: true;
+    in property <int> tray-icon-mode;
+    in property <string> tray-icon-theme-id;
+    in property <image> tray-icon-preview;
+    in property <string> icon-error;
+    callback choose-app-icon(int, string);
+    callback pick-custom-app-icon();
+    callback tray-uses-app-icon-toggled(bool);
+    callback choose-tray-icon(int, string);
+    callback pick-custom-tray-icon();
+    min-width: 0px;
+    max-width: root.available-width;
+    preferred-width: root.available-width;
     spacing: 16px;
     SettingsTitle { text: I18n.t("Appearance", "Внешний вид"); }
-    if !root.editor: VerticalLayout {
-        spacing: 10px;
-        SettingsHeading { text: I18n.t("CUSTOM THEMES", "ТЕМЫ ИНТЕРФЕЙСА"); }
-        Text {
-            text: I18n.t("Visual themes change window layout, fonts, buttons, avatars and indicators. Selecting one applies its signature palette, which you can customize below.", "Темы оформления меняют компоновку окна, шрифты, кнопки, аватары и индикаторы. Выбор темы также применяет её фирменную палитру, которую можно настроить ниже.");
-            color: Theme.muted; font-size: 13px; wrap: word-wrap;
-        }
-        Rectangle {
-            property <length> gap: 12px;
-            property <int> columns: max(1, floor((self.width + self.gap) / (164px + self.gap)));
-            property <length> card-width: (self.width - (self.columns - 1) * self.gap) / self.columns;
-            property <length> card-height: 132px;
-            height: ceil(root.ui-themes.length / self.columns) * (self.card-height + self.gap) - self.gap;
-            accessible-role: list; accessible-label: I18n.t("Custom UI themes", "Темы интерфейса");
-            for card[index] in root.ui-themes: UiThemeTile {
-                x: mod(index, parent.columns) * (parent.card-width + parent.gap);
-                y: floor(index / parent.columns) * (parent.card-height + parent.gap);
-                width: parent.card-width; height: parent.card-height;
-                card: card; current: card.id == root.ui-theme-id;
-                choose => { root.choose-ui-theme(card.id); }
+    // Four-tab Appearance hub. Switching out of Create cancels an open draft.
+    Rectangle {
+        property <int> columns: root.available-width < 520px ? 2 : 4;
+        property <length> gap: 6px;
+        property <length> cell-width: min(162px, max(0px, (self.width - self.gap * (self.columns - 1)) / self.columns));
+        height: self.columns == 2 ? 62px : 28px;
+        for tab[index] in [
+            { title: I18n.t("Installed", "Установленные"), icon: @image-url("icons/palette.svg") },
+            { title: I18n.t("Marketplace", "Маркетплейс"), icon: @image-url("icons/shop.svg") },
+            { title: I18n.t("Import & Share", "Импорт и обмен"), icon: @image-url("icons/download.svg") },
+            { title: I18n.t("Create", "Создать"), icon: @image-url("icons/brush.svg") },
+        ]: ActionButton {
+            x: mod(index, parent.columns) * (parent.cell-width + parent.gap);
+            y: floor(index / parent.columns) * (28px + parent.gap);
+            min-width: 0px; width: parent.cell-width; height: 28px;
+            small: true; primary: root.editor ? index == 3 : root.active-tab == index; ghost: !self.primary;
+            icon: tab.icon; text: tab.title;
+            clicked => {
+                if index != 3 && root.editor { root.cancel-theme(); }
+                root.active-tab = index;
+                if index == 1 { root.refresh-marketplace(); }
+                if index == 3 && !root.editor { root.new-theme(); }
             }
         }
     }
-    if !root.editor: VerticalLayout {
+    if !root.editor && root.active-tab == 0: VerticalLayout {
         spacing: 8px;
         HorizontalLayout {
             SettingsHeading { text: I18n.t("COLOUR PALETTE", "ЦВЕТОВАЯ ПАЛИТРА"); vertical-alignment: center; horizontal-stretch: 1; }
@@ -1312,7 +1651,7 @@ export component AppearanceSettings inherits VerticalLayout {
             property <length> gap: 12px;
             property <int> columns: max(1, floor((self.width + self.gap) / (150px + self.gap)));
             property <length> card-width: (self.width - (self.columns - 1) * self.gap) / self.columns;
-            property <length> card-height: 124px;
+            property <length> card-height: 142px;
             height: ceil(root.themes.length / self.columns) * (self.card-height + self.gap) - self.gap;
             accessible-role: list; accessible-label: I18n.t("Colour palettes", "Цветовые палитры");
             for card[index] in root.themes: ThemeTile {
@@ -1325,13 +1664,62 @@ export component AppearanceSettings inherits VerticalLayout {
             }
         }
     }
-    if !root.editor && root.title-bar-choice: SettingsSwitch {
+    if !root.editor && root.active-tab == 0: VerticalLayout {
+        spacing: 8px;
+        SettingsHeading { text: I18n.t("INTERFACE FONT", "ШРИФТ ИНТЕРФЕЙСА"); }
+        Rectangle {
+            border-radius: 8px; background: Theme.sunken; border-width: 1px; border-color: Theme.line;
+            VerticalLayout {
+                padding: 12px; spacing: 10px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Picker {
+                        model: root.available-fonts; chosen: root.ui-font-index; horizontal-stretch: 1;
+                        accessible-label: I18n.t("Interface font family", "Семейство шрифта интерфейса");
+                        selected => { root.choose-ui-font(self.current-index); }
+                    }
+                    ActionButton {
+                        small: true; icon: @image-url("icons/file.svg");
+                        text: I18n.t("Load file...", "Из файла...");
+                        clicked => { root.pick-custom-font(); }
+                    }
+                    ActionButton {
+                        small: true; ghost: true; icon: @image-url("icons/restore.svg");
+                        text: I18n.t("Reset", "Сброс");
+                        clicked => { root.reset-ui-font(); }
+                    }
+                }
+                Text {
+                    text: I18n.t("Active: ", "Активный: ") + (root.ui-font-name != "" ? root.ui-font-name : I18n.t("Theme / System default", "Шрифт темы / системы"));
+                    color: Theme.muted; font-size: 12px;
+                }
+                Rectangle {
+                    border-radius: 6px; background: Theme.chat; border-width: 1px; border-color: Theme.line;
+                    VerticalLayout {
+                        padding: 8px; spacing: 2px;
+                        Text {
+                            text: "The quick brown fox jumps over the lazy dog — 0123456789";
+                            color: Theme.text; font-size: 13px; wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Съешь ещё этих мягких французских булок, да выпей чаю — АБВГД";
+                            color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                        }
+                    }
+                }
+                if root.font-error != "": Text {
+                    text: root.font-error; color: Theme.danger-text; font-size: 12px; wrap: word-wrap;
+                }
+            }
+        }
+    }
+    if !root.editor && root.active-tab == 0 && root.title-bar-choice: SettingsSwitch {
         text: I18n.t("Use the system title bar", "Системный заголовок окна");
         description: I18n.t("Your desktop draws the window's title bar and buttons, as on its other windows. Off, Yapfast draws its own.", "Использовать стандартную рамку и кнопки окна ОС вместо собственной.");
         checked <=> root.system-title-bar;
         toggled => { root.title-bar-toggled(); }
     }
-    if !root.editor: VerticalLayout {
+    if !root.editor && root.active-tab == 0: VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("LANGUAGE", "ЯЗЫК"); }
         Choices {
@@ -1341,7 +1729,7 @@ export component AppearanceSettings inherits VerticalLayout {
             chosen => { root.preferences-changed(); }
         }
     }
-    if !root.editor: VerticalLayout {
+    if !root.editor && root.active-tab == 0: VerticalLayout {
         spacing: 12px;
         SettingsHeading { text: I18n.t("PROFILES", "ПРОФИЛИ"); }
         SettingsSwitch {
@@ -1386,29 +1774,302 @@ export component AppearanceSettings inherits VerticalLayout {
             checked <=> Looks.profile-frames;
             toggled => { root.preferences-changed(); }
         }
+        Rectangle { height: 1px; background: Theme.line; }
+        SettingsHeading { text: I18n.t("APPLICATION ICON", "ИКОНКА ПРИЛОЖЕНИЯ"); }
+        Rectangle {
+            border-radius: 8px; background: Theme.sunken; border-width: 1px; border-color: Theme.line;
+            VerticalLayout {
+                padding: 12px; spacing: 10px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Rectangle {
+                        width: 44px; height: 44px; border-radius: 10px; background: Theme.raised;
+                        border-width: 1px; border-color: Theme.line;
+                        if root.app-icon-preview.width > 0: Image {
+                            source: root.app-icon-preview; width: 32px; height: 32px; image-fit: contain;
+                        }
+                        if root.app-icon-preview.width == 0: Image {
+                            source: @image-url("icons/logo.svg"); width: 28px; height: 28px; colorize: Theme.accent;
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 6px; horizontal-stretch: 1; alignment: center;
+                        HorizontalLayout {
+                            spacing: 6px; alignment: start;
+                            ActionButton {
+                                small: true; primary: root.app-icon-mode == 0; ghost: root.app-icon-mode != 0;
+                                text: I18n.t("Follow theme", "По теме");
+                                clicked => { root.choose-app-icon(0, ""); }
+                            }
+                            ActionButton {
+                                small: true; primary: root.app-icon-mode == 1; ghost: root.app-icon-mode != 1;
+                                text: I18n.t("Default", "Стандартная");
+                                clicked => { root.choose-app-icon(1, ""); }
+                            }
+                            ActionButton {
+                                small: true; primary: root.app-icon-mode == 2; ghost: root.app-icon-mode != 2;
+                                text: I18n.t("Theme preset", "Из палитры");
+                                clicked => { root.choose-app-icon(2, root.app-icon-theme-id != "" ? root.app-icon-theme-id : root.theme-id); }
+                            }
+                            ActionButton {
+                                small: true; primary: root.app-icon-mode == 3; ghost: root.app-icon-mode != 3;
+                                text: I18n.t("Custom image...", "Своя картинка...");
+                                clicked => { root.pick-custom-app-icon(); }
+                            }
+                        }
+                    }
+                }
+                if root.app-icon-mode == 2: HorizontalLayout {
+                    spacing: 6px; alignment: start;
+                    for card in root.themes: Rectangle {
+                        width: 24px; height: 24px; border-radius: 12px;
+                        background: card.accent;
+                        border-width: root.app-icon-theme-id == card.id ? 2px : 1px;
+                        border-color: root.app-icon-theme-id == card.id ? Theme.text : Theme.line;
+                        TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.choose-app-icon(2, card.id); }
+                        }
+                    }
+                }
+            }
+        }
+        SettingsSwitch {
+            text: I18n.t("Use app icon in system tray", "Та же иконка в системном трее");
+            description: I18n.t("Off, you can pick a separate icon or image for the tray.", "Если выкл., можно выбрать отдельную иконку или изображение для трея.");
+            checked: root.tray-uses-app-icon;
+            controlled: true;
+            toggled(on) => { root.tray-uses-app-icon-toggled(on); }
+        }
+        if !root.tray-uses-app-icon: Rectangle {
+            border-radius: 8px; background: Theme.sunken; border-width: 1px; border-color: Theme.line;
+            VerticalLayout {
+                padding: 12px; spacing: 10px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Rectangle {
+                        width: 36px; height: 36px; border-radius: 8px; background: Theme.raised;
+                        border-width: 1px; border-color: Theme.line;
+                        if root.tray-icon-preview.width > 0: Image {
+                            source: root.tray-icon-preview; width: 24px; height: 24px; image-fit: contain;
+                        }
+                        if root.tray-icon-preview.width == 0: Image {
+                            source: @image-url("icons/logo.svg"); width: 22px; height: 22px; colorize: Theme.accent;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px; alignment: start;
+                        ActionButton {
+                            small: true; primary: root.tray-icon-mode == 0; ghost: root.tray-icon-mode != 0;
+                            text: I18n.t("Follow theme", "По теме");
+                            clicked => { root.choose-tray-icon(0, ""); }
+                        }
+                        ActionButton {
+                            small: true; primary: root.tray-icon-mode == 1; ghost: root.tray-icon-mode != 1;
+                            text: I18n.t("Default", "Стандартная");
+                            clicked => { root.choose-tray-icon(1, ""); }
+                        }
+                        ActionButton {
+                            small: true; primary: root.tray-icon-mode == 2; ghost: root.tray-icon-mode != 2;
+                            text: I18n.t("Theme preset", "Из палитры");
+                            clicked => { root.choose-tray-icon(2, root.tray-icon-theme-id != "" ? root.tray-icon-theme-id : root.theme-id); }
+                        }
+                        ActionButton {
+                            small: true; primary: root.tray-icon-mode == 3; ghost: root.tray-icon-mode != 3;
+                            text: I18n.t("Custom image...", "Своя картинка...");
+                            clicked => { root.pick-custom-tray-icon(); }
+                        }
+                    }
+                }
+                if root.tray-icon-mode == 2: HorizontalLayout {
+                    spacing: 6px; alignment: start;
+                    for card in root.themes: Rectangle {
+                        width: 24px; height: 24px; border-radius: 12px;
+                        background: card.accent;
+                        border-width: root.tray-icon-theme-id == card.id ? 2px : 1px;
+                        border-color: root.tray-icon-theme-id == card.id ? Theme.text : Theme.line;
+                        TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.choose-tray-icon(2, card.id); }
+                        }
+                    }
+                }
+            }
+        }
+        if root.icon-error != "": Text {
+            text: root.icon-error; color: Theme.danger-text; font-size: 13px; wrap: word-wrap;
+        }
+    }
+    if !root.editor && root.active-tab == 1: VerticalLayout {
+        spacing: 12px;
+        TextField {
+            text <=> root.marketplace-query; min-height: 36px; text-size: 14px;
+            placeholder: I18n.t("Search themes...", "Поиск тем...");
+            label: I18n.t("Search marketplace", "Поиск в маркетплейсе");
+            edited(text) => { root.marketplace-search(text); }
+        }
+        if root.review-theme-id != "": Rectangle {
+            border-radius: 10px; background: Theme.raised; border-width: 1px; border-color: Theme.accent;
+            VerticalLayout {
+                padding: 14px; spacing: 10px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.review-theme-name; color: Theme.text; font-size: 16px; font-weight: 700; horizontal-stretch: 1; vertical-alignment: center; }
+                    IconButton {
+                        icon: @image-url("icons/x.svg"); label: I18n.t("Close review", "Закрыть обзор");
+                        clicked => { root.close-marketplace-review(); }
+                    }
+                }
+                Label { text: root.review-theme-description; }
+                HorizontalLayout {
+                    spacing: 8px; alignment: start;
+                    ActionButton {
+                        small: true; icon: @image-url("icons/clock.svg");
+                        text: I18n.t("Try 30s", "Попробовать 30 с");
+                        clicked => { root.trial-marketplace-theme(root.review-theme-id); }
+                    }
+                    ActionButton {
+                        small: true; primary: true;
+                        text: I18n.t("Apply", "Применить");
+                        clicked => { root.choose-ui-theme(root.review-theme-id); root.close-marketplace-review(); }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            property <length> gap: 12px;
+            property <int> columns: max(1, floor((self.width + self.gap) / (220px + self.gap)));
+            property <length> card-width: (self.width - (self.columns - 1) * self.gap) / self.columns;
+            property <length> card-height: 208px;
+            height: root.marketplace-themes.length == 0 ? 44px : ceil(root.marketplace-themes.length / self.columns) * (self.card-height + self.gap) - self.gap;
+            if root.marketplace-themes.length == 0: Label { text: I18n.t("No themes match this filter.", "Нет тем по этому запросу."); }
+            for card[index] in root.marketplace-themes: UiThemeTile {
+                x: mod(index, parent.columns) * (parent.card-width + parent.gap);
+                y: floor(index / parent.columns) * (parent.card-height + parent.gap);
+                width: parent.card-width; height: parent.card-height;
+                card: card; current: card.id == root.ui-theme-id; reviewing: card.id == root.review-theme-id;
+                choose => { root.review-marketplace-theme(card.id); }
+            }
+        }
+    }
+    if !root.editor && root.active-tab == 2: VerticalLayout {
+        spacing: 14px;
+        SettingsHeading { text: I18n.t("EXPORT ACTIVE THEME", "ЭКСПОРТ ТЕКУЩЕЙ ТЕМЫ"); }
+        Label { text: I18n.t("JSON exports include the palette and style. Local font and sound files stay on this device.", "Экспорт JSON переносит палитру и оформление. Файлы локального шрифта и звуков остаются на этом устройстве."); }
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            ActionButton {
+                small: true; primary: true; icon: @image-url("icons/file.svg");
+                text: I18n.t("Export .json...", "Экспорт .json...");
+                clicked => { root.export-current-theme(); }
+            }
+            ActionButton {
+                small: true; icon: @image-url("icons/copy.svg");
+                text: I18n.t("Copy JSON", "Копировать JSON");
+                clicked => { root.copy-current-theme(); }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.line; }
+        SettingsHeading { text: I18n.t("IMPORT THEME PACKAGE", "ИМПОРТ ПАКЕТА ТЕМЫ"); }
+        Label {
+            text: I18n.t("Import versioned Yapfast JSON themes from a local file, clipboard, or HTTPS link. Contrast below 2.0:1 is blocked automatically.", "Импортируйте JSON-темы Yapfast из файла, буфера обмена или по HTTPS-ссылке. Нечитаемый контраст ниже 2.0:1 отклоняется.");
+        }
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            ActionButton {
+                small: true; icon: @image-url("icons/folder.svg");
+                text: I18n.t("Import .json file...", "Из .json файла...");
+                clicked => { root.import-theme-file(); }
+            }
+            ActionButton {
+                small: true; icon: @image-url("icons/clipboard-paste.svg");
+                text: I18n.t("Paste from clipboard", "Вставить из буфера");
+                clicked => { root.paste-theme-clipboard(); }
+            }
+        }
+        if root.discord-build: HorizontalLayout {
+            spacing: 8px;
+            TextField {
+                text <=> root.import-theme-url; horizontal-stretch: 1; min-height: 36px; text-size: 14px;
+                placeholder: "https://..."; label: I18n.t("Theme JSON HTTPS URL", "HTTPS-ссылка на JSON темы");
+                accepted => { root.import-theme-from-url(root.import-theme-url); }
+            }
+            ActionButton {
+                small: true; icon: @image-url("icons/link.svg");
+                text: I18n.t("Fetch URL", "Загрузить URL");
+                clicked => { root.import-theme-from-url(root.import-theme-url); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            TextField {
+                text <=> root.import-theme-text; horizontal-stretch: 1; min-height: 36px; text-size: 13px;
+                placeholder: "{\"schema_version\": 1, \"name\": ...}";
+                label: I18n.t("Paste raw theme JSON", "Вставить JSON темы");
+                accepted => { root.import-theme-from-text(root.import-theme-text); }
+            }
+            ActionButton {
+                small: true; primary: true;
+                text: I18n.t("Import JSON", "Импортировать JSON");
+                clicked => { root.import-theme-from-text(root.import-theme-text); }
+            }
+        }
+        if root.theme-io-status != "": Text {
+            text: root.theme-io-status; color: Theme.accent; font-size: 13px; wrap: word-wrap;
+        }
+        if root.theme-io-error != "": Text {
+            text: root.theme-io-error; color: Theme.danger-text; font-size: 13px; wrap: word-wrap;
+        }
     }
     if root.editor: form := VerticalLayout {
         property <bool> confirming;
+        property <bool> advanced;
         spacing: 16px;
         VerticalLayout {
             spacing: 8px;
             SettingsHeading { text: root.editing-saved ? I18n.t("EDIT THEME", "РЕДАКТИРОВАНИЕ ТЕМЫ") : I18n.t("NEW THEME", "НОВАЯ ТЕМА"); }
+            TextField {
+                text <=> root.theme-name; placeholder: I18n.t("Name", "Название"); label: I18n.t("Theme name", "Название темы"); min-height: 36px; text-size: 15px;
+                accepted => { root.save-theme(); }
+            }
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                ActionButton { text: I18n.t("Save", "Сохранить"); primary: true; enabled: root.can-save; clicked => { root.save-theme(); } }
+                ActionButton { text: I18n.t("Export JSON", "Экспорт JSON"); clicked => { root.export-editor-theme(); } }
+                ActionButton { text: I18n.t("Cancel", "Отмена"); clicked => { root.cancel-theme(); } }
+            }
             HorizontalLayout {
                 spacing: 8px;
                 TextField {
-                    text <=> root.theme-name; placeholder: I18n.t("Name", "Название"); label: I18n.t("Theme name", "Название темы"); min-height: 36px; text-size: 15px;
-                    accepted => { root.save-theme(); }
+                    min-width: 0px;
+                    text <=> root.theme-author; placeholder: I18n.t("Author", "Автор"); label: I18n.t("Author", "Автор"); min-height: 34px; text-size: 13px;
+                    edited(text) => { root.theme-author-edited(text); }
                 }
-                ActionButton { text: I18n.t("Save", "Сохранить"); primary: true; enabled: root.can-save; clicked => { root.save-theme(); } }
-                ActionButton { text: I18n.t("Cancel", "Отмена"); clicked => { root.cancel-theme(); } }
+                TextField {
+                    min-width: 0px;
+                    text <=> root.theme-description; horizontal-stretch: 1; placeholder: I18n.t("Short description", "Краткое описание"); label: I18n.t("Description", "Описание"); min-height: 34px; text-size: 13px;
+                    edited(text) => { root.theme-description-edited(text); }
+                }
             }
         }
-        if !root.editing-saved: VerticalLayout {
-            spacing: 8px;
-            SettingsHeading { text: I18n.t("START FROM", "ВЗЯТЬ ЗА ОСНОВУ"); }
-            ComboBox {
-                model: root.starts; current-index: root.start-index; accessible-label: I18n.t("Start from", "Базовая палитра");
-                selected => { root.start-chosen(self.current-index); }
+        Label { text: I18n.t("JSON exports include the palette and style. Local font and sound files stay on this device.", "Экспорт JSON переносит палитру и оформление. Файлы локального шрифта и звуков остаются на этом устройстве."); }
+        HorizontalLayout {
+            spacing: 12px;
+            if !root.editing-saved: VerticalLayout {
+                spacing: 6px; horizontal-stretch: 1;
+                SettingsHeading { text: I18n.t("START FROM", "ВЗЯТЬ ЗА ОСНОВУ"); }
+                Picker {
+                    model: root.starts; chosen: root.start-index; accessible-label: I18n.t("Start from", "Базовая палитра");
+                    selected => { root.start-chosen(self.current-index); }
+                }
+            }
+            VerticalLayout {
+                spacing: 6px; horizontal-stretch: 1;
+                SettingsHeading { text: I18n.t("BASE UI STYLE", "БАЗОВЫЙ СТИЛЬ UI"); }
+                Picker {
+                    model: root.theme-base-ui-options; chosen: root.theme-base-ui-index; accessible-label: I18n.t("Base UI style", "Базовый стиль UI");
+                    selected => { root.theme-base-ui-chosen(self.current-index); }
+                }
             }
         }
         SettingsSwitch {
@@ -1416,9 +2077,109 @@ export component AppearanceSettings inherits VerticalLayout {
             checked <=> root.theme-dark; toggled(dark) => { root.dark-toggled(dark); }
         }
         VerticalLayout {
+            spacing: 4px;
+            // chat, text and accent, in the Theme token model's order.
+            for index in [3, 16, 20]: ThemeColourRow {
+                height: 42px;
+                colour: { name: index == 3 ? I18n.t("Background", "Фон") : index == 16 ? I18n.t("Text", "Текст") : I18n.t("Accent", "Акцент"),
+                    colour: root.colours[index].colour, hex: root.colours[index].hex, wrong: root.colours[index].wrong };
+                selected: index == root.selected-colour-index;
+                edited(text) => { root.colour-edited(index, text); }
+                select => { root.select-theme-colour(index); }
+            }
+        }
+        SettingsSwitch {
+            text: I18n.t("Advanced settings", "Расширенные настройки");
+            checked <=> form.advanced;
+        }
+        if form.advanced: Rectangle {
+            border-radius: 8px; background: Theme.sunken; border-width: 1px; border-color: Theme.line;
+            VerticalLayout {
+                padding: 12px; spacing: 10px;
+                HorizontalLayout {
+                    SettingsHeading { text: I18n.t("STYLE OVERRIDES", "ПЕРЕОПРЕДЕЛЕНИЯ СТИЛЯ"); horizontal-stretch: 1; vertical-alignment: center; }
+                    ActionButton {
+                        small: true; ghost: true; text: I18n.t("Reset geometry", "Сбросить геометрию");
+                        clicked => { root.reset-theme-style-overrides(); }
+                    }
+                }
+                VolumeSlider {
+                    label: I18n.t("Panel radius", "Скругление панелей"); maximum: 24; step: 1;
+                    shown: self.value + " px"; value <=> root.override-panel-radius;
+                    changed(v) => { root.theme-style-override-changed(v, root.override-card-radius, root.override-button-radius, root.override-panel-gap, root.override-compact, root.override-dividers); }
+                }
+                VolumeSlider {
+                    label: I18n.t("Card radius", "Скругление карточек"); maximum: 24; step: 1;
+                    shown: self.value + " px"; value <=> root.override-card-radius;
+                    changed(v) => { root.theme-style-override-changed(root.override-panel-radius, v, root.override-button-radius, root.override-panel-gap, root.override-compact, root.override-dividers); }
+                }
+                VolumeSlider {
+                    label: I18n.t("Button radius", "Скругление кнопок"); maximum: 20; step: 1;
+                    shown: self.value + " px"; value <=> root.override-button-radius;
+                    changed(v) => { root.theme-style-override-changed(root.override-panel-radius, root.override-card-radius, v, root.override-panel-gap, root.override-compact, root.override-dividers); }
+                }
+                VolumeSlider {
+                    label: I18n.t("Panel gap", "Отступ между панелями"); maximum: 16; step: 1;
+                    shown: self.value + " px"; value <=> root.override-panel-gap;
+                    changed(v) => { root.theme-style-override-changed(root.override-panel-radius, root.override-card-radius, root.override-button-radius, v, root.override-compact, root.override-dividers); }
+                }
+                SettingsSwitch {
+                    text: I18n.t("Compact density", "Компактная плотность");
+                    checked <=> root.override-compact;
+                    toggled(v) => { root.theme-style-override-changed(root.override-panel-radius, root.override-card-radius, root.override-button-radius, root.override-panel-gap, v, root.override-dividers); }
+                }
+                SettingsSwitch {
+                    text: I18n.t("Show dividers", "Показывать разделители");
+                    checked <=> root.override-dividers;
+                    toggled(v) => { root.theme-style-override-changed(root.override-panel-radius, root.override-card-radius, root.override-button-radius, root.override-panel-gap, root.override-compact, v); }
+                }
+            }
+        }
+        Rectangle {
+            border-radius: 8px; background: Theme.sunken; border-width: 1px; border-color: Theme.line;
+            VerticalLayout {
+                padding: 12px; spacing: 10px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Rectangle {
+                        width: 28px; height: 28px; border-radius: 6px;
+                        background: root.selected-colour-value; border-width: 1px; border-color: Theme.line;
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Text {
+                            text: I18n.t("HSV + Alpha picker: ", "Палитра HSV + Alpha: ") + root.selected-colour-name;
+                            color: Theme.text; font-size: 13px; font-weight: 700;
+                        }
+                        Text { text: root.selected-colour-hex; color: Theme.muted; font-size: 12px; }
+                    }
+                }
+                HsvBar {
+                    label: I18n.t("Hue", "Оттенок"); shown: round(root.picker-h) + "°";
+                    value: root.picker-h / 360.0; rainbow: true;
+                    changed(t) => { root.theme-colour-hsva-changed(root.selected-colour-index, t * 360.0, root.picker-s, root.picker-v, root.picker-a); }
+                }
+                HsvBar {
+                    label: I18n.t("Saturation", "Насыщенность"); shown: round(root.picker-s * 100.0) + "%";
+                    value: root.picker-s; track-a: #808080; track-b: root.selected-colour-value.with-alpha(1.0);
+                    changed(t) => { root.theme-colour-hsva-changed(root.selected-colour-index, root.picker-h, t, root.picker-v, root.picker-a); }
+                }
+                HsvBar {
+                    label: I18n.t("Value", "Яркость"); shown: round(root.picker-v * 100.0) + "%";
+                    value: root.picker-v; track-a: #000000; track-b: #ffffff;
+                    changed(t) => { root.theme-colour-hsva-changed(root.selected-colour-index, root.picker-h, root.picker-s, t, root.picker-a); }
+                }
+                HsvBar {
+                    label: I18n.t("Alpha", "Прозрачность"); shown: round(root.picker-a * 100.0) + "%";
+                    value: root.picker-a; track-a: root.selected-colour-value.with-alpha(0.0); track-b: root.selected-colour-value.with-alpha(1.0);
+                    changed(t) => { root.theme-colour-hsva-changed(root.selected-colour-index, root.picker-h, root.picker-s, root.picker-v, t); }
+                }
+            }
+        }
+        if form.advanced: VerticalLayout {
             spacing: 8px;
             SettingsHeading { text: I18n.t("COLOURS", "ЦВЕТА"); }
-            Label { text: I18n.t("Each as #rgb, #rrggbb or #rrggbbaa. The window shows a change as you type it.", "Формат #rgb, #rrggbb или #rrggbbaa. Изменения применяются по мере ввода."); }
+            Label { text: I18n.t("Click a swatch to pick via HSV+Alpha, or type #rgb / #rrggbb / #rrggbbaa.", "Нажмите на образец цвета для выбора в HSV+Alpha или введите #rgb / #rrggbb / #rrggbbaa."); }
             // Two columns when they fit, read down.
             Rectangle {
                 property <int> columns: self.width >= 520px ? 2 : 1;
@@ -1432,9 +2193,41 @@ export component AppearanceSettings inherits VerticalLayout {
                     x: floor(index / parent.rows) * (parent.cell-width + parent.gap);
                     y: mod(index, parent.rows) * parent.row-height;
                     width: parent.cell-width; height: parent.row-height;
-                    colour: row;
+                    colour: row; selected: index == root.selected-colour-index;
                     edited(text) => { root.colour-edited(index, text); }
+                    select => { root.select-theme-colour(index); }
                 }
+            }
+        }
+        if form.advanced: VerticalLayout {
+            spacing: 8px;
+            SettingsHeading { text: I18n.t("THEME FONT", "ШРИФТ ТЕМЫ"); }
+            Label {
+                text: root.editor-font-name != "" ? root.editor-font-name
+                    : root.editor-font-set ? I18n.t("Saved font unavailable", "Сохранённый шрифт недоступен")
+                    : I18n.t("Theme default", "Шрифт по умолчанию");
+            }
+            Label {
+                text: I18n.t("A global interface font takes precedence when selected.", "Если выбран общий шрифт интерфейса, используется он.");
+            }
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                ActionButton { text: I18n.t("Choose font...", "Выбрать шрифт..."); small: true; clicked => { root.pick-editor-font(); } }
+                ActionButton {
+                    text: I18n.t("Reset", "Сброс"); small: true; enabled: root.editor-font-set;
+                    clicked => { root.reset-editor-font(); }
+                }
+            }
+            SettingsHeading { text: I18n.t("THEME SOUNDS", "ЗВУКИ ТЕМЫ"); }
+            Label {
+                text: I18n.t("Empty slots use your enabled custom sound set, then the built-in sounds. Volume follows your sound settings.", "Пустые слоты используют включённый общий набор звуков или стандартные звуки. Громкость берётся из настроек звука.");
+            }
+            if root.editor-media-error != "": Label { text: root.editor-media-error; color: Theme.danger-text; }
+            CustomSoundSlots {
+                rows: root.editor-sounds;
+                pick(index) => { root.pick-editor-sound(index); }
+                play(index) => { root.play-editor-sound(index); }
+                reset(index) => { root.reset-editor-sound(index); }
             }
         }
         if root.editing-saved: HorizontalLayout {
@@ -1459,13 +2252,15 @@ export component MessageSettings inherits VerticalLayout {
     in-out property <int> date-format: -1;
     /// Message text: 0 small, 1 default, 2 large.
     in-out property <int> text-size;
+    /// Exact message font size in pixels (12..=24), or 0 for default `text-size`.
+    in-out property <int> message-font-px: 0;
     in-out property <bool> link-previews;
     in-out property <bool> collapse-long;
     in-out property <bool> boost-gems;
-    /// When animations play: 0 while Yapfast has the focus, 1 always, 2 never.
-    in-out property <int> animate;
     in-out property <bool> reply-ping;
     in-out property <bool> strip-tracking;
+    in-out property <bool> peek-channels: true;
+    in-out property <bool> dm-search-switcher: false;
     /// The networks in use, which the descriptions name.
     in property <bool> matrix;
     in property <bool> discord;
@@ -1497,7 +2292,10 @@ export component MessageSettings inherits VerticalLayout {
         Choices {
             label: I18n.t("Text size", "Размер текста"); options: I18n.ru ? ["Мелкий", "Обычный", "Крупный"] : ["Small", "Default", "Large"];
             current <=> root.text-size;
-            chosen => { root.preferences-changed(); }
+            chosen(index) => {
+                root.message-font-px = index == 0 ? 14 : index == 2 ? 18 : 0;
+                root.preferences-changed();
+            }
         }
     }
     VerticalLayout {
@@ -1519,15 +2317,6 @@ export component MessageSettings inherits VerticalLayout {
             label: I18n.t("DATE FORMAT", "ФОРМАТ ДАТЫ"); options: I18n.ru ? ["День/Месяц/Год", "Месяц/День/Год", "Год-Месяц-День"] : ["Day/Month/Year", "Month/Day/Year", "Year-Month-Day"];
             current: root.date-format >= 0 ? root.date-format : root.twelve-hour-clock ? 1 : 0;
             chosen(index) => { root.date-format = index; root.preferences-changed(); }
-        }
-    }
-    VerticalLayout {
-        spacing: 8px;
-        SettingsHeading { text: I18n.t("PLAY GIFS, EMOJI AND STICKERS", "АНИМАЦИЯ GIF, ЭМОДЗИ И СТИКЕРОВ"); }
-        Choices {
-            label: I18n.t("Play GIFs, emoji and stickers", "Воспроизведение GIF, эмодзи и стикеров"); options: I18n.ru ? ["Когда окно активно", "Всегда", "Никогда"] : ["While Yapfast is focused", "Always", "Never"];
-            current <=> root.animate;
-            chosen => { root.preferences-changed(); }
         }
     }
     Rectangle { height: 1px; background: Theme.line; }
@@ -1561,6 +2350,18 @@ export component MessageSettings inherits VerticalLayout {
         checked <=> root.strip-tracking;
         toggled => { root.preferences-changed(); }
     }
+    SettingsSwitch {
+        text: I18n.t("Peek at channels", "Предпросмотр каналов по Alt");
+        description: I18n.t("Hold Alt and hover a channel or DM in the sidebar to preview recent messages without marking them read.", "Удерживайте Alt и наведите на канал или ЛС в боковой панели, чтобы увидеть последние сообщения без отметки о прочтении.");
+        checked <=> root.peek-channels;
+        toggled => { root.preferences-changed(); }
+    }
+    SettingsSwitch {
+        text: I18n.t("Search DMs with the quick switcher", "Искать ЛС через быстрый переход");
+        description: I18n.t("Clicking the search box above the DM list opens the Quick Switcher (Ctrl+K) instead of filtering locally.", "Нажатие на поле поиска над списком ЛС открывает Быстрый переход (Ctrl+K) вместо локальной фильтрации.");
+        checked <=> root.dm-search-switcher;
+        toggled => { root.preferences-changed(); }
+    }
 }
 
 // Settings: desktop notifications.
@@ -1568,6 +2369,7 @@ export component NotificationSettings inherits VerticalLayout {
     in-out property <bool> notifications;
     in-out property <bool> notification-text;
     in-out property <bool> flash-taskbar;
+    in-out property <bool> taskbar-unread-badge: true;
     /// The networks in use, whose rules decide what notifies.
     in property <bool> matrix;
     in property <bool> discord;
@@ -1596,6 +2398,12 @@ export component NotificationSettings inherits VerticalLayout {
         checked <=> root.flash-taskbar;
         toggled => { root.preferences-changed(); }
     }
+    SettingsSwitch {
+        text: I18n.t("Show unread badge on taskbar icon", "Показывать счётчик непрочитанных на иконке панели задач");
+        description: I18n.t("Draws the unread count (1–9, 9+) on Yapfast's taskbar icon independently of flashing.", "Отображает счётчик непрочитанных (1–9, 9+) на иконке Yapfast в панели задач независимо от мигания.");
+        checked <=> root.taskbar-unread-badge;
+        toggled => { root.preferences-changed(); }
+    }
 }
 
 // Settings: Yapfast's own sounds for calls and messages, which instrument plays
@@ -1612,6 +2420,19 @@ export component SoundSettings inherits VerticalLayout {
     callback each-changed(int, int);
     /// Plays a sound by its index in `names`, as it's set.
     callback play(int);
+    /// Custom per-slot sound pack (.wav, .ogg, .opus, .mp3, .flac up to 1 MiB).
+    in property <bool> custom-sound-set;
+    in property <[CustomSoundRow]> custom-sounds;
+    property <bool> animate-sound-editor: Looks.better-animations && !Motion.surface-paused;
+    sound-editor-motion := PopupMotion { open: root.custom-sound-set; }
+    in property <string> custom-sound-status;
+    in property <string> custom-sound-error;
+    callback custom-sound-set-toggled(bool);
+    callback import-custom-sound-folder();
+    callback pick-custom-sound-slot(int);
+    callback play-custom-sound-slot(int);
+    callback reset-custom-sound-slot(int);
+    callback reset-all-custom-sounds();
     property <[string]> names: I18n.ru ? ["Кто-то входит в звонок", "Кто-то выходит из звонка", "Выключение микрофона", "Включение микрофона", "Выключение звука", "Включение звука", "Новое сообщение", "Упоминание", "Кто-то начал смотреть стрим", "Кто-то перестал смотреть стрим", "Кто-то запустил стрим", "Кто-то остановил стрим"] : ["Someone joins the call", "Someone leaves the call", "Muting", "Unmuting", "Deafening", "Undeafening", "A message", "A mention", "Someone starts watching a stream", "Someone stops watching a stream", "Someone starts streaming", "Someone stops streaming"];
     spacing: 16px;
     SettingsTitle { text: I18n.t("Sounds", "Звуки"); }
@@ -1620,8 +2441,8 @@ export component SoundSettings inherits VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("SOUND SET", "НАБОР ЗВУКОВ"); }
         Choices {
-            label: I18n.t("Sound set", "Набор звуков"); options: I18n.ru ? ["Калимба", "Мягкое пианино", "Маримба", "Родес-пиано", "Сияние", "Флейта"] : ["New Kalimba", "Felt piano", "Soft marimba", "Mellow Rhodes", "Glow", "Flute"];
-            max-width: 520px;
+            label: I18n.t("Sound set", "Набор звуков"); options: I18n.ru ? ["Калимба", "Мягкое пианино", "Маримба", "Родес-пиано", "Сияние", "Флейта", "Discord"] : ["New Kalimba", "Felt piano", "Soft marimba", "Mellow Rhodes", "Glow", "Flute", "Discord"];
+            max-width: 560px;
             current <=> root.sound-set;
             chosen => { root.preferences-changed(); root.play(0); }
         }
@@ -1648,6 +2469,54 @@ export component SoundSettings inherits VerticalLayout {
             Middle { IconButton { icon: @image-url("icons/play.svg"); label: I18n.t("Play ", "Прослушать: ") + name; clicked => { root.play(index); } } }
         }
     }
+    Rectangle { height: 1px; background: Theme.line; }
+    VerticalLayout {
+        spacing: 10px;
+        SettingsHeading { text: I18n.t("CUSTOM SOUND SET", "СВОЙ НАБОР ЗВУКОВ"); }
+        SettingsSwitch {
+            text: I18n.t("Use custom sound set", "Использовать свой набор звуков");
+            description: I18n.t("Replaces event and ring sounds with your local WAV/OGG/MP3/FLAC files (up to 1 MiB, 4s events / 6s ringtones). Unset slots fall back to the built-in set above; turning off frees sound memory.", "Заменяет звуки событий и звонков на локальные файлы WAV/OGG/MP3/FLAC (до 1 МБ, 4с события / 6с рингтон). Пустые слоты используют стандартный набор; выключение освобождает память.");
+            checked: root.custom-sound-set;
+            controlled: true;
+            toggled(on) => { root.custom-sound-set-toggled(on); }
+        }
+        if root.custom-sound-set || (root.animate-sound-editor && sound-editor-motion.shown): Rectangle {
+            clip: true;
+            height: sound-editor.preferred-height * (root.animate-sound-editor ? clamp(sound-editor-motion.amount, 0.0, 1.0) : 1.0);
+            opacity: root.animate-sound-editor ? clamp(sound-editor-motion.amount, 0.0, 1.0) : 1.0;
+            sound-editor := VerticalLayout {
+                x: 0px; y: 0px; width: parent.width; height: self.preferred-height; spacing: 10px;
+                HorizontalLayout {
+                    spacing: 8px; alignment: start;
+                    ActionButton {
+                        small: true; icon: @image-url("icons/folder-plus.svg");
+                        text: I18n.t("Import folder...", "Импорт папки...");
+                        enabled: root.custom-sound-set;
+                        clicked => { root.import-custom-sound-folder(); }
+                    }
+                    ActionButton {
+                        small: true; ghost: true; icon: @image-url("icons/restore.svg");
+                        text: I18n.t("Reset all", "Сбросить все");
+                        enabled: root.custom-sound-set;
+                        clicked => { root.reset-all-custom-sounds(); }
+                    }
+                }
+                if root.custom-sound-status != "": Text {
+                    text: root.custom-sound-status; color: Theme.accent; font-size: 12px; wrap: word-wrap;
+                }
+                if root.custom-sound-error != "": Text {
+                    text: root.custom-sound-error; color: Theme.danger-text; font-size: 12px; wrap: word-wrap;
+                }
+                CustomSoundSlots {
+                    rows: root.custom-sounds;
+                    enabled: root.custom-sound-set;
+                    pick(index) => { root.pick-custom-sound-slot(index); }
+                    play(index) => { root.play-custom-sound-slot(index); }
+                    reset(index) => { root.reset-custom-sound-slot(index); }
+                }
+            }
+        }
+    }
 }
 
 // Settings: how Yapfast draws its window and encodes a shared screen. Slint
@@ -1658,24 +2527,46 @@ export component AdvancedSettings inherits VerticalLayout {
     in-out property <bool> gpu-rendering;
     in-out property <bool> gpu-encoding;
     in property <bool> gpu-running;
+    in-out property <bool> enhanced-live-preview;
+    in-out property <bool> show-stream-stats;
     in-out property <bool> close-to-tray;
     in property <bool> tray-available;
     in-out property <bool> multiple-windows;
     in-out property <bool> developer-mode;
     in-out property <bool> start-on-sign-in;
+    in-out property <bool> start-minimized;
     in property <bool> autostart-available;
     in property <string> autostart-note;
     in-out property <bool> discord-links;
     in property <bool> discord-links-available;
+    in property <bool> discord-build;
+    in-out property <bool> voice-udp-prime;
+    in-out property <string> voice-udp-prime-packets: "00, 01";
+    in-out property <string> voice-udp-prime-first-packet;
+    in-out property <int> voice-udp-prime-delay-ms: 50;
+    in property <string> voice-udp-prime-error;
+    in-out property <string> network-proxy;
+    in property <string> network-proxy-error;
+    in property <bool> network-proxy-restart-needed;
     callback preferences-changed;
+    callback network-prime-changed;
+    callback network-proxy-changed;
     callback restart;
     spacing: 16px;
     SettingsTitle { text: I18n.t("Advanced", "Расширенные"); }
 
     if root.autostart-available: SettingsSwitch {
-        text: I18n.t("Start when you sign in", "Запускать при входе в систему");
-        description: I18n.t("Yapfast starts in the system tray when you sign in to your computer, so messages and calls reach you.", "Yapfast запускается свёрнутым в системный трей при входе в систему.");
+        text: I18n.t("Automatically open Yapfast when your computer starts up", "Автоматически открывать Yapfast при запуске компьютера");
+        description: I18n.t("Yapfast starts automatically when you sign in to your computer, so messages and calls reach you.", "Yapfast запускается автоматически при входе в систему, чтобы вы не пропускали сообщения и звонки.");
         checked <=> root.start-on-sign-in;
+        toggled => { root.preferences-changed(); }
+    }
+    if root.autostart-available: SettingsSwitch {
+        text: I18n.t("Start Yapfast minimized", "Запускать Yapfast свёрнутым");
+        description: I18n.t("Open Yapfast in the system tray when your computer starts up.", "Открывать Yapfast сразу в системный трей при автозапуске.");
+        checked <=> root.start-minimized;
+        enabled: root.start-on-sign-in;
+        locked-tip: I18n.t("Turn on automatic startup first.", "Сначала включите автозапуск при запуске компьютера.");
         toggled => { root.preferences-changed(); }
     }
     if root.autostart-available && root.autostart-note != "": Label {
@@ -1727,11 +2618,129 @@ export component AdvancedSettings inherits VerticalLayout {
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        text: I18n.t("Enhanced live preview quality", "Повышенное качество локального предпросмотра");
+        description: I18n.t("Show your own Go Live stream preview at full stream resolution and frame rate from your next stream. Off uses a compact throttled preview to save memory.", "Показывать свой предпросмотр Go Live в полном разрешении и FPS со следующей трансляции. Выключение экономит ОЗУ и GPU за счёт троттлинга предпросмотра.");
+        checked <=> root.enhanced-live-preview;
+        toggled => { root.preferences-changed(); }
+    }
+    SettingsSwitch {
+        text: I18n.t("Show stream stats overlay", "Показывать статистику стрима");
+        description: I18n.t("Show codec, resolution, frame rate, and bitrate in the top-left corner of watched Go Live streams on hover.", "Показывать кодек, разрешение, FPS и битрейт в левом верхнем углу просматриваемого стрима при наведении.");
+        checked <=> root.show-stream-stats;
+        toggled => { root.preferences-changed(); }
+    }
+    SettingsSwitch {
         text: I18n.t("Developer Mode", "Режим разработчика");
         description: I18n.t("Menus offer Copy ID for servers, channels and people, which helps when you write apps that use the Discord API.", "Добавляет пункт «Копировать ID» в контекстные меню серверов, каналов, сообщений и пользователей.");
         checked <=> root.developer-mode;
         toggled => { root.preferences-changed(); }
     }
+
+    if root.discord-build: Rectangle { height: 1px; background: Theme.line; }
+    if root.discord-build: VerticalLayout {
+        spacing: 12px;
+        SettingsHeading { text: I18n.t("NETWORK", "СЕТЬ"); }
+        Label {
+            text: I18n.t(
+                "For regions where Discord or voice calls are blocked or throttled.",
+                "Для сетей и регионов, где Discord или голосовые звонки заблокированы или замедлены."
+            );
+        }
+        SettingsSwitch {
+            text: I18n.t("Send packets before joining a call", "Отправлять пакеты перед подключением к звонку");
+            description: I18n.t(
+                "Before voice UDP address discovery, sends short priming packets to bypass strict DPI filters on Discord voice connections.",
+                "Перед UDP-обнаружением адреса отправляет короткие priming-пакеты (метод Drover) для обхода DPI-фильтров на голосовых подключениях."
+            );
+            checked <=> root.voice-udp-prime;
+            toggled => { root.network-prime-changed(); }
+        }
+        if root.voice-udp-prime: Rectangle {
+            border-radius: 8px; background: Theme.sunken;
+            border-width: 1px; border-color: Theme.line;
+            VerticalLayout {
+                padding: 12px; spacing: 10px;
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: I18n.t("Priming packets (hex, comma-separated)", "Priming-пакеты (hex через запятую)");
+                        color: Theme.secondary; font-size: 13px; font-weight: 600;
+                    }
+                    TextField {
+                        text <=> root.voice-udp-prime-packets;
+                        placeholder: "00, 01";
+                        label: I18n.t("Priming packets", "Priming-пакеты");
+                        edited => { root.network-prime-changed(); }
+                        accepted => { root.network-prime-changed(); }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: I18n.t("Optional first custom hex packet", "Первый кастомный hex-пакет (необязательно)");
+                        color: Theme.secondary; font-size: 13px; font-weight: 600;
+                    }
+                    TextField {
+                        text <=> root.voice-udp-prime-first-packet;
+                        placeholder: I18n.t("Optional hex bytes (e.g. de ad be ef)", "Необязательные hex-байты (например, de ad be ef)");
+                        label: I18n.t("First custom packet", "Первый кастомный пакет");
+                        edited => { root.network-prime-changed(); }
+                        accepted => { root.network-prime-changed(); }
+                    }
+                }
+                VolumeSlider {
+                    label: I18n.t("Delay before discovery", "Задержка перед обнаружением адреса");
+                    value <=> root.voice-udp-prime-delay-ms;
+                    maximum: 500; step: 10; full-mark: false;
+                    shown: self.value + I18n.t(" ms", " мс");
+                    committed => { root.network-prime-changed(); }
+                }
+                if root.voice-udp-prime-error != "": Label {
+                    text: root.voice-udp-prime-error;
+                    font-size: 12px; color: Theme.danger-text;
+                }
+            }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: I18n.t("Proxy", "Прокси");
+                color: Theme.text; font-size: 15px; font-weight: 500;
+            }
+            TextField {
+                text <=> root.network-proxy;
+                placeholder: "socks5h://127.0.0.1:1080";
+                label: I18n.t("Proxy URL", "URL прокси");
+                edited => { root.network-proxy-changed(); }
+                accepted => { root.network-proxy-changed(); }
+            }
+            Label {
+                text: I18n.t(
+                    "Routes Discord HTTPS API, Gateway WebSockets, media/CDN and the local hCaptcha relay through http://, https://, socks5:// or socks5h://. Voice & video UDP call media stays direct and does not use the proxy.",
+                    "Направляет Discord HTTPS API, Gateway WebSocket, загрузку медиа/CDN и локальный hCaptcha relay через http://, https://, socks5:// или socks5h://. Голосовой и видео UDP-трафик звонков идёт напрямую и не использует прокси."
+                );
+            }
+            if root.network-proxy-error != "": Label {
+                text: root.network-proxy-error;
+                font-size: 12px; color: Theme.danger-text;
+            }
+            if root.network-proxy-restart-needed: HorizontalLayout {
+                spacing: 12px;
+                Label {
+                    text: I18n.t(
+                        "Restart Yapfast to apply the new proxy to all Discord connections. Restarting leaves any active call.",
+                        "Перезапустите Yapfast, чтобы применить новый прокси ко всем подключениям Discord. Перезапуск прервёт активный звонок."
+                    );
+                    vertical-alignment: center; horizontal-stretch: 1;
+                }
+                ActionButton {
+                    text: I18n.t("Restart Yapfast", "Перезапустить Yapfast"); icon: @image-url("icons/refresh-cw.svg");
+                    clicked => { root.restart(); }
+                }
+            }
+        }
+    }
+
     Label {
         text: I18n.t("Icons from Solar by 480 Design (CC BY 4.0), many of them adapted, and from Lucide (ISC).", "Иконки: Solar от 480 Design (CC BY 4.0, с доработками) и Lucide (ISC).");
         font-size: 12px; color: Theme.faint;
@@ -1893,13 +2902,14 @@ export component GameActivitySettings inherits VerticalLayout {
                 Middle {
                     Rectangle {
                         width: 8px; height: 8px; border-radius: 4px;
-                        background: root.preview-status == I18n.t("Sent to Discord", "Отправлено в Discord") ? #43b581 : #f0b232;
+                        background: root.preview-status == I18n.t("Active on Discord", "Активно в Discord") ? #43b581 : #f0b232;
                     }
                 }
                 Text { text: root.preview-status; color: Theme.muted; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; }
             }
             ActivityCard {
                 activity: root.preview-activity;
+                flat: true;
                 fallback: root.preview-activity.media
                     ? @image-url("icons/volume-2.svg") : @image-url("icons/play.svg");
             }
@@ -1910,13 +2920,7 @@ export component GameActivitySettings inherits VerticalLayout {
         border-radius: min(8px, ThemeStyle.card-radius);
         HorizontalLayout {
             padding: 12px; spacing: 8px;
-            if root.preview-status == I18n.t("Update pending", "Ожидается обновление"): Middle {
-                Rectangle {
-                    width: 8px; height: 8px; border-radius: 4px;
-                    background: #f0b232;
-                }
-            }
-            Text { text: root.preview-status == I18n.t("Update pending", "Ожидается обновление") ? root.preview-status : I18n.t("No game or media activity currently active.", "Сейчас нет активной игры или медиа."); color: Theme.muted; font-size: 13px; vertical-alignment: center; }
+            Text { text: I18n.t("No game or media activity currently active.", "Сейчас нет активной игры или медиа."); color: Theme.muted; font-size: 13px; vertical-alignment: center; }
         }
     }
 
@@ -2240,6 +3244,7 @@ export component DiscordSettings inherits VerticalLayout {
     in property <bool> sync-discord-reads;
     in property <bool> show-idle;
     in property <bool> hide-blocked;
+    in property <bool> hide-voice-activity;
     /// Those the account blocked, by name.
     in property <[BlockedRow]> blocked;
     callback unlink-discord;
@@ -2248,6 +3253,7 @@ export component DiscordSettings inherits VerticalLayout {
     /// How many of them show; Discord's list shows five more at a time.
     private property <int> blocked-shown: 5;
     callback hide-blocked-toggled(bool);
+    callback hide-voice-activity-toggled(bool);
     callback sync-discord-reads-toggled(bool);
     callback show-idle-toggled(bool);
     spacing: 16px;
@@ -2277,6 +3283,12 @@ export component DiscordSettings inherits VerticalLayout {
         description: I18n.t("Leaves them out entirely, rather than showing a line you can open.", "Полностью убирает их вместо свёрнутой строки.");
         checked: root.hide-blocked;
         toggled(hide) => { root.hide-blocked-toggled(hide); }
+    }
+    SettingsSwitch {
+        text: I18n.t("Hide server voice activity", "Скрывать голосовую активность на серверах");
+        description: I18n.t("Hides which server voice channel friends are in from the DM list and Friends screen.", "Скрывает в списке ЛС и на экране друзей, в каком голосовом канале сервера находится пользователь.");
+        checked: root.hide-voice-activity;
+        toggled(hide) => { root.hide-voice-activity-toggled(hide); }
     }
     // As Discord's Ignore & Block lists them, only while there are any.
     if root.blocked.length > 0: VerticalLayout {
@@ -2358,6 +3370,8 @@ export component PluginsSettings inherits VerticalLayout {
     callback custom-activity-plugin-toggled(bool);
     in property <bool> member-count-plugin;
     callback member-count-plugin-toggled(bool);
+    in property <bool> extended-volume-plugin;
+    callback extended-volume-plugin-toggled(bool);
     in property <bool> fake-deafen-plugin;
     callback fake-deafen-plugin-toggled(bool);
     in property <bool> gpu-running: true;
@@ -2956,10 +3970,19 @@ export component PluginsSettings inherits VerticalLayout {
         toggled(on) => { root.member-count-plugin-toggled(on); }
     }
 
+    // 9. Extended Volume
+    SettingsSwitch {
+        text: "Extended Volume";
+        description: I18n.t("Unlock volume boost up to 400% for voice participants and screen-share streams (default limit is 200%).", "Открывает усиление громкости собеседников и трансляций экрана до 400% (по умолчанию лимит 200%).");
+        checked: root.extended-volume-plugin;
+        controlled: true;
+        toggled(on) => { root.extended-volume-plugin-toggled(on); }
+    }
+
     Rectangle { height: 1px; background: Theme.line; }
     SettingsHeading { text: I18n.t("Experimental", "Экспериментальные"); }
 
-    // 9. Fake Deafen (Experimental)
+    // 10. Fake Deafen (Experimental)
     SettingsSwitch {
         text: "Fake Deafen";
         description: I18n.t("Experimental. Adds a Fake Deafen toggle to Discord call controls that shows you as deafened to everyone while keeping your audio and microphone active.", "Экспериментальный плагин. Добавляет кнопку ложного заглушения в звонках: остальные видят вас с выкл. звуком и микрофоном, но вы слышите и говорите.");
@@ -2980,9 +4003,16 @@ export component AboutSettings inherits VerticalLayout {
     in property <string> update-status;
     in property <string> update-notes;
     in property <string> update-error;
+    in property <float> update-progress;
+    in property <string> update-progress-text;
+    in property <bool> update-can-open-release;
     callback auto-update-toggled(bool);
     callback check-for-updates;
     callback install-update;
+    callback cancel-update-download;
+    callback skip-update-version;
+    callback open-update-release;
+    callback copy-app-version;
 
     spacing: 16px;
     SettingsTitle { text: I18n.t("About", "О программе"); }
@@ -2995,7 +4025,16 @@ export component AboutSettings inherits VerticalLayout {
         VerticalLayout {
             padding: 16px;
             spacing: 6px;
-            Text { text: "Yapfast " + root.build-version; color: Theme.text; font-size: 18px; font-weight: 700; }
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: "Yapfast " + root.build-version; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                ActionButton {
+                    small: true; ghost: true;
+                    icon: @image-url("icons/copy.svg");
+                    text: I18n.t("Copy version", "Копировать версию");
+                    clicked => { root.copy-app-version(); }
+                }
+            }
             Label { text: I18n.t("Native Discord and Matrix client built with Rust, Slint, and Skia.", "Нативный клиент Discord и Matrix на Rust, Slint и Skia."); color: Theme.secondary; font-size: 13px; }
             Label { text: I18n.t("Updates: github.com/whyfoboss/yapfast-modified", "Обновления: github.com/whyfoboss/yapfast-modified"); color: Theme.muted; font-size: 12px; }
         }
@@ -3003,7 +4042,7 @@ export component AboutSettings inherits VerticalLayout {
 
     SettingsSwitch {
         text: I18n.t("Automatically check for updates", "Автоматически проверять обновления");
-        description: I18n.t("Checks GitHub Releases on startup in the background. Updates never download or restart Yapfast without your click.", "Проверяет GitHub Releases при запуске в фоне. Установка начинается только по вашему нажатию.");
+        description: I18n.t("Checks GitHub Releases on startup and every 6 hours in the background. Updates never download or restart Yapfast without your click.", "Проверяет GitHub Releases при запуске и каждые 6 часов в фоне. Установка начинается только по вашему нажатию.");
         checked: root.auto-update;
         controlled: true;
         toggled(on) => { root.auto-update-toggled(on); }
@@ -3018,13 +4057,47 @@ export component AboutSettings inherits VerticalLayout {
             enabled: !root.update-checking && !root.update-downloading;
             clicked => { root.check-for-updates(); }
         }
-        if root.update-available: ActionButton {
+        if root.update-available && !root.update-downloading: ActionButton {
             primary: true;
-            text: root.update-downloading
-                ? I18n.t("Downloading...", "Загрузка...")
-                : I18n.t("Update to v", "Обновить до v") + root.update-latest-version + I18n.t(" and restart", " и перезапустить");
-            enabled: !root.update-downloading && !root.update-checking;
+            text: I18n.t("Update to v", "Обновить до v") + root.update-latest-version + I18n.t(" and restart", " и перезапустить");
+            enabled: !root.update-checking;
             clicked => { root.install-update(); }
+        }
+        if root.update-downloading: ActionButton {
+            danger: true;
+            text: I18n.t("Cancel", "Отмена");
+            clicked => { root.cancel-update-download(); }
+        }
+        if root.update-available && !root.update-downloading: ActionButton {
+            ghost: true;
+            text: I18n.t("Skip this version", "Пропустить версию");
+            clicked => { root.skip-update-version(); }
+        }
+        if root.update-can-open-release: ActionButton {
+            ghost: true;
+            icon: @image-url("icons/external-link.svg");
+            text: I18n.t("View release", "Открыть релиз");
+            clicked => { root.open-update-release(); }
+        }
+    }
+
+    if root.update-downloading: VerticalLayout {
+        spacing: 6px;
+        Rectangle {
+            height: 8px; border-radius: 4px; background: Theme.sunken;
+            border-width: 1px; border-color: Theme.line; clip: true;
+            Rectangle {
+                x: root.update-progress >= 0 ? 0px : (parent.width - self.width) * 0.5;
+                width: root.update-progress >= 0 ? parent.width * clamp(root.update-progress, 0.0, 1.0) : parent.width * 0.35;
+                height: parent.height; border-radius: 4px;
+                background: Theme.accent;
+                animate width { duration: 120ms; }
+            }
+        }
+        if root.update-progress-text != "": Label {
+            text: root.update-progress-text;
+            color: Theme.secondary;
+            font-size: 12px;
         }
     }
 
@@ -3045,9 +4118,218 @@ export component AboutSettings inherits VerticalLayout {
         background: Theme.sunken;
         VerticalLayout {
             padding: 12px;
-            spacing: 4px;
-            Text { text: I18n.t("Release notes", "Список изменений"); color: Theme.text; font-size: 13px; font-weight: 600; }
-            Label { text: root.update-notes; color: Theme.secondary; font-size: 12px; }
+            spacing: 6px;
+            Text { text: I18n.t("WHAT'S NEW", "ЧТО НОВОГО"); color: Theme.muted; font-size: 11px; font-weight: 700; letter-spacing: 0.6px; }
+            ScrollView {
+                height: min(220px, max(48px, notes-label.preferred-height + 8px));
+                content-height: notes-label.preferred-height;
+                notes-label := Label { width: parent.width - 8px; text: root.update-notes; color: Theme.secondary; font-size: 12px; }
+            }
+        }
+    }
+}
+
+component AccessibilitySlider inherits Rectangle {
+    in property <string> label;
+    in property <int> lowest;
+    in property <int> highest;
+    in property <int> value;
+    in property <int> step: 1;
+    callback picked(int);
+    property <length> radius: 8px;
+    property <float> ratio: clamp((root.value - root.lowest) / (root.highest - root.lowest), 0.0, 1.0);
+    min-width: 36px;
+    horizontal-stretch: 1;
+    height: 28px;
+    border-radius: 6px;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.accent;
+    forward-focus: keys;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: "\{root.value}";
+    accessible-value-minimum: root.lowest;
+    accessible-value-maximum: root.highest;
+    accessible-value-step: root.step;
+    accessible-action-increment => { root.choose(root.value + root.step); }
+    accessible-action-decrement => { root.choose(root.value - root.step); }
+    function choose(value: int) {
+        let clamped = clamp(value, root.lowest, root.highest);
+        if clamped != root.value { root.picked(clamped); }
+    }
+    function pick(x: length) {
+        let ratio = clamp((x - root.radius) / track.width, 0.0, 1.0);
+        root.choose(root.lowest + round(ratio * (root.highest - root.lowest)));
+    }
+    track := Rectangle {
+        x: root.radius; width: parent.width - 2 * root.radius;
+        y: (parent.height - 6px) / 2; height: 6px;
+        border-radius: 3px; background: Theme.sunken;
+        Rectangle {
+            x: 0px; y: 0px; width: parent.width * root.ratio; height: parent.height;
+            border-radius: 3px; background: Theme.accent;
+        }
+    }
+    Rectangle {
+        x: track.width * root.ratio; y: (parent.height - self.height) / 2;
+        width: 2 * root.radius; height: self.width; border-radius: root.radius;
+        background: Theme.on-accent; border-width: 2px; border-color: Theme.accent;
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow || event.text == Key.DownArrow { root.choose(root.value - root.step); return accept; }
+            if event.text == Key.RightArrow || event.text == Key.UpArrow { root.choose(root.value + root.step); return accept; }
+            if event.text == Key.Home { root.choose(root.lowest); return accept; }
+            if event.text == Key.End { root.choose(root.highest); return accept; }
+            return reject;
+        }
+    }
+    TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                keys.focus();
+                root.pick(self.mouse-x);
+            }
+        }
+        moved => { if self.pressed { root.pick(self.mouse-x); } }
+    }
+}
+
+export component AccessibilitySettings inherits VerticalLayout {
+    in property <length> message-font-size;
+    in-out property <int> message-font-px: 0;
+    in-out property <int> text-size: 1;
+    in-out property <int> scroll-speed: 100;
+    in-out property <bool> reduced-motion: false;
+    in-out property <bool> sync-reduced-motion: true;
+    in property <bool> os-reduced-motion: false;
+    in-out property <int> animate: 0;
+    property <int> display-font-px: root.message-font-px >= 12 ? clamp(root.message-font-px, 12, 24) : round(root.message-font-size / 1px);
+    callback preferences-changed;
+    function set-font-px(px: int) {
+        root.message-font-px = clamp(px, 12, 24);
+        root.text-size = root.message-font-px <= 14 ? 0 : root.message-font-px >= 18 ? 2 : 1;
+        root.preferences-changed();
+    }
+    function set-scroll(pct: int) {
+        root.scroll-speed = clamp(pct, 50, 300);
+        root.preferences-changed();
+    }
+    spacing: 16px;
+    SettingsTitle { text: I18n.t("Accessibility", "Доступность"); }
+
+    // Live message text-size preview.
+    Rectangle {
+        border-radius: 8px; border-width: 1px; border-color: Theme.line;
+        accessible-role: groupbox; accessible-label: I18n.t("Message font size preview", "Предпросмотр размера шрифта сообщений");
+        HorizontalLayout {
+            padding: 16px; spacing: 16px;
+            VerticalLayout { alignment: start; Avatar { initial: "A"; tint: #5865f2; } }
+            VerticalLayout {
+                spacing: 3px; horizontal-stretch: 1;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: I18n.t("Alex", "Алекс"); color: Theme.text; font-size: root.message-font-size; font-weight: 700; }
+                    Text { text: "21:41"; color: Theme.muted; font-size: max(10px, root.message-font-size - 3px); vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Text {
+                    text: I18n.t("Readable chat messages at your exact preferred pixel size.", "Удобный размер текста сообщений с точной настройкой в пикселях.");
+                    color: Theme.text; font-size: root.message-font-size; wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            SettingsHeading { text: I18n.t("CHAT FONT SIZE", "РАЗМЕР ШРИФТА ЧАТА"); horizontal-stretch: 1; }
+            Text { text: root.display-font-px + " px"; color: Theme.text; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            ActionButton { width: 32px; text: "−"; small: true; enabled: root.display-font-px > 12; clicked => { root.set-font-px(root.display-font-px - 1); } }
+            AccessibilitySlider {
+                label: I18n.t("Chat font size", "Размер шрифта чата");
+                lowest: 12; highest: 24; value: root.display-font-px;
+                picked(px) => { root.set-font-px(px); }
+            }
+            ActionButton { width: 32px; text: "+"; small: true; enabled: root.display-font-px < 24; clicked => { root.set-font-px(root.display-font-px + 1); } }
+            ActionButton {
+                width: 76px; text: I18n.t("Reset", "Сброс"); small: true; ghost: true;
+                enabled: root.message-font-px >= 12 || root.text-size != 1;
+                clicked => {
+                    root.message-font-px = 0;
+                    root.text-size = 1;
+                    root.preferences-changed();
+                }
+            }
+        }
+        Label { text: I18n.t("Choose any size from 12 px to 24 px. Small/Default/Large presets in Messages stay in sync.", "Выберите размер от 12 px до 24 px. Пресеты в разделе «Сообщения» синхронизируются автоматически."); font-size: 12px; color: Theme.muted; }
+    }
+
+    Rectangle { height: 1px; background: Theme.line; }
+
+    VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            SettingsHeading { text: I18n.t("SCROLL SPEED", "СКОРОСТЬ ПРОКРУТКИ"); horizontal-stretch: 1; }
+            Text { text: root.scroll-speed + "%"; color: Theme.text; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            ActionButton { width: 32px; text: "−"; small: true; enabled: root.scroll-speed > 50; clicked => { root.set-scroll(root.scroll-speed - 10); } }
+            AccessibilitySlider {
+                label: I18n.t("Scroll speed", "Скорость прокрутки");
+                lowest: 50; highest: 300; value: root.scroll-speed; step: 10;
+                picked(percent) => { root.set-scroll(percent); }
+            }
+            ActionButton { width: 32px; text: "+"; small: true; enabled: root.scroll-speed < 300; clicked => { root.set-scroll(root.scroll-speed + 10); } }
+            ActionButton { width: 76px; text: I18n.t("Reset", "Сброс"); small: true; ghost: true; enabled: root.scroll-speed != 100; clicked => { root.set-scroll(100); } }
+        }
+        Label { text: I18n.t("Multiplies mouse wheel scroll speed across chat, channel lists and panels (50%–300%).", "Множитель скорости колёсика мыши в чате, списке каналов и панелях (50%–300%)."); font-size: 12px; color: Theme.muted; }
+    }
+
+    Rectangle { height: 1px; background: Theme.line; }
+
+    VerticalLayout {
+        spacing: 8px;
+        SettingsHeading { text: I18n.t("REDUCED MOTION", "УМЕНЬШЕНИЕ ДВИЖЕНИЯ"); }
+        SettingsSwitch {
+            text: I18n.t("Sync with computer setting", "Синхронизировать с настройкой системы");
+            description: root.os-reduced-motion
+                ? I18n.t("Reduced Motion is on in your system.", "В системе включено уменьшение движения.")
+                : I18n.t("Reduced Motion is off in your system.", "В системе выключено уменьшение движения.");
+            checked <=> root.sync-reduced-motion;
+            toggled => { root.preferences-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Enable Reduced Motion", "Включить уменьшение движения");
+            description: I18n.t("Disables UI transitions, hover motion, smooth caret glide and Better Animations without erasing your saved animation presets.", "Отключает переходы интерфейса, движение при наведении, плавный курсор и Better Animations без сброса сохранённых пресетов.");
+            checked <=> root.reduced-motion;
+            enabled: !root.sync-reduced-motion;
+            toggled => { root.preferences-changed(); }
+        }
+    }
+
+    Rectangle { height: 1px; background: Theme.line; }
+
+    VerticalLayout {
+        spacing: 8px;
+        SettingsHeading { text: I18n.t("PLAY GIFS, EMOJI AND STICKERS", "АНИМАЦИЯ GIF, ЭМОДЗИ И СТИКЕРОВ"); }
+        Choices {
+            label: I18n.t("Play GIFs, emoji and stickers", "Воспроизведение GIF, эмодзи и стикеров");
+            options: I18n.ru ? ["Активное окно", "Даже без фокуса", "Никогда"] : ["While focused", "Even without focus", "Never"];
+            current <=> root.animate;
+            chosen => { root.preferences-changed(); }
+        }
+        Label {
+            text: I18n.t("While focused plays animations only in the active window. Even without focus also plays them in a visible background window. A minimized or paused window always holds them still.", "Первая настройка воспроизводит анимации только в активном окне. «Даже без фокуса» также воспроизводит их в видимом фоновом окне. В свёрнутом или приостановленном окне анимации всегда останавливаются.");
+            font-size: 12px; color: Theme.muted;
         }
     }
 }

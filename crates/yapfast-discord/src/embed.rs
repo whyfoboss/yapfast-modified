@@ -160,8 +160,29 @@ pub fn parse(embeds: &Value) -> Parsed {
                 continue;
             }
             "rich" | "article" | "link" | "video" => {}
-            // Automod notices, poll results and the like.
-            _ => continue,
+            "safety_policy_notice" | "safety_system_notification" => {
+                if let Some(card) = safety_embed(embed) {
+                    parsed.embeds.push(card);
+                }
+                continue;
+            }
+            // Poll results render as their own notice row (`POLL_RESULT`).
+            "poll_result" => continue,
+            // Other embed types (including new system/safety notices) render as
+            // standard embed cards whenever they carry visible content.
+            _ => {
+                let has_content = text(&embed["title"]).is_some()
+                    || text(&embed["description"]).is_some()
+                    || embed["fields"].as_array().is_some_and(|f| !f.is_empty())
+                    || text(&embed["footer"]["text"]).is_some()
+                    || text(&embed["author"]["name"]).is_some()
+                    || embed["image"].is_object()
+                    || embed["thumbnail"].is_object()
+                    || url.is_some();
+                if !has_content {
+                    continue;
+                }
+            }
         }
         // A post with several pictures comes as one embed per picture, the
         // later ones only a picture under the same address; they share a card.
@@ -244,6 +265,87 @@ pub fn parse(embeds: &Value) -> Parsed {
         });
     }
     parsed
+}
+
+/// Formats Discord's `safety_policy_notice` and `safety_system_notification`
+/// embeds, whose payload lives inside `fields` key/value pairs.
+fn safety_embed(embed: &Value) -> Option<Embed> {
+    const INTERNAL_KEYS: &[&str] = &[
+        "header",
+        "body",
+        "client_version_message",
+        "icon_type",
+        "theme",
+        "ctas",
+        "learn_more_link",
+        "timestamp",
+        "incident_time",
+        "classification_id",
+    ];
+    let fields_arr = embed["fields"].as_array();
+    let field_str = |key: &str| -> Option<String> {
+        fields_arr
+            .into_iter()
+            .flatten()
+            .find(|f| f["name"].as_str() == Some(key))
+            .and_then(|f| text(&f["value"]))
+    };
+    let title = field_str("header").or_else(|| text(&embed["title"]));
+    let description = field_str("body")
+        .or_else(|| text(&embed["description"]))
+        .or_else(|| field_str("client_version_message"));
+    let url = field_str("learn_more_link").or_else(|| text(&embed["url"]));
+    let event_when = field_str("timestamp")
+        .or_else(|| field_str("incident_time"))
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map(|secs| date((secs * 1000.0) as u64))
+        .or_else(|| embed["timestamp"].as_str().and_then(iso_ms).map(date));
+    let footer = match (text(&embed["footer"]["text"]), event_when) {
+        (Some(f), Some(w)) => Some(format!("{f} • {w}")),
+        (f, w) => f.or(w),
+    };
+    let fields: Vec<Field> = fields_arr
+        .into_iter()
+        .flatten()
+        .filter_map(|field| {
+            let name = field["name"].as_str()?;
+            if INTERNAL_KEYS.contains(&name) {
+                return None;
+            }
+            let value = field["value"].as_str()?.trim();
+            if value.is_empty() {
+                return None;
+            }
+            Some(Field {
+                name: name.to_owned(),
+                value: value.to_owned(),
+                inline: field["inline"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect();
+    if title.is_none()
+        && description.is_none()
+        && fields.is_empty()
+        && footer.is_none()
+        && url.is_none()
+    {
+        return None;
+    }
+    Some(Embed {
+        color: embed["color"]
+            .as_u64()
+            .and_then(|c| u32::try_from(c).ok())
+            .or(Some(0xED4245)),
+        provider: text(&embed["provider"]["name"]),
+        author: text(&embed["author"]["name"]),
+        title,
+        url,
+        description,
+        fields,
+        footer,
+        video: false,
+    })
 }
 
 #[cfg(test)]
@@ -440,5 +542,55 @@ mod tests {
                 .all(|picture| picture.shown == Shown::Embed(0))
         );
         assert_eq!(parsed.pictures.len(), 2);
+    }
+
+    #[test]
+    fn safety_embeds_and_unknown_types_preserve_content() {
+        let parsed = parse(&json!([
+            {
+                "type": "safety_policy_notice",
+                "fields": [
+                    {"name": "header", "value": "Account warning"},
+                    {"name": "body", "value": "Message broke rules."},
+                    {"name": "client_version_message", "value": "Open in browser."},
+                    {"name": "learn_more_link", "value": "https://discord.com/safety"}
+                ]
+            },
+            {
+                "type": "safety_system_notification",
+                "fields": [
+                    {"name": "header", "value": "Chat disabled"},
+                    {"name": "body", "value": "Temporary restriction."}
+                ]
+            },
+            {
+                "type": "future_notice_type",
+                "title": "Unknown card",
+                "description": "Still rendered."
+            },
+            {
+                "type": "poll_result",
+                "fields": [{"name": "victor_answer_text", "value": "Ignored"}]
+            }
+        ]));
+        assert_eq!(parsed.embeds.len(), 3);
+        assert_eq!(parsed.embeds[0].title.as_deref(), Some("Account warning"));
+        assert!(
+            parsed.embeds[0]
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("Message broke rules.")
+        );
+        assert_eq!(
+            parsed.embeds[0].url.as_deref(),
+            Some("https://discord.com/safety")
+        );
+        assert_eq!(parsed.embeds[1].title.as_deref(), Some("Chat disabled"));
+        assert_eq!(parsed.embeds[2].title.as_deref(), Some("Unknown card"));
+        assert_eq!(
+            parsed.embeds[2].description.as_deref(),
+            Some("Still rendered.")
+        );
     }
 }

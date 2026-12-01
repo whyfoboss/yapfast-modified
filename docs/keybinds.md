@@ -106,3 +106,32 @@ The watcher runs while any keybind is set, in calls or not, and with the
 window closed to the tray: a thread blocked on the X server or in the hooks'
 message loop, or the portal's task on the network runtime. Changing a keybind
 starts it again, which on Wayland is a new portal session.
+
+Each binding also carries an `enabled` flag (`true` by default, omitted in
+`layout.json` when `true` so existing files deserialize without changes). Turning
+a binding off in Settings → Keybinds keeps it stored in `layout.json` while
+excluding it from `watched_keybinds()`, so disabled keybinds neither register
+OS-level portals/hooks nor match inside the window.
+
+## Built-in application shortcuts
+
+`src/shortcuts.rs` implements layout-independent in-window shortcuts using exact
+modifier sets (`zoom::Modifiers`, tracking Ctrl/Alt/Shift/Super) and winit
+`PhysicalKey::Code(...)`. Window-event dispatch in `src/ui.rs` enforces the
+priority `Custom Global Keybind > Focused Text Input > Built-in App Shortcut`.
+Composer picker shortcuts (`Ctrl+G` for GIFs, `Ctrl+E` for Emoji in
+`ui/composer.slint`) also accept Cyrillic key labels (`п`/`П`, `у`/`У`).
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+/` | Toggle the keyboard shortcuts cheat sheet (`ShortcutsDialog`) |
+| `Ctrl+,` | Toggle User Settings |
+| `Ctrl+K` / `Ctrl+F` | Open Quick Switcher / focus channel search (works on non-Latin layouts) |
+| `Ctrl+I` | Toggle Inbox |
+| `Ctrl+Shift+M` / `Ctrl+Shift+D` | Toggle mute / deafen while in voice |
+| `Ctrl+Shift+U` | Toggle the member list |
+| `Alt+Up` / `Alt+Down` | Step to the previous / next channel |
+| `Ctrl+Alt+Up` / `Ctrl+Alt+Down` | Step to the previous / next server |
+| `Alt+Left` / `Alt+Right` | Navigate conversation history back / forward |
+| `Esc` / `Shift+Esc` | Mark the open channel read (when no input/overlay/browsing focus holds Escape) / mark the current server read |
+| `E`, `R`, `T`, `P`, `F`, `C`, `Del` / `Backspace` | Edit, Reply, Create Thread, Pin, Forward, Copy, or Delete while keyboard-browsing timeline messages |

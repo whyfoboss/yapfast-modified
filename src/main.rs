@@ -40,6 +40,8 @@ mod paste;
 #[cfg(feature = "desktop")]
 mod protocol;
 #[cfg(feature = "desktop")]
+mod shortcuts;
+#[cfg(feature = "desktop")]
 mod tray;
 #[cfg(feature = "desktop")]
 mod twemoji;
@@ -87,7 +89,8 @@ fn main() -> Result<()> {
     // First, so nothing a desktop handed over with the link is read as an option.
     let handed = handed_link(&mut arguments);
     let renderer = renderer_argument(&mut arguments)?;
-    let background = flag_argument(&mut arguments, "--background");
+    let background = flag_argument(&mut arguments, "--background")
+        | flag_argument(&mut arguments, "--minimized");
     let mut links: Vec<String> = handed.clone().ok().flatten().into_iter().collect();
     if !arguments
         .first()
@@ -101,10 +104,9 @@ fn main() -> Result<()> {
 
     #[cfg(all(windows, feature = "desktop"))]
     match data_directory(&arguments) {
-        Some(directory) if std::env::var_os("YAPFAST_MEDIA_LOG").is_some() => {
-            logging::init_to_file(&directory.join("yapfast-media.log"))
+        Some(directory) if std::env::var_os("YAPFAST_MEDIA_LOG").is_some() || !has_console() => {
+            logging::init_to_file(&directory.join("yapfast.log"))
         }
-        Some(directory) if !has_console() => logging::init_to_file(&directory.join("yapfast.log")),
         _ => logging::init(),
     }
     #[cfg(not(all(windows, feature = "desktop")))]
@@ -199,13 +201,34 @@ fn main() -> Result<()> {
 fn has_console() -> bool {
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
-        System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE},
+        System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
+        },
     };
-    // SAFETY: neither call takes a pointer; Yapfast's other threads haven't started.
+    const FILE_TYPE_DISK: u32 = 1;
+    const FILE_TYPE_CHAR: u32 = 2;
+    const FILE_TYPE_PIPE: u32 = 3;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileType(handle: *mut core::ffi::c_void) -> u32;
+    }
+    // SAFETY: queries process stdio handles before worker threads start;
+    // rejects non-null GUI pseudo-handles and NUL devices so GUI runs still write `yapfast.log`.
     unsafe {
         let output = GetStdHandle(STD_OUTPUT_HANDLE);
-        (!output.is_null() && output != INVALID_HANDLE_VALUE)
-            || AttachConsole(ATTACH_PARENT_PROCESS) != 0
+        if !output.is_null() && output != INVALID_HANDLE_VALUE {
+            match GetFileType(output) {
+                FILE_TYPE_DISK | FILE_TYPE_PIPE => return true,
+                FILE_TYPE_CHAR => {
+                    let mut mode = 0u32;
+                    if GetConsoleMode(output, &mut mode) != 0 {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        AttachConsole(ATTACH_PARENT_PROCESS) != 0
     }
 }
 
@@ -290,7 +313,7 @@ fn relaunch(
     );
     command.args(arguments);
     if background {
-        command.arg("--background");
+        command.arg("--minimized");
     }
     match gpu_failure {
         Some(reason) => command

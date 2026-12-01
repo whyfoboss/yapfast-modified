@@ -33,8 +33,7 @@ use crate::{
     client, ready, websocket,
 };
 
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type Socket = crate::websocket::Socket;
 
 const URL: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
 /// The key size Discord's web client uses.

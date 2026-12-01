@@ -4,8 +4,45 @@
 
 use super::*;
 
-/// How many messages a page of search results holds, as Discord sends them.
-const SEARCH_PAGE: u32 = 25;
+fn strip_cached_previews(hits: &mut [chat::SearchHit]) {
+    for hit in hits {
+        for att in &mut hit.message.attachments {
+            att.preview = None;
+            att.preview_failed = false;
+        }
+    }
+}
+
+fn cache_put_page(
+    cache: &mut std::collections::VecDeque<(u32, Vec<chat::SearchHit>)>,
+    page: u32,
+    mut hits: Vec<chat::SearchHit>,
+) {
+    if page == 0 || hits.is_empty() {
+        return;
+    }
+    strip_cached_previews(&mut hits);
+    if let Some(pos) = cache
+        .iter()
+        .position(|(cached_page, _)| *cached_page == page)
+    {
+        cache.remove(pos);
+    }
+    cache.push_back((page, hits));
+    while cache.len() > SEARCH_PAGE_CACHE_CAP {
+        cache.pop_front();
+    }
+}
+
+fn cache_take_page(
+    cache: &mut std::collections::VecDeque<(u32, Vec<chat::SearchHit>)>,
+    page: u32,
+) -> Option<Vec<chat::SearchHit>> {
+    let pos = cache
+        .iter()
+        .position(|(cached_page, _)| *cached_page == page)?;
+    cache.remove(pos).map(|(_, hits)| hits)
+}
 
 impl Application {
     pub(super) fn show_pins(&mut self, shown: bool) -> Vec<Effect> {
@@ -37,6 +74,139 @@ impl Application {
         }
     }
 
+    pub(super) fn peek_channel(&mut self, room_id: String) -> Vec<Effect> {
+        let Some(room) = self.state.rooms.iter().find(|r| r.id == room_id) else {
+            return self.close_peek();
+        };
+        if room.voice
+            || room.forum
+            || room.locked
+            || self.state.selected.as_deref() == Some(room_id.as_str())
+        {
+            return self.close_peek();
+        }
+        let name = room.name.clone();
+        // Preview mode or already-open/cached timeline needs zero HTTP calls.
+        if self.state.preview {
+            let messages: Vec<ChatMessage> = self
+                .samples
+                .get(&room_id)
+                .map(|list| {
+                    let start = list.len().saturating_sub(5);
+                    list[start..].iter().map(|m| (**m).clone()).collect()
+                })
+                .unwrap_or_default();
+            self.state.peek = Some(PeekPreview {
+                room: room_id,
+                name,
+                loading: false,
+                error: None,
+                messages,
+            });
+            return vec![];
+        }
+        if let Some(shown) = self.shown.iter().find(|s| s.room == room_id) {
+            let start = shown.messages.len().saturating_sub(5);
+            let messages: Vec<ChatMessage> = shown.messages[start..]
+                .iter()
+                .map(|m| (**m).clone())
+                .collect();
+            self.state.peek = Some(PeekPreview {
+                room: room_id,
+                name,
+                loading: false,
+                error: None,
+                messages,
+            });
+            return vec![];
+        }
+        let now = crate::clock::now_ms();
+        if let Some(pos) = self.peek_cache.iter().position(|(id, _, _)| id == &room_id) {
+            let (_, fetched_at, _) = &self.peek_cache[pos];
+            if now.saturating_sub(*fetched_at) < PEEK_CACHE_TTL_MS {
+                let entry = self.peek_cache.remove(pos).unwrap();
+                let messages = entry.2.clone();
+                self.peek_cache.push_back(entry);
+                self.state.peek = Some(PeekPreview {
+                    room: room_id,
+                    name,
+                    loading: false,
+                    error: None,
+                    messages,
+                });
+                return vec![];
+            } else {
+                self.peek_cache.remove(pos);
+            }
+        }
+        if self
+            .state
+            .peek
+            .as_ref()
+            .is_some_and(|p| p.room == room_id && p.loading)
+        {
+            return vec![];
+        }
+        self.peek_request = self.peek_request.wrapping_add(1);
+        let request = self.peek_request;
+        self.state.peek = Some(PeekPreview {
+            room: room_id.clone(),
+            name,
+            loading: true,
+            error: None,
+            messages: Vec::new(),
+        });
+        vec![Effect::Backend(Command::Discord(
+            DiscordCommand::PeekHistory {
+                room: room_id,
+                request,
+            },
+        ))]
+    }
+
+    pub(super) fn close_peek(&mut self) -> Vec<Effect> {
+        if self.state.peek.take().is_some() {
+            self.peek_request = self.peek_request.wrapping_add(1);
+        }
+        vec![]
+    }
+
+    pub(super) fn peek_history_came(
+        &mut self,
+        room: String,
+        request: u64,
+        result: Result<Vec<ChatMessage>, String>,
+    ) {
+        if self.peek_request != request {
+            return;
+        }
+        let Some(peek) = self.state.peek.as_mut().filter(|p| p.room == room) else {
+            return;
+        };
+        peek.loading = false;
+        match result {
+            Ok(mut messages) => {
+                if messages.len() > 5 {
+                    let keep = messages.len() - 5;
+                    messages.drain(..keep);
+                }
+                let now = crate::clock::now_ms();
+                if let Some(pos) = self.peek_cache.iter().position(|(id, _, _)| id == &room) {
+                    self.peek_cache.remove(pos);
+                }
+                self.peek_cache.push_back((room, now, messages.clone()));
+                while self.peek_cache.len() > PEEK_CACHE_CAP {
+                    self.peek_cache.pop_front();
+                }
+                peek.messages = messages;
+                peek.error = None;
+            }
+            Err(error) => {
+                peek.error = Some(error);
+            }
+        }
+    }
+
     pub(super) fn search(
         &mut self,
         query: String,
@@ -56,6 +226,9 @@ impl Application {
             query: query.clone(),
             bindings: bindings.clone(),
             generation,
+            active_request: generation,
+            page: 1,
+            requested_page: 1,
             loading: true,
             ..Search::default()
         });
@@ -63,6 +236,7 @@ impl Application {
             place,
             query,
             bindings,
+            generation,
             request: generation,
             offset: 0,
         }))]
@@ -178,58 +352,104 @@ impl Application {
         }
     }
 
+    /// Navigates directly to 1-based `target_page` using either the bounded LRU
+    /// page cache (zero HTTP requests) or a single HTTP request with
+    /// `offset = (target_page - 1) * SEARCH_PAGE`.
+    pub(super) fn search_page(&mut self, target_page: u32) -> Vec<Effect> {
+        let Some(search) = self.state.search.as_mut() else {
+            return vec![];
+        };
+        let max_page = search.total_pages();
+        if max_page == 0 || target_page == 0 || target_page > max_page {
+            return vec![];
+        }
+        search.jump_hint.clear();
+        search.error = None;
+        if (!search.loading && search.page == target_page)
+            || (search.loading && search.requested_page == target_page)
+        {
+            return vec![];
+        }
+        if let Some(mut cached) = cache_take_page(&mut search.page_cache, target_page) {
+            cached.truncate(SEARCH_PAGE as usize);
+            let old_page = search.page;
+            let old_hits = std::mem::take(&mut search.results);
+            cache_put_page(&mut search.page_cache, old_page, old_hits);
+            // Supersede any in-flight page request so its late response is ignored.
+            self.search_request = self.search_request.wrapping_add(1);
+            search.active_request = self.search_request;
+            search.results = cached;
+            search.page = target_page;
+            search.requested_page = target_page;
+            search.loading = false;
+            search.preview_requested.clear();
+            search.page_revision = search.page_revision.wrapping_add(1);
+            self.trim_offscreen_pictures(false);
+            return vec![];
+        }
+        self.search_request = self.search_request.wrapping_add(1);
+        let request = self.search_request;
+        search.active_request = request;
+        search.requested_page = target_page;
+        search.loading = true;
+        let offset = search.expected_offset();
+        vec![Effect::Backend(Command::Discord(DiscordCommand::Search {
+            place: search.place.clone(),
+            query: search.query.clone(),
+            bindings: search.bindings.clone(),
+            generation: search.generation,
+            request,
+            offset,
+        }))]
+    }
+
     pub(super) fn search_start_at(&mut self, position: String) -> Vec<Effect> {
         let Some(search) = self.state.search.as_mut() else {
             return vec![];
         };
         search.jump_revision = search.jump_revision.wrapping_add(1);
-        let position = position.trim();
-        search.jump_to = position
-            .parse::<u32>()
-            .ok()
-            .filter(|&number| number > 0 && number <= search.total)
-            .filter(|_| position.bytes().all(|byte| byte.is_ascii_digit()));
-        search.jump_hint = if search.jump_to.is_none() {
-            format!("Enter a result number from 1 to {}", search.total)
-        } else {
-            String::new()
-        };
-        self.more_results_for_jump()
-    }
-
-    fn more_results_for_jump(&mut self) -> Vec<Effect> {
-        if self.state.search.as_ref().is_some_and(|search| {
-            search
-                .jump_to
-                .is_some_and(|number| number as usize > search.results.len())
-        }) {
-            return self.more_results();
+        let max_page = search.total_pages();
+        if max_page == 0 {
+            search.jump_hint.clear();
+            return vec![];
         }
-        vec![]
+        let trimmed = position.trim();
+        let parsed = trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| trimmed.parse::<u32>().ok())
+            .flatten();
+        match parsed {
+            Some(page) if page >= 1 && page <= max_page => {
+                search.jump_hint.clear();
+                self.search_page(page)
+            }
+            Some(page) if page > max_page && search.raw_total_pages() > SEARCH_MAX_PAGES => {
+                search.jump_hint = format!("Discord supports pages 1 to {SEARCH_MAX_PAGES}");
+                vec![]
+            }
+            _ => {
+                search.jump_hint = format!("Enter a page from 1 to {max_page}");
+                vec![]
+            }
+        }
     }
 
     pub(super) fn more_results(&mut self) -> Vec<Effect> {
-        let Some(search) = self
+        let Some(next_page) = self
             .state
             .search
-            .as_mut()
-            .filter(|search| !search.loading && search.more())
+            .as_ref()
+            .filter(|search| !search.loading && search.has_next())
+            .map(|search| search.page.saturating_add(1))
         else {
             return vec![];
         };
-        search.loading = true;
-        search.error = None;
-        vec![Effect::Backend(Command::Discord(DiscordCommand::Search {
-            place: search.place.clone(),
-            query: search.query.clone(),
-            bindings: search.bindings.clone(),
-            request: search.generation,
-            offset: search.next,
-        }))]
+        self.search_page(next_page)
     }
 
-    /// Takes a page of results for the search on screen, if it's the page
-    /// it asked for.
+    /// Takes a page of results for the search on screen, if it matches both
+    /// the active request id and the expected offset.
     pub(super) fn found(
         &mut self,
         request: u64,
@@ -237,39 +457,45 @@ impl Application {
         result: Result<(u32, Vec<chat::SearchHit>), String>,
     ) -> Vec<Effect> {
         let Some(search) = self.state.search.as_mut().filter(|search| {
-            search.loading && self.search_request == request && search.next == offset
+            search.loading
+                && self.search_request == request
+                && search.active_request == request
+                && search.expected_offset() == offset
         }) else {
             return vec![];
         };
         search.loading = false;
         match result {
-            Ok((total, page)) => {
-                // Messages sent since the last page move the rest along.
-                for hit in page {
-                    if !search
-                        .results
-                        .iter()
-                        .any(|known| known.message.item == hit.message.item)
-                    {
-                        search.results.push(hit);
-                    }
+            Ok((total, mut page)) => {
+                page.truncate(SEARCH_PAGE as usize);
+                if search.page != search.requested_page && !search.results.is_empty() {
+                    let old_page = search.page;
+                    let old_hits = std::mem::take(&mut search.results);
+                    cache_put_page(&mut search.page_cache, old_page, old_hits);
                 }
+                if let Some(pos) = search
+                    .page_cache
+                    .iter()
+                    .position(|(cached_page, _)| *cached_page == search.requested_page)
+                {
+                    search.page_cache.remove(pos);
+                }
+                search.results = page;
                 search.total = total;
-                search.next = offset + SEARCH_PAGE;
+                search.page = search.requested_page;
+                search.error = None;
+                search.jump_hint.clear();
+                search.preview_requested.clear();
+                search.page_revision = search.page_revision.wrapping_add(1);
+                self.trim_offscreen_pictures(false);
             }
             Err(error) => {
-                search.jump_to = None;
+                // Keep current page results & cache intact on rate limit or network error.
+                search.requested_page = search.page;
                 search.error = Some(error);
-                return vec![];
             }
         }
-        if search.jump_to.is_some_and(|number| {
-            number > search.total || (!search.more() && number as usize > search.results.len())
-        }) {
-            search.jump_to = None;
-            search.jump_hint = "That result is unavailable. Try another number.".into();
-        }
-        self.more_results_for_jump()
+        vec![]
     }
 
     pub(super) fn open_add_people(&mut self) -> Vec<Effect> {

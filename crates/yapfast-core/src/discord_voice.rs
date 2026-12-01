@@ -498,6 +498,7 @@ impl Watch {
         if let Some(shown) = state.watching.iter_mut().find(|w| w.user == self.user) {
             shown.opening = true;
         }
+        state.watch_stats.remove(&self.user);
         if !state.reconnecting_watches.iter().any(|u| u == &self.user) {
             state.reconnecting_watches.push(self.user.clone());
         }
@@ -511,6 +512,7 @@ impl Watch {
         if let Some(shown) = state.watching.iter_mut().find(|w| w.user == self.user) {
             shown.opening = true;
         }
+        state.watch_stats.remove(&self.user);
         if !state.reconnecting_watches.iter().any(|u| u == &self.user) {
             state.reconnecting_watches.push(self.user.clone());
         }
@@ -519,20 +521,20 @@ impl Watch {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            discord.watch(&asked).await
+            discord.rewatch(&asked).await
         }));
     }
 
     /// Shows the stream from `server`, in place of a worker showing it from
     /// the server it was on before.
     fn open(&mut self, server: &StreamServer, state: &mut State) -> Result<()> {
+        let volume = crate::volume::heard(crate::volume::Kind::Stream, &self.user);
+        let (worker, frames, reports) =
+            Worker::watch(server, state.speaker.clone(), false, volume, self.paused)?;
         self.opening = None;
         self.waiting_for_gateway = false;
         self.generation = self.generation.wrapping_add(1);
         self.reconnect.clear_healthy();
-        let volume = crate::volume::heard(crate::volume::Kind::Stream, &self.user);
-        let (worker, frames, reports) =
-            Worker::watch(server, state.speaker.clone(), false, volume, self.paused)?;
         self.worker = Some((worker, reports));
         state.reconnecting_watches.retain(|u| u != &self.user);
         if let Some(shown) = state.watching.iter_mut().find(|w| w.user == self.user) {
@@ -547,6 +549,7 @@ impl Watch {
         drop(self.worker);
         state.watching.retain(|w| w.user != self.user);
         state.reconnecting_watches.retain(|u| u != &self.user);
+        state.watch_stats.remove(&self.user);
     }
 }
 
@@ -851,12 +854,52 @@ pub(crate) async fn call(
                     }
                     if rejoining_voice.is_none() && moving.is_none() && reconnecting_call.is_none() {
                         let now = std::time::Instant::now();
-                        for w in &mut watches {
-                            if streamer_still_live(state, &snapshot, &channel, &w.user) {
+                        let mut changed_watches = false;
+                        let mut expired_indices = Vec::new();
+                        for (idx, w) in watches.iter_mut().enumerate() {
+                            let still_live = streamer_still_live(state, &snapshot, &channel, &w.user);
+                            if still_live {
                                 w.not_live_since = None;
                             } else {
                                 w.not_live_since.get_or_insert(now);
                             }
+                            if !gateway_grace.is_offline() && w.opening.is_none() && w.worker.is_none() {
+                                if still_live
+                                    || w.not_live_since.is_none_or(|since| {
+                                        now.saturating_duration_since(since) < STREAMER_ABSENT_GRACE
+                                    })
+                                {
+                                    tracing::warn!(
+                                        target: "yapfast_stream",
+                                        waiting_for_gateway = w.waiting_for_gateway,
+                                        still_live,
+                                        "recovering watched stream stranded without an active worker"
+                                    );
+                                    w.schedule_reconnect(discord, state, Duration::ZERO);
+                                    changed_watches = true;
+                                } else {
+                                    expired_indices.push(idx);
+                                }
+                            }
+                        }
+                        for idx in expired_indices.into_iter().rev() {
+                            tracing::warn!(
+                                target: "yapfast_stream",
+                                reason = "streamer_absent_grace_expired",
+                                still_live = false,
+                                gateway_online = true,
+                                "stopping watched stream"
+                            );
+                            let stopped = watches.remove(idx);
+                            let user = stopped.user.clone();
+                            stopped.stop(discord, state);
+                            if focused_stream.as_deref() == Some(&user) {
+                                focused_stream = watches.first().map(|w| w.user.clone());
+                            }
+                            changed_watches = true;
+                        }
+                        if changed_watches {
+                            snapshots.send_replace(state.clone());
                         }
                     }
                     true
@@ -1244,7 +1287,8 @@ pub(crate) async fn call(
                             | Report::Finished
                             | Report::Screen { .. }
                             | Report::WatchReconnecting
-                            | Report::ReconnectWatch { .. },
+                            | Report::ReconnectWatch { .. }
+                            | Report::Watching(_),
                         ) => {}
                         Some(Report::Ended { error }) => {
                             if let Some(stopped) = share.take() {
@@ -1349,16 +1393,19 @@ pub(crate) async fn call(
                     continue;
                 }
                 event = watch_event(&mut watches) => {
-                    let mut stop_idx = None;
+                    let mut stop_idx: Option<(usize, Option<String>, &'static str, bool)> = None;
                     let gateway_online = !gateway_grace.is_offline()
                         && rejoining_voice.is_none()
+                        && moving.is_none()
+                        && reconnecting_call.is_none()
                         && discord_states.borrow().status == Status::Online;
                     let reconnect_if_live = |watch: &mut Watch,
                                              state: &mut State,
                                              is_freeze: bool,
                                              permanent_end: bool,
+                                             stop_reason: &'static str,
                                              error: Option<String>,
-                                             stop_idx: &mut Option<(usize, Option<String>)>,
+                                             stop_idx: &mut Option<(usize, Option<String>, &'static str, bool)>,
                                              idx: usize| {
                         let still_live = streamer_still_live(
                             state,
@@ -1393,7 +1440,7 @@ pub(crate) async fn call(
                                 watch.schedule_reconnect(discord, state, delay);
                             }
                             WatchRecovery::Stop => {
-                                *stop_idx = Some((idx, error));
+                                *stop_idx = Some((idx, error, stop_reason, still_live));
                             }
                         }
                     };
@@ -1409,6 +1456,7 @@ pub(crate) async fn call(
                                     state,
                                     false,
                                     false,
+                                    "open_worker_failed",
                                     Some(format!("{error:#}")),
                                     &mut stop_idx,
                                     idx,
@@ -1425,6 +1473,7 @@ pub(crate) async fn call(
                                     state,
                                     false,
                                     permanent,
+                                    if permanent { "permanent_open_error" } else { "open_failed" },
                                     Some(message),
                                     &mut stop_idx,
                                     idx,
@@ -1452,10 +1501,17 @@ pub(crate) async fn call(
                                 }
                             }
                         }
+                        WatchEvent::Report(idx, generation, Some(Report::Watching(stats))) => {
+                            if idx < watches.len() && watches[idx].generation == generation {
+                                let user = watches[idx].user.clone();
+                                state.watch_stats.insert(user, stats);
+                            }
+                        }
                         WatchEvent::Report(idx, generation, Some(Report::WatchReconnecting)) => {
                             if idx < watches.len() && watches[idx].generation == generation {
                                 watches[idx].reconnect.clear_healthy();
                                 let user = watches[idx].user.clone();
+                                state.watch_stats.remove(&user);
                                 if !state.reconnecting_watches.iter().any(|u| u == &user) {
                                     state.reconnecting_watches.push(user.clone());
                                 }
@@ -1472,6 +1528,7 @@ pub(crate) async fn call(
                                     state,
                                     is_freeze,
                                     false,
+                                    if is_freeze { "worker_stalled" } else { "worker_reconnect_requested" },
                                     Some(format!("Lost the stream: {reason}")),
                                     &mut stop_idx,
                                     idx,
@@ -1485,6 +1542,7 @@ pub(crate) async fn call(
                                     state,
                                     false,
                                     false,
+                                    "worker_ended",
                                     error,
                                     &mut stop_idx,
                                     idx,
@@ -1509,6 +1567,7 @@ pub(crate) async fn call(
                                     state,
                                     false,
                                     false,
+                                    "worker_channel_closed",
                                     None,
                                     &mut stop_idx,
                                     idx,
@@ -1516,9 +1575,16 @@ pub(crate) async fn call(
                             }
                         }
                     }
-                    if let Some((idx, error)) = stop_idx
+                    if let Some((idx, error, reason, still_live)) = stop_idx
                         && idx < watches.len()
                     {
+                        tracing::warn!(
+                            target: "yapfast_stream",
+                            reason,
+                            still_live,
+                            gateway_online,
+                            "stopping watched stream"
+                        );
                         let stopped = watches.remove(idx);
                         let user = stopped.user.clone();
                         stopped.stop(discord, state);
@@ -1617,11 +1683,16 @@ pub(crate) async fn call(
                                     &channel,
                                     &watches[pos].user,
                                 );
+                                let permanent = is_permanent_watch_end(
+                                    reason.as_deref(),
+                                    still_live,
+                                    watches[pos].opening.is_some(),
+                                );
                                 let recovery = {
                                     let watch = &mut watches[pos];
                                     decide_watch_recovery(
                                         gateway_online,
-                                        is_permanent_watch_end(reason.as_deref()),
+                                        permanent,
                                         still_live,
                                         &mut watch.not_live_since,
                                         &mut watch.reconnect,
@@ -1631,12 +1702,34 @@ pub(crate) async fn call(
                                 };
                                 match recovery {
                                     WatchRecovery::ParkForGateway => {
+                                        tracing::warn!(
+                                            target: "yapfast_stream",
+                                            reason = reason.as_deref().unwrap_or("none"),
+                                            still_live,
+                                            gateway_online,
+                                            "parking watched stream on STREAM_DELETE until gateway recovers"
+                                        );
                                         watches[pos].park_for_gateway(state);
                                     }
                                     WatchRecovery::Reconnect(delay) => {
+                                        tracing::warn!(
+                                            target: "yapfast_stream",
+                                            reason = reason.as_deref().unwrap_or("none"),
+                                            still_live,
+                                            gateway_online,
+                                            delay_ms = delay.as_millis() as u64,
+                                            "reconnecting watched stream after STREAM_DELETE"
+                                        );
                                         watches[pos].schedule_reconnect(discord, state, delay);
                                     }
                                     WatchRecovery::Stop => {
+                                        tracing::warn!(
+                                            target: "yapfast_stream",
+                                            reason = reason.as_deref().unwrap_or("none"),
+                                            still_live,
+                                            gateway_online,
+                                            "stopping watched stream on STREAM_DELETE"
+                                        );
                                         let stopped = watches.remove(pos);
                                         let user = stopped.user.clone();
                                         stopped.stop(discord, state);
@@ -1712,6 +1805,7 @@ pub(crate) async fn call(
                                     }
                                     if let Err(error) = w.open(&next, state) {
                                         tracing::warn!(error = format!("{error:#}"), "could not reopen moved stream");
+                                        w.schedule_reconnect(discord, state, Duration::from_secs(1));
                                     }
                                 }
                             }
@@ -2190,6 +2284,13 @@ fn reopen_watched_streams(
             w.schedule_reconnect(discord, state, Duration::ZERO);
             keep.push(w);
         } else {
+            tracing::warn!(
+                target: "yapfast_stream",
+                reason = "streamer_absent_on_reopen",
+                still_live,
+                gateway_online = true,
+                "stopping watched stream"
+            );
             let user = w.user.clone();
             w.stop(discord, state);
             if focused_stream.as_deref() == Some(&user) {
@@ -2203,11 +2304,13 @@ fn reopen_watched_streams(
     }
 }
 
-fn is_permanent_watch_end(reason: Option<&str>) -> bool {
-    matches!(
-        reason,
-        Some("stream_ended" | "user_requested" | "call_ended" | "unauthorized" | "unavailable")
-    )
+fn is_permanent_watch_end(reason: Option<&str>, still_live: bool, opening: bool) -> bool {
+    match reason {
+        Some("call_ended" | "unauthorized") => true,
+        Some("user_requested") => !still_live && !opening,
+        Some("stream_ended") => !still_live,
+        _ => false,
+    }
 }
 
 fn is_permanent_watch_open_error(message: &str) -> bool {

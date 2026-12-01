@@ -70,7 +70,9 @@ copying them.
   Discord's lengths, 60 seconds to a week, and a reason, then `PATCH
   /guilds/{id}/members/{user}` with `communication_disabled_until`. Someone
   timed out is offered Remove timeout instead, which sends null, and the
-  member list marks them with a red clock beside their name.
+  member list marks them with a red clock beside their name; moderators who
+  outrank that author also see the red timeout clock beside their name on
+  messages in chat.
 - Kick needs Kick Members and outranking them: a confirmation with a reason,
   then `DELETE /guilds/{id}/members/{user}`.
 - Ban needs Ban Members and outranking them: how far back their messages go

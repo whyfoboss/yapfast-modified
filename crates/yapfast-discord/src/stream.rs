@@ -73,18 +73,35 @@ impl Opening {
     }
 
     /// The finished details, once both answers are in.
+    #[cfg(test)]
     pub(crate) fn server(
         &self,
         key: &str,
         user_id: &str,
         session_id: &str,
     ) -> Option<StreamServer> {
+        self.server_with_fallback(key, user_id, session_id, None)
+    }
+
+    /// The finished details, using `fallback_rtc` when Discord answered
+    /// `STREAM_SERVER_UPDATE` without repeating `STREAM_CREATE`.
+    pub(crate) fn server_with_fallback(
+        &self,
+        key: &str,
+        user_id: &str,
+        session_id: &str,
+        fallback_rtc: Option<&str>,
+    ) -> Option<StreamServer> {
         let (token, endpoint) = self.server.clone()?;
+        let rtc_server_id = self
+            .rtc_server_id
+            .clone()
+            .or_else(|| fallback_rtc.map(str::to_owned))?;
         Some(StreamServer {
             stream_key: key.to_owned(),
             user_id: user_id.to_owned(),
             session_id: session_id.to_owned(),
-            rtc_server_id: self.rtc_server_id.clone()?,
+            rtc_server_id,
             token,
             endpoint,
         })

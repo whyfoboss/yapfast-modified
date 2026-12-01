@@ -397,6 +397,9 @@ pub struct Snapshot {
     /// Who is who, as the service knows them; see [`SharedNames`].
     #[serde(skip)]
     pub names: SharedNames,
+    /// Active account-level safety restriction or urgent system notice, if any.
+    #[serde(skip)]
+    pub restriction: Option<crate::safety::AccountRestriction>,
 }
 
 /// The service's [`Names`], shared with each snapshot rather than copied
@@ -777,6 +780,7 @@ enum Request {
     },
     Watch {
         stream_key: String,
+        reset: bool,
         reply: oneshot::Sender<Result<StreamServer>>,
     },
     EndStream {
@@ -810,6 +814,8 @@ enum Request {
         placements: Vec<ready::Placement>,
         reply: Option<oneshot::Sender<Vec<ready::Placement>>>,
     },
+    /// Safety Hub or send-refusal restriction state changed; republish snapshot.
+    SafetyUpdated,
 }
 
 /// What a channel's dialog edits; see [`Discord::channel_settings`].
@@ -843,6 +849,24 @@ struct FeedPlace {
     token: Option<String>,
     /// How long after Discord says it's stale to ask again.
     stale_after_ms: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct SafetyState {
+    pub(super) override_restriction: Option<crate::safety::AccountRestriction>,
+    pub(super) last_hub_fetch: Option<Instant>,
+}
+
+const SAFETY_HUB_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+
+pub(super) fn apply_safety_state(snapshot: &mut Snapshot, safety: &Arc<Mutex<SafetyState>>) {
+    let state = safety
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    snapshot.restriction = crate::safety::combine(
+        snapshot.restriction.take(),
+        state.override_restriction.as_ref(),
+    );
 }
 
 #[derive(Clone)]
@@ -886,6 +910,8 @@ pub struct Discord {
     commands: commands::Kept,
     /// The newest autocomplete, the only one whose answer is wanted.
     autocompletes: interactions::Autocompletes,
+    /// Confirmed account standing / restriction state.
+    safety: Arc<Mutex<SafetyState>>,
 }
 
 /// Discord allows starting 10 new DMs with people in 10 minutes, and treats
@@ -939,7 +965,13 @@ impl Discord {
     /// Connects on the current Tokio runtime and keeps reconnecting until
     /// Discord rejects the token.
     pub fn start(token: String) -> Result<Self> {
-        let api = Arc::new(Api::new(token.clone())?);
+        let api = Api::new(token.clone())?;
+        Ok(Self::start_with_api(token, api))
+    }
+
+    /// Starts with a client already checked by the account switcher.
+    pub fn start_with_api(token: String, api: Api) -> Self {
+        let api = Arc::new(api);
         let (requests, receiver) = mpsc::unbounded_channel();
         // The account as last seen shows while Yapfast connects.
         let key = crate::token::cache_key()
@@ -985,6 +1017,7 @@ impl Discord {
         let (show_game, shown) = watch::channel(watcher.borrow().show_game);
         let activity = crate::own_activity::start(api.clone(), watcher.clone(), shown);
         tokio::spawn(cache::keep(watcher.clone(), names.clone()));
+        let safety: Arc<Mutex<SafetyState>> = Arc::default();
         tokio::spawn(session::run(
             token,
             receiver,
@@ -1010,10 +1043,11 @@ impl Discord {
                 inactive: None,
                 viewing: None,
                 beside: None,
+                safety: safety.clone(),
             },
         ));
         let kept_commands = commands::Kept::watching(live.subscribe());
-        Ok(Self {
+        Self {
             requests,
             snapshots: watcher,
             live,
@@ -1033,7 +1067,8 @@ impl Discord {
             default_sounds: Arc::default(),
             commands: kept_commands,
             autocompletes: interactions::Autocompletes::default(),
-        })
+            safety,
+        }
     }
 
     pub fn snapshots(&self) -> watch::Receiver<Arc<Snapshot>> {
@@ -4149,6 +4184,71 @@ impl Discord {
             .unwrap_or_default()
     }
 
+    /// When a member's timeout ends, in Unix milliseconds, if they're timed
+    /// out as far as Yapfast knows; it may have ended already.
+    pub fn timed_out_until(&self, guild: &str, user: &str) -> Option<u64> {
+        self.read_names().timed_out_until(guild, user)
+    }
+
+    /// Records a confirmed messaging restriction from a send refusal (`40004` or `40002`)
+    /// so the account banner updates immediately without dropping the session offline.
+    pub fn note_send_restriction(&self, code: u64, detail: Option<String>) {
+        let kind = match code {
+            crate::api::SEND_MESSAGES_TEMPORARILY_DISABLED => {
+                crate::safety::RestrictionKind::LimitedAccess
+            }
+            crate::api::VERIFY_ACCOUNT => crate::safety::RestrictionKind::VerificationRequired,
+            _ => return,
+        };
+        {
+            let mut safety = self
+                .safety
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            safety.override_restriction = Some(crate::safety::AccountRestriction {
+                kind,
+                reason: detail.filter(|s| !s.trim().is_empty()),
+                expires_at_ms: None,
+            });
+        }
+        let _ = self.requests.send(Request::SafetyUpdated);
+    }
+
+    /// Refreshes account standing from `GET /safety-hub/@me` (rate-limited by a
+    /// 5-minute cooldown). Errors are logged and ignored so normal chat stays unaffected.
+    pub async fn refresh_safety_hub(&self) {
+        let now = Instant::now();
+        {
+            let mut safety = self
+                .safety
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if safety
+                .last_hub_fetch
+                .is_some_and(|at| now.saturating_duration_since(at) < SAFETY_HUB_COOLDOWN)
+            {
+                return;
+            }
+            safety.last_hub_fetch = Some(now);
+        }
+        match self.api.safety_hub().await {
+            Ok(value) => {
+                let parsed = crate::safety::parse_hub(&value, now_ms());
+                {
+                    let mut safety = self
+                        .safety
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    safety.override_restriction = parsed;
+                }
+                let _ = self.requests.send(Request::SafetyUpdated);
+            }
+            Err(error) => {
+                tracing::debug!(%error, "safety hub refresh failed");
+            }
+        }
+    }
+
     /// The ids of up to ten server members whose names start with `query`, whose
     /// names, avatars and roles are known once it answers.
     pub async fn search_members(&self, guild: &str, query: &str) -> Result<Vec<String>> {
@@ -4331,10 +4431,21 @@ impl Discord {
 
     /// Starts watching a stream in the voice channel this account is in.
     pub async fn watch(&self, stream_key: &str) -> Result<StreamServer> {
+        self.watch_inner(stream_key, false).await
+    }
+
+    /// Resets an existing viewer session (`op 19`) before requesting a fresh
+    /// stream server (`op 20`), so real Discord never ignores a reconnect.
+    pub async fn rewatch(&self, stream_key: &str) -> Result<StreamServer> {
+        self.watch_inner(stream_key, true).await
+    }
+
+    async fn watch_inner(&self, stream_key: &str, reset: bool) -> Result<StreamServer> {
         let (reply, answer) = oneshot::channel();
         self.requests
             .send(Request::Watch {
                 stream_key: stream_key.into(),
+                reset,
                 reply,
             })
             .map_err(|_| anyhow!("Discord isn't connected. Restart Yapfast and try again."))?;

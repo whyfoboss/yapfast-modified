@@ -140,12 +140,18 @@ fn live_events_echoes_and_failed_sends() {
             options: Default::default(),
             files: vec![],
             failed: false,
+            error: None,
         });
     }
     assert!(!open.cancel("n:100"), "still sending");
     assert_eq!(
-        open.sent("100", Err("refused".into())),
-        Some("refused".into())
+        open.sent("100", Err(("refused".into(), None))),
+        Some(SendRefusal {
+            body: "hi".into(),
+            files: vec![],
+            reason: "refused".into(),
+            code: None,
+        })
     );
     assert!(open.cancel("n:100"));
     assert!(open.live(&Live::Created(message("9", Some("101")))));
@@ -437,6 +443,7 @@ fn a_reply_keeps_its_original_through_an_update_that_leaves_it_out() {
         author_id: "2".into(),
         author: "ann".into(),
         content: "lunch?".into(),
+        attachment: yapfast_discord::message::ReplyAttachment::None,
     };
     let mut open = OpenChannel::new("discord:10:11").unwrap();
     open.loaded(Load::Latest, shown(vec![reply(original.clone(), "a gif")]));
@@ -486,6 +493,7 @@ fn a_reply_on_screen_looks_its_original_up_once() {
         author_id: "2".into(),
         author: "ann".into(),
         content: "lunch?".into(),
+        attachment: yapfast_discord::message::ReplyAttachment::None,
     };
     open.original("1", Ok(Some(original.clone())));
     assert_eq!(shows(&open, 6), Some(original.clone()));
@@ -534,6 +542,7 @@ fn messages_render_again_once_what_they_show_changes() {
         may_pin: false,
         may_forward: false,
         deletes: Deletes::Own,
+        moderates: false,
     };
     let shown = rendering(1, server("general", false));
     assert!(
@@ -1831,6 +1840,7 @@ async fn a_server_channels_pins_and_search_show_its_members() {
             place: discord::server_id(FAKE_GUILD),
             query: query.into(),
             bindings: Vec::new(),
+            generation: 1,
             request: 1,
             offset: 0,
         })
@@ -2232,4 +2242,66 @@ async fn an_apps_answer_says_who_used_which_command() {
         })
     };
     assert!(found(&discord, server, &quoting).used.is_none());
+}
+
+#[test]
+fn shown_timeout_respects_moderator_hierarchy_and_rendering_equality() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use yapfast_discord::ready::Server;
+
+    let mut positions = HashMap::new();
+    positions.insert("helper".into(), 5);
+    positions.insert("mod".into(), 10);
+    positions.insert("admin".into(), 20);
+    let server = Server {
+        id: "10".into(),
+        owner_id: Some("99".into()),
+        role_positions: Arc::new(positions),
+        ..Default::default()
+    };
+    let until = u64::MAX;
+    let mod_roles = vec!["mod".to_owned()];
+    let helper_roles = vec!["helper".to_owned()];
+    let admin_roles = vec!["admin".to_owned()];
+
+    // Outranks lower role and member with no roles.
+    assert_eq!(
+        shown_timeout(&server, ("2", &mod_roles), ("3", &helper_roles), until),
+        Some(until)
+    );
+    assert_eq!(
+        shown_timeout(&server, ("2", &mod_roles), ("4", &[]), until),
+        Some(until)
+    );
+    // Owner outranks everyone else.
+    assert_eq!(
+        shown_timeout(&server, ("99", &[]), ("2", &mod_roles), until),
+        Some(until)
+    );
+    // Equal/higher role, owner target, and self are hidden.
+    assert_eq!(
+        shown_timeout(&server, ("2", &mod_roles), ("5", &mod_roles), until),
+        None
+    );
+    assert_eq!(
+        shown_timeout(&server, ("2", &mod_roles), ("6", &admin_roles), until),
+        None
+    );
+    assert_eq!(
+        shown_timeout(&server, ("2", &mod_roles), ("99", &[]), until),
+        None
+    );
+    assert_eq!(
+        shown_timeout(&server, ("2", &mod_roles), ("2", &mod_roles), until),
+        None
+    );
+
+    let base = Rendering::default();
+    let moderated = Rendering {
+        moderates: true,
+        ..Rendering::default()
+    };
+    assert!(base.alike(&Rendering::default()));
+    assert!(!base.alike(&moderated));
 }

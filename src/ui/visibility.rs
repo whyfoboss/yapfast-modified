@@ -536,6 +536,7 @@ impl Adapter {
         }
         super::pictures::refresh_avatar_sources(&self.app.state);
         self.app.state.picture_changes += 1;
+        self.avatar_sources_version = self.app.state.picture_changes;
         window
             .global::<super::PictureStore>()
             .set_revision(self.app.state.picture_changes as i32);

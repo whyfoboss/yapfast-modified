@@ -362,6 +362,9 @@ pub struct Channel {
     /// Age-restricted, as its `nsfw` says.
     #[serde(default)]
     pub nsfw: bool,
+    /// Voice channel member cap, as Discord's `user_limit` says; 0 for unlimited.
+    #[serde(default)]
+    pub user_limit: u16,
 }
 
 /// What a thread has that a channel doesn't; see
@@ -618,10 +621,9 @@ pub fn private_channel(channel: &Value) -> Option<Private> {
         Some(GROUP_DM) => true,
         _ => return None,
     };
-    let spam = channel["is_spam"] == true;
     let id = channel["id"].as_str()?.to_owned();
     // With deduplicated users, READY gives ids and lists the users apart.
-    let recipients = match channel["recipient_ids"].as_array() {
+    let recipients: Vec<String> = match channel["recipient_ids"].as_array() {
         Some(ids) => ids
             .iter()
             .filter_map(Value::as_str)
@@ -634,6 +636,17 @@ pub fn private_channel(channel: &Value) -> Option<Private> {
             .filter_map(|user| user["id"].as_str().map(str::to_owned))
             .collect(),
     };
+    let official_recipient = !group
+        && (recipients
+            .iter()
+            .any(|id| id == crate::message::OFFICIAL_DISCORD_ID)
+            || channel["recipients"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(crate::message::is_official));
+    let spam = !official_recipient && channel["is_spam"] == true;
+    let request = !official_recipient && (spam || channel["is_message_request"] == true);
     Some(Private {
         group,
         name: channel["name"]
@@ -647,7 +660,7 @@ pub fn private_channel(channel: &Value) -> Option<Private> {
             )
         }),
         recipients,
-        request: spam || channel["is_message_request"] == true,
+        request,
         spam,
         id,
     })
@@ -1594,6 +1607,10 @@ fn parse_channel(channel: &Value) -> Option<Channel> {
         slowmode: channel["rate_limit_per_user"]
             .as_u64()
             .and_then(|seconds| u32::try_from(seconds).ok())
+            .unwrap_or_default(),
+        user_limit: channel["user_limit"]
+            .as_u64()
+            .and_then(|limit| u16::try_from(limit).ok())
             .unwrap_or_default(),
         ..Default::default()
     };

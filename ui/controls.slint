@@ -1533,6 +1533,8 @@ export component VolumeSlider inherits Rectangle {
     in property <int> step: 5;
     /// Marks 100% and snaps to it.
     in property <bool> full-mark: root.maximum > 100;
+    /// Marks 200% and snaps to it when extended range (> 200%) is active.
+    in property <bool> double-mark: root.full-mark && root.maximum > 200;
     callback changed(int);
     callback committed(int);
     height: column.preferred-height;
@@ -1558,7 +1560,10 @@ export component VolumeSlider inherits Rectangle {
     }
     function point(x: length) {
         let value = round(max(0, min(1, x / track.width)) * root.maximum);
-        root.set(root.full-mark && abs(value - 100) <= 4 ? 100 : value);
+        let snapped = root.full-mark && abs(value - 100) <= 4 ? 100
+            : root.double-mark && abs(value - 200) <= 5 ? 200
+            : value;
+        root.set(snapped);
     }
     column := VerticalLayout {
         spacing: 6px;
@@ -1568,14 +1573,16 @@ export component VolumeSlider inherits Rectangle {
         }
         track := Rectangle {
             height: 18px;
+            property <int> clamped-value: max(0, min(root.maximum, root.value));
             Rectangle { y: (parent.height - self.height) / 2; height: 4px; border-radius: 2px; background: Theme.field; }
             Rectangle {
-                x: 0; y: (parent.height - self.height) / 2; width: parent.width * root.value / root.maximum; height: 4px;
+                x: 0; y: (parent.height - self.height) / 2; width: parent.width * track.clamped-value / max(1, root.maximum); height: 4px;
                 border-radius: 2px; background: Theme.accent;
             }
             if root.full-mark: Rectangle { x: parent.width * 100 / root.maximum - 1px; y: (parent.height - self.height) / 2; width: 2px; height: 10px; background: Theme.secondary; }
+            if root.double-mark: Rectangle { x: parent.width * 200 / root.maximum - 1px; y: (parent.height - self.height) / 2; width: 2px; height: 10px; background: Theme.secondary; }
             Rectangle {
-                x: parent.width * root.value / root.maximum - self.width / 2; y: (parent.height - self.height) / 2;
+                x: parent.width * track.clamped-value / max(1, root.maximum) - self.width / 2; y: (parent.height - self.height) / 2;
                 width: 14px; height: 14px; border-radius: 7px; background: Theme.text;
                 border-width: focus.has-focus ? 2px : 0px; border-color: Theme.accent;
             }

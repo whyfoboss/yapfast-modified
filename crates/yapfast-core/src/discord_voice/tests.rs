@@ -213,17 +213,78 @@ fn reconnect_budget_caps_attempts_and_resets_after_healthy_window() {
 
 #[test]
 fn permanent_watch_end_distinguishes_terminal_and_transient_reasons() {
-    for reason in [
-        "stream_ended",
-        "user_requested",
-        "call_ended",
-        "unauthorized",
-        "unavailable",
-    ] {
-        assert!(is_permanent_watch_end(Some(reason)), "{reason}");
+    for reason in ["call_ended", "unauthorized"] {
+        assert!(
+            is_permanent_watch_end(Some(reason), true, false),
+            "{reason} while live"
+        );
+        assert!(
+            is_permanent_watch_end(Some(reason), false, true),
+            "{reason} while opening"
+        );
     }
+
+    // Temporary Discord RTC server outage is never terminal.
+    for (still_live, opening) in [(true, false), (false, false), (false, true)] {
+        assert!(
+            !is_permanent_watch_end(Some("unavailable"), still_live, opening),
+            "unavailable must reconnect (still_live={still_live}, opening={opening})"
+        );
+    }
+
+    // `user_requested` for a watched stream is non-terminal while still live or opening.
+    assert!(!is_permanent_watch_end(Some("user_requested"), true, false));
+    assert!(!is_permanent_watch_end(Some("user_requested"), false, true));
+    assert!(!is_permanent_watch_end(Some("user_requested"), true, true));
+    assert!(is_permanent_watch_end(Some("user_requested"), false, false));
+
+    // `stream_ended` is terminal only once the streamer is no longer live.
+    assert!(!is_permanent_watch_end(Some("stream_ended"), true, false));
+    assert!(!is_permanent_watch_end(Some("stream_ended"), true, true));
+    assert!(is_permanent_watch_end(Some("stream_ended"), false, false));
+    assert!(is_permanent_watch_end(Some("stream_ended"), false, true));
+
     for reason in [None, Some("server_migrating"), Some("connection_lost")] {
-        assert!(!is_permanent_watch_end(reason), "{reason:?}");
+        assert!(!is_permanent_watch_end(reason, true, false), "{reason:?}");
+        assert!(!is_permanent_watch_end(reason, false, false), "{reason:?}");
+    }
+
+    // End-to-end recovery check: transient `unavailable` / live `user_requested` / live `stream_ended`
+    // trigger Reconnect while terminal reasons stop immediately.
+    let now = std::time::Instant::now();
+    for reason in ["unavailable", "user_requested", "stream_ended"] {
+        let mut absent = None;
+        let mut budget = ReconnectBudget::default();
+        let permanent = is_permanent_watch_end(Some(reason), true, false);
+        assert!(
+            matches!(
+                decide_watch_recovery(true, permanent, true, &mut absent, &mut budget, false, now),
+                WatchRecovery::Reconnect(_)
+            ),
+            "{reason} while still_live must schedule reconnect"
+        );
+    }
+    for (reason, still_live) in [
+        ("call_ended", true),
+        ("unauthorized", true),
+        ("stream_ended", false),
+    ] {
+        let mut absent = None;
+        let mut budget = ReconnectBudget::default();
+        let permanent = is_permanent_watch_end(Some(reason), still_live, false);
+        assert_eq!(
+            decide_watch_recovery(
+                true,
+                permanent,
+                still_live,
+                &mut absent,
+                &mut budget,
+                false,
+                now
+            ),
+            WatchRecovery::Stop,
+            "{reason} (still_live={still_live}) must stop immediately"
+        );
     }
 }
 

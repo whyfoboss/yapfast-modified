@@ -204,9 +204,12 @@ export component Composer inherits Rectangle {
                 root.paste();
                 return accept;
             }
-            if (event.text == "g" || event.text == "G" || event.text == "e" || event.text == "E")
+            if (event.text == "g" || event.text == "G" || event.text == "п" || event.text == "П"
+                || event.text == "e" || event.text == "E" || event.text == "у" || event.text == "У")
                 && event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift && root.enabled {
-                root.expressions(event.text == "g" || event.text == "G" ? 0 : 1);
+                root.expressions(
+                    (event.text == "g" || event.text == "G" || event.text == "п" || event.text == "П") ? 0 : 1
+                );
                 return accept;
             }
             return reject;

@@ -35,12 +35,22 @@ pub enum Step {
     Reset,
 }
 
+/// Exact modifier snapshot tracked alongside [`Keys`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+}
+
 /// Follows Ctrl and the keys and wheel that zoom.
 #[derive(Default)]
 pub struct Keys {
     control: bool,
     alt: bool,
     shift: bool,
+    meta: bool,
     /// Scrolling not yet worth a step, in pixels; positive scrolls up.
     scrolled: f64,
     /// The keys whose press zoomed, so their release is kept from Slint too.
@@ -58,14 +68,24 @@ pub enum Outcome {
 }
 
 impl Keys {
-    /// Ctrl is held, without Alt or Shift.
-    pub fn control_only(&self) -> bool {
-        self.control && !self.alt && !self.shift
+    /// Snapshot of currently held modifier keys.
+    pub fn modifiers(&self) -> Modifiers {
+        Modifiers {
+            control: self.control,
+            alt: self.alt,
+            shift: self.shift,
+            meta: self.meta,
+        }
     }
 
-    /// Alt is held, without Ctrl or Shift.
+    /// Ctrl is held, without Alt, Shift, or Meta.
+    pub fn control_only(&self) -> bool {
+        self.control && !self.alt && !self.shift && !self.meta
+    }
+
+    /// Alt is held, without Ctrl, Shift, or Meta.
     pub fn alt_only(&self) -> bool {
-        self.alt && !self.control && !self.shift
+        self.alt && !self.control && !self.shift && !self.meta
     }
 
     /// Shift is held, as far as the window knows: losing the focus lets go
@@ -74,8 +94,13 @@ impl Keys {
         self.shift
     }
 
+    /// Alt is held, as far as the window knows.
+    pub fn alt(&self) -> bool {
+        self.alt
+    }
+
     pub fn has_modifiers(&self) -> bool {
-        self.control || self.alt || self.shift
+        self.control || self.alt || self.shift || self.meta
     }
 
     pub fn event(&mut self, event: &WindowEvent) -> Outcome {
@@ -84,6 +109,7 @@ impl Keys {
                 self.control = modifiers.state().control_key();
                 self.alt = modifiers.state().alt_key();
                 self.shift = modifiers.state().shift_key();
+                self.meta = modifiers.state().super_key();
                 if !self.control {
                     self.scrolled = 0.;
                 }
@@ -141,6 +167,7 @@ impl Keys {
                 self.control = false;
                 self.alt = false;
                 self.shift = false;
+                self.meta = false;
                 self.scrolled = 0.;
                 Outcome::Pass
             }

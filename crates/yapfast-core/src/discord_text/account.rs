@@ -644,6 +644,44 @@ pub(super) fn command(
         }
         return None;
     }
+    if let Command::Discord(DiscordCommand::PeekHistory { room, request }) = command {
+        let place = discord::parse_room(&room)
+            .map(|(guild, channel)| (guild.to_owned(), channel.to_owned()));
+        match (discord, place) {
+            (Ok(discord), Some((guild, channel))) => {
+                let (discord, events) = (discord.clone(), events.clone());
+                tokio::spawn(async move {
+                    // Read-only preview: intentionally skips `discord.view()` and `mark_read()`.
+                    let result = match discord
+                        .history(&guild, &channel, yapfast_discord::api::Span::Latest)
+                        .await
+                    {
+                        Ok(page) => {
+                            let start = page.messages.len().saturating_sub(5);
+                            Ok(found_in(&discord, &room, &page.messages[start..]))
+                        }
+                        Err(error) => {
+                            tracing::debug!(error = format!("{error:#}"), "peek history failed");
+                            Err(error.to_string())
+                        }
+                    };
+                    let _ = events.send(Event::PeekHistory {
+                        room,
+                        request,
+                        result,
+                    });
+                });
+            }
+            (discord, _) => {
+                let _ = events.send(Event::PeekHistory {
+                    room,
+                    request,
+                    result: Err(discord.err().unwrap_or(NOT_DISCORD).into()),
+                });
+            }
+        }
+        return None;
+    }
     if let Command::Discord(DiscordCommand::Threads {
         room,
         query,
@@ -877,6 +915,7 @@ pub(super) fn command(
         place,
         query,
         bindings,
+        generation,
         request,
         offset,
     }) = command
@@ -896,14 +935,11 @@ pub(super) fn command(
                 }
             }
         }
-        if offset == 0 {
+        {
             let mut guard = found_attachments
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if request >= guard.search_request {
-                guard.search_request = request;
-                guard.search.clear();
-            }
+            guard.begin_generation(generation);
         }
         // A DM is searched on its own, and a server as a whole.
         let scope = discord::parse_room(&place)
@@ -930,11 +966,8 @@ pub(super) fn command(
                                 let mut guard = found_attachments
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                if request >= guard.search_request {
-                                    guard.search_request = request;
-                                    if offset == 0 {
-                                        guard.search.clear();
-                                    }
+                                if generation >= guard.search_generation {
+                                    guard.begin_generation(generation);
                                     for (hit, message) in hits.iter().zip(&page.messages) {
                                         let atts = message
                                             .attachments
@@ -942,7 +975,8 @@ pub(super) fn command(
                                             .filter(|a| a.shown == Shown::Message)
                                             .cloned()
                                             .collect();
-                                        guard.search.insert(
+                                        guard.record_search(
+                                            generation,
                                             (hit.room.clone(), hit.message.item.clone()),
                                             atts,
                                         );
@@ -979,7 +1013,7 @@ pub(super) fn command(
                 let guard = found_attachments
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if guard.search_request != request {
+                if guard.search_generation != request {
                     Vec::new()
                 } else {
                     let mut list = Vec::new();
@@ -1021,7 +1055,7 @@ pub(super) fn command(
                                 let still_active = found_attachments
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .search_request
+                                    .search_generation
                                     == request;
                                 if !still_active {
                                     return;
@@ -1041,7 +1075,7 @@ pub(super) fn command(
                                 let still_active = found_attachments
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .search_request
+                                    .search_generation
                                     == request;
                                 if still_active {
                                     let _ = events.send(Event::SearchPreview {
@@ -1063,9 +1097,7 @@ pub(super) fn command(
         let mut guard = found_attachments
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.search.clear();
-        guard.search.shrink_to_fit();
-        guard.search_request = guard.search_request.wrapping_add(1);
+        guard.clear_search();
         return None;
     }
     if let Command::Discord(DiscordCommand::AddToGroup { room, users }) = command {

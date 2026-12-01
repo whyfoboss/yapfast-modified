@@ -267,6 +267,67 @@ pub(super) fn activity_rows(activities: &yapfast_core::chat::Activities) -> Mode
 }
 
 #[cfg(feature = "discord")]
+fn parse_clock_seconds(text: &str) -> Option<i32> {
+    let token = text
+        .split(|c: char| !c.is_ascii_digit() && c != ':')
+        .find(|part| part.contains(':'))?;
+    let mut parts = token.split(':');
+    let first = parts.next()?.parse::<i32>().ok()?;
+    let second = parts.next()?.parse::<i32>().ok()?;
+    match parts.next() {
+        None => Some(first.saturating_mul(60).saturating_add(second)),
+        Some(third) => {
+            let third = third.parse::<i32>().ok()?;
+            Some(
+                first
+                    .saturating_mul(3600)
+                    .saturating_add(second.saturating_mul(60))
+                    .saturating_add(third),
+            )
+        }
+    }
+}
+
+#[cfg(feature = "discord")]
+pub(super) fn parse_paused_state(state: Option<&str>) -> Option<i32> {
+    let state = state?.trim();
+    if state == "Paused" || state == "На паузе" {
+        return Some(0);
+    }
+    if let Some(rest) = state
+        .strip_prefix("Paused on ")
+        .or_else(|| state.strip_prefix("Paused at "))
+        .or_else(|| state.strip_prefix("На паузе · "))
+        .or_else(|| state.strip_prefix("На паузе "))
+    {
+        return Some(parse_clock_seconds(rest).unwrap_or(0));
+    }
+    None
+}
+
+#[cfg(feature = "discord")]
+pub(super) fn format_paused_label(position_ms: u64, duration_ms: u64) -> String {
+    if position_ms == 0 && duration_ms == 0 {
+        return super::i18n::tr("Paused", "На паузе").to_owned();
+    }
+    let clamped = if duration_ms > 0 {
+        position_ms.min(duration_ms)
+    } else {
+        position_ms
+    };
+    let secs = clamped / 1000;
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    let prefix = super::i18n::tr("Paused on", "На паузе");
+    if hours > 0 {
+        format!("{prefix} {hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{prefix} {minutes}:{seconds:02}")
+    }
+}
+
+#[cfg(feature = "discord")]
 fn localize_paused_state(state: String) -> String {
     if !super::i18n::is_ru() {
         return state;
@@ -277,7 +338,7 @@ fn localize_paused_state(state: String) -> String {
         .strip_prefix("Paused on ")
         .or_else(|| state.strip_prefix("Paused at "))
     {
-        format!("На паузе · {rest}")
+        format!("На паузе {rest}")
     } else {
         state
     }
@@ -285,17 +346,24 @@ fn localize_paused_state(state: String) -> String {
 
 #[cfg(feature = "discord")]
 fn localized_activity_heading(activity: &yapfast_core::chat::Activity) -> String {
-    if !super::i18n::is_ru() {
-        return activity.heading().to_uppercase();
-    }
     use yapfast_core::chat::ActivityKind;
+    if !super::i18n::is_ru() {
+        return match activity.kind {
+            ActivityKind::Playing => "Playing".to_owned(),
+            ActivityKind::Streaming => "Streaming".to_owned(),
+            ActivityKind::Listening => format!("Listening to {}", activity.name),
+            ActivityKind::Watching => "Watching".to_owned(),
+            ActivityKind::Competing => "Competing in".to_owned(),
+            ActivityKind::Hang => "Hanging out".to_owned(),
+        };
+    }
     match activity.kind {
-        ActivityKind::Playing => "ИГРАЕТ".to_owned(),
-        ActivityKind::Streaming => "СТРИМИТ".to_owned(),
-        ActivityKind::Listening => format!("СЛУШАЕТ {}", activity.name.to_uppercase()),
-        ActivityKind::Watching => "СМОТРИТ".to_owned(),
-        ActivityKind::Competing => "СОРЕВНУЕТСЯ".to_owned(),
-        ActivityKind::Hang => "В ТУСОВКЕ".to_owned(),
+        ActivityKind::Playing => "Играет".to_owned(),
+        ActivityKind::Streaming => "Стримит".to_owned(),
+        ActivityKind::Listening => format!("Слушает {}", activity.name),
+        ActivityKind::Watching => "Смотрит".to_owned(),
+        ActivityKind::Competing => "Соревнуется".to_owned(),
+        ActivityKind::Hang => "В тусовке".to_owned(),
     }
 }
 
@@ -314,6 +382,11 @@ pub(super) fn activity_row(activity: &yapfast_core::chat::Activity) -> ActivityR
     };
     let (name_emoji, name) = yapfast_core::discord::status_parts(&name);
     let of_word = super::i18n::tr("of", "из");
+    let paused_secs = if activity.kind == yapfast_core::chat::ActivityKind::Listening {
+        parse_paused_state(activity.state.as_deref())
+    } else {
+        None
+    };
     let state = localize_paused_state(match (&activity.state, activity.party) {
         (Some(state), Some((size, most))) => format!("{state} ({size} {of_word} {most})"),
         (None, Some((size, most))) => format!("{size} {of_word} {most}"),
@@ -327,11 +400,19 @@ pub(super) fn activity_row(activity: &yapfast_core::chat::Activity) -> ActivityR
         };
         (
             activity.details.as_deref().unwrap_or(name).to_owned(),
-            after(super::i18n::tr("by", "от"), &activity.state),
-            after(super::i18n::tr("on", "из"), &activity.large_text),
+            if paused_secs.is_some() {
+                state
+            } else {
+                after(super::i18n::tr("by", "от"), &activity.state)
+            },
+            if paused_secs.is_some() {
+                String::new()
+            } else {
+                after(super::i18n::tr("on", "из"), &activity.large_text)
+            },
         )
     } else if activity.kind == yapfast_core::chat::ActivityKind::Listening
-        && activity.name.eq_ignore_ascii_case("SoundCloud")
+        && (activity.name.eq_ignore_ascii_case("SoundCloud") || paused_secs.is_some())
         && activity
             .details
             .as_deref()
@@ -360,8 +441,18 @@ pub(super) fn activity_row(activity: &yapfast_core::chat::Activity) -> ActivityR
         small_url: text(&activity.small_image),
         small_text: text(&activity.small_text),
         media: activity.kind == yapfast_core::chat::ActivityKind::Listening,
-        start: seconds(activity.start),
-        end: seconds(activity.end),
+        paused: paused_secs.is_some(),
+        paused_position: paused_secs.unwrap_or(0),
+        start: if paused_secs.is_some() {
+            0
+        } else {
+            seconds(activity.start)
+        },
+        end: if paused_secs.is_some() {
+            0
+        } else {
+            seconds(activity.end)
+        },
         url: text(&activity.url),
         link: text(&activity.link),
         ..Default::default()

@@ -255,10 +255,23 @@ dependent frames until a keyframe arrives. The connection retries its picture
 loss indication at most every 500 ms until a keyframe reaches the decoder,
 even if no further video packets arrive. AV1 recovery also recognizes a keyframe
 after decryption when it reuses the existing coded sequence. If AV1 or H265
-video packets keep arriving for four seconds without delivering a usable frame
-to the decoder, the viewer retries the media connection once with H264 and VP8.
-This applies at startup and during playback. A pause in incoming video resets
-the grace period. Watched streams also recover automatically across two failure modes: transient media drops (while the broadcaster remains live and without a terminal `STREAM_DELETE`) reconnect with bounded exponential backoff and worker generation guards, and stalled video playback escalates across three stages (3 s: RTCP PLI + FIR request; 6 s: RTP reorder/assembler/decoder pipeline reset + keyframe request; 12 s: worker reconnect). The stall clock starts when the stall is first suspected, not at the last picture, so a long static screen followed by loss still steps through every stage. Video packets or decoder errors without pictures, decoder feeds that return nothing, and stream audio arriving while video stays dark all count as a stall; a stream Discord marks `paused` in STREAM_UPDATE never does, and the worker hears of the pause (`Control::StreamPaused`).
+video packets keep arriving for four seconds before the first usable picture,
+the viewer retries the media connection once with H264 and VP8. A pause in
+incoming video resets the grace period. An unsupported decoded pixel format
+also triggers fallback. Once a picture has been decoded, the active source
+waits up to 150 ms for a missing packet. It drops damaged frames and passes
+subsequent intact frames to the existing decoder while requesting a keyframe.
+This lets usable inter frames keep playing during a brief loss. A new source
+or codec still starts from a keyframe. If video packets or decoder input
+continue without a new picture, the worker requests a keyframe at 1 s,
+reasserts the video subscription and resets RTP at 2 s, and reopens the watch
+at 4 s. A decoder that received input without output is reset at the second
+stage. Startup and gaps with only audio or transport errors use 3 s, 6 s,
+and 12 s so codec negotiation and static-screen keepalives can take their usual time. The clock
+starts with the first sign of a stall. Streams marked `paused` in STREAM_UPDATE
+do not trigger the worker's stall recovery (`Control::StreamPaused`). Transient
+media drops while the broadcaster remains live reconnect with bounded
+exponential backoff and worker generation guards.
 
 The voice connection tracks heartbeat ACKs (op 6): a heartbeat unanswered for
 the smaller of the heartbeat interval and 15 s ends the connection, as does a
@@ -468,3 +481,12 @@ and [the issue about it](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/issues/
 The Stream tab gives the size Yapfast encodes, before the rounding.
 
 Wine has no AMF runtime, so there AMF fails to open and x264 encodes.
+
+## Viewer diagnostics
+
+While watching a Go Live stream, the watch worker computes 1-second rolling
+decoded video statistics (`Report::Watching(WatchStats)`: codec, resolution,
+FPS, and estimated receive bitrate) and stores them in `voice::State::watch_stats`.
+Hovering an active watched stream tile displays a compact diagnostic pill
+(for example `H264 · 1920×1080 · 60 FPS · 4.2 Mbps`) in the top-left corner;
+reconnecting or stopping the watch clears the badge immediately.

@@ -321,17 +321,50 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
             .unwrap_or((track.position_ms, track.position_updated_ms));
         ad.activity_manager.seek_media(pos_ms, now_ms());
         sync_media_player(&mut ad, &window);
-        if let Some(controller) = ad.media_controller.as_ref() {
-            controller.send(SmtcCommand::SeekMs(pos_ms));
+        ad.refresh_own_activity(&window);
+        if ad.media_controller.is_some() {
             ad.pending_media_seek = Some(PendingMediaSeek {
                 target: pos_ms,
                 last_sample,
             });
+            if !ad.media_seek_coalesce.running() {
+                ad.media_seek_deferred = false;
+                if let Some(controller) = ad.media_controller.as_ref() {
+                    controller.send(SmtcCommand::SeekMs(pos_ms));
+                }
+                #[cfg(feature = "discord")]
+                publish_music_playback(&mut ad);
+                let adapter = Rc::downgrade(&state);
+                let window = window.as_weak();
+                ad.media_seek_coalesce.start(
+                    slint::TimerMode::SingleShot,
+                    Duration::from_millis(120),
+                    move || {
+                        if let (Some(adapter), Some(window)) = (adapter.upgrade(), window.upgrade())
+                        {
+                            let mut ad = adapter.borrow_mut();
+                            if std::mem::take(&mut ad.media_seek_deferred)
+                                && let Some(target) =
+                                    ad.pending_media_seek.as_ref().map(|s| s.target)
+                            {
+                                if let Some(controller) = ad.media_controller.as_ref() {
+                                    controller.send(SmtcCommand::SeekMs(target));
+                                }
+                                #[cfg(feature = "discord")]
+                                publish_music_playback(&mut ad);
+                                ad.refresh_own_activity(&window);
+                            }
+                        }
+                    },
+                );
+            } else {
+                ad.media_seek_deferred = true;
+            }
             let adapter = Rc::downgrade(&state);
             let window = window.as_weak();
             ad.media_seek_due.start(
                 slint::TimerMode::SingleShot,
-                Duration::from_millis(1_500),
+                Duration::from_millis(600),
                 move || {
                     if let (Some(adapter), Some(window)) = (adapter.upgrade(), window.upgrade()) {
                         let mut ad = adapter.borrow_mut();
@@ -564,12 +597,16 @@ pub(super) fn apply_media_update(
         media.set_track_generation(media.get_track_generation().wrapping_add(1));
         adapter.pending_media_seek = None;
         adapter.media_seek_due.stop();
+        adapter.media_seek_coalesce.stop();
+        adapter.media_seek_deferred = false;
     }
     if let Some(track) = track.as_mut() {
         if let Some(seek) = adapter.pending_media_seek.as_mut() {
             if track.position_ms.abs_diff(seek.target) <= 650 {
                 adapter.pending_media_seek = None;
                 adapter.media_seek_due.stop();
+                adapter.media_seek_coalesce.stop();
+                adapter.media_seek_deferred = false;
             } else if let Some(old) = old {
                 seek.last_sample = (track.position_ms, track.position_updated_ms);
                 track.position_ms = old.position_ms;
@@ -705,36 +742,16 @@ fn refresh_game_activity_inner(
             )
         };
         let (row, status) = if state.discord_linked && !simulated && state.discord_show_game {
-            let preview = &state.discord_presence_preview;
             let row = state
                 .discord_online
-                .then_some(preview.sent.as_deref())
+                .then_some(state.discord_presence_preview.sent.as_deref())
                 .flatten()
                 .map(profile::activity_row);
-            let custom_active = adapter
-                .layout
-                .custom_activity_plugin
-                .then_some(&adapter.layout.custom_activity)
-                .filter(|c| c.is_active())
-                .is_some_and(|c| {
-                    preview
-                        .sent
-                        .as_deref()
-                        .is_some_and(|sent| c.name.trim() == &*sent.name)
-                });
-            let clear_pending = state.discord_online
-                && preview.sent.as_deref().is_some_and(|sent| {
-                    !custom_active && !adapter.activity_manager.activity_enabled(&sent.name)
-                });
-            let status =
-                if preview.pending || clear_pending || (!state.discord_online && local().is_some())
-                {
-                    super::i18n::tr("Update pending", "Ожидается обновление")
-                } else if row.is_some() {
-                    super::i18n::tr("Sent to Discord", "Отправлено в Discord")
-                } else {
-                    ""
-                };
+            let status = if row.is_some() {
+                super::i18n::tr("Active on Discord", "Активно в Discord")
+            } else {
+                ""
+            };
             (row, status)
         } else {
             let row = local();
@@ -1349,9 +1366,10 @@ pub(super) fn publish_music_playback(adapter: &mut Adapter) {
         {
             tracing::debug!(target: "yapfast_media",
                 soundcloud = playback.as_ref().is_some_and(|track| track.soundcloud_source),
-                track_id = playback.as_ref().map(|track| yapfast_discord::own_activity::trace_track(&track.title)),
+                corr_id = playback.as_ref().map(|track| yapfast_discord::own_activity::trace_track(&track.title)),
+                duration_ms = playback.as_ref().map(|track| track.duration_ms),
                 paused = playback.as_ref().is_some_and(|track| track.start_ms.is_none()),
-                "media playback sent to Discord service");
+                "smtc_received");
             adapter.published_music = playback;
         }
     }
@@ -1372,59 +1390,13 @@ pub(super) fn own_activity_rows(
         if !state.discord_online || !state.discord_show_game {
             return ModelRc::default();
         }
-        let preview = &state.discord_presence_preview;
-        let now = now_ms();
-        let rows: Vec<ActivityRow> = if let Some(sent) = preview.sent.as_deref() {
-            let mut row = profile::activity_row(sent);
-            if row.artwork.size().width == 0
-                && (sent.kind == yapfast_core::chat::ActivityKind::Listening
-                    || sent.name.eq_ignore_ascii_case("SoundCloud"))
-            {
-                let has_loaded_remote = sent
-                    .large_image
-                    .as_deref()
-                    .filter(|url| !url.starts_with("discord-app-icon:"))
-                    .is_some_and(|url| state.pictures.contains_key(url));
-                if !has_loaded_remote
-                    && let Some(track) = matching_track(manager, sent, now).or_else(|| {
-                        manager.enabled_media().filter(|track| {
-                            sent.details.as_deref().is_some_and(|details| {
-                                details.eq_ignore_ascii_case(track.title.trim())
-                            })
-                        })
-                    })
-                    && let Some(art) = track.thumbnail.as_deref()
-                {
-                    row.artwork = super::pictures::picture(art);
-                }
-            }
-            let custom_active = manager
-                .custom_activity
-                .as_ref()
-                .is_some_and(|c| c.is_active() && c.name.trim() == &*sent.name);
-            if preview.pending || (!custom_active && !manager.activity_enabled(&sent.name)) {
-                row.heading = format!(
-                    "{} · {}",
-                    row.heading,
-                    super::i18n::tr("UPDATE PENDING", "ОЖИДАЕТ ОБНОВЛЕНИЯ")
-                )
-                .into();
-            }
-            vec![row]
-        } else if preview.pending {
-            vec![ActivityRow {
-                heading: super::i18n::tr("UPDATE PENDING", "ОЖИДАЕТ ОБНОВЛЕНИЯ").into(),
-                name: super::i18n::tr(
-                    "Updating Discord activity…",
-                    "Обновление активности Discord…",
-                )
-                .into(),
-                media: true,
-                ..Default::default()
-            }]
-        } else {
-            Vec::new()
-        };
+        let rows: Vec<ActivityRow> = state
+            .discord_presence_preview
+            .sent
+            .as_deref()
+            .map(profile::activity_row)
+            .into_iter()
+            .collect();
         return ModelRc::new(VecModel::from(rows));
     }
     let playing = state.discord_playing.as_ref();
@@ -1545,20 +1517,26 @@ fn media_row(
         profile::activity_row(&media)
     };
     clear_builtin_art(&mut row);
-    if track
-        .source
-        .as_deref()
-        .is_some_and(|source| source.eq_ignore_ascii_case("SoundCloud"))
+    if rpc.is_none()
+        && let Some(source) = track
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
     {
-        row.heading = super::i18n::tr("LISTENING TO SOUNDCLOUD", "СЛУШАЕТ SOUNDCLOUD").into();
+        let prefix = super::i18n::tr("Listening to", "Слушает");
+        row.heading = format!("{prefix} {source}").into();
     }
     if let Some(art) = track.thumbnail.as_deref() {
         row.artwork = super::pictures::picture(art);
     }
     if !track.is_playing {
-        row.heading = super::i18n::tr("PAUSED", "НА ПАУЗЕ").into();
         row.paused = true;
         row.paused_position = (track.position_ms / 1000).min(i32::MAX as u64) as i32;
+        row.details = profile::format_paused_label(track.position_ms, track.duration_ms).into();
+        row.state = SharedString::default();
+        row.start = 0;
+        row.end = 0;
     }
     tracing::debug!(target: "yapfast_media", source = "smtc", paused = row.paused, position_ms = track.position_ms, "media card position");
     row

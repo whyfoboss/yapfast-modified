@@ -42,6 +42,7 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
             id,
             action: KeyAction::Unassigned,
             keys: None,
+            enabled: true,
         });
         changed(&mut adapter, weak.upgrade());
     });
@@ -78,6 +79,21 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
         };
         if binding.action != action {
             binding.action = action;
+            changed(&mut adapter, weak.upgrade());
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_toggle_keybind_enabled(move |index, enabled| {
+        let mut adapter = state.borrow_mut();
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        let Some(binding) = adapter.layout.keybinds.get_mut(index) else {
+            return;
+        };
+        if binding.enabled != enabled {
+            binding.enabled = enabled;
             changed(&mut adapter, weak.upgrade());
         }
     });
@@ -257,6 +273,7 @@ pub(super) fn show(
                     .into(),
                 description: binding.action.description().into(),
                 desktop: desktop.into(),
+                enabled: binding.enabled,
             }
         })
         .collect();

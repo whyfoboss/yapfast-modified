@@ -68,10 +68,14 @@ function sealRtp(packet: Buffer, key: Buffer, counter: number, clear = 16): Buff
 const BOB_STREAM = "guild:100:200:1400000000000000099";
 const CAROL_STREAM = "guild:100:200:1400000000000000088";
 const DAVE_STREAM = "guild:100:200:1400000000000000077";
+const STALLED_HEVC_STREAM = "guild:100:200:1400000000000000066";
+const STALLED_H264_STREAM = "guild:100:200:1400000000000000055";
+const LOSSY_H264_STREAM = "guild:100:200:1400000000000000044";
 
 const peers = new Map<number, { address: string; port: number }>();
 const sessions = new Map<number, any>();
 let nextViewerSsrc = 1000;
+let h264FaultInjected = false;
 
 const udp = await Bun.udpSocket({
   hostname: "127.0.0.1",
@@ -94,7 +98,7 @@ const udp = await Bun.udpSocket({
         const sess = sessions.get(data.readUInt32BE(4));
         if (sess) {
           sess.plisReceived++;
-          sess.forceKeyNext = true;
+          if (!sess.awaitingSinkWants) sess.forceKeyNext = true;
         }
       }
     },
@@ -139,9 +143,9 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
         let baseSsrc = 6000;
         let userId = "1400000000000000088";
 
-        if (streamKey === BOB_STREAM) {
+        if (streamKey === BOB_STREAM || streamKey === STALLED_HEVC_STREAM) {
           baseSsrc = 5000;
-          userId = "1400000000000000099";
+          userId = streamKey.split(":").at(-1)!;
           chosenCodec = decodesH265 ? "H265" : "H264";
           clip = chosenCodec === "H265" ? CLIPS.hevcReorder2 : CLIPS.h264;
         } else if (streamKey === DAVE_STREAM) {
@@ -149,6 +153,8 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
           userId = "1400000000000000077";
           chosenCodec = decodesH265 ? "H265" : "H264";
           clip = chosenCodec === "H265" ? CLIPS.hevc10Bit : CLIPS.h264;
+        } else if (streamKey === STALLED_H264_STREAM || streamKey === LOSSY_H264_STREAM) {
+          userId = streamKey.split(":").at(-1)!;
         }
 
         const key = Buffer.from(crypto.getRandomValues(new Uint8Array(32)));
@@ -164,6 +170,7 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
           idr2Sent: false,
           lossInjected: false,
           switchedSimulcast: false,
+          awaitingSinkWants: false,
           videoTimer: null as any,
           audioTimer: null as any,
         };
@@ -285,6 +292,23 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
             let ssrc = sess.baseSsrc + 1;
             let dropPacket = false;
 
+            if (!sess.lossInjected && elapsed >= 1800 && (
+              (sess.streamKey === STALLED_HEVC_STREAM && sess.chosenCodec === "H265")
+              || sess.streamKey === LOSSY_H264_STREAM
+              || (sess.streamKey === STALLED_H264_STREAM && !h264FaultInjected)
+            )) {
+              sess.lossInjected = true;
+              sess.awaitingSinkWants = true;
+              sess.forceKeyNext = false;
+              dropPacket = true;
+              if (sess.streamKey === STALLED_H264_STREAM) h264FaultInjected = true;
+            }
+
+            if (sess.awaitingSinkWants && sess.streamKey !== STALLED_H264_STREAM && elapsed >= 3200) {
+              sess.awaitingSinkWants = false;
+              sess.forceKeyNext = true;
+            }
+
             if (sess.streamKey === BOB_STREAM) {
               // Fault 1 (1200ms): second HEVC IDR with sps_max_num_reorder_pics=2 (SF-01)
               if (!sess.idr2Sent && elapsed >= 1200) {
@@ -315,6 +339,12 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
             clipCursor++;
             const ts = frameStep * 3600;
             frameStep++;
+            if (sess.awaitingSinkWants && sess.streamKey === STALLED_H264_STREAM && !dropPacket) {
+              // Keep receiving packets that cannot form a picture: missing FU-A starts.
+              sendMedia(Buffer.from([0x7c, 0x41, 0x00]), true, ts, 101, ssrc);
+              return;
+            }
+            if (sess.awaitingSinkWants && sourceFrame.keyframe && !dropPacket) return;
 
             let dropped = false;
             const maybeDrop = () => {

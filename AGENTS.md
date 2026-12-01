@@ -1,8 +1,9 @@
 # AGENTS.md
 
 This file is for AI agents working in this repository. It takes precedence
-over any automatically loaded instructions. `CLAUDE.md` still applies: read it
-in full at the start of every session, then this file.
+over automatically loaded instructions (read together with `GEMINI.md` for
+Antigravity speed/host rules). Treat `CLAUDE.md` as reference: consult only
+relevant sections instead of re-reading everything upfront.
 
 ## What this is
 
@@ -25,17 +26,18 @@ goal, not an afterthought.
 Talk to the user in Russian unless they switch. Write repository files,
 comments, docs and commit messages in English.
 
-## Read before changing behaviour
+## Read only what the task needs
 
-- `CLAUDE.md` — commands, conventions, memory and doc rules.
+Skip broad upfront doc reads when target files are already known; open only the
+single doc matching an unfamiliar subsystem:
+
 - `docs/architecture.md` — layers and how a UI change flows.
 - `docs/building.md` — shells, dependencies, media libraries, logging.
-- `docs/discord/README.md` and `docs/discord/adding-a-feature.md` — Discord
-  feature layers and the test workflow.
-- The one area doc for the feature (`docs/discord/people.md`,
-  `messages.md`, `server-settings.md`, `servers.md`, `go-live.md`,
-  `docs/voice.md`, `docs/themes.md`, `docs/chat-ui.md`).
-- `docs/fork/CODEMAP.md` — the 13 fork areas, with paths and symbols.
+- `docs/discord/README.md` / `docs/discord/adding-a-feature.md` and the one
+  matching area doc (`people.md`, `messages.md`, `server-settings.md`,
+  `servers.md`, `go-live.md`, `docs/voice.md`, `docs/themes.md`,
+  `docs/chat-ui.md`) only when changing unfamiliar Discord behaviour.
+- `docs/fork/CODEMAP.md` — fast symbol/path lookup for the 13 fork areas.
 
 ## Verified commands (this host, 2026-11-09)
 
@@ -47,16 +49,18 @@ nix develop path:./nix --command cargo test --profile fast -p yapfast-core histo
 ```
 
 - `scripts/check --fast` — fmt, doc links, clippy, tests, build, smoke;
-  about 40 s after a Rust edit, 4 min after a `.slint` edit. Run once before
-  the last commit of a piece of work, not after every edit. `--matrix` adds
-  Matrix builds; run that for shared code and before releases.
+  about 40 s after a Rust edit, 4 min after a `.slint` edit. Run at most once
+  at the end of multi-crate Rust changes, never during iteration and not for
+  small UI/single-crate edits where `cargo fmt --check`, targeted `clippy`,
+  and targeted tests suffice. **Skip `--matrix` and headless Matrix builds by
+  default** (only run `--matrix` if `crates/yapfast-matrix/` changed or the
+  user explicitly requests Matrix verification).
 - `scripts/test-fake-discord [FILTER]` — service tests against
-  `testing/fake_discord.ts`; run the changed area's tests by name while
-  working, and the whole suite (about 30 s) before the last commit touching
-  `crates/yapfast-discord`, `discord_text` or `testing/fake_discord.ts`.
-  `scripts/check` does not run it. The full suite additionally needs
-  `ffprobe`/`ffmpeg` on `PATH`; on this host:
-  `nix shell nixpkgs#ffmpeg -c nix develop path:./nix --command scripts/test-fake-discord`.
+  `testing/fake_discord.ts`. Skip completely unless `crates/yapfast-discord`,
+  `discord_text`, or `testing/fake_discord.ts` changed. When those change,
+  run **only** the matching filter (`scripts/test-fake-discord <area>`); run
+  the full suite (with `ffmpeg`/`ffprobe`) only on broad Discord protocol
+  changes or when explicitly requested.
 - `scripts/test-stack up` — Matrix/LiveKit stack (UNVERIFIED this session).
 - `scripts/ui-session` — private display, input and screenshots. It does not
   start on this WSL2 host (Weston GL "EGL surfaceless" failure; Slint forces
@@ -70,8 +74,11 @@ nix develop path:./nix --command cargo test --profile fast -p yapfast-core histo
   dev shell. Do not nest `nix develop` around them unless adding packages.
 
 Limit memory: one Rust compile at a time. The UI crate needs 6–8 GiB and this
-machine has 11 GiB. Run long jobs detached (`setsid ... &`) and poll a log.
-`rg` is not installed outside the dev shell; use the grep tool or `grep`.
+machine has 11 GiB. Never set `CARGO_BUILD_JOBS=1` or `CARGO_INCREMENTAL=0`
+globally across the whole workspace — restrict single-job/non-incremental flags
+only to `yapfast-ui` if WSL actually hits OOM. Run long jobs detached
+(`setsid ... &`) and poll a log. `rg` is not installed outside the dev shell;
+use the grep tool or `grep`.
 
 ## How a change flows
 
@@ -99,22 +106,26 @@ service against it.
 - Keep every change lean: share data held twice (`Arc`, borrow), make hot
   paths touch only what changed, stream large data. If you find a needless
   copy, fix it or report it with measurements.
-- A behaviour change updates its doc in the same commit. History and
-  measurements go in the commit message.
+- Update docs only when architecture or user-facing behaviour materially
+  changes (skip ceremonial doc edits on minor UI/bugfix tweaks).
 - Do not commit, amend, push or open a PR unless the user explicitly asks.
   Before committing, inspect `git status`, `git diff` and `git log -10`; stage
   only intended files. If the user has not set `git config user.name` and
   `user.email`, ask for them.
 - Never claim a command passed without showing or having observed its output.
   Mark anything you did not run as UNVERIFIED.
-- Before the final answer of a task, run `scripts/check --fast` (and the full
-  fake Discord suite if the area requires it), or state why not.
+- Before the final answer, verify the touched scope with minimal sufficient
+  checks (`cargo fmt --check`, targeted `clippy`/tests, plus `--smoke-test` when
+  producing a Windows binary), or state why skipped. Do not run `--matrix`,
+  duplicate WSL+Windows full test suites, or unrequested `--profile measure`
+  benchmarks.
 
 ## Working agreement
 
-1. Read the relevant docs and code map; locate the existing pattern first.
-2. Make the smallest change that fits the architecture; add the fake route and
-   tests with the service change.
-3. Build/test only what changed while iterating.
-4. Run the full check once before the last commit; update docs.
+1. Inspect only the relevant code/docs; skip broad exploration when files are given.
+2. Batch all `.slint` edits into a single pass before compiling `yapfast-ui`;
+   make the smallest clean change that fits the architecture.
+3. Iterate with `cargo check` and targeted module tests (`cargo test --profile fast -p <crate> <filter>`); zero full-workspace runs mid-task.
+4. Run one scoped final verification (no `--matrix`, no double-OS full test
+   duplication); update docs only when architecture/workflows changed.
 5. Report in Russian: what changed, what was verified, what is UNVERIFIED.

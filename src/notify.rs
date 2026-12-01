@@ -14,13 +14,19 @@ pub struct Style {
     pub text: bool,
 }
 
-/// Updates the cached toast notification icon to match the selected theme.
+/// Updates the cached toast notification icon to a resolved `IconSource`.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn set_icon_theme(accent: slint::Color, foreground: slint::Color) {
+pub fn set_icon_source(source: crate::icon::IconSource) {
     #[cfg(windows)]
-    windows::set_icon_theme(accent, foreground);
+    windows::set_icon_source(source);
     #[cfg(not(windows))]
-    let _ = (accent, foreground);
+    let _ = source;
+}
+
+/// Updates the cached toast notification icon to match the selected theme.
+#[allow(dead_code)]
+pub fn set_icon_theme(accent: slint::Color, foreground: slint::Color) {
+    set_icon_source(crate::icon::IconSource::from_colors(accent, foreground));
 }
 
 /// Shows notifications from a thread of its own, so a slow notification service never
@@ -300,12 +306,11 @@ mod windows {
         sync::{Mutex, mpsc::Receiver},
     };
 
-    static THEME: Mutex<(u32, u32)> = Mutex::new((0xffff_bf47, 0xff1d_1607));
+    static SOURCE: Mutex<Option<crate::icon::IconSource>> = Mutex::new(None);
     static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-    pub fn set_icon_theme(accent: slint::Color, foreground: slint::Color) {
-        *THEME.lock().unwrap_or_else(|p| p.into_inner()) =
-            (accent.as_argb_encoded(), foreground.as_argb_encoded());
+    pub fn set_icon_source(source: crate::icon::IconSource) {
+        *SOURCE.lock().unwrap_or_else(|p| p.into_inner()) = Some(source);
         let folder = FOLDER.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(folder) = folder {
             let _ = sync_icon(&folder);
@@ -314,12 +319,12 @@ mod windows {
 
     fn sync_icon(folder: &Path) -> anyhow::Result<PathBuf> {
         let icon = folder.join("icon.png");
-        let (accent, foreground) = *THEME.lock().unwrap_or_else(|p| p.into_inner());
-        let rendered = crate::icon::render_png(
-            256,
-            slint::Color::from_argb_encoded(accent),
-            slint::Color::from_argb_encoded(foreground),
-        );
+        let source = SOURCE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_default();
+        let rendered = crate::icon::render_source_png(256, &source);
         let bytes = rendered
             .as_deref()
             .or(super::icon_png())

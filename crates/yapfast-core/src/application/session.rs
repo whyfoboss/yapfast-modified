@@ -91,6 +91,11 @@ impl Application {
                 self.state.busy = false;
             }
             Command::Discord(
+                DiscordCommand::SwitchAccount { .. } | DiscordCommand::RemoveAccount { .. },
+            ) => {
+                self.state.switching_account = false;
+            }
+            Command::Discord(
                 DiscordCommand::ReportMessageMenu { request }
                 | DiscordCommand::SubmitMessageReport { request, .. },
             ) => {

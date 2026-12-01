@@ -152,6 +152,29 @@ struct Bucket {
 }
 
 impl Limits {
+    /// How long `route` is currently held back by a known rate-limit bucket or
+    /// global cooldown, without consuming a slot.
+    pub fn wait_time(&self, route: &str) -> Duration {
+        let now = Instant::now();
+        let inner = self.lock();
+        if let Some(until) = inner.global_until
+            && until > now
+        {
+            return until - now;
+        }
+        let Some(key) = inner.buckets_by_route.get(route) else {
+            return Duration::ZERO;
+        };
+        let Some(bucket) = inner.buckets.get(key) else {
+            return Duration::ZERO;
+        };
+        if bucket.reset > now && bucket.remaining == 0 {
+            bucket.reset - now
+        } else {
+            Duration::ZERO
+        }
+    }
+
     /// Waits until a request on `route` may go, and counts it against its
     /// bucket. Errors when that would take longer than [`MAX_WAIT`].
     pub async fn acquire(&self, route: &str) -> Result<(), Duration> {

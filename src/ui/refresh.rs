@@ -28,6 +28,8 @@ impl Changes {
 pub(super) struct Reach {
     composer: bool,
     voice: bool,
+    /// The selected channel's member list changed.
+    members: bool,
     /// Pictures arrived, which can show anywhere.
     pictures: bool,
     /// A picker's own picture arrived, which no row shows but its own.
@@ -39,6 +41,8 @@ pub(super) struct Reach {
     video: bool,
     /// A search thumbnail preview arrived for a visible result row.
     search_preview: bool,
+    /// An Alt-hover channel Peek history response arrived.
+    peek: bool,
     pub(super) everything: bool,
 }
 
@@ -46,17 +50,19 @@ impl Reach {
     pub(super) const EVERYTHING: Self = Self {
         composer: true,
         voice: true,
+        members: true,
         pictures: true,
         picker: true,
         emoji: true,
         video: true,
         search_preview: true,
+        peek: true,
         everything: true,
     };
 
     pub(super) fn of(event: &Event) -> Self {
         match event {
-            // Who's typing shows only above the composer.
+            // Who's typing shows above the composer (and in DM sidebar rows while DM list is open).
             Event::Typing { .. } => Self {
                 composer: true,
                 ..Self::default()
@@ -65,6 +71,10 @@ impl Reach {
             // second, shows only in the call's own views.
             Event::Voice(_) => Self {
                 voice: true,
+                ..Self::default()
+            },
+            Event::Members { .. } => Self {
+                members: true,
                 ..Self::default()
             },
             Event::Picture { url, .. } if url.contains("/emojis/") => Self {
@@ -89,6 +99,10 @@ impl Reach {
                 search_preview: true,
                 ..Self::default()
             },
+            Event::PeekHistory { .. } => Self {
+                peek: true,
+                ..Self::default()
+            },
             _ => Self::EVERYTHING,
         }
     }
@@ -97,18 +111,20 @@ impl Reach {
         Self {
             composer: self.composer || other.composer,
             voice: self.voice || other.voice,
+            members: self.members || other.members,
             pictures: self.pictures || other.pictures,
             picker: self.picker || other.picker,
             emoji: self.emoji || other.emoji,
             video: self.video || other.video,
             search_preview: self.search_preview || other.search_preview,
+            peek: self.peek || other.peek,
             everything: self.everything || other.everything,
         }
     }
 }
 
 /// How long a picture that arrived waits for others to show with it.
-const PICTURE_BATCH: std::time::Duration = std::time::Duration::from_millis(100);
+const PICTURE_BATCH: std::time::Duration = std::time::Duration::from_millis(24);
 
 /// How long a custom emoji's picture waits for others before the emoji picker
 /// shows it: a few frames, as showing them costs little.
@@ -116,6 +132,57 @@ const EMOJI_BATCH: std::time::Duration = std::time::Duration::from_millis(32);
 /// A server's Discord id, from Yapfast's id for it.
 fn discord_server_id(id: &str) -> &str {
     id.rsplit(':').next().unwrap_or(id)
+}
+
+/// Formats an active Discord account restriction or safety notice for the banner.
+pub(super) fn format_account_restriction(
+    restriction: &yapfast_core::chat::AccountRestriction,
+    twelve_hour: bool,
+) -> String {
+    use yapfast_core::chat::RestrictionKind;
+    let headline = match restriction.kind {
+        RestrictionKind::UrgentSystemMessage => super::i18n::tr(
+            "Discord sent you an urgent official notice.",
+            "Discord отправил вам срочное официальное уведомление.",
+        ),
+        RestrictionKind::Quarantined => super::i18n::tr(
+            "Discord temporarily quarantined this account.",
+            "Discord временно ограничил этот аккаунт.",
+        ),
+        RestrictionKind::LimitedAccess => super::i18n::tr(
+            "Your Discord account has temporary restrictions.",
+            "На ваш аккаунт Discord наложены временные ограничения.",
+        ),
+        RestrictionKind::VerificationRequired => super::i18n::tr(
+            "Discord requires account verification before sending messages.",
+            "Discord требует подтвердить аккаунт перед отправкой сообщений.",
+        ),
+        RestrictionKind::Suspended => super::i18n::tr(
+            "Your Discord account is suspended or disabled.",
+            "Ваш аккаунт Discord заблокирован или отключён.",
+        ),
+    };
+    let mut parts = vec![headline.to_string()];
+    if let Some(reason) = restriction
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        parts.push(reason.to_string());
+    }
+    if let Some(until_ms) = restriction
+        .expires_at_ms
+        .filter(|&until| until > yapfast_core::clock::now_ms())
+    {
+        let when = super::menus::until(until_ms / 1000, twelve_hour);
+        parts.push(if super::i18n::is_ru() {
+            format!("До {when}.")
+        } else {
+            format!("Until {when}.")
+        });
+    }
+    parts.join(" ")
 }
 
 impl Adapter {
@@ -221,7 +288,11 @@ pub(super) struct SidebarShown {
     filter: SharedString,
     friend_filter: SharedString,
     browse_filter: SharedString,
-    picture_changes: u64,
+    /// Count of arrived avatars for voice-room participants in the current scope
+    /// (the only sidebar rows that hold direct `cached_picture` handles).
+    voice_people_pictures: u64,
+    /// Hash of active DM typing entries while viewing Direct Messages (0 otherwise).
+    dm_typing: u64,
     category_changes: u64,
     list_changes: u64,
     /// Whether Discord took changes, which the header's invite button needs.
@@ -230,9 +301,37 @@ pub(super) struct SidebarShown {
     cosmetics: yapfast_core::application::Cosmetics,
     /// Whether server names show their role colour.
     role_colors: bool,
+    /// Hide friends' server voice activity from DM and Friends rows.
+    hide_voice_activity: bool,
 }
 
 impl SidebarShown {
+    fn voice_people_pictures(state: &AppState) -> u64 {
+        state
+            .scoped_rooms()
+            .flat_map(|room| room.people.iter())
+            .filter_map(|person| person.avatar.as_deref())
+            .filter(|url| state.pictures.contains_key(*url))
+            .count() as u64
+    }
+
+    fn dm_typing_hash(state: &AppState) -> u64 {
+        if state.navigation != Navigation::DirectMessages || state.typing.is_empty() {
+            return 0;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        for room in state.scoped_rooms() {
+            if let Some(names) = state.typing.get(&room.id)
+                && !names.is_empty()
+            {
+                room.id.hash(&mut h);
+                names.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
     fn of(state: &AppState, window: &YapfastWindow) -> Self {
         Self {
             lists: Self::lists(state),
@@ -242,12 +341,14 @@ impl SidebarShown {
             filter: window.get_filter(),
             friend_filter: window.get_friend_filter(),
             browse_filter: window.get_browse_filter(),
-            picture_changes: state.picture_changes,
+            voice_people_pictures: Self::voice_people_pictures(state),
+            dm_typing: Self::dm_typing_hash(state),
             category_changes: state.category_changes,
             list_changes: state.list_changes,
             discord_online: state.discord_online,
             cosmetics: state.cosmetics,
             role_colors: window.get_role_colors_everywhere(),
+            hide_voice_activity: window.get_hide_voice_activity(),
         }
     }
 
@@ -275,12 +376,56 @@ impl SidebarShown {
             && self.filter == window.get_filter()
             && self.friend_filter == window.get_friend_filter()
             && self.browse_filter == window.get_browse_filter()
-            && self.picture_changes == state.picture_changes
+            && self.voice_people_pictures == Self::voice_people_pictures(state)
+            && self.dm_typing == Self::dm_typing_hash(state)
             && self.category_changes == state.category_changes
             && self.list_changes == state.list_changes
             && self.discord_online == state.discord_online
+            && self.cosmetics == state.cosmetics
             && self.role_colors == window.get_role_colors_everywhere()
+            && self.hide_voice_activity == window.get_hide_voice_activity()
             && self.lists == Self::lists(state)
+    }
+}
+
+/// What the member roster was built from, so unrelated refreshes do not rebuild
+/// 500+ member rows or recompute activity cards.
+#[derive(PartialEq)]
+pub(super) struct MembersShown {
+    members_version: u64,
+    identity: (u8, usize, usize),
+    selected: Option<String>,
+    role_colors: bool,
+    cosmetics: yapfast_core::application::Cosmetics,
+    hide_nameplates: bool,
+    discord_show_game: bool,
+    minute: u64,
+    is_ru: bool,
+}
+
+impl MembersShown {
+    fn identity(
+        members: &Option<Result<Vec<yapfast_core::chat::ChatMember>, &'static str>>,
+    ) -> (u8, usize, usize) {
+        match members {
+            None => (0, 0, 0),
+            Some(Err(err)) => (1, err.as_ptr() as usize, err.len()),
+            Some(Ok(list)) => (2, list.as_ptr() as usize, list.len()),
+        }
+    }
+
+    fn of(state: &AppState, role_colors: bool, minute: u64) -> Self {
+        Self {
+            members_version: state.members_version,
+            identity: Self::identity(&state.members),
+            selected: state.selected.clone(),
+            role_colors,
+            cosmetics: state.cosmetics,
+            hide_nameplates: state.hide_nameplates,
+            discord_show_game: state.discord_show_game,
+            minute,
+            is_ru: super::i18n::is_ru(),
+        }
     }
 }
 
@@ -378,14 +523,14 @@ impl Adapter {
                 });
         }
         let pictures = reach.pictures || (reach.emoji && !picker_open);
-        // Pictures arrive one at a time, hundreds when the emoji picker opens,
-        // so those that come close together show in one refresh.
+        // Pictures arrive one at a time; coalesce them briefly and flush only
+        // PictureStore + direct picture consumers without running a full refresh.
         if pictures && !self.pictures_due.running() {
             let (adapter, weak) = (self.weak.clone(), window.as_weak());
             self.pictures_due
                 .start(slint::TimerMode::SingleShot, PICTURE_BATCH, move || {
                     if let (Some(adapter), Some(window)) = (adapter.upgrade(), weak.upgrade()) {
-                        adapter.borrow_mut().refresh(&window);
+                        adapter.borrow_mut().flush_pictures(&window);
                     }
                 });
         }
@@ -398,9 +543,18 @@ impl Adapter {
                     }
                 });
         }
+        if reach.members {
+            self.show_members(window);
+            if self.app.state.mention_query.is_some() {
+                self.show_composer(window);
+            }
+        }
         if reach.composer {
             self.show_composer(window);
             self.show_aside(window);
+            if self.app.state.navigation == Navigation::DirectMessages {
+                self.show_sidebar(window);
+            }
         }
         if reach.voice {
             self.show_voice(window);
@@ -410,6 +564,171 @@ impl Adapter {
         }
         if reach.search_preview {
             self.show_search(window);
+        }
+        if reach.peek {
+            self.show_peek(window);
+        }
+    }
+
+    pub(super) fn show_peek(&self, window: &YapfastWindow) {
+        let state = &self.app.state;
+        let Some(peek) = state.peek.as_ref() else {
+            window.set_peek_open(false);
+            update_model(&self.models.peek_messages, Vec::new());
+            return;
+        };
+        window.set_peek_open(true);
+        window.set_peek_name(peek.name.as_str().into());
+        window.set_peek_loading(peek.loading);
+        let note = if let Some(error) = peek.error.as_deref() {
+            error
+        } else if !peek.loading && peek.messages.is_empty() {
+            super::i18n::tr("No recent messages.", "Нет недавних сообщений.")
+        } else {
+            ""
+        };
+        window.set_peek_note(note.into());
+        let role_colors = self.layout.role_colors_everywhere;
+        let rows: Vec<PeekMessageRow> = peek
+            .messages
+            .iter()
+            .map(|msg| {
+                let body = if !msg.body.trim().is_empty() {
+                    msg.body.clone()
+                } else {
+                    let kind = yapfast_core::chat::reply_attachment_of_message(msg);
+                    let fallback = messages::reply_attachment_fallback(kind);
+                    if !fallback.is_empty() {
+                        fallback.to_owned()
+                    } else if let Some(att) = msg.attachments.first() {
+                        att.name.clone()
+                    } else {
+                        String::new()
+                    }
+                };
+                PeekMessageRow {
+                    author: msg.author.as_str().into(),
+                    time: yapfast_core::clock::time(msg.timestamp).into(),
+                    body: body.into(),
+                    color: if role_colors {
+                        role_color(msg.color)
+                    } else {
+                        Default::default()
+                    },
+                    has_color: role_colors && msg.color.is_some(),
+                }
+            })
+            .collect();
+        update_model(&self.models.peek_messages, rows);
+    }
+
+    /// Syncs `AVATAR_SOURCES` and `PictureStore.revision` only when pictures changed.
+    fn sync_picture_store(&mut self, window: &YapfastWindow) {
+        let changes = self.app.state.picture_changes;
+        if self.avatar_sources_version != changes {
+            refresh_avatar_sources(&self.app.state);
+            window.global::<PictureStore>().set_revision(changes as i32);
+            self.avatar_sources_version = changes;
+        }
+    }
+
+    /// Lightweight picture arrival flush: bumps `PictureStore` once for all
+    /// virtualized avatars/icons, updates direct `cached_picture` targets only
+    /// when active, and skips rebuilding timeline/members/sidebar unless needed.
+    fn flush_pictures(&mut self, window: &YapfastWindow) {
+        self.sync_picture_store(window);
+        let state = &self.app.state;
+        let pictures_arrived = self.pictures_seen != state.picture_changes;
+        if !pictures_arrived {
+            return;
+        }
+        self.pictures
+            .retain(|url, _| state.pictures.contains_key(url));
+        // Direct `cached_picture` header & account avatars.
+        if let Some(url) = state.account_avatar.as_deref()
+            && !self.pictures.contains_key(url)
+            && state.pictures.contains_key(url)
+        {
+            window.set_account_picture(cached_picture(&mut self.pictures, state, Some(url)));
+        }
+        if let Some(url) = state
+            .selected_room()
+            .and_then(|room| room.avatar.as_deref())
+            && !self.pictures.contains_key(url)
+            && state.pictures.contains_key(url)
+        {
+            window.set_room_picture(cached_picture(&mut self.pictures, state, Some(url)));
+        }
+        // Only touch open modals/cards/sidebars that actually hold direct `slint::Image` handles.
+        if self.app.state.profile.is_some() || self.app.state.panel_profile.is_some() {
+            self.show_profile(window);
+        }
+        if self.app.state.account_profile.is_some() {
+            self.show_account(window);
+        }
+        if self.emoji_card.is_some() {
+            self.show_emoji_card(window);
+        }
+        if self.sticker_card.is_some() {
+            self.show_sticker_card(window);
+        }
+        if self.app.state.voice.active() || self.soundboard_shown.is_some() {
+            self.show_voice(window);
+        }
+        if self
+            .sidebar
+            .as_ref()
+            .is_some_and(|shown| !shown.shows(&self.app.state, window))
+        {
+            self.show_sidebar(window);
+        }
+        // Inline custom emoji glyphs: only restyle messages when a new glyph actually arrives.
+        let state = &self.app.state;
+        let added_glyph = custom_emoji::add(
+            state
+                .messages
+                .iter()
+                .chain(state.aside.iter().flat_map(|aside| aside.messages.iter()))
+                .flat_map(|message| &message.emoji)
+                .filter_map(|emoji| arrived(state, emoji)),
+        );
+        let usable = if self.emoji_word.is_some() {
+            self.app.emoji_sets()
+        } else {
+            Vec::new()
+        };
+        let state = &self.app.state;
+        let added_images = custom_emoji::add_images(
+            usable
+                .iter()
+                .flat_map(|set| &set.emoji)
+                .chain(state.messages.iter().flat_map(|message| &message.emoji))
+                .filter_map(|emoji| arrived(state, emoji)),
+        );
+        let picker = !window.get_react_item().is_empty() && self.show_arrived_emoji();
+        if added_images || picker {
+            if added_images && self.emoji_word.is_some() {
+                self.show_emoji_suggestions(window);
+            }
+            if !window.get_react_item().is_empty() {
+                self.fill_emoji_near_sight();
+                super::callbacks::want_shown_animations(self, window);
+            }
+        }
+        if !window.get_react_item().is_empty() {
+            super::callbacks::fill_picker_icons(self);
+        }
+        self.pictures_seen = self.app.state.picture_changes;
+        if added_glyph {
+            self.restyle = true;
+            self.aside_restyle = true;
+            let changes = Changes::read(self, window);
+            self.show_messages(window, &changes);
+            self.show_aside(window);
+        }
+        if self.app.visible_message_emoji().any(|emoji| emoji.animated) || self.emoji_card.is_some()
+        {
+            self.show_emoji_animations(window);
         }
     }
 
@@ -447,10 +766,7 @@ impl Adapter {
     }
 
     pub(super) fn refresh(&mut self, window: &YapfastWindow) {
-        refresh_avatar_sources(&self.app.state);
-        window
-            .global::<PictureStore>()
-            .set_revision(self.app.state.picture_changes as i32);
+        self.sync_picture_store(window);
         self.show_viewer(window);
         self.show_profile(window);
         window.set_can_go_back(self.app.state.can_go_back());
@@ -529,6 +845,7 @@ impl Adapter {
         }
         self.show_voice(window);
         self.show_video(window);
+        self.show_peek(window);
         let state = &self.app.state;
         if !exiting {
             if changes.selection {
@@ -994,6 +1311,55 @@ impl Adapter {
         }
         window.set_show_hidden_channels(state.show_hidden_channels);
         window.set_sync_discord_reads(state.sync_discord_reads);
+        #[cfg(feature = "discord")]
+        {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::hash::DefaultHasher::new();
+            state.discord_user.hash(&mut hasher);
+            state.discord_accounts.len().hash(&mut hasher);
+            for acct in &state.discord_accounts {
+                acct.id.hash(&mut hasher);
+                acct.name.hash(&mut hasher);
+                acct.username.hash(&mut hasher);
+                acct.avatar.hash(&mut hasher);
+            }
+            let sig = hasher.finish();
+            if self.saved_accounts_sig != sig {
+                self.saved_accounts_sig = sig;
+                let rows: Vec<SavedAccountRow> = state
+                    .discord_accounts
+                    .iter()
+                    .map(|acct| {
+                        let display = if acct.name.is_empty() {
+                            acct.username.as_str()
+                        } else {
+                            acct.name.as_str()
+                        };
+                        let picture_url = acct.avatar_url();
+                        SavedAccountRow {
+                            id: acct.id.as_str().into(),
+                            name: display.into(),
+                            username: acct.username.as_str().into(),
+                            initial: initial(display),
+                            tint: tint(display),
+                            picture_url: picture_url.into(),
+                            active: state.discord_user.as_deref() == Some(acct.id.as_str()),
+                        }
+                    })
+                    .collect();
+                update_model(&self.models.saved_accounts, rows);
+            }
+        }
+        window.set_manage_accounts_open(state.manage_accounts_open);
+        window.set_manage_accounts_adding(state.manage_accounts_adding);
+        window.set_switching_account(state.switching_account);
+        window.set_manage_accounts_error(
+            state
+                .manage_accounts_error
+                .as_deref()
+                .unwrap_or_default()
+                .into(),
+        );
     }
 
     /// The rail, the channel or DM list, and the friends and requests screens,
@@ -1111,7 +1477,11 @@ impl Adapter {
         update_model(&self.models.requests_spam, requests.spam);
         // The friends list, those around first; filtered by the screen's search.
         let friend_query = window.get_friend_filter().to_lowercase();
-        let in_voice = voice_places(state, &rooms_by_id);
+        let in_voice = if self.layout.hide_voice_activity {
+            HashMap::new()
+        } else {
+            voice_places(state, &rooms_by_id)
+        };
         let friend_rows: Vec<_> = state
             .friends
             .iter()
@@ -1256,7 +1626,27 @@ impl Adapter {
                 } else {
                     String::new()
                 };
-                let (detail, detail_emoji) = dm_detail(room);
+                let (mut detail, mut detail_emoji) = dm_detail(room);
+                let mut typing = false;
+                if direct
+                    && let Some(names) = state.typing.get(&room.id)
+                    && !names.is_empty()
+                {
+                    typing = true;
+                    detail_emoji = SharedString::default();
+                    detail = if room.person.is_some() {
+                        super::i18n::tr("typing...", "печатает...").into()
+                    } else if names.len() == 1 {
+                        if super::i18n::is_ru() {
+                            format!("{} печатает...", names[0]).into()
+                        } else {
+                            format!("{} is typing...", names[0]).into()
+                        }
+                    } else {
+                        super::i18n::tr("Several people typing...", "Несколько человек печатают...")
+                            .into()
+                    };
+                }
                 let voice = room
                     .person
                     .as_deref()
@@ -1367,6 +1757,7 @@ impl Adapter {
                             .collect();
                         ModelRc::new(VecModel::from(people))
                     },
+                    user_limit: i32::from(room.user_limit),
                     call: room.direct && !room.people.is_empty(),
                     // Discord sends the presence of friends and of those
                     // sharing a server; anyone else in a one-to-one DM shows
@@ -1379,6 +1770,7 @@ impl Adapter {
                     .into(),
                     detail,
                     detail_emoji,
+                    typing,
                     voice_room: voice.map_or("", |place| place.room).into(),
                     voice_channel: voice.map_or("", |place| place.channel).into(),
                     voice_server: voice.map_or("", |place| place.server).into(),
@@ -1462,7 +1854,7 @@ impl Adapter {
         }
         // A voice channel's people come as a new list each time; the one on
         // screen stays while they're the same, so its row counts as unchanged.
-        let rows = rows
+        let rows: Vec<RoomRow> = rows
             .into_iter()
             .enumerate()
             .map(|(index, mut row)| {
@@ -1474,6 +1866,32 @@ impl Adapter {
                 row
             })
             .collect();
+        let (mut first_unread, mut last_unread, mut first_mention, mut last_mention) =
+            (-1i32, -1i32, -1i32, -1i32);
+        if !direct {
+            for (idx, row) in rows.iter().enumerate() {
+                if row.hidden || row.selected {
+                    continue;
+                }
+                let i = idx as i32;
+                if !row.badge.is_empty() {
+                    if first_mention < 0 {
+                        first_mention = i;
+                    }
+                    last_mention = i;
+                }
+                if row.unread && !row.muted {
+                    if first_unread < 0 {
+                        first_unread = i;
+                    }
+                    last_unread = i;
+                }
+            }
+        }
+        window.set_sidebar_first_unread(first_unread);
+        window.set_sidebar_last_unread(last_unread);
+        window.set_sidebar_first_mention(first_mention);
+        window.set_sidebar_last_mention(last_mention);
         update_model(&self.models.rooms, rows);
         self.places = places;
         // What's being dragged keeps going, at its new place.
@@ -1630,15 +2048,7 @@ impl Adapter {
                 .discord_online
                 .then_some(state.discord_presence_preview.sent.as_deref())
                 .flatten()
-                .filter(|sent| {
-                    !state.preview
-                        && state.discord_show_game
-                        && (self.activity_manager.activity_enabled(&sent.name)
-                            || self
-                                .published_custom_activity
-                                .as_ref()
-                                .is_some_and(|c| c.name == *sent.name))
-                })
+                .filter(|_| !state.preview && state.discord_show_game)
         });
         #[cfg(not(feature = "discord"))]
         let sent_activity: Option<Option<&()>> = None;
@@ -1734,10 +2144,18 @@ impl Adapter {
             tracing::debug!(target: "yapfast_startup", visible = connecting, "desktop Discord connection notice");
         }
         window.set_notice(notice.into());
+        let restriction = state
+            .account_restriction
+            .as_ref()
+            .filter(|_| !state.account_restriction_dismissed)
+            .map(|r| format_account_restriction(r, self.layout.twelve_hour_clock))
+            .unwrap_or_default();
+        window.set_account_restriction(restriction.into());
         games::refresh_game_activity_ui(self, window);
     }
 
     pub(super) fn refresh_own_activity(&mut self, window: &YapfastWindow) {
+        self.members_shown = None;
         self.show_account(window);
         self.show_profile(window);
         self.show_editor_activity(window);
@@ -1918,7 +2336,7 @@ impl Adapter {
                 avatar: person.avatar.as_str().into(),
                 initial: initial(&person.name),
                 tint: tint(&person.name),
-                removable: !shown.poll && (person.me || shown.can_remove),
+                removable: !shown.poll && !shown.timed_out && (person.me || shown.can_remove),
             })
             .collect();
         update_model(&self.models.reactor_rows, rows);
@@ -2298,6 +2716,19 @@ impl Adapter {
         window.set_members_available(state.lists_members());
         self.show_member_counts(window);
         window.set_room_id(state.selected.as_deref().unwrap_or_default().into());
+        window.set_room_locked(room.is_some_and(|room| room.locked));
+        let locked_roles_text =
+            if room.is_some_and(|room| room.locked) && !state.locked_roles.is_empty() {
+                state
+                    .locked_roles
+                    .iter()
+                    .map(|role| format!("@{role}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                String::new()
+            };
+        window.set_locked_roles_text(locked_roles_text.into());
         window.set_room_muted(room.is_some_and(|room| room.muted));
         window.set_can_notify(state.selected.as_deref().is_some_and(|id| {
             state
@@ -2473,170 +2904,179 @@ impl Adapter {
         let state = &self.app.state;
         let role_colors = self.layout.role_colors_everywhere;
         let cosmetics = state.cosmetics;
-        // In a server, names show their style's font alone.
-        let in_server = name_style::in_server(state.selected.as_deref());
         let now = yapfast_core::clock::now_ms();
-        let members = match &state.members {
-            Some(Ok(members)) => members.as_slice(),
-            _ => &[],
-        };
-        // Discord shows the panel in a server's channels, but not its forums.
-        let in_channel = state
-            .selected_room()
-            .filter(|room| !room.direct && !room.forum);
-        update_model(
-            &self.models.roster_activity,
-            match in_channel {
-                Some(room) => activity_panel(state, &room.id, members, now, role_colors),
-                None => Vec::new(),
-            },
-        );
-        let owner = state
-            .selected
-            .as_deref()
-            .and_then(|room| self.app.server_owner(room));
-        window.set_roster_note(
-            match &state.members {
-                None => super::i18n::tr("Loading members...", "Загрузка участников..."),
-                Some(Err(error)) => *error,
-                Some(Ok(members)) if members.is_empty() => super::i18n::tr(
-                    "No one else has joined yet.",
-                    "Пока больше никто не присоединился.",
-                ),
-                Some(Ok(_)) => "",
-            }
-            .into(),
-        );
-        update_model(
-            &self.models.roster,
-            members
-                .iter()
-                .enumerate()
-                .map(|(index, member)| {
-                    let activities = &*member.activities;
-                    let line = member.activity.as_deref();
-                    #[cfg(feature = "discord")]
-                    let filtered;
-                    #[cfg(feature = "discord")]
-                    let fallback;
-                    #[cfg(feature = "discord")]
-                    let (activities, line) = if state.discord_user.as_deref()
-                        == Some(member.id.as_str())
-                    {
-                        filtered = activities
-                            .iter()
-                            .filter(|activity| {
-                                state.discord_show_game
-                                    && activity.eligible_for_own_presence()
-                                    && self.activity_manager.activity_enabled(&activity.name)
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        let line = if line.is_some_and(|line| {
-                            profile::names_an_activity(line, &member.activities)
-                        }) {
-                            fallback = filtered.iter().find_map(yapfast_core::chat::Activity::line);
-                            fallback.as_deref()
+        let key = MembersShown::of(state, role_colors, now / 60_000);
+        if self.members_shown.as_ref() != Some(&key) {
+            self.members_shown = Some(key);
+            // In a server, names show their style's font alone.
+            let in_server = name_style::in_server(state.selected.as_deref());
+            let members = match &state.members {
+                Some(Ok(members)) => members.as_slice(),
+                _ => &[],
+            };
+            // Discord shows the panel in a server's channels, but not its forums.
+            let in_channel = state
+                .selected_room()
+                .filter(|room| !room.direct && !room.forum);
+            update_model(
+                &self.models.roster_activity,
+                match in_channel {
+                    Some(room) => activity_panel(state, &room.id, members, now, role_colors),
+                    None => Vec::new(),
+                },
+            );
+            let owner = state
+                .selected
+                .as_deref()
+                .and_then(|room| self.app.server_owner(room));
+            window.set_roster_note(
+                match &state.members {
+                    None => super::i18n::tr("Loading members...", "Загрузка участников..."),
+                    Some(Err(error)) => *error,
+                    Some(Ok(members)) if members.is_empty() => super::i18n::tr(
+                        "No one else has joined yet.",
+                        "Пока больше никто не присоединился.",
+                    ),
+                    Some(Ok(_)) => "",
+                }
+                .into(),
+            );
+            update_model(
+                &self.models.roster,
+                members
+                    .iter()
+                    .enumerate()
+                    .map(|(index, member)| {
+                        let activities = &*member.activities;
+                        let line = member.activity.as_deref();
+                        #[cfg(feature = "discord")]
+                        let own_confirmed: Vec<
+                            yapfast_core::chat::Activity,
+                        >;
+                        #[cfg(feature = "discord")]
+                        let fallback;
+                        #[cfg(feature = "discord")]
+                        let (activities, line) = if state.discord_linked
+                            && state.discord_user.as_deref() == Some(member.id.as_str())
+                        {
+                            own_confirmed = (state.discord_online && state.discord_show_game)
+                                .then_some(state.discord_presence_preview.sent.as_deref())
+                                .flatten()
+                                .cloned()
+                                .into_iter()
+                                .collect();
+                            let line = if line.is_none()
+                                || line.is_some_and(|line| {
+                                    profile::names_an_activity(line, &member.activities)
+                                }) {
+                                fallback = own_confirmed
+                                    .iter()
+                                    .find_map(yapfast_core::chat::Activity::line);
+                                fallback.as_deref()
+                            } else {
+                                line
+                            };
+                            (own_confirmed.as_slice(), line)
                         } else {
-                            line
+                            (activities, line)
                         };
-                        (filtered.as_slice(), line)
-                    } else {
-                        (activities, line)
-                    };
-                    let (activity_icon, activity_bullet, named) = subline(activities, line);
-                    let (activity, activity_emoji) = activity_line(named.as_deref().or(line));
-                    MemberRow {
-                        activity_icon,
-                        activity_bullet,
-                        id: member.id.clone().into(),
-                        name: member.name.clone().into(),
-                        initial: initial(&member.name),
-                        tint: tint(&member.name),
-                        picture: slint::Image::default(),
-                        picture_url: member.avatar.as_deref().unwrap_or_default().into(),
-                        group_icon: member.group_icon.as_deref().unwrap_or_default().into(),
-                        role_icon: member.role_icon.as_deref().unwrap_or_default().into(),
-                        tag: tag_text(cosmetics.tag(member.tag.as_ref())),
-                        tag_badge: tag_badge(cosmetics.tag(member.tag.as_ref())),
-                        decoration_url: cosmetics
-                            .decoration(member.decoration.as_deref())
-                            .unwrap_or_default()
-                            .into(),
-                        name_style: name_style::font_only_in(
-                            in_server,
-                            name_style::row(cosmetics.style(member.style.as_deref()), &member.name),
-                        ),
-                        nameplate_url: member
-                            .nameplate
-                            .as_ref()
-                            .filter(|_| !state.hide_nameplates)
-                            .map(|plate| &*plate.picture)
-                            .unwrap_or_default()
-                            .into(),
-                        nameplate_color: role_color(
-                            member
+                        let (activity_icon, activity_bullet, named) = subline(activities, line);
+                        let (activity, activity_emoji) = activity_line(named.as_deref().or(line));
+                        MemberRow {
+                            activity_icon,
+                            activity_bullet,
+                            id: member.id.clone().into(),
+                            name: member.name.clone().into(),
+                            initial: initial(&member.name),
+                            tint: tint(&member.name),
+                            picture: slint::Image::default(),
+                            picture_url: member.avatar.as_deref().unwrap_or_default().into(),
+                            group_icon: member.group_icon.as_deref().unwrap_or_default().into(),
+                            role_icon: member.role_icon.as_deref().unwrap_or_default().into(),
+                            tag: tag_text(cosmetics.tag(member.tag.as_ref())),
+                            tag_badge: tag_badge(cosmetics.tag(member.tag.as_ref())),
+                            decoration_url: cosmetics
+                                .decoration(member.decoration.as_deref())
+                                .unwrap_or_default()
+                                .into(),
+                            name_style: name_style::font_only_in(
+                                in_server,
+                                name_style::row(
+                                    cosmetics.style(member.style.as_deref()),
+                                    &member.name,
+                                ),
+                            ),
+                            nameplate_url: member
                                 .nameplate
                                 .as_ref()
-                                .and_then(|plate| Some(plate.colors?[0])),
-                        ),
-                        nameplate_light: role_color(
-                            member
-                                .nameplate
-                                .as_ref()
-                                .and_then(|plate| Some(plate.colors?[1])),
-                        ),
-                        timed_out: member.timed_out_until.is_some_and(|until| until > now),
-                        bot: member.bot,
-                        owner: owner.as_deref() == Some(member.id.as_str()),
-                        boosting: member
-                            .boosting_since
-                            .map(|since| {
-                                format!(
-                                    "{} {}",
-                                    super::i18n::tr("Server boosting since", "Бустит сервер с"),
-                                    yapfast_core::clock::day(since / 1000)
-                                )
-                            })
-                            .unwrap_or_default()
-                            .into(),
-                        presence: presence_name(member.presence).into(),
-                        color: if role_colors {
-                            role_color(member.color)
-                        } else {
-                            Default::default()
-                        },
-                        has_color: role_colors && member.color.is_some(),
-                        // One line under the name, as Discord shows it.
-                        activity,
-                        activity_emoji,
-                        // Discord names its groups; Matrix members group by role.
-                        heading: if let Some(group) = &member.group {
-                            if index == 0 || members[index - 1].group.as_ref() != Some(group) {
-                                localize_member_group(group)
+                                .filter(|_| !state.hide_nameplates)
+                                .map(|plate| &*plate.picture)
+                                .unwrap_or_default()
+                                .into(),
+                            nameplate_color: role_color(
+                                member
+                                    .nameplate
+                                    .as_ref()
+                                    .and_then(|plate| Some(plate.colors?[0])),
+                            ),
+                            nameplate_light: role_color(
+                                member
+                                    .nameplate
+                                    .as_ref()
+                                    .and_then(|plate| Some(plate.colors?[1])),
+                            ),
+                            timed_out: member.timed_out_until.is_some_and(|until| until > now),
+                            bot: member.bot,
+                            owner: owner.as_deref() == Some(member.id.as_str()),
+                            boosting: member
+                                .boosting_since
+                                .map(|since| {
+                                    format!(
+                                        "{} {}",
+                                        super::i18n::tr("Server boosting since", "Бустит сервер с"),
+                                        yapfast_core::clock::day(since / 1000)
+                                    )
+                                })
+                                .unwrap_or_default()
+                                .into(),
+                            presence: presence_name(member.presence).into(),
+                            color: if role_colors {
+                                role_color(member.color)
+                            } else {
+                                Default::default()
+                            },
+                            has_color: role_colors && member.color.is_some(),
+                            // One line under the name, as Discord shows it.
+                            activity,
+                            activity_emoji,
+                            // Discord names its groups; Matrix members group by role.
+                            heading: if let Some(group) = &member.group {
+                                if index == 0 || members[index - 1].group.as_ref() != Some(group) {
+                                    localize_member_group(group)
+                                } else {
+                                    SharedString::default()
+                                }
+                            } else if index == 0 || members[index - 1].role != member.role {
+                                let count = members
+                                    .iter()
+                                    .filter(|other| other.role == member.role)
+                                    .count();
+                                let role = match member.role {
+                                    Role::Admin => super::i18n::tr("Admins", "Администраторы"),
+                                    Role::Moderator => super::i18n::tr("Moderators", "Модераторы"),
+                                    Role::Member => super::i18n::tr("Members", "Участники"),
+                                };
+                                format!("{role} — {count}").into()
                             } else {
                                 SharedString::default()
-                            }
-                        } else if index == 0 || members[index - 1].role != member.role {
-                            let count = members
-                                .iter()
-                                .filter(|other| other.role == member.role)
-                                .count();
-                            let role = match member.role {
-                                Role::Admin => super::i18n::tr("Admins", "Администраторы"),
-                                Role::Moderator => super::i18n::tr("Moderators", "Модераторы"),
-                                Role::Member => super::i18n::tr("Members", "Участники"),
-                            };
-                            format!("{role} — {count}").into()
-                        } else {
-                            SharedString::default()
-                        },
-                    }
-                })
-                .collect(),
-        );
+                            },
+                        }
+                    })
+                    .collect(),
+            );
+            self.show_member_counts(window);
+        }
         let scale = window.window().scale_factor();
-        self.show_member_counts(window);
         update_model(
             &self.models.bar_reactions,
             emoji::with_pictures(
@@ -3372,6 +3812,9 @@ impl Adapter {
             }
             return;
         };
+        if !window.get_profile_editor_open() {
+            name_style::ensure_all_fonts_loaded();
+        }
         window.set_profile_editor_open(true);
         let main = editor.main();
         let fallback = editor.profile.as_ref().map(|profile| &profile.fallback);
@@ -4277,11 +4720,25 @@ impl Adapter {
             Some(Compose::Reply { ping: true, .. })
         ));
         window.set_aside_compose_label(match state.aside_compose() {
-            Some(Compose::Reply { author, body, .. }) => format!(
-                "{} {author}: {body}",
-                super::i18n::tr("Replying to", "Ответ для")
-            )
-            .into(),
+            Some(Compose::Reply {
+                author,
+                body,
+                attachment,
+                ..
+            }) => {
+                let snippet = if body.trim().is_empty()
+                    && *attachment != yapfast_core::chat::ReplyAttachment::None
+                {
+                    super::messages::reply_attachment_fallback(*attachment)
+                } else {
+                    body.as_str()
+                };
+                format!(
+                    "{} {author}: {snippet}",
+                    super::i18n::tr("Replying to", "Ответ для")
+                )
+                .into()
+            }
             Some(Compose::Edit { .. }) => {
                 super::i18n::tr("Editing your message", "Редактирование сообщения").into()
             }
@@ -4450,11 +4907,25 @@ impl Adapter {
             Some(Compose::Reply { ping: true, .. })
         ));
         window.set_compose_label(match state.compose() {
-            Some(Compose::Reply { author, body, .. }) => format!(
-                "{} {author}: {body}",
-                super::i18n::tr("Replying to", "Ответ для")
-            )
-            .into(),
+            Some(Compose::Reply {
+                author,
+                body,
+                attachment,
+                ..
+            }) => {
+                let snippet = if body.trim().is_empty()
+                    && *attachment != yapfast_core::chat::ReplyAttachment::None
+                {
+                    super::messages::reply_attachment_fallback(*attachment)
+                } else {
+                    body.as_str()
+                };
+                format!(
+                    "{} {author}: {snippet}",
+                    super::i18n::tr("Replying to", "Ответ для")
+                )
+                .into()
+            }
             Some(Compose::Edit { .. }) => {
                 super::i18n::tr("Editing your message", "Редактирование сообщения").into()
             }
@@ -4541,6 +5012,13 @@ impl Adapter {
             && discord_room
             && room.is_some_and(|room| !room.request && (room.read_only || room.locked));
         window.set_composer_locked(no_permission);
+        let composer_error = state
+            .composer_error
+            .as_ref()
+            .filter(|(id, _)| state.selected.as_ref() == Some(id))
+            .map(|(_, reason)| reason.as_str())
+            .unwrap_or_default();
+        window.set_composer_error(composer_error.into());
         window.set_composer_locked_text(
             super::i18n::tr(
                 "You do not have permission to send messages in this channel.",
@@ -4709,7 +5187,7 @@ impl Adapter {
         let restyle = std::mem::take(&mut self.restyle);
         // The thread beside builds its rows again with the timeline's.
         self.aside_restyle |= restyle;
-        if messages_changed || selection_changed || reset || pictures_arrived || restyle {
+        if messages_changed || selection_changed || reset || restyle {
             if selection_changed || reset {
                 window.set_react_item(SharedString::default());
                 window.invoke_clear_message_hover();
@@ -4961,6 +5439,7 @@ impl Adapter {
             .then(|| state.voice.room.clone())
             .flatten();
         self.time_call(window, timed.as_deref());
+        self.sync_solo_dm_leave(window);
         let state = &self.app.state;
         let room = state.selected_room();
         let voice = &state.voice;
@@ -5427,6 +5906,16 @@ impl Adapter {
                             watched_index,
                             unwatched_index,
                             stream_status,
+                            stream_stats: if self.layout.show_stream_stats {
+                                voice
+                                    .watch_stats
+                                    .get(&person.id)
+                                    .map(voice::WatchStats::format_label)
+                                    .unwrap_or_default()
+                                    .into()
+                            } else {
+                                SharedString::default()
+                            },
                             stream_ready,
                         }
                     })
@@ -6746,15 +7235,43 @@ impl Adapter {
         window.set_search_placeholder(
             format!("{} {looks_in}", super::i18n::tr("Search", "Поиск в")).into(),
         );
+        let total_pages = search.map_or(0, Search::total_pages);
+        let current_page = search.map_or(1, |s| s.page.max(1));
         window.set_search_open(search.is_some());
         window.set_search_loading(search.is_some_and(|search| search.loading));
         window.set_search_more(search.is_some_and(Search::more));
         window
             .set_search_total(search.map_or(0, |search| search.total.min(i32::MAX as u32) as i32));
+        window.set_search_page(current_page.min(i32::MAX as u32) as i32);
+        window.set_search_total_pages(total_pages.min(i32::MAX as u32) as i32);
+        window.set_search_page_revision(search.map_or(0, |s| s.page_revision));
         window.set_search_generation(search.map_or(0, |s| (s.generation & 0x7fff_ffff) as i32));
         window.set_search_scope_label(search.map_or("", |s| s.place_label.as_str()).into());
         window.set_search_scope_differs(search.is_some() && !in_current);
         window.set_search_current_place_label(current_place_label.into());
+        let page_buttons: Vec<SearchPageButton> = search
+            .map(|search| {
+                search
+                    .page_window()
+                    .into_iter()
+                    .map(|entry| match entry {
+                        Some(p) => SearchPageButton {
+                            page: p as i32,
+                            label: p.to_string().into(),
+                            current: p == search.page,
+                            ellipsis: false,
+                        },
+                        None => SearchPageButton {
+                            page: 0,
+                            label: "…".into(),
+                            current: false,
+                            ellipsis: true,
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        update_model(&self.models.search_pages, page_buttons);
         window.set_search_heading(
             match search {
                 Some(search) if search.results.is_empty() && search.loading => {
@@ -6765,7 +7282,7 @@ impl Adapter {
                 }
                 Some(Search { total: 1, .. }) => super::i18n::tr("1 Result", "1 результат").into(),
                 Some(search) => {
-                    if super::i18n::is_ru() {
+                    let base = if super::i18n::is_ru() {
                         format!(
                             "{} {}",
                             search.total,
@@ -6778,6 +7295,15 @@ impl Adapter {
                         )
                     } else {
                         format!("{} Results", search.total)
+                    };
+                    if total_pages > 1 {
+                        if super::i18n::is_ru() {
+                            format!("{base} · Стр. {current_page} / {total_pages}")
+                        } else {
+                            format!("{base} · Page {current_page} / {total_pages}")
+                        }
+                    } else {
+                        base
                     }
                 }
                 None => String::new(),
@@ -6809,6 +7335,7 @@ impl Adapter {
         show_hits(
             &self.models.search_results,
             &mut self.search_shown_gen,
+            &mut self.search_shown_page_rev,
             &mut self.search_row_sigs,
             state,
             search,
@@ -6818,28 +7345,33 @@ impl Adapter {
             &self.revealed,
             self.restyle,
         );
-        window.set_search_jump_hint(search.map_or("", |search| search.jump_hint.as_str()).into());
-        window.set_search_jump_index(
-            search
-                .and_then(|search| {
-                    search
-                        .jump_to
-                        .filter(|number| *number as usize <= search.results.len())
-                        .map(|number| (number - 1) as i32)
-                })
-                .unwrap_or(-1),
-        );
+        let jump_hint = search.map_or_else(String::new, |search| {
+            if search.jump_hint.is_empty() || !super::i18n::is_ru() {
+                search.jump_hint.clone()
+            } else if let Some(rest) = search.jump_hint.strip_prefix("Enter a page from 1 to ") {
+                format!("Введите страницу от 1 до {rest}")
+            } else if let Some(rest) = search
+                .jump_hint
+                .strip_prefix("Discord supports pages 1 to ")
+            {
+                format!("Discord поддерживает страницы от 1 до {rest}")
+            } else {
+                search.jump_hint.clone()
+            }
+        });
+        window.set_search_jump_hint(jump_hint.into());
         window.set_search_jump_revision(search.map_or(0, |search| search.jump_revision));
 
         if let Some(search) = self.app.state.search_shown() {
             if !search.results.is_empty()
-                && self
-                    .search_viewport_sent
-                    .is_none_or(|(gen_id, _, _)| gen_id != search.generation)
+                && self.search_viewport_sent.is_none_or(|(gen_id, rev, _, _)| {
+                    gen_id != search.generation || rev != search.page_revision
+                })
             {
                 let gen_id = search.generation;
+                let rev = search.page_revision;
                 let initial_end = search.results.len().min(8);
-                self.search_viewport_sent = Some((gen_id, 0, initial_end));
+                self.search_viewport_sent = Some((gen_id, rev, 0, initial_end));
                 let effects = self.app.dispatch(Action::SearchViewport {
                     start: 0,
                     end: initial_end,
@@ -6978,6 +7510,7 @@ pub(super) fn span(seconds: u32) -> String {
 fn show_hits(
     model: &VecModel<FoundRow>,
     shown_gen: &mut u64,
+    shown_page_rev: &mut i32,
     row_sigs: &mut Vec<(String, u64)>,
     state: &AppState,
     search: Option<&Search>,
@@ -6989,6 +7522,7 @@ fn show_hits(
 ) {
     let Some(search) = search.filter(|search| !search.results.is_empty()) else {
         *shown_gen = 0;
+        *shown_page_rev = -1;
         row_sigs.clear();
         if model.row_count() > 0 {
             model.set_vec(Vec::new());
@@ -6997,9 +7531,11 @@ fn show_hits(
     };
     let hits = &search.results;
     let generation = search.generation;
+    let page_rev = search.page_revision;
     let query = Some(search.query.as_str());
-    if *shown_gen != generation {
+    if *shown_gen != generation || *shown_page_rev != page_rev {
         *shown_gen = generation;
+        *shown_page_rev = page_rev;
         row_sigs.clear();
         if model.row_count() > 0 {
             model.set_vec(Vec::new());

@@ -1183,6 +1183,7 @@ async fn room_index(client: &Client) -> RoomIndex {
             voice: room.is_call(),
             encrypted: room.encryption_state().is_encrypted(),
             members: room.joined_members_count(),
+            user_limit: 0,
             // Counted on this device from read receipts. For a room that isn't open,
             // sync often delivers only the newest event, so this shows that something
             // is unread rather than how much; encrypted mentions are found the same way.
@@ -2054,12 +2055,27 @@ async fn publish_timeline(
                         message.mentions_me = matches!(&content.kind,
                             MsgLikeKind::Message(text) if own.as_deref().is_some_and(|own| calls_by_name(text, own)));
                     }
+                    let attachment = match &embedded.content {
+                        TimelineItemContent::MsgLike(like) => match &like.kind {
+                            MsgLikeKind::Message(msg) => match msg.msgtype() {
+                                MessageType::Image(_) => crate::chat::ReplyAttachment::Image,
+                                MessageType::Video(_) => crate::chat::ReplyAttachment::Video,
+                                MessageType::Audio(_) => crate::chat::ReplyAttachment::Audio,
+                                MessageType::File(_) => crate::chat::ReplyAttachment::File,
+                                _ => crate::chat::ReplyAttachment::None,
+                            },
+                            MsgLikeKind::Sticker(_) => crate::chat::ReplyAttachment::Sticker,
+                            _ => crate::chat::ReplyAttachment::None,
+                        },
+                        _ => crate::chat::ReplyAttachment::None,
+                    };
                     Reply {
                         author: display_name(&embedded.sender, &embedded.sender_profile),
                         avatar: None,
                         body: summary(&embedded.content),
                         item,
                         color: None,
+                        attachment,
                     }
                 }
                 TimelineDetails::Error(_) => Reply {
@@ -2068,6 +2084,7 @@ async fn publish_timeline(
                     body: "The original message could not be loaded.".into(),
                     item,
                     color: None,
+                    attachment: crate::chat::ReplyAttachment::None,
                 },
                 _ => {
                     if open.requested.insert(reply.event_id.to_string()) {
@@ -2084,6 +2101,7 @@ async fn publish_timeline(
                         body: "Loading the original message...".into(),
                         item,
                         color: None,
+                        attachment: crate::chat::ReplyAttachment::None,
                     }
                 }
             });

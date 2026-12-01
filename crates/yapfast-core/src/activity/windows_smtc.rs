@@ -823,10 +823,10 @@ pub mod winrt {
                     if current.is_none()
                         && matches!(prior_source.as_str(), "SoundCloud" | "WebView2")
                     {
-                        // A track switch can briefly remove the session from Windows.
-                        let deadline = soundcloud_gap.get_or_insert_with(|| {
-                            received + std::time::Duration::from_millis(250)
-                        });
+                        // A track switch can briefly remove the session from Windows;
+                        // bridge only the immediate WinRT remove+add pair without quarter-second lag.
+                        let deadline = soundcloud_gap
+                            .get_or_insert_with(|| received + std::time::Duration::from_millis(40));
                         if received < *deadline {
                             continue;
                         }
@@ -1033,6 +1033,7 @@ pub mod winrt {
                         .unwrap_or_default()
                         .as_millis() as u64;
                     tracing::debug!(target: "yapfast_media", events, paused = was_paused,
+                        track_changed, duration_ms = state.duration_ms,
                         position_ms = state.position_ms, elapsed_ms = received.elapsed().as_millis() as u64,
                         published_at_ms, "SMTC state published");
                 }

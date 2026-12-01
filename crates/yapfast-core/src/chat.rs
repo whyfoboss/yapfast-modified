@@ -71,6 +71,8 @@ pub struct ChatRoom {
     pub voice: bool,
     pub encrypted: bool,
     pub members: u64,
+    /// Voice channel member cap, as Discord's `user_limit` says; 0 for unlimited.
+    pub user_limit: u16,
     pub unread: u64,
     pub mentions: u64,
     /// Muted in the network's notification settings: a Discord DM.
@@ -1218,6 +1220,65 @@ pub enum Delivery {
     Failed,
 }
 
+/// Attachment or media kind carried by the quoted original message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReplyAttachment {
+    #[default]
+    None,
+    Image,
+    Video,
+    Audio,
+    File,
+    Sticker,
+}
+
+/// Infers the media kind of an already-rendered message when replying to it.
+pub fn reply_attachment_of_message(message: &ChatMessage) -> ReplyAttachment {
+    if !message.attachments.is_empty() {
+        let mut best = ReplyAttachment::File;
+        for att in &message.attachments {
+            if att.placement == Placement::Sticker {
+                return ReplyAttachment::Sticker;
+            }
+            let kind = if att.voice_ms.is_some() {
+                ReplyAttachment::Audio
+            } else if att.video {
+                ReplyAttachment::Video
+            } else if att.image {
+                return ReplyAttachment::Image;
+            } else {
+                let ext = att
+                    .name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                match ext.as_str() {
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "svg" => {
+                        ReplyAttachment::Image
+                    }
+                    "mp4" | "webm" | "mov" | "mkv" | "avi" | "m4v" => ReplyAttachment::Video,
+                    "mp3" | "ogg" | "opus" | "wav" | "flac" | "m4a" | "aac" => {
+                        ReplyAttachment::Audio
+                    }
+                    _ => ReplyAttachment::File,
+                }
+            };
+            if kind == ReplyAttachment::Image {
+                return ReplyAttachment::Image;
+            }
+            if best == ReplyAttachment::File {
+                best = kind;
+            }
+        }
+        return best;
+    }
+    if !message.embeds.is_empty() {
+        return ReplyAttachment::File;
+    }
+    ReplyAttachment::None
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reply {
     pub author: String,
@@ -1229,6 +1290,8 @@ pub struct Reply {
     pub item: Option<String>,
     /// The author's role colour, where the network gives one.
     pub color: Option<u32>,
+    /// Media/attachment kind carried by the original message.
+    pub attachment: ReplyAttachment,
 }
 
 /// Who used which Discord app command a message answers, as the line
@@ -1783,6 +1846,31 @@ pub struct Attachment {
     pub description: Option<String>,
 }
 
+/// Largest audio attachment allowed for inline playback (50 MiB).
+pub const MAX_AUDIO_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Whether a filename has an extension supported by the inline audio player.
+pub fn is_playable_audio(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "ogg" | "wav" | "flac" | "opus" | "m4a"
+    )
+}
+
+impl Attachment {
+    /// Playable audio file attachment (distinct from Discord voice notes).
+    pub fn is_audio(&self) -> bool {
+        self.voice_ms.is_none()
+            && !self.video
+            && !self.image
+            && is_playable_audio(&self.name)
+            && self.size.is_none_or(|size| size <= MAX_AUDIO_BYTES)
+    }
+}
+
 /// What [`Command::Video`] tells the video playing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VideoCommand {
@@ -2016,6 +2104,11 @@ pub struct ChatMessage {
     /// while it's new; see [`Self::highlighted`].
     pub replies_to_me: bool,
     pub delivery: Delivery,
+    /// Specific reason why sending failed (e.g. AutoMod, 40004 restriction, slowmode).
+    pub delivery_error: Option<String>,
+    /// When the author's Discord timeout ends, in Unix milliseconds, for an
+    /// account that may time them out (Moderate Members + outranks them).
+    pub author_timed_out_until: Option<u64>,
     pub reply: Option<Reply>,
     pub reactions: Vec<Reaction>,
     /// Files and images, in the order the sender attached them, then the
@@ -2161,6 +2254,23 @@ pub fn first_new(messages: &[Arc<ChatMessage>], seen: Option<&str>) -> usize {
             .map(|at| at + 1),
     }
     .unwrap_or(messages.len())
+}
+
+/// Account-level safety notice or messaging restriction reported by Discord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestrictionKind {
+    UrgentSystemMessage,
+    Quarantined,
+    LimitedAccess,
+    VerificationRequired,
+    Suspended,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountRestriction {
+    pub kind: RestrictionKind,
+    pub reason: Option<String>,
+    pub expires_at_ms: Option<u64>,
 }
 
 /// How loading history ended.
@@ -2893,6 +3003,12 @@ pub enum DiscordCommand {
     Pins {
         room: String,
     },
+    /// Read-only preview of a server text channel's latest few messages
+    /// (Alt-hover Peek). Never calls `view` or `mark_read`.
+    PeekHistory {
+        room: String,
+        request: u64,
+    },
     /// A page of a Discord server channel's threads, by its room id, as its
     /// list of threads shows them: the archived ones from the `offset`th,
     /// or with a `query`, those of any kind whose name it finds.
@@ -2943,6 +3059,7 @@ pub enum DiscordCommand {
         place: String,
         query: String,
         bindings: Vec<SearchUserBinding>,
+        generation: u64,
         request: u64,
         offset: u32,
     },
@@ -3191,6 +3308,17 @@ pub enum DiscordCommand {
     },
     /// Connect the Discord account that was just linked.
     Start,
+    /// Switch active Discord account to `user_id`, tagging events with `generation`.
+    SwitchAccount {
+        user_id: String,
+        generation: u64,
+    },
+    /// Remove a saved Discord account (`user_id`), logging it out and switching
+    /// to another saved account if one remains.
+    RemoveAccount {
+        user_id: String,
+        generation: u64,
+    },
     /// Forget the linked Discord account on this device, ending its session
     /// on Discord; [`Event::DiscordUnlinked`] follows.
     Unlink,
@@ -4279,10 +4407,42 @@ pub enum Event {
     JoinSoundSet(Result<(), String>),
     /// [`DiscordCommand::Unlink`] forgot the account.
     DiscordUnlinked,
+    /// Discord event scoped to a specific session generation so stale events
+    /// from a previous account are ignored after switching.
+    #[cfg(feature = "discord")]
+    DiscordScoped {
+        generation: u64,
+        event: Box<Event>,
+    },
+    /// Current list of saved Discord accounts and the active user ID.
+    #[cfg(feature = "discord")]
+    DiscordAccounts {
+        accounts: Vec<yapfast_discord::token::SavedAccount>,
+        active: Option<String>,
+    },
+    /// Active Discord account switched (or re-bound after removing the old active).
+    #[cfg(feature = "discord")]
+    DiscordSwitched {
+        generation: u64,
+        active: Option<String>,
+        accounts: Vec<yapfast_discord::token::SavedAccount>,
+    },
+    /// Switching Discord accounts failed without replacing the active session.
+    #[cfg(feature = "discord")]
+    DiscordSwitchFailed {
+        error: String,
+    },
     /// [`DiscordCommand::Pins`]'s messages, the latest pinned first, or why
     /// they didn't come.
     Pins {
         room: String,
+        result: Result<Vec<ChatMessage>, String>,
+    },
+    /// Read-only result of [`DiscordCommand::PeekHistory`]: newest few messages
+    /// in chronological order, without marking the channel read.
+    PeekHistory {
+        room: String,
+        request: u64,
         result: Result<Vec<ChatMessage>, String>,
     },
     /// [`DiscordCommand::StartThread`]'s thread, by room id, in the channel
@@ -4676,6 +4836,14 @@ pub enum Event {
         room: String,
         body: String,
         result: Result<(), &'static str>,
+    },
+    /// Discord refused a message after optimistic queuing; keeps text and staged files.
+    SendRefused {
+        room: String,
+        body: String,
+        files: Vec<OutgoingFile>,
+        reason: String,
+        code: Option<u64>,
     },
     EditResult {
         room: String,
@@ -5254,6 +5422,8 @@ enum Wake {
     Matrix(crate::matrix_chat::Wake),
     #[cfg(feature = "discord")]
     Discord(crate::discord_text::Wake),
+    #[cfg(feature = "discord")]
+    DiscordEvent(Event),
 }
 
 pub async fn run(
@@ -5274,10 +5444,19 @@ pub async fn run(
     // Discord connects when this device has a linked account; see docs/discord/README.md.
     // Why a linked account isn't running answers the commands that need it.
     #[cfg(feature = "discord")]
-    let (mut discord, mut discord_error) = match crate::discord_text::Chat::start() {
-        Ok(discord) => (discord, None),
-        Err(error) => (None, Some(discord_failed(&error))),
+    let (mut discord, mut discord_error) = {
+        yapfast_discord::cache::set_account(yapfast_discord::token::active_account().as_deref());
+        match crate::discord_text::Chat::start() {
+            Ok(discord) => (discord, None),
+            Err(error) => (None, Some(discord_failed(&error))),
+        }
     };
+    #[cfg(feature = "discord")]
+    let mut discord_gen: u64 = 1;
+    #[cfg(feature = "discord")]
+    let mut migrated_legacy = false;
+    #[cfg(feature = "discord")]
+    let (mut discord_tx, mut discord_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
     // Voice reaches Discord through this, so linking and unlinking reach it too.
     #[cfg(feature = "discord")]
     let linked =
@@ -5325,8 +5504,14 @@ pub async fn run(
     #[cfg(feature = "matrix")]
     let mut matrix = crate::matrix_chat::Matrix::connect(session, &events).await;
     #[cfg(feature = "discord")]
-    if let Some(error) = &discord_error {
-        let _ = events.send(Event::Error(error.clone()));
+    {
+        if let Some(error) = &discord_error {
+            let _ = events.send(Event::Error(error.clone()));
+        }
+        let (accounts, active) = yapfast_discord::token::list_accounts();
+        if !accounts.is_empty() {
+            let _ = events.send(Event::DiscordAccounts { accounts, active });
+        }
     }
     #[cfg(not(feature = "matrix"))]
     let _ = events.send(Event::Connected {
@@ -5354,7 +5539,18 @@ pub async fn run(
             };
             #[cfg(not(feature = "discord"))]
             let discord_wake = std::future::pending::<Wake>();
+            #[cfg(feature = "discord")]
+            let discord_out = async {
+                match discord_rx.recv().await {
+                    Some(event) => Wake::DiscordEvent(event),
+                    None => std::future::pending().await,
+                }
+            };
+            #[cfg(not(feature = "discord"))]
+            let discord_out = std::future::pending::<Wake>();
             tokio::select! {
+                biased;
+                wake = discord_out => wake,
                 command = commands.recv() => Wake::Command(command),
                 changed = voice.states.changed(), if voice.states.has_changed().is_ok() => Wake::Voice(changed.is_ok()),
                 wake = matrix_wake => wake,
@@ -5362,6 +5558,54 @@ pub async fn run(
             }
         };
         match wake {
+            #[cfg(feature = "discord")]
+            Wake::DiscordEvent(event) => {
+                if let Event::Discord(ref snapshot) = event
+                    && let (Some(user_id), Some(account)) = (&snapshot.user_id, &snapshot.account)
+                {
+                    let saved = yapfast_discord::token::SavedAccount {
+                        id: user_id.clone(),
+                        name: account.name.clone(),
+                        username: account.username.clone(),
+                        avatar: (!account.avatar.is_empty()).then(|| account.avatar.clone()),
+                    };
+                    if !migrated_legacy {
+                        migrated_legacy = true;
+                        let migrated = tokio::task::spawn_blocking(move || {
+                            let token = yapfast_discord::token::load()?;
+                            yapfast_discord::token::migrate_legacy_account(saved, &token)
+                        })
+                        .await;
+                        match migrated {
+                            Ok(Ok((accounts, active))) => {
+                                let _ = events.send(Event::DiscordAccounts { accounts, active });
+                            }
+                            Ok(Err(error)) => {
+                                tracing::warn!(%error, "could not migrate legacy Discord token");
+                                let _ = events.send(Event::Error(format!(
+                                    "{} {error}",
+                                    crate::clock::tr(
+                                        "Could not migrate saved Discord login:",
+                                        "Не удалось перенести сохранённый вход Discord:",
+                                    )
+                                )));
+                            }
+                            Err(_) => {}
+                        }
+                    } else if let Ok(Some((accounts, active))) =
+                        tokio::task::spawn_blocking(move || {
+                            yapfast_discord::token::update_account_profile(saved)
+                        })
+                        .await
+                    {
+                        let _ = events.send(Event::DiscordAccounts { accounts, active });
+                    }
+                }
+                let _ = events.send(Event::DiscordScoped {
+                    generation: discord_gen,
+                    event: Box::new(event),
+                });
+            }
             Wake::Command(None) => break,
             Wake::Command(Some(command)) => match command.route() {
                 Route::Voice => {
@@ -5372,7 +5616,7 @@ pub async fn run(
                 Route::Every => {
                     #[cfg(feature = "discord")]
                     if let Some(discord) = discord.as_mut() {
-                        discord.command(command.clone(), &events);
+                        discord.command(command.clone(), &discord_tx);
                         sync_play_audio_pid(Some(&*discord), &play_audio_pid);
                     }
                     #[cfg(feature = "matrix")]
@@ -5384,7 +5628,9 @@ pub async fn run(
                 Route::Discord => match command {
                     Command::Discord(DiscordCommand::Start) => {
                         if discord.is_none() {
-                            // Linking saved the login just before.
+                            yapfast_discord::cache::set_account(
+                                yapfast_discord::token::active_account().as_deref(),
+                            );
                             let started = crate::discord_text::Chat::start().and_then(|started| {
                                 started.ok_or_else(|| anyhow::anyhow!("its login wasn't saved"))
                             });
@@ -5392,6 +5638,10 @@ pub async fn run(
                                 Ok(started) => {
                                     discord = Some(started);
                                     discord_error = None;
+                                    let (accounts, active) =
+                                        yapfast_discord::token::list_accounts();
+                                    let _ =
+                                        events.send(Event::DiscordAccounts { accounts, active });
                                 }
                                 Err(error) => {
                                     let error = discord_failed(&error);
@@ -5405,15 +5655,168 @@ pub async fn run(
                             sync_play_audio_pid(discord.as_ref(), &play_audio_pid);
                         }
                     }
+                    Command::Discord(DiscordCommand::SwitchAccount {
+                        user_id,
+                        generation,
+                    }) => {
+                        let prepared: anyhow::Result<_> = async {
+                            let credential = checked_discord_account(&user_id).await?;
+                            yapfast_discord::token::set_active(&user_id)?;
+                            Ok(credential)
+                        }
+                        .await;
+                        match prepared {
+                            Ok((token, api)) => {
+                                leave_discord_voice(&mut voice, &linked, &events).await;
+                                // Drop old Chat while old cache::ACCOUNT is still active so unsaved
+                                // messages flush into the previous account's cache directory.
+                                let _ = discord.take();
+                                (discord_tx, discord_rx) = tokio::sync::mpsc::unbounded_channel();
+                                discord_gen = generation;
+                                migrated_legacy = true;
+                                yapfast_discord::cache::set_account(Some(&user_id));
+                                let (accounts, active) = yapfast_discord::token::list_accounts();
+                                let service =
+                                    yapfast_discord::service::Discord::start_with_api(token, api);
+                                linked.send_replace(Some(service.clone()));
+                                discord = Some(crate::discord_text::Chat::from_service(service));
+                                discord_error = None;
+                                sync_play_audio_pid(discord.as_ref(), &play_audio_pid);
+                                let _ = events.send(Event::DiscordSwitched {
+                                    generation: discord_gen,
+                                    active,
+                                    accounts,
+                                });
+                            }
+                            Err(error) => {
+                                let _ = events.send(Event::DiscordSwitchFailed {
+                                    error: format!("{error}"),
+                                });
+                            }
+                        }
+                    }
+                    Command::Discord(DiscordCommand::RemoveAccount {
+                        user_id,
+                        generation,
+                    }) => {
+                        let (saved, active_now) = yapfast_discord::token::list_accounts();
+                        let was_active = active_now.as_deref() == Some(user_id.as_str())
+                            || (active_now.is_none() && discord.is_some());
+                        if !was_active {
+                            match yapfast_discord::token::remove_account(&user_id) {
+                                Ok((accounts, active)) => {
+                                    let _ =
+                                        events.send(Event::DiscordAccounts { accounts, active });
+                                }
+                                Err(error) => {
+                                    let _ = events.send(Event::DiscordSwitchFailed {
+                                        error: format!("{error}"),
+                                    });
+                                }
+                            }
+                        } else {
+                            let replacement = if active_now.as_deref() == Some(user_id.as_str()) {
+                                saved.iter().find(|account| account.id != user_id)
+                            } else {
+                                None
+                            };
+                            let prepared: anyhow::Result<_> = async {
+                                let next = if let Some(account) = replacement {
+                                    Some((
+                                        account.id.as_str(),
+                                        checked_discord_account(&account.id).await?,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                let (accounts, active) =
+                                    yapfast_discord::token::remove_account_with_replacement(
+                                        &user_id,
+                                        next.as_ref().map(|(id, _)| *id),
+                                    )?;
+                                Ok((accounts, active, next))
+                            }
+                            .await;
+                            let (accounts, active, next) = match prepared {
+                                Ok(removed) => removed,
+                                Err(error) => {
+                                    let _ = events.send(Event::DiscordSwitchFailed {
+                                        error: format!("{error}"),
+                                    });
+                                    continue;
+                                }
+                            };
+                            leave_discord_voice(&mut voice, &linked, &events).await;
+                            let old_service = discord.take().map(|chat| chat.service());
+                            // The old chat flushes its cache on drop.
+                            yapfast_discord::cache::forget_account(&user_id);
+                            if let Some(service) = old_service {
+                                tokio::spawn(async move {
+                                    if let Err(error) = service.logout().await {
+                                        tracing::warn!(
+                                            error = format!("{error:#}"),
+                                            "could not end the Discord session"
+                                        );
+                                    }
+                                });
+                            }
+                            (discord_tx, discord_rx) = tokio::sync::mpsc::unbounded_channel();
+                            discord_gen = generation;
+                            migrated_legacy = true;
+                            match next {
+                                Some((next_id, (token, api))) => {
+                                    yapfast_discord::cache::set_account(Some(next_id));
+                                    let service = yapfast_discord::service::Discord::start_with_api(
+                                        token, api,
+                                    );
+                                    linked.send_replace(Some(service.clone()));
+                                    discord =
+                                        Some(crate::discord_text::Chat::from_service(service));
+                                    discord_error = None;
+                                    sync_play_audio_pid(discord.as_ref(), &play_audio_pid);
+                                    let _ = events.send(Event::DiscordSwitched {
+                                        generation: discord_gen,
+                                        active,
+                                        accounts,
+                                    });
+                                }
+                                None => {
+                                    yapfast_discord::cache::set_account(None);
+                                    linked.send_replace(None);
+                                    sync_play_audio_pid(None, &play_audio_pid);
+                                    #[cfg(not(feature = "matrix"))]
+                                    {
+                                        let _ = accounts;
+                                        let _ = events.send(Event::LoggedOut);
+                                        break;
+                                    }
+                                    #[cfg(feature = "matrix")]
+                                    {
+                                        discord_error = None;
+                                        let _ = events.send(Event::DiscordUnlinked);
+                                        let _ = events.send(Event::DiscordAccounts {
+                                            accounts,
+                                            active: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Command::Discord(DiscordCommand::Unlink) => {
+                        flush_discord_events(&mut discord_rx, discord_gen, &events);
+                        leave_discord_voice(&mut voice, &linked, &events).await;
                         unlink_discord(&mut discord, &linked, &voice);
+                        (discord_tx, discord_rx) = tokio::sync::mpsc::unbounded_channel();
                         sync_play_audio_pid(discord.as_ref(), &play_audio_pid);
                         discord_error = None;
+                        let (accounts, active) = yapfast_discord::token::list_accounts();
                         let _ = events.send(Event::DiscordUnlinked);
+                        let _ = events.send(Event::DiscordAccounts { accounts, active });
                     }
                     command => match discord.as_mut() {
                         Some(discord) => {
-                            discord.command(command, &events);
+                            discord.command(command, &discord_tx);
                             sync_play_audio_pid(Some(discord), &play_audio_pid);
                         }
                         None => crate::discord_text::without(
@@ -5421,7 +5824,7 @@ pub async fn run(
                             discord_error
                                 .as_deref()
                                 .unwrap_or(crate::discord_text::not_linked()),
-                            &events,
+                            &discord_tx,
                         ),
                     },
                 },
@@ -5435,9 +5838,12 @@ pub async fn run(
                 Route::Matrix => {
                     if let Command::Logout = command {
                         #[cfg(feature = "discord")]
-                        unlink_discord(&mut discord, &linked, &voice);
-                        #[cfg(feature = "discord")]
-                        sync_play_audio_pid(discord.as_ref(), &play_audio_pid);
+                        {
+                            flush_discord_events(&mut discord_rx, discord_gen, &events);
+                            leave_discord_voice(&mut voice, &linked, &events).await;
+                            unlink_discord(&mut discord, &linked, &voice);
+                            sync_play_audio_pid(discord.as_ref(), &play_audio_pid);
+                        }
                         let _ = events.send(Event::LoggedOut);
                         break;
                     }
@@ -5456,7 +5862,8 @@ pub async fn run(
             #[cfg(feature = "discord")]
             Wake::Discord(wake) => {
                 if let Some(discord) = discord.as_mut() {
-                    discord.handle(wake, &events);
+                    discord.handle(wake, &discord_tx);
+                    flush_discord_events(&mut discord_rx, discord_gen, &events);
                     sync_play_audio_pid(Some(discord), &play_audio_pid);
                 }
             }
@@ -5465,6 +5872,67 @@ pub async fn run(
     voice.stop().await;
     #[cfg(feature = "matrix")]
     matrix.stop().await;
+}
+
+#[cfg(feature = "discord")]
+fn flush_discord_events(
+    discord_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    generation: u64,
+    events: &UnboundedSender<Event>,
+) {
+    while let Ok(event) = discord_rx.try_recv() {
+        let _ = events.send(Event::DiscordScoped {
+            generation,
+            event: Box::new(event),
+        });
+    }
+}
+
+#[cfg(feature = "discord")]
+async fn checked_discord_account(
+    user_id: &str,
+) -> anyhow::Result<(String, yapfast_discord::api::Api)> {
+    let token = yapfast_discord::token::load_account(user_id)?;
+    let api = yapfast_discord::api::Api::new(token.clone())?;
+    let user = api.me().await?;
+    anyhow::ensure!(
+        user.id == user_id,
+        "the Discord credential belongs to another account"
+    );
+    Ok((token, api))
+}
+
+#[cfg(feature = "discord")]
+async fn leave_discord_voice(
+    voice: &mut voice::Controller,
+    linked: &tokio::sync::watch::Sender<Option<yapfast_discord::service::Discord>>,
+    events: &UnboundedSender<Event>,
+) {
+    let in_discord_call = voice
+        .states
+        .borrow()
+        .room
+        .as_deref()
+        .is_some_and(|room| Network::of(room) == Network::Discord)
+        || (voice.states.borrow().active()
+            && voice
+                .states
+                .borrow()
+                .room
+                .as_deref()
+                .is_none_or(|room| Network::of(room) == Network::Discord));
+    if in_discord_call {
+        voice.command(voice::Command::Leave);
+        linked.send_replace(None);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            voice.states.wait_for(|state| !state.active()),
+        )
+        .await;
+        let _ = events.send(Event::Voice(voice.states.borrow_and_update().clone()));
+    } else {
+        linked.send_replace(None);
+    }
 }
 
 #[cfg(feature = "discord")]

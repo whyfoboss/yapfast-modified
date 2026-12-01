@@ -149,11 +149,70 @@ fn color(rgb: u32) -> Color {
     Color::from_rgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
+/// Registers one bundled decorative display-name font zero-copy into `fontique`
+/// the first time its `font_id` is requested, keeping startup memory free of
+/// unused typefaces.
+#[cfg(not(test))]
+fn ensure_font_loaded(font: u8) {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    static LOADED: AtomicU16 = AtomicU16::new(0);
+    let bit: u16 = match font {
+        3 => 1 << 0,
+        4 => 1 << 1,
+        6 => 1 << 2,
+        7 => 1 << 3,
+        8 => 1 << 4,
+        10 => 1 << 5,
+        12 => 1 << 6,
+        13 => 1 << 7,
+        14 => 1 << 8,
+        15 => 1 << 9,
+        16 => 1 << 10,
+        _ => return,
+    };
+    if LOADED.load(Ordering::Acquire) & bit != 0 {
+        return;
+    }
+    let bytes: &'static [u8] = match font {
+        3 => include_bytes!("../../ui/fonts/DisplayName-Sakura.ttf"),
+        4 => include_bytes!("../../ui/fonts/DisplayName-Jellybean.ttf"),
+        6 => include_bytes!("../../ui/fonts/DisplayName-Modern.ttf"),
+        7 => include_bytes!("../../ui/fonts/DisplayName-Medieval.otf"),
+        8 => include_bytes!("../../ui/fonts/DisplayName-8Bit.ttf"),
+        10 => include_bytes!("../../ui/fonts/DisplayName-Vampyre.ttf"),
+        12 => include_bytes!("../../ui/fonts/DisplayName-Tempo.ttf"),
+        13 => include_bytes!("../../ui/fonts/DisplayName-MonkeyBars.ttf"),
+        14 => include_bytes!("../../ui/fonts/DisplayName-Mainframe.ttf"),
+        15 => include_bytes!("../../ui/fonts/DisplayName-Headbang.ttf"),
+        16 => include_bytes!("../../ui/fonts/DisplayName-Journal.ttf"),
+        _ => return,
+    };
+    if LOADED.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+        return;
+    }
+    let blob = slint::fontique_012::fontique::Blob::new(std::sync::Arc::new(bytes));
+    let mut collection = slint::fontique_012::shared_collection();
+    collection.register_fonts(blob, None);
+}
+
+#[cfg(test)]
+fn ensure_font_loaded(_font: u8) {}
+
+/// Ensures every bundled display-name font is registered before opening the
+/// profile style picker that previews all eleven faces at once.
+pub(super) fn ensure_all_fonts_loaded() {
+    for font in [3u8, 4, 6, 7, 8, 10, 12, 13, 14, 15, 16] {
+        ensure_font_loaded(font);
+    }
+}
+
 /// The font family Discord's client draws a style's `font_id` in; the usual
 /// font, the empty string, for 11 and the retired ids. Medieval and Vampyre
 /// keep their designers' family names, Néo-castel and Sinistre
 /// (ui/fonts/README.md).
 pub(super) fn family(font: u8) -> &'static str {
+    ensure_font_loaded(font);
     match font {
         3 => "Sakura",
         4 => "Jellybean",

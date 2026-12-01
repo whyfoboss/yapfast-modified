@@ -131,6 +131,34 @@ fn viewer_sound(before: &voice::State, after: &voice::State) -> Option<Sound> {
     }
 }
 
+impl AppState {
+    pub fn solo_dm_call(&self) -> bool {
+        if self.voice.phase != Phase::Connected {
+            return false;
+        }
+        let Some(room_id) = self.voice.room.as_deref() else {
+            return false;
+        };
+        let Some(room) = self.rooms.iter().find(|room| room.id == room_id) else {
+            return false;
+        };
+        if !room.direct {
+            return false;
+        }
+        let has_remote_voice = self
+            .voice
+            .participants
+            .iter()
+            .any(|person| !person.local && person.connected);
+        let me_discord = self.discord_user.as_deref();
+        let me_matrix = self.account.as_deref();
+        let has_remote_room = room.people.iter().any(|person| {
+            Some(person.id.as_str()) != me_discord && Some(person.id.as_str()) != me_matrix
+        });
+        !has_remote_voice && !has_remote_room && room.ringing.is_empty()
+    }
+}
+
 impl Application {
     pub(super) fn request_join_voice(&mut self, id: String) -> Vec<Effect> {
         if !self.state.can_join_voice(&id) {

@@ -1,6 +1,6 @@
 [package]
 name = "yapfast"
-version = "0.5.0-modified"
+version = "0.5.1-modified"
 edition = "2024"
 rust-version = "1.97"
 publish = false
@@ -88,8 +88,8 @@ xkeysym = { version = "0.2.1", optional = true }
 # a paste, and keybinds' keys. Already in the tree through winit.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"], optional = true }
-# Toasts, through WinRT, in the version Slint and yapfast-core already build.
-windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications"], optional = true }
+# Toasts and taskbar unread overlay icons through WinRT/COM, in the version Slint and yapfast-core already build.
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"], optional = true }
 # The GPU setting draws through Direct3D 12 on Windows: NVIDIA's OpenGL driver
 # spins a core while it waits for the screen. See src/graphics.rs.
 i-slint-renderer-skia = { version = "=1.19.0", features = ["wgpu-30"], optional = true }
@@ -210,6 +210,12 @@ opt-level = 3
 lto = "off"
 strip = true
 
+# Slint-generated UI binding glue benefits heavily from size optimization:
+# shrinks .text/.rdata/.data.rel.ro (and resident binary RAM) without touching
+# media/audio/video/Go Live crates in yapfast-core.
+[profile.release.package.yapfast-ui]
+opt-level = "s"
+
 # Optimized like release, with symbols and incremental builds: for
 # measurements and profiling. Builds people use stay release.
 [profile.measure]
@@ -217,11 +223,13 @@ inherits = "release"
 strip = false
 incremental = true
 
-# Like measure with the Slint interface unoptimized: for tests, local runs and
-# checks. An edit that adds an element to a .slint file rebuilt yapfast-ui in
-# 102 s at opt-level 3 and 81 s at 0; one that changes a value took 32 s and 34 s.
+[profile.measure.package.yapfast-ui]
+opt-level = "s"
+
+# Like measure with size-optimized Slint UI: keeps compile time close to
+# unoptimized while cutting resident code/RELRO memory dramatically.
 [profile.fast]
 inherits = "measure"
 
 [profile.fast.package.yapfast-ui]
-opt-level = 0
+opt-level = "s"
