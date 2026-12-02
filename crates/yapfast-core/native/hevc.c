@@ -56,14 +56,21 @@ struct yapfast_hevc *yapfast_hevc_new(unsigned threads) {
   }
   decoder->context->thread_count = (int)threads;
   decoder->context->max_pixels = (int64_t)MAX_SIDE * MAX_SIDE;
-  /* Keep decoding complete pictures whose references went missing on RTP.
-   * The receiver requests a fresh keyframe to clear any concealment artifacts. */
-  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_OUTPUT_CORRUPT;
+  /* Emit only intact pictures so missing references trigger clean IDR recovery
+   * rather than painting error-concealed noise. */
+  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY;
   if (avcodec_open2(decoder->context, hevc, NULL) < 0) {
     yapfast_hevc_free(decoder);
     return NULL;
   }
   return decoder;
+}
+
+void yapfast_hevc_flush(struct yapfast_hevc *decoder) {
+  if (!decoder || !decoder->context) return;
+  av_frame_unref(decoder->frame);
+  av_frame_unref(decoder->scratch);
+  avcodec_flush_buffers(decoder->context);
 }
 
 /* Drains all decoded frames currently queued in FFmpeg (for example when a new
@@ -111,13 +118,17 @@ int yapfast_hevc_decode(struct yapfast_hevc *decoder, const unsigned char *data,
     sent = avcodec_send_packet(decoder->context, decoder->packet);
   }
   if (sent < 0 && sent != AVERROR(EAGAIN)) {
-    if (!got) return -1;
-  } else {
-    int drained = drain_hevc_frames(decoder->context, &decoder->frame, &decoder->scratch, &got);
-    if (drained < 0 && !got) return -1;
+    av_frame_unref(decoder->frame);
+    return -1;
   }
+  int drained = drain_hevc_frames(decoder->context, &decoder->frame, &decoder->scratch, &got);
+  if (drained < 0 && !got) return -1;
   if (!got) return 0;
   AVFrame *frame = decoder->frame;
+  if ((frame->flags & AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags != 0) {
+    av_frame_unref(decoder->frame);
+    return -4;
+  }
   /* Main profile's 8-bit 4:2:0, as Yapfast's encoders send; Main 10
    * pictures don't show. */
   if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P) return -2;

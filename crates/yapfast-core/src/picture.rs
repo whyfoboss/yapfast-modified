@@ -617,4 +617,70 @@ mod tests {
         assert_eq!(dst_u, [128]);
         assert_eq!(dst_v, [128]);
     }
+
+    #[test]
+    fn pack_and_scale_1to1_preserve_exact_bytes_across_padded_strides() {
+        let (w, h) = (6u32, 4u32);
+        let (y_stride, uv_stride) = (10u32, 6u32);
+        let mut y = vec![0xeeu8; (y_stride * h) as usize];
+        let mut u = vec![0xddu8; (uv_stride * (h / 2)) as usize];
+        let mut v = vec![0xccu8; (uv_stride * (h / 2)) as usize];
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                y[row * y_stride as usize + col] = (row * 16 + col + 1) as u8;
+            }
+        }
+        for row in 0..(h / 2) as usize {
+            for col in 0..(w / 2) as usize {
+                u[row * uv_stride as usize + col] = (100 + row * 10 + col) as u8;
+                v[row * uv_stride as usize + col] = (200 + row * 10 + col) as u8;
+            }
+        }
+        let picture = I420 {
+            width: w,
+            height: h,
+            y: &y,
+            u: &u,
+            v: &v,
+            strides: [y_stride, uv_stride, uv_stride],
+        };
+        let mut packed = vec![0u8; I420::packed_len(w, h)];
+        picture.pack(&mut packed, w, h);
+        let unpacked = I420::from_packed(w, h, &packed);
+        for row in 0..h as usize {
+            assert_eq!(
+                &unpacked.y[row * w as usize..(row + 1) * w as usize],
+                &y[row * y_stride as usize..row * y_stride as usize + w as usize]
+            );
+        }
+        for row in 0..(h / 2) as usize {
+            let cw = (w / 2) as usize;
+            assert_eq!(
+                &unpacked.u[row * cw..(row + 1) * cw],
+                &u[row * uv_stride as usize..row * uv_stride as usize + cw]
+            );
+            assert_eq!(
+                &unpacked.v[row * cw..(row + 1) * cw],
+                &v[row * uv_stride as usize..row * uv_stride as usize + cw]
+            );
+        }
+
+        let mut dst_y = vec![0u8; (y_stride * h) as usize];
+        let mut dst_u = vec![0u8; (uv_stride * (h / 2)) as usize];
+        let mut dst_v = vec![0u8; (uv_stride * (h / 2)) as usize];
+        picture.scale_into(
+            &mut dst_y,
+            &mut dst_u,
+            &mut dst_v,
+            [y_stride, uv_stride, uv_stride],
+            w,
+            h,
+        );
+        for row in 0..h as usize {
+            assert_eq!(
+                &dst_y[row * y_stride as usize..row * y_stride as usize + w as usize],
+                &y[row * y_stride as usize..row * y_stride as usize + w as usize]
+            );
+        }
+    }
 }

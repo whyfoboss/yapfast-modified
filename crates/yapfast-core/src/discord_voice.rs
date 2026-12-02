@@ -731,7 +731,7 @@ pub(crate) async fn call(
     let microphone_thread = discord_audio::MicrophoneThread::default();
     let mut filming: Option<Filming> = None;
     let mut opening: Opening = None;
-    let mut cameras = Cameras::start(call.video_frames());
+    let mut cameras = Cameras::start(call.video_frames(), call.video_keyframe_requester());
     let mut share: Option<Share> = None;
     let mut starting: Starting = None;
     let mut watches: Vec<Watch> = Vec::new();
@@ -1918,7 +1918,10 @@ pub(crate) async fn call(
                                     }
                                 }
                             }
-                            cameras = Cameras::start(next_call.video_frames());
+                            cameras = Cameras::start(
+                                next_call.video_frames(),
+                                next_call.video_keyframe_requester(),
+                            );
                             link = next_call.stats();
                             *shared_stats
                                 .write()

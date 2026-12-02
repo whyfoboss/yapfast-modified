@@ -4549,6 +4549,14 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let mut share_pool = FramePool::new();
     let mut watch_pools: std::collections::HashMap<_, FramePool> = std::collections::HashMap::new();
     let mut video_pool = FramePool::new();
+    #[cfg(not(test))]
+    let stream_wake_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(not(test))]
+    let mut share_converter: Option<AsyncStreamConverter> = None;
+    #[cfg(not(test))]
+    let mut watch_converters: std::collections::HashMap<String, AsyncStreamConverter> =
+        std::collections::HashMap::new();
+    let mut last_video_placement: Option<VideoPlacementKey> = None;
     window.on_stream_tick(move || {
         let Some(window) = weak.upgrade() else {
             return;
@@ -4599,18 +4607,57 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             if target.is_some() {
                 any_scaled_target = true;
             }
-            if let Some(sharing) = voice.sharing.as_ref()
-                && let Some((frame, _)) = fill_stream_frame(
+            if let Some(sharing) = voice.sharing.as_ref() {
+                let needs_immediate = force_refresh || window.get_share_frame().size().width == 0;
+                #[cfg(not(test))]
+                let frame = {
+                    let converter = match share_converter.as_mut() {
+                        Some(existing) if existing.same_frames(&sharing.frames) => {
+                            existing.update_target(target, force_refresh);
+                            existing
+                        }
+                        _ => {
+                            let wake = make_stream_wake(&weak, &stream_wake_pending);
+                            share_converter.insert(AsyncStreamConverter::start(
+                                sharing.frames.clone(),
+                                target,
+                                wake,
+                            ))
+                        }
+                    };
+                    converter.take_ready().or_else(|| {
+                        needs_immediate
+                            .then(|| {
+                                fill_stream_frame(
+                                    &sharing.frames,
+                                    &mut share_pool,
+                                    target,
+                                    &mut rgba_scratch,
+                                    true,
+                                )
+                                .map(|(img, _)| img)
+                            })
+                            .flatten()
+                    })
+                };
+                #[cfg(test)]
+                let frame = fill_stream_frame(
                     &sharing.frames,
                     &mut share_pool,
                     target,
                     &mut rgba_scratch,
-                    force_refresh || window.get_share_frame().size().width == 0,
+                    needs_immediate,
                 )
-            {
-                window.set_share_frame(frame);
+                .map(|(img, _)| img);
+                if let Some(frame) = frame {
+                    window.set_share_frame(frame);
+                }
             }
         } else {
+            #[cfg(not(test))]
+            {
+                share_converter = None;
+            }
             if !share_pool.is_empty() {
                 share_pool.clear();
             }
@@ -4618,7 +4665,15 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 window.set_share_frame(slint::Image::default());
             }
         }
-        place_videos(&adapter, &window);
+        let placement_key = video_placement_key(&adapter, &window, grid_shown, pip_shown);
+        if force_refresh || placement_key != last_video_placement {
+            if placement_key.is_some() {
+                place_videos(&adapter, &window);
+                last_video_placement = video_placement_key(&adapter, &window, grid_shown, pip_shown);
+            } else {
+                last_video_placement = None;
+            }
+        }
         let frames = &adapter.models.participant_frames;
         for (index, person) in voice.participants.iter().enumerate() {
             if let Some(frame) = person
@@ -4639,6 +4694,10 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         }
         if !watch_pools.is_empty() {
             watch_pools.retain(|user, _| voice.watching.iter().any(|w| &w.user == user));
+        }
+        #[cfg(not(test))]
+        if !watch_converters.is_empty() {
+            watch_converters.retain(|user, _| voice.watching.iter().any(|w| &w.user == user));
         }
         let stream_frames = &adapter.models.stream_frames;
         let mut watch_frame_visible = false;
@@ -4670,20 +4729,59 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         any_scaled_target = true;
                     }
                     if let Some(frames) = watching.frames.as_ref() {
-                        let pool = watch_pools.entry(person.id.clone()).or_default();
                         let needs_current = force_refresh
                             || (is_focused && window.get_watch_frame().size().width == 0)
                             || (index < stream_frames.row_count()
                                 && stream_frames
                                     .row_data(index)
                                     .is_none_or(|img| img.size().width == 0));
-                        if let Some((frame, _)) = fill_stream_frame(
-                            frames,
-                            pool,
-                            target,
-                            &mut rgba_scratch,
-                            needs_current,
-                        ) {
+                        #[cfg(not(test))]
+                        let frame = {
+                            let replace = watch_converters
+                                .get(&person.id)
+                                .is_none_or(|c| !c.same_frames(frames));
+                            if replace {
+                                let wake = make_stream_wake(&weak, &stream_wake_pending);
+                                watch_converters.insert(
+                                    person.id.clone(),
+                                    AsyncStreamConverter::start(frames.clone(), target, wake),
+                                );
+                            } else if let Some(converter) = watch_converters.get(&person.id) {
+                                converter.update_target(target, force_refresh);
+                            }
+                            let ready = watch_converters
+                                .get(&person.id)
+                                .and_then(AsyncStreamConverter::take_ready);
+                            ready.or_else(|| {
+                                needs_current
+                                    .then(|| {
+                                        let pool =
+                                            watch_pools.entry(person.id.clone()).or_default();
+                                        fill_stream_frame(
+                                            frames,
+                                            pool,
+                                            target,
+                                            &mut rgba_scratch,
+                                            true,
+                                        )
+                                        .map(|(img, _)| img)
+                                    })
+                                    .flatten()
+                            })
+                        };
+                        #[cfg(test)]
+                        let frame = {
+                            let pool = watch_pools.entry(person.id.clone()).or_default();
+                            fill_stream_frame(
+                                frames,
+                                pool,
+                                target,
+                                &mut rgba_scratch,
+                                needs_current,
+                            )
+                            .map(|(img, _)| img)
+                        };
+                        if let Some(frame) = frame {
                             let is_first_frame = index < stream_frames.row_count()
                                 && stream_frames
                                     .row_data(index)
@@ -4722,6 +4820,10 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         }
                     }
                 } else {
+                    #[cfg(not(test))]
+                    {
+                        watch_converters.remove(&person.id);
+                    }
                     if let Some(pool) = watch_pools.get_mut(&person.id) {
                         pool.clear();
                     }
@@ -4752,13 +4854,15 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         });
         if taken.is_none() && video.is_some_and(|video| !video.playing && !video.loading) {
             // Half a second without a picture: a paused video's ticks stop.
-            adapter.video_quiet.set(adapter.video_quiet.get() + 1);
-            if adapter.video_quiet.get() > 15 {
+            let now = std::time::Instant::now();
+            let since = adapter.video_quiet_since.get().unwrap_or(now);
+            adapter.video_quiet_since.set(Some(since));
+            if now.saturating_duration_since(since) >= Duration::from_millis(500) {
                 window.set_video_active(false);
             }
         }
         if let Some((video, (frame, time))) = taken {
-            adapter.video_quiet.set(0);
+            adapter.video_quiet_since.set(None);
             let player = window.global::<VideoPlayer>();
             if video.size != Some((0, 0)) {
                 player.set_frame(frame);
@@ -5188,6 +5292,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         if on {
             start_camera_test(&mut adapter, &window);
         }
+        adapter.sync_high_res_timer();
     });
     let state = adapter.clone();
     window.on_metering(move |on| {
@@ -5443,6 +5548,68 @@ fn start_camera_test(adapter: &mut Adapter, window: &YapfastWindow) {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct FeedPlacement {
+    index: usize,
+    shown_at: Option<(u32, u32)>,
+    large: bool,
+}
+
+#[derive(PartialEq)]
+struct VideoPlacementKey {
+    voice_active: bool,
+    grid_shown: bool,
+    pip_shown: bool,
+    pip_person: i32,
+    scale_bits: u32,
+    tiles: Option<super::tiles::Tiles>,
+    before: usize,
+    feeds: Vec<FeedPlacement>,
+}
+
+/// Captures the inputs that affect `place_videos` so unchanged stream ticks skip
+/// redundant layout work. Returns `None` when no participant has a camera feed.
+fn video_placement_key(
+    adapter: &Adapter,
+    window: &YapfastWindow,
+    grid_shown: bool,
+    pip_shown: bool,
+) -> Option<VideoPlacementKey> {
+    let voice = &adapter.app.state.voice;
+    if !voice.participants.iter().any(|p| p.video.is_some()) {
+        return None;
+    }
+    let before = Stage {
+        participants: &voice.participants,
+        sharing: voice.sharing.is_some(),
+        watching: &voice.watching,
+    }
+    .before();
+    let feeds = voice
+        .participants
+        .iter()
+        .enumerate()
+        .filter_map(|(index, person)| {
+            let feed = person.video.as_ref()?;
+            Some(FeedPlacement {
+                index,
+                shown_at: feed.shown_at(),
+                large: feed.shown_large(),
+            })
+        })
+        .collect();
+    Some(VideoPlacementKey {
+        voice_active: voice.active(),
+        grid_shown,
+        pip_shown,
+        pip_person: window.get_pip_person(),
+        scale_bits: window.window().scale_factor().to_bits(),
+        tiles: adapter.tiles,
+        before,
+        feeds,
+    })
+}
+
 /// Tells each camera in the call where its tile shows, or that it doesn't,
 /// so pictures are made only for tiles in sight, at their size, and
 /// whether it's the tile in focus. With the call off screen, the camera in
@@ -5647,9 +5814,13 @@ fn fill_stream_frame(
     filled
 }
 
+/// Four recycled buffers match `picture::Feed`: one being converted, one ready
+/// for the UI, one on screen, and one the renderer may still reference.
+const FRAME_POOL_SLOTS: usize = 4;
+
 #[derive(Default)]
 struct FramePool {
-    slots: [Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>; 2],
+    slots: [Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>; FRAME_POOL_SLOTS],
     next: usize,
     last_target: Option<(u32, u32)>,
     last_bounds: Option<Option<(u32, u32)>>,
@@ -5662,7 +5833,7 @@ impl FramePool {
     }
 
     fn clear(&mut self) {
-        self.slots = [None, None];
+        self.slots = [None, None, None, None];
         self.next = 0;
         self.last_target = None;
         self.last_bounds = None;
@@ -5670,8 +5841,7 @@ impl FramePool {
     }
 
     fn is_empty(&self) -> bool {
-        self.slots[0].is_none()
-            && self.slots[1].is_none()
+        self.slots.iter().all(Option::is_none)
             && self.last_target.is_none()
             && self.last_bounds.is_none()
             && self.last_frames_ptr == 0
@@ -5689,7 +5859,7 @@ impl FramePool {
         self.last_frames_ptr = std::ptr::from_ref(frames) as usize;
     }
 
-    fn fill(
+    fn fill_buffer(
         &mut self,
         width: u32,
         height: u32,
@@ -5697,7 +5867,7 @@ impl FramePool {
         picture: Option<yapfast_core::picture::I420<'_>>,
         max_size: Option<(u32, u32)>,
         rgba_scratch: &mut Vec<u8>,
-    ) -> (slint::Image, bool) {
+    ) -> (slint::SharedPixelBuffer<slint::Rgba8Pixel>, bool) {
         let (dst_width, dst_height) = match (picture.is_some(), max_size) {
             (true, Some(bounds)) => yapfast_core::picture::fit(width, height, bounds),
             _ => (width, height),
@@ -5705,13 +5875,13 @@ impl FramePool {
         let scaled = (dst_width, dst_height) != (width, height);
         if self.last_target != Some((dst_width, dst_height)) {
             // Drop buffers from the previous target size at once on resize/focus switch.
-            self.slots = [None, None];
+            self.slots = [None, None, None, None];
             self.next = 0;
             self.last_target = Some((dst_width, dst_height));
         }
         self.last_bounds = Some(max_size);
         let slot = self.next;
-        self.next ^= 1;
+        self.next = (self.next + 1) % FRAME_POOL_SLOTS;
         let mut buffer = match self.slots[slot].take() {
             Some(existing) if existing.width() == dst_width && existing.height() == dst_height => {
                 existing
@@ -5728,9 +5898,179 @@ impl FramePool {
                 buffer = slint::SharedPixelBuffer::clone_from_slice(pixels, width, height);
             }
         }
-        let image = slint::Image::from_rgba8(buffer.clone());
+        let out = buffer.clone();
         self.slots[slot] = Some(buffer);
-        (image, scaled)
+        (out, scaled)
+    }
+
+    fn fill(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        picture: Option<yapfast_core::picture::I420<'_>>,
+        max_size: Option<(u32, u32)>,
+        rgba_scratch: &mut Vec<u8>,
+    ) -> (slint::Image, bool) {
+        let (buffer, scaled) =
+            self.fill_buffer(width, height, pixels, picture, max_size, rgba_scratch);
+        (slint::Image::from_rgba8(buffer), scaled)
+    }
+}
+
+fn pack_stream_bounds(bounds: Option<(u32, u32)>) -> u64 {
+    bounds.map_or(0, |(w, h)| (u64::from(w) << 32) | u64::from(h))
+}
+
+fn unpack_stream_bounds(word: u64) -> Option<(u32, u32)> {
+    (word != 0).then_some(((word >> 32) as u32, word as u32))
+}
+
+#[cfg(not(test))]
+fn make_stream_wake(
+    weak: &slint::Weak<YapfastWindow>,
+    pending: &Arc<std::sync::atomic::AtomicBool>,
+) -> Arc<dyn Fn() + Send + Sync> {
+    let weak = weak.clone();
+    let pending = pending.clone();
+    Arc::new(move || {
+        if !pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let weak = weak.clone();
+            let pending_in_loop = pending.clone();
+            if slint::invoke_from_event_loop(move || {
+                pending_in_loop.store(false, std::sync::atomic::Ordering::Release);
+                if let Some(window) = weak.upgrade() {
+                    window.invoke_stream_tick();
+                }
+            })
+            .is_err()
+            {
+                pending.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+    })
+}
+
+/// Converts packed I420 stream frames into recycled RGBA `SharedPixelBuffer`s
+/// off the Slint UI thread and notifies the UI as soon as each frame is ready.
+struct AsyncStreamConverter {
+    frames: Arc<yapfast_core::frames::Frames>,
+    bounds: Arc<std::sync::atomic::AtomicU64>,
+    force_current: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    ready: Arc<std::sync::Mutex<Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>>>,
+    #[cfg(test)]
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncStreamConverter {
+    fn start(
+        frames: Arc<yapfast_core::frames::Frames>,
+        initial_bounds: Option<(u32, u32)>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let bounds = Arc::new(std::sync::atomic::AtomicU64::new(pack_stream_bounds(
+            initial_bounds,
+        )));
+        let force_current = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = Arc::new(std::sync::Mutex::new(None));
+        let worker_frames = frames.clone();
+        let worker_bounds = bounds.clone();
+        let worker_force = force_current.clone();
+        let worker_stop = stop.clone();
+        let worker_ready = ready.clone();
+        let _thread = std::thread::Builder::new()
+            .name("yapfast-stream-convert".into())
+            .spawn(move || {
+                let mut pool = FramePool::new();
+                let mut scratch = Vec::new();
+                while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    let target = unpack_stream_bounds(
+                        worker_bounds.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                    let force = worker_force.swap(false, std::sync::atomic::Ordering::AcqRel)
+                        || pool.bounds_changed(target);
+                    let filled = if force {
+                        worker_frames
+                            .take_stream(|w, h, pixels, pic| {
+                                pool.fill_buffer(w, h, pixels, pic, target, &mut scratch)
+                            })
+                            .or_else(|| {
+                                worker_frames.current_stream(|w, h, pixels, pic| {
+                                    pool.fill_buffer(w, h, pixels, pic, target, &mut scratch)
+                                })
+                            })
+                    } else {
+                        worker_frames.take_stream(|w, h, pixels, pic| {
+                            pool.fill_buffer(w, h, pixels, pic, target, &mut scratch)
+                        })
+                    };
+                    if let Some((buffer, scaled)) = filled {
+                        if !scaled && scratch.capacity() > 0 {
+                            scratch = Vec::new();
+                        }
+                        *worker_ready
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(buffer);
+                        wake();
+                        continue;
+                    }
+                    worker_frames.wait_fresh(Duration::from_millis(16));
+                }
+            })
+            .ok();
+        Self {
+            frames,
+            bounds,
+            force_current,
+            stop,
+            ready,
+            #[cfg(test)]
+            thread: _thread,
+        }
+    }
+
+    fn same_frames(&self, frames: &Arc<yapfast_core::frames::Frames>) -> bool {
+        Arc::ptr_eq(&self.frames, frames)
+    }
+
+    fn update_target(&self, target: Option<(u32, u32)>, force: bool) {
+        let packed = pack_stream_bounds(target);
+        let changed = self
+            .bounds
+            .swap(packed, std::sync::atomic::Ordering::Relaxed)
+            != packed;
+        if changed || force {
+            self.force_current
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.frames.wake_waiter();
+        }
+    }
+
+    fn take_ready(&self) -> Option<slint::Image> {
+        let buffer = self
+            .ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()?;
+        Some(slint::Image::from_rgba8(buffer))
+    }
+
+    #[cfg(test)]
+    fn stop_and_join(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.frames.wake_waiter();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AsyncStreamConverter {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.frames.wake_waiter();
     }
 }
 
@@ -5748,11 +6088,13 @@ mod tests {
         assert!(!scaled1);
         let ptr1 = pool.slots[0].as_ref().unwrap().as_bytes().as_ptr();
         let (_img2, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
-        assert!(pool.slots[1].is_some());
-        drop(img1);
         let (_img3, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
-        let ptr3 = pool.slots[0].as_ref().unwrap().as_bytes().as_ptr();
-        assert_eq!(ptr1, ptr3, "slot 0 buffer allocation should be reused");
+        let (_img4, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
+        assert!(pool.slots.iter().all(Option::is_some));
+        drop(img1);
+        let (_img5, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
+        let ptr5 = pool.slots[0].as_ref().unwrap().as_bytes().as_ptr();
+        assert_eq!(ptr1, ptr5, "slot 0 buffer allocation should be reused");
         pool.clear();
         assert!(pool.is_empty());
     }
@@ -5842,5 +6184,51 @@ mod tests {
         assert_eq!(sanitize_attachment_filename("lpt1"), "_lpt1");
         assert_eq!(sanitize_attachment_filename("..."), "attachment");
         assert_eq!(sanitize_attachment_filename("a\u{202e}b.png"), "ab.png");
+    }
+
+    #[test]
+    fn async_stream_converter_converts_off_thread_and_wakes_ui() {
+        i_slint_backend_testing::init_no_event_loop();
+        let frames = Arc::new(yapfast_core::frames::Frames::create(8, 4).unwrap());
+        let mut writer = yapfast_core::frames::Writer::open(&frames.path().unwrap()).unwrap();
+        frames.unlink();
+
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_counter = wakes.clone();
+        let converter = AsyncStreamConverter::start(
+            frames.clone(),
+            None,
+            Arc::new(move || {
+                wake_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+        );
+        assert!(converter.same_frames(&frames));
+
+        writer.write(8, 4, |buf| buf.fill(180));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut converted = None;
+        while Instant::now() < deadline {
+            if let Some(img) = converter.take_ready() {
+                converted = Some(img);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let img = converted.expect("background converter should publish RGBA image");
+        assert_eq!((img.size().width, img.size().height), (8, 4));
+        assert!(wakes.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+
+        converter.update_target(Some(STRIP_BOUNDS), true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut refreshed = None;
+        while Instant::now() < deadline {
+            if let Some(img) = converter.take_ready() {
+                refreshed = Some(img);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(refreshed.is_some());
+        converter.stop_and_join();
     }
 }

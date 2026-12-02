@@ -688,23 +688,25 @@ fn blend_rgba(dst: &mut [u8], src: &[u8]) {
 }
 
 #[cfg(any(windows, test))]
+const BADGE_DIGITS: [&str; 9] = [
+    "M2 4L7 0V16M3 16H11",
+    "M1 4Q1 0 6 0Q11 0 11 5Q11 8 1 16H11",
+    "M1 2Q3 0 6 0Q11 0 11 4Q11 8 6 8Q11 8 11 12Q11 16 6 16Q2 16 1 14",
+    "M8 0L1 11H11M8 0V16",
+    "M11 0H2L1 8Q11 5 11 12Q11 16 6 16Q2 16 1 14",
+    "M10 1Q1 -2 1 10Q1 16 6 16Q11 16 11 11Q11 7 6 7Q3 7 1 10",
+    "M1 0H11L4 16",
+    "M6 8C-1 8 -1 0 6 0S13 8 6 8C-1 8 -1 16 6 16S13 8 6 8Z",
+    "M2 15Q11 19 11 6Q11 0 6 0Q1 0 1 5Q1 10 6 10Q9 10 11 7",
+];
+
+#[cfg(any(windows, test))]
 fn badge_parts(bucket: u8) -> Option<(String, String)> {
     if bucket == 0 {
         return None;
     }
     // Stroked 12x16 digits stay sharp at 24px/32px/48px and need no system font.
-    const DIGITS: [&str; 9] = [
-        "M2 4L7 0V16M3 16H11",
-        "M1 4Q1 0 6 0Q11 0 11 5Q11 8 1 16H11",
-        "M1 2Q3 0 6 0Q11 0 11 4Q11 8 6 8Q11 8 11 12Q11 16 6 16Q2 16 1 14",
-        "M8 0L1 11H11M8 0V16",
-        "M11 0H2L1 8Q11 5 11 12Q11 16 6 16Q2 16 1 14",
-        "M10 1Q1 -2 1 10Q1 16 6 16Q11 16 11 11Q11 7 6 7Q3 7 1 10",
-        "M1 0H11L4 16",
-        "M6 8C-1 8 -1 0 6 0S13 8 6 8C-1 8 -1 16 6 16S13 8 6 8Z",
-        "M2 15Q11 19 11 6Q11 0 6 0Q1 0 1 5Q1 10 6 10Q9 10 11 7",
-    ];
-    let digit = DIGITS[usize::from(bucket.min(9) - 1)];
+    let digit = BADGE_DIGITS[usize::from(bucket.min(9) - 1)];
     let (left, x, plus) = if bucket > 9 {
         (47, 52.0, "M16 8H27M21.5 2.5V13.5")
     } else {
@@ -727,25 +729,14 @@ pub fn render_taskbar_overlay_rgba(size: u32, bucket: u8) -> Option<Vec<u8>> {
     if bucket == 0 || size == 0 {
         return None;
     }
-    const DIGITS: [&str; 9] = [
-        "M2 4L7 0V16M3 16H11",
-        "M1 4Q1 0 6 0Q11 0 11 5Q11 8 1 16H11",
-        "M1 2Q3 0 6 0Q11 0 11 4Q11 8 6 8Q11 8 11 12Q11 16 6 16Q2 16 1 14",
-        "M8 0L1 11H11M8 0V16",
-        "M11 0H2L1 8Q11 5 11 12Q11 16 6 16Q1 16 1 14",
-        "M10 1Q1 -2 1 10Q1 16 6 16Q11 16 11 11Q11 7 6 7Q3 7 1 10",
-        "M1 0H11L4 16",
-        "M6 8C-1 8 -1 0 6 0S13 8 6 8C-1 8 -1 16 6 16S13 8 6 8Z",
-        "M2 15Q11 19 11 6Q11 0 6 0Q1 0 1 5Q1 10 6 10Q9 10 11 7",
-    ];
-    let digit = DIGITS[usize::from(bucket.min(9) - 1)];
+    let digit = BADGE_DIGITS[usize::from(bucket.min(9) - 1)];
     let svg = if bucket > 9 {
         format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 100 100"><rect x="2" y="10" width="96" height="80" rx="40" fill="#d12c43"/><path transform="translate(14.3 29.6) scale(2.55)" d="{digit}M17 8H27M22 3V13" fill="none" stroke="#fff" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 100 100"><rect x="6" y="14" width="88" height="72" rx="36" fill="#d12c43"/><path transform="translate(17.7 31.2) scale(2.35)" d="{digit}" fill="none" stroke="#fff" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"/><path transform="translate(17.7 31.2) scale(2.35)" d="M17.5 8H26.5M22 3.5V12.5" fill="none" stroke="#fff" stroke-width="3.25" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
         )
     } else {
         format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 100 100"><circle cx="50" cy="50" r="46" fill="#d12c43"/><path transform="translate(31 24.4) scale(3.2)" d="{digit}" fill="none" stroke="#fff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 100 100"><circle cx="50" cy="50" r="36" fill="#d12c43"/><path transform="translate(33.8 28.4) scale(2.7)" d="{digit}" fill="none" stroke="#fff" stroke-width="2.85" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
         )
     };
     slint::Image::load_from_svg_data(svg.as_bytes())
@@ -1476,10 +1467,22 @@ mod tests {
             );
         }
 
-        // 3. Dedicated taskbar overlay icon renders crisp full-canvas circle/pill
-        //    at 16/24/32px (SM_CXSMICON) with distinct 9 and + separation.
+        // 3. Dedicated taskbar overlay icon renders a compact, readable circle/pill
+        //    at 16/20/24/32px (SM_CXSMICON across DPI scales) with distinct digits and 9/+ separation.
         assert!(super::render_taskbar_overlay_rgba(16, 0).is_none());
-        for check_side in [16u32, 24, 32] {
+        let mut digits_16 = Vec::with_capacity(9);
+        for bucket in 1u8..=9 {
+            let img = super::render_taskbar_overlay_rgba(16, bucket).unwrap();
+            assert_eq!(px(&img, 16, 0, 0)[3], 0, "corner must stay transparent");
+            let whites = img
+                .chunks_exact(4)
+                .filter(|c| is_white([c[0], c[1], c[2], c[3]]))
+                .count();
+            assert!(whites >= 4, "digit {bucket} too faint at 16px: {whites}");
+            assert!(!digits_16.contains(&img), "duplicate glyph for {bucket}");
+            digits_16.push(img);
+        }
+        for check_side in [16u32, 20, 24, 32] {
             let single = super::render_taskbar_overlay_rgba(check_side, 3).unwrap();
             assert_eq!(single.len(), (check_side * check_side * 4) as usize);
             let plus = super::render_taskbar_overlay_rgba(check_side, 10).unwrap();

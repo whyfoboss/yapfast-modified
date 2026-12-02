@@ -28,16 +28,14 @@ use crate::{
     picture::{Feed, I420},
 };
 
-/// The camera's bitrate, in kbit/s: about what Discord's clients send 720p
-/// at.
-const BITRATE: u32 = 1500;
+/// The camera's bitrate, in kbit/s: 2.5 Mbit/s keeps 720p30 camera feeds
+/// crisp without macroblocking.
+const BITRATE: u32 = 2500;
 /// How often the decoding thread lets go of decoders for tiles gone from
 /// sight.
 const PRUNE: Duration = Duration::from_secs(1);
 /// Discord's ladder of camera qualities, as its clients work it out from a
-/// budget of 1280×720 pixels: each value asked for, and the pixels a
-/// sender asked for it films at. Its bitrate follows the pixels, 2.5 Mbit/s
-/// at 100 down to 264 kbit/s at 50 (416×234).
+/// pixel budget: each value asked for, and the pixels a sender films at.
 const LADDER: [(u8, u32); 9] = [
     (20, 256 * 144),
     (30, 320 * 180),
@@ -49,8 +47,8 @@ const LADDER: [(u8, u32); 9] = [
     (90, 896 * 504),
     (100, 1280 * 720),
 ];
-/// The pixels all the cameras asked for share.
-const BUDGET: u32 = 1280 * 720;
+/// The pixels all the cameras asked for share (two simultaneous 720p feeds).
+const BUDGET: u32 = 2 * 1280 * 720;
 
 /// This account's camera, filming into the call until dropped or stopped.
 pub(crate) struct Filming {
@@ -150,13 +148,16 @@ pub(crate) struct Watching {
 impl Watching {
     /// Decodes the call's camera frames on a thread of their own, until the
     /// call ends.
-    pub fn start(frames: Option<Receiver<VideoFrame>>) -> Self {
+    pub fn start(
+        frames: Option<Receiver<VideoFrame>>,
+        request_keyframe: Arc<dyn Fn(u64) + Send + Sync>,
+    ) -> Self {
         let feeds = Arc::new(Mutex::new(HashMap::new()));
         if let Some(frames) = frames {
             let decoding = feeds.clone();
             if let Err(error) = std::thread::Builder::new()
                 .name("yapfast-discord-video".into())
-                .spawn(move || decode(&frames, &decoding))
+                .spawn(move || decode(&frames, &decoding, request_keyframe.as_ref()))
             {
                 tracing::warn!(%error, "could not start decoding cameras");
             }
@@ -196,13 +197,19 @@ impl Watching {
     pub fn ask(&mut self, call: &mut Call, others: usize) {
         let wants: HashMap<u64, (u8, u32)> = {
             let feeds = lock(&self.feeds);
+            let cameras = feeds
+                .values()
+                .filter(|feed| feed.shown_at().is_some())
+                .count()
+                .max(1);
             feeds
                 .iter()
                 .filter_map(|(&user, feed)| {
                     let (width, height) = feed.shown_at()?;
-                    let pixels = width * height;
-                    let quality = quality(feeds.len(), others, feed.shown_large(), pixels);
-                    Some((user, (quality, pixels)))
+                    let pixels = width.saturating_mul(height);
+                    let large = feed.shown_large();
+                    let quality = quality(cameras, others, large, pixels);
+                    Some((user, (quality, reported_pixels(cameras, large, pixels))))
                 })
                 .collect()
         };
@@ -213,16 +220,27 @@ impl Watching {
     }
 }
 
-/// The quality Discord's desktop app asks for a camera when `cameras` film
-/// and `others` are in the call: the tile in focus at 100; in a call with
-/// one other, the step that fills its tile of `pixels`; and otherwise the
-/// largest step all the cameras fit in the budget at.
+/// Minimum pixel count reported to Discord's SFU in op 15 `pixelCounts` so
+/// compact strip tiles do not force severe simulcast downgrades.
+fn reported_pixels(cameras: usize, large: bool, pixels: u32) -> u32 {
+    let floor = if large || cameras <= 2 {
+        1280 * 720
+    } else {
+        640 * 360
+    };
+    pixels.max(floor)
+}
+
+/// The quality requested for a camera when `cameras` are visible and `others`
+/// are in the call: focused tiles always request full quality (`100`), 1-on-1
+/// calls avoid down-capping below 720p, and group calls share the pixel budget.
 fn quality(cameras: usize, others: usize, large: bool, pixels: u32) -> u8 {
+    if large {
+        return 100;
+    }
     let level = step(cameras, 0);
-    if large && level != 100 {
-        100
-    } else if others == 1 {
-        step(cameras, pixels)
+    if others == 1 {
+        step(cameras, pixels.max(1280 * 720))
     } else {
         level
     }
@@ -249,10 +267,20 @@ fn step(cameras: usize, pixels: u32) -> u8 {
 /// Decodes each camera's frames into its feed, at the size it shows. A
 /// camera gets a decoder when its tile is in sight, from a keyframe, and
 /// loses it when the tile goes.
-fn decode(frames: &Receiver<VideoFrame>, feeds: &Mutex<HashMap<u64, Feed>>) {
-    // Each camera's decoder, the feed it writes, and the sink writing it.
+fn decode(
+    frames: &Receiver<VideoFrame>,
+    feeds: &Mutex<HashMap<u64, Feed>>,
+    request_keyframe: &(dyn Fn(u64) + Send + Sync),
+) {
+    // Each camera's decoder, the feed it writes, the sink writing it, and last parameter sets.
     type Sink = Box<dyn FnMut(&I420<'_>) + Send>;
-    let mut decoders: HashMap<u64, (Decoder, Feed, Sink)> = HashMap::new();
+    struct CameraDecoder {
+        decoder: Decoder,
+        feed: Feed,
+        sink: Sink,
+        last_params: Option<Vec<u8>>,
+    }
+    let mut decoders: HashMap<u64, CameraDecoder> = HashMap::new();
     let mut pruned = Instant::now();
     loop {
         match frames.recv_timeout(PRUNE) {
@@ -265,23 +293,29 @@ fn decode(frames: &Receiver<VideoFrame>, feeds: &Mutex<HashMap<u64, Feed>>) {
                     decoders.remove(&frame.user);
                     continue;
                 };
-                let current = decoders
-                    .get(&frame.user)
-                    .is_some_and(|(decoder, shown, _)| {
-                        decoder.codec() == frame.codec && *shown == feed
-                    });
+                let current = decoders.get(&frame.user).is_some_and(|entry| {
+                    entry.decoder.codec() == frame.codec && entry.feed == feed
+                });
                 if !current {
                     decoders.remove(&frame.user);
                     // A decoder starts from a keyframe.
                     if !frame.keyframe {
                         continue;
                     }
-                    // One thread each: a tile is small, and every thread
-                    // keeps frames of its own.
-                    match Decoder::with_threads(frame.codec, 1) {
+                    match Decoder::with_threads(frame.codec, 2) {
                         Ok(decoder) => {
                             let sink = Box::new(feed.sink());
-                            decoders.insert(frame.user, (decoder, feed, sink));
+                            let last_params =
+                                crate::decode::extract_stream_params(frame.codec, &frame.data);
+                            decoders.insert(
+                                frame.user,
+                                CameraDecoder {
+                                    decoder,
+                                    feed,
+                                    sink,
+                                    last_params,
+                                },
+                            );
                         }
                         Err(error) => {
                             tracing::warn!(%error, "could not decode a camera");
@@ -289,15 +323,30 @@ fn decode(frames: &Receiver<VideoFrame>, feeds: &Mutex<HashMap<u64, Feed>>) {
                         }
                     }
                 }
-                let Some((decoder, _, sink)) = decoders.get_mut(&frame.user) else {
+                let Some(entry) = decoders.get_mut(&frame.user) else {
                     continue;
                 };
-                match decoder.decode(&frame.data) {
-                    Ok(Some(picture)) => sink(&picture.i420()),
+                if frame.keyframe
+                    && let Some(params) =
+                        crate::decode::extract_stream_params(frame.codec, &frame.data)
+                    && entry.last_params.as_deref() != Some(params.as_slice())
+                {
+                    if entry.last_params.is_some() {
+                        entry.decoder.flush();
+                    }
+                    entry.last_params = Some(params);
+                }
+                match entry.decoder.decode(&frame.data) {
+                    Ok(Some(picture)) => (entry.sink)(&picture.i420()),
                     Ok(None) => {}
                     Err(error) => {
-                        tracing::debug!(%error, "dropped a camera's decoder");
+                        tracing::debug!(
+                            %error,
+                            corrupt = crate::decode::is_corrupt_frame(&error),
+                            "dropped a camera's decoder; requesting keyframe"
+                        );
                         decoders.remove(&frame.user);
+                        request_keyframe(frame.user);
                     }
                 }
             }
@@ -307,10 +356,10 @@ fn decode(frames: &Receiver<VideoFrame>, feeds: &Mutex<HashMap<u64, Feed>>) {
         if pruned.elapsed() >= PRUNE {
             pruned = Instant::now();
             let feeds = lock(feeds);
-            decoders.retain(|user, (_, shown, _)| {
+            decoders.retain(|user, entry| {
                 feeds
                     .get(user)
-                    .is_some_and(|feed| feed == shown && feed.shown_at().is_some())
+                    .is_some_and(|feed| *feed == entry.feed && feed.shown_at().is_some())
             });
         }
     }
@@ -328,29 +377,33 @@ mod tests {
 
     #[test]
     fn cameras_are_asked_for_as_discords_desktop_app_asks() {
-        // A group call: by how many film, whatever the tile.
-        for (cameras, want) in [(1, 100), (2, 90), (3, 80), (4, 70), (5, 60), (7, 50)] {
+        // Group calls share the raised 2x720p pixel budget smoothly.
+        for (cameras, want) in [
+            (1, 100),
+            (2, 100),
+            (3, 90),
+            (4, 90),
+            (5, 80),
+            (7, 80),
+            (8, 70),
+            (9, 60),
+        ] {
             assert_eq!(
                 quality(cameras, 3, false, 420 * 236),
                 want,
                 "{cameras} cameras"
             );
         }
-        // The tile in focus comes in full, unless all do.
-        assert_eq!(quality(3, 3, true, 420 * 236), 100);
-        // With one other, the step past the tile, as far as the cameras fit.
-        assert_eq!(quality(1, 1, false, 420 * 236), 60);
+        // Focused tiles always ask for full 100 quality, even in 1-on-1 calls or tiny tiles.
+        assert_eq!(quality(4, 4, true, 180 * 104), 100);
+        assert_eq!(quality(1, 1, true, 320 * 180), 100);
+        // 1-on-1 calls ask for full 720p quality instead of down-capping to tile size.
+        assert_eq!(quality(1, 1, false, 420 * 236), 100);
         assert_eq!(quality(1, 1, false, 1280 * 720), 100);
-        assert_eq!(quality(2, 1, false, 1280 * 720), 90);
-        assert_eq!(
-            quality(2, 1, false, 500_000),
-            100,
-            "Discord looks at the tile first"
-        );
-        assert_eq!(
-            quality(1, 1, true, 320 * 180),
-            40,
-            "one camera goes by its tile, in focus too"
-        );
+        assert_eq!(quality(2, 1, false, 1280 * 720), 100);
+        // Strip thumbnails report a healthy SFU pixel floor instead of forcing 144p.
+        assert_eq!(reported_pixels(1, false, 180 * 104), 1280 * 720);
+        assert_eq!(reported_pixels(4, true, 180 * 104), 1280 * 720);
+        assert_eq!(reported_pixels(4, false, 180 * 104), 640 * 360);
     }
 }

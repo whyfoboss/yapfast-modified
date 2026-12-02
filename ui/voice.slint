@@ -711,6 +711,7 @@ component StageTile inherits Rectangle {
     in property <bool> loading;
     in property <bool> is-strip: false;
     in property <bool> is-multi-grid: false;
+    in property <length> top-right-inset: 10px;
     callback clicked;
     callback right-clicked(length, length);
     callback stop;
@@ -744,7 +745,7 @@ component StageTile inherits Rectangle {
         }
 
         Rectangle {
-            border-radius: root.border-radius; clip: true;
+            border-radius: root.border-radius; clip: !root.full;
             @children
         }
         if root.loading && root.visible: Rectangle {
@@ -779,13 +780,13 @@ component StageTile inherits Rectangle {
 
             stop-btn := IconButton {
                 visible: root.stop-label != ""; enabled: root.stop-label != "";
-                x: parent.width - self.width - 10px; y: 8px; height: self.size;
+                x: parent.width - self.width - root.top-right-inset; y: 8px; height: self.size;
                 icon: @image-url("icons/x.svg"); label: root.stop-label; tint: #ffffff;
                 fill: #000000a6; radius: 14px; size: 28px; glyph: 14px;
                 clicked => { root.stop(); }
             }
             stack := ViewerStack {
-                x: root.stop-label != "" ? (stop-btn.x - self.width - 6px) : (parent.width - self.width - 10px); y: 7px;
+                x: root.stop-label != "" ? (stop-btn.x - self.width - 6px) : (parent.width - self.width - root.top-right-inset); y: 7px;
                 viewers: root.viewers; names: root.viewer-names;
             }
             fs-btn := IconButton {
@@ -914,7 +915,7 @@ component StreamPicture inherits Rectangle {
         property <float> aspect: root.frame.width / root.frame.height;
         width: min(root.width, root.height * self.aspect);
         height: min(root.height, root.width / self.aspect);
-        border-radius: root.corners; clip: true;
+        border-radius: root.corners; clip: root.corners > 0px;
         Image { width: parent.width; height: parent.height; source: root.frame; image-fit: contain; }
     }
 }
@@ -980,18 +981,19 @@ export component ParticipantGrid inherits Flickable {
     /// the large tile's place, width and height.
     callback tiles(int, length, length, length, length, length, length, int, length, length);
     function report() {
-        root.tiles(root.columns, root.tile-width, root.tile-height, root.gap, root.first-row, -root.content-y, root.height,
-            root.focusing ? root.focused : -1, root.focusing ? root.focus-width : 0px, root.focusing ? root.focus-height : 0px);
+        root.tiles(root.columns, root.tile-width, root.tile-height, root.report-gap, root.first-row, root.report-scrolled, root.height,
+            root.report-focused, root.focus-width, root.focus-height);
     }
     init => { self.report(); }
     changed columns => { self.report(); }
     changed tile-width => { self.report(); }
+    changed tile-height => { self.report(); }
     changed first-row => { self.report(); }
-    changed content-y => { self.report(); }
+    changed report-scrolled => { self.report(); }
     changed height => { self.report(); }
-    changed focused => { self.report(); }
-    changed focusing => { self.report(); }
+    changed report-focused => { self.report(); }
     changed focus-width => { self.report(); }
+    changed focus-height => { self.report(); }
     vertical-stretch: 1;
     property <length> gap: root.full ? 0px : 10px;
     property <length> inset: root.full ? 0px : 8px;
@@ -1094,12 +1096,16 @@ export component ParticipantGrid inherits Flickable {
     property <length> gn-start-x: (self.width - self.gn-tot-w) / 2;
     property <length> gn-start-y: self.top-inset + (self.stage-avail-h - self.gn-tot-h) / 2;
 
-    property <length> tile-width: root.has-active-streams && !root.compact ? self.g4-w : self.normal-tile-width;
-    property <length> tile-height: root.has-active-streams && !root.compact ? self.g4-h : self.normal-tile-height;
-    property <int> columns: root.has-active-streams && !root.compact ? (root.is-focus-mode ? 1 : (self.active-count <= 2 ? self.active-count : 2)) : self.normal-columns;
-    property <length> first-row: root.has-active-streams && !root.compact ? self.top-inset : self.normal-first-row;
-    property <length> focus-width: self.focus-w;
-    property <length> focus-height: self.focus-h;
+    property <bool> in-strip-layout: !root.full && self.strip-count > 0;
+    property <length> tile-width: root.full ? 0px : (self.in-strip-layout ? self.strip-thumb-w : self.normal-tile-width);
+    property <length> tile-height: root.full ? 0px : (self.in-strip-layout ? self.strip-thumb-h : self.normal-tile-height);
+    property <int> columns: root.full ? 0 : (self.in-strip-layout ? max(1, self.count) : self.normal-columns);
+    property <length> report-gap: root.full ? 0px : (self.in-strip-layout ? self.strip-gap : self.gap);
+    property <length> first-row: root.full ? 0px : (self.in-strip-layout ? self.strip-y : self.normal-first-row);
+    property <length> report-scrolled: (root.full || self.in-strip-layout) ? 0px : -root.content-y;
+    property <int> report-focused: !root.compact && (root.focusing || root.is-focus-mode) ? self.large-slot : -1;
+    property <length> focus-width: self.report-focused >= 0 ? self.focus-w : 0px;
+    property <length> focus-height: self.report-focused >= 0 ? self.focus-h : 0px;
     content-height: self.height;
 
     // Three-stream lead selection: follow the currently focused stream active slot!
@@ -1256,6 +1262,7 @@ export component ParticipantGrid inherits Flickable {
         full: root.full;
         is-strip: self.in-strip;
         is-multi-grid: root.is-multi-grid;
+        top-right-inset: self.is-top-right && root.watched-stream-count >= 2 && !root.full ? 92px : 10px;
         video-frame: self.stream-pic; speaking-video: self.video-ready && self.person.speaking;
         background: self.video-ready ? #000000 : Theme.raised;
         label: self.watched ? I18n.t(self.person.name + "'s screen", "Экран " + self.person.name) : I18n.t("Watch " + self.person.name + "'s stream", "Смотреть стрим " + self.person.name);
@@ -1348,16 +1355,17 @@ export component ParticipantGrid inherits Flickable {
         width: self.is-active ? root.tile-w-size(self.is-large, self.in-strip, self.active-slot) : 0px;
         height: self.is-active ? root.tile-h-size(self.is-large, self.in-strip, self.active-slot) : 0px;
         visible: self.is-active && (!root.full || self.is-large || (root.is-multi-grid && !self.in-strip));
-        focused: !root.compact && (root.is-focus-mode ? self.is-large : (self.watched && self.active-slot == root.focused-active));
+        focused: !root.compact && !root.is-multi-grid && self.is-large;
         full: root.full;
         is-strip: self.in-strip;
         is-multi-grid: root.is-multi-grid;
+        top-right-inset: self.is-top-right && root.watched-stream-count >= 2 && !root.full ? 92px : 10px;
         video-frame: self.video-ready ? self.stream-pic : @image-url(""); speaking-video: self.video-ready && tile.person.speaking;
         background: self.filmed || self.video-ready ? #000000 : Theme.raised;
         label: self.watched && (self.is-large || self.loading) ? I18n.t(tile.person.name + "'s screen", "Экран " + tile.person.name) : tile.person.name + ", " + tile.person.status + (tile.person.video ? I18n.t(", camera on", ", камера включена") : "");
         viewers: self.video-ready ? root.watch-viewers : [];
         viewer-names: self.video-ready ? root.watch-viewer-names : "";
-        stop-label: self.watched ? I18n.t("Stop watching", "Прекратить просмотр") : "";
+        stop-label: self.watched ? I18n.t("Stop watching", "Прекратить просмотр") : (self.is-large && !root.full ? I18n.t("Exit focus", "Свернуть") : "");
         can-watch: self.streams-here && !self.watched;
         loading: self.watched && !self.video-ready;
         watch-stream => { root.watch-stream(tile.person.id); }
@@ -1371,6 +1379,9 @@ export component ParticipantGrid inherits Flickable {
                 root.compact = false;
             } else if root.compact && self.watched {
                 root.compact = false; root.focus-tile(self.slot);
+            } else if root.compact && tile.person.video {
+                root.compact = false;
+                root.focus-tile(tile.slot);
             } else if self.watched {
                 if root.is-focus-mode {
                     if !self.is-large { root.focus-tile(self.slot); }
@@ -1379,12 +1390,28 @@ export component ParticipantGrid inherits Flickable {
                         root.focus-tile(self.slot);
                     }
                 }
-            } else if !self.streams-here && !self.watched {
+            } else if tile.person.video && !self.is-large {
+                if root.grid-mode {
+                    root.grid-mode = false;
+                    root.set-layout-mode(true);
+                }
+                root.focus-tile(tile.slot);
+            } else if !self.streams-here && !self.watched && !self.is-large {
                 root.show-voice-person(root.voice-channel, tile.person.id);
             }
         }
         right-clicked(x, y) => { root.open-volume(tile.person, x, y); }
-        stop => { root.stop-watching(tile.person.id); }
+        stop => {
+            if self.watched {
+                root.stop-watching(tile.person.id);
+            } else if root.has-active-streams && root.single-watched-slot >= 0 {
+                root.focus-tile(root.single-watched-slot);
+            } else if root.has-active-streams && root.extra > 0 {
+                root.focus-tile(0);
+            } else {
+                root.focus-tile(-1);
+            }
+        }
         full-screen(on) => { root.full-screen(on); }
 
         if tile.filmed: Image { width: tile.width; height: tile.height; source: tile.frame; image-fit: contain; }
@@ -1437,9 +1464,9 @@ export component ParticipantGrid inherits Flickable {
             name: tile.person.name; live: tile.is-large && tile.person.live && (tile.person.local || !tile.person.video);
             name-color: tile.person.has-color ? tile.person.color : #ffffff;
             note: tile.person.status != I18n.t("Muted", "Микрофон отключён") && tile.person.status != I18n.t("Deafened", "Звук отключён") && tile.person.status != I18n.t("Speaking", "Говорит") && tile.person.status != I18n.t("Listening", "Слушает") ? tile.person.status : "";
-            larger-compact-name: root.is-focus-mode && tile.in-strip;
-            hover-only: tile.video-ready || (root.is-focus-mode && tile.in-strip);
-            hovered: root.is-focus-mode && tile.in-strip ? root.stage-hovered : tile.has-hover;
+            larger-compact-name: (root.is-focus-mode || root.focusing) && tile.in-strip;
+            hover-only: tile.video-ready || ((root.is-focus-mode || root.focusing) && tile.in-strip);
+            hovered: (root.is-focus-mode || root.focusing) && tile.in-strip ? root.stage-hovered : tile.has-hover;
             if tile.person.muted && !tile.person.deafened: Image { source: @image-url("icons/mic-off.svg"); width: 12px; image-fit: contain; colorize: Theme.danger; }
             if tile.person.deafened: Image { source: @image-url("icons/headphone-off.svg"); width: 12px; image-fit: contain; colorize: Theme.danger; }
         }
@@ -1457,7 +1484,7 @@ export component ParticipantGrid inherits Flickable {
             }
         }
     }
-    if root.has-active-streams && !root.full: ActionButton {
+    if root.has-active-streams && root.watched-stream-count >= 2 && !root.full: ActionButton {
         x: root.width - self.width - 12px;
         y: 10px;
         width: self.min-width; height: self.min-height;

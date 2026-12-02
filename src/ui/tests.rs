@@ -24514,3 +24514,289 @@ fn discord_night_liquid_nav_gates_on_better_animations_and_reduced_motion() {
     assert!(!window.global::<Looks>().get_moving());
     drop(adapter);
 }
+
+#[test]
+fn leaving_call_plays_leave_sound_even_while_deafened() {
+    use yapfast_core::voice;
+
+    let mut app = Application::default();
+    let person = |id: &str, local: bool| voice::Participant {
+        id: id.into(),
+        user: id.into(),
+        person: id.into(),
+        local,
+        muted: false,
+        deafened: false,
+        server_muted: false,
+        server_deafened: false,
+        speaking: false,
+        connected: true,
+        problem: None,
+        streaming: false,
+        video: None,
+        avatar: None,
+        color: None,
+    };
+    let make_state = |phase: Phase, deafened: bool, with_other: bool| {
+        let mut participants = vec![person("me", true)];
+        if with_other {
+            participants.push(person("sam", false));
+        }
+        voice::State {
+            phase,
+            room: (phase != Phase::Disconnected).then(|| "lounge".into()),
+            name: "Lounge".into(),
+            muted: deafened,
+            deafened,
+            participants,
+            ..Default::default()
+        }
+    };
+
+    // Join deafened with Sam in the call.
+    app.apply(Event::Voice(make_state(Phase::Connected, true, true)));
+    assert!(!should_play_sound(&app.state.voice, Sound::Join));
+    assert!(!should_play_sound(&app.state.voice, Sound::Message));
+    assert!(should_play_sound(&app.state.voice, Sound::Deafen));
+    assert!(should_play_sound(&app.state.voice, Sound::Undeafen));
+
+    // Another participant leaving while we stay deafened in the call stays silent.
+    let remote_leave = app.apply(Event::Voice(make_state(Phase::Connected, true, false)));
+    assert!(matches!(
+        remote_leave.as_slice(),
+        [Effect::Sound(Sound::Leave)]
+    ));
+    assert!(!should_play_sound(&app.state.voice, Sound::Leave));
+
+    // Leaving the call ourselves transitions through `Phase::Leaving` while `deafened` is still true;
+    // the local leave sound must still play, while unrelated sounds stay suppressed.
+    let self_leave = app.apply(Event::Voice(make_state(Phase::Leaving, true, false)));
+    assert!(matches!(
+        self_leave.as_slice(),
+        [Effect::Sound(Sound::Leave)]
+    ));
+    assert!(should_play_sound(&app.state.voice, Sound::Leave));
+    assert!(!should_play_sound(&app.state.voice, Sound::Message));
+
+    // Once disconnected, sounds are unblocked again.
+    app.apply(Event::Voice(make_state(Phase::Disconnected, false, false)));
+    assert!(should_play_sound(&app.state.voice, Sound::Leave));
+}
+
+#[test]
+fn four_person_call_with_go_live_keeps_strip_webcams_active_and_allows_focus_and_fullscreen() {
+    use i_slint_core::{accessibility::AccessibleStringProperty, item_tree::ItemRc};
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::ops::ControlFlow;
+    use yapfast_core::{picture::Feed, voice};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    window.global::<Looks>().set_better_animations(false);
+    let directory = tempfile::tempdir().unwrap();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.invoke_explore_preview();
+    let voice_id = adapter
+        .borrow()
+        .app
+        .state
+        .rooms
+        .iter()
+        .find(|room| room.voice)
+        .map(|room| room.id.clone())
+        .expect("preview voice room");
+
+    let mk_person = |id: &str, name: &str, local: bool, streaming: bool, feed: Option<Feed>| {
+        voice::Participant {
+            id: id.into(),
+            user: name.into(),
+            person: id.into(),
+            local,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            speaking: false,
+            connected: true,
+            problem: None,
+            streaming,
+            video: feed,
+            avatar: None,
+            color: None,
+        }
+    };
+
+    let bob_feed = Feed::new();
+    let carol_feed = Feed::new();
+    let dave_feed = Feed::new();
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.selected = Some(voice_id.clone());
+        ad.app.state.voice.phase = voice::Phase::Connected;
+        ad.app.state.voice.room = Some(voice_id);
+        ad.app.state.voice.name = "Stage".into();
+        ad.app.state.voice.participants = vec![
+            mk_person("me", "Alice", true, false, None),
+            mk_person("bob", "Bob", false, true, Some(bob_feed.clone())),
+            mk_person("carol", "Carol", false, false, Some(carol_feed.clone())),
+            mk_person("dave", "Dave", false, false, Some(dave_feed.clone())),
+        ];
+        ad.app.state.voice.watching = vec![voice::Watching {
+            user: "bob".into(),
+            name: "Bob".into(),
+            opening: false,
+            frames: None,
+            viewers: vec![],
+        }];
+        ad.call_focus = Some(crate::ui::tiles::Focus::Stream("bob".into()));
+        ad.refresh(&window);
+    }
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280., 760.));
+    settle(&window);
+
+    // Every camera in the Go Live bottom strip (including 3rd/4th participants) stays active.
+    assert!(
+        bob_feed.shown_at().is_some(),
+        "bob feed must be active (grid_shown={}, workspace={}, voice_room={}, voice_here={}, voice_chat={}, call_shown={}, stage_full={}, tiles={:?})",
+        window.get_grid_shown(),
+        window.get_workspace(),
+        window.get_voice_room(),
+        window.get_voice_here(),
+        window.get_voice_chat(),
+        window.get_call_shown(),
+        window.get_stage_full(),
+        adapter.borrow().tiles,
+    );
+    assert!(carol_feed.shown_at().is_some());
+    assert!(
+        dave_feed.shown_at().is_some(),
+        "4th participant strip webcam must not be culled when watching Go Live"
+    );
+    let strip_size = dave_feed.shown_at().unwrap();
+
+    let item_center = |label: &str| {
+        settle(&window);
+        let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+        let component = inner.component();
+        ItemRc::new_root(component.clone())
+            .visit_descendants(|item| {
+                if item.is_visible()
+                    && item
+                        .accessible_string_property(AccessibleStringProperty::Label)
+                        .as_deref()
+                        == Some(label)
+                {
+                    ControlFlow::Break(item.map_to_item_tree(item.geometry().center(), &component))
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap_or_else(|| panic!("missing accessible item {label:?}"))
+    };
+    let hover = |x, y| {
+        let position = slint::LogicalPosition::new(x, y);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        settle(&window);
+    };
+    let click = |x, y| {
+        let position = slint::LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle(&window);
+    };
+
+    // Clicking Dave's webcam tile focuses it into the main stage alongside the Go Live strip.
+    let dave_tile = item_center("Dave, Listening, camera on");
+    click(dave_tile.x, dave_tile.y);
+    assert_eq!(
+        adapter.borrow().call_focus,
+        Some(crate::ui::tiles::Focus::Person("dave".into()))
+    );
+    assert_eq!(window.get_call_focus(), 4);
+    assert!(dave_feed.shown_large());
+    let focused_size = dave_feed.shown_at().unwrap();
+    assert!(focused_size.0 > strip_size.0 && focused_size.1 > strip_size.1);
+    assert!(carol_feed.shown_at().is_some());
+
+    // Hovering the focused webcam exposes Full screen button -> opens full-window stage_full.
+    let focused_dave = item_center("Dave, Listening, camera on");
+    hover(focused_dave.x, focused_dave.y);
+    let fs = item_center("Full screen");
+    click(fs.x, fs.y);
+    assert!(window.get_stage_full());
+    assert!(dave_feed.shown_at().is_some());
+    assert!(dave_feed.shown_large());
+    assert_eq!(
+        carol_feed.shown_at(),
+        None,
+        "hidden cameras stop decoding in fullscreen"
+    );
+
+    // Exit fullscreen back to strip + focused webcam.
+    hover(focused_dave.x, focused_dave.y);
+    let min_fs = item_center("Exit full screen");
+    click(min_fs.x, min_fs.y);
+    assert!(!window.get_stage_full());
+    assert!(carol_feed.shown_at().is_some());
+
+    // Exit focus returns to the watched Go Live stream.
+    let focused_dave = item_center("Dave, Listening, camera on");
+    hover(focused_dave.x, focused_dave.y);
+    let unfocus = item_center("Exit focus");
+    click(unfocus.x, unfocus.y);
+    assert_eq!(
+        adapter.borrow().call_focus,
+        Some(crate::ui::tiles::Focus::Stream("bob".into())),
+        "unfocus at ({}, {}), focused_dave at ({}, {}), single_watched_slot={}, has_active_streams={}",
+        unfocus.x,
+        unfocus.y,
+        focused_dave.x,
+        focused_dave.y,
+        window.get_single_watched_slot(),
+        window.get_has_active_streams(),
+    );
+    assert!(!dave_feed.shown_large());
+
+    // Focus Carol, go fullscreen, then turn off her camera and stop streams -> focus + fullscreen clear.
+    let carol_tile = item_center("Carol, Listening, camera on");
+    click(carol_tile.x, carol_tile.y);
+    assert_eq!(
+        adapter.borrow().call_focus,
+        Some(crate::ui::tiles::Focus::Person("carol".into()))
+    );
+    let focused_carol = item_center("Carol, Listening, camera on");
+    hover(focused_carol.x, focused_carol.y);
+    let fs = item_center("Full screen");
+    click(fs.x, fs.y);
+    assert!(window.get_stage_full());
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.watching.clear();
+        ad.app.state.voice.participants[1].streaming = false;
+        ad.app.state.voice.participants[2].video = None;
+        ad.show_voice(&window);
+    }
+    settle(&window);
+    assert_eq!(adapter.borrow().call_focus, None);
+    assert_eq!(window.get_call_focus(), -1);
+    assert!(!window.get_stage_full());
+}

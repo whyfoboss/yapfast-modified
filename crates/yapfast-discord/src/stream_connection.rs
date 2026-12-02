@@ -32,12 +32,12 @@ use crate::{
 };
 
 /// How often a viewer may ask for a keyframe during hard recovery (`PLI + FIR`).
-const KEYFRAME_REQUESTS: Duration = Duration::from_millis(500);
+const KEYFRAME_REQUESTS: Duration = Duration::from_millis(250);
 /// Cooldown for soft `PLI`-only recovery during live playback after ordinary loss.
-const SOFT_PLI_COOLDOWN: Duration = Duration::from_millis(1200);
-/// Maximum UDP packets drained per `select!` iteration to absorb bursts without
-/// starving WebSocket / heartbeat / timer arms.
-const MAX_UDP_BURST_PACKETS: usize = 48;
+const SOFT_PLI_COOLDOWN: Duration = Duration::from_millis(350);
+/// Maximum UDP packets drained per `select!` iteration to absorb keyframe bursts
+/// without starving WebSocket / heartbeat / timer arms.
+const MAX_UDP_BURST_PACKETS: usize = 128;
 /// Pixel budget advertised in Go Live `op 15` (`pixelCounts`), keeping Discord's
 /// SFU on the highest simulcast layer (at least 1080p, capped at 1440p).
 const STREAM_MIN_PIXEL_COUNT: u32 = 1920 * 1080;
@@ -55,7 +55,16 @@ const VIDEO_RECOVERY_GRACE: Duration = Duration::from_secs(4);
 const VIDEO_PACKET_GAP: Duration = Duration::from_secs(1);
 /// How long the selected simulcast layer must go quiet before switching to
 /// another active layer advertised by the streamer in op 12.
-const SIMULCAST_SWITCH_GAP: Duration = Duration::from_millis(250);
+const SIMULCAST_SWITCH_GAP: Duration = Duration::from_millis(200);
+/// How long the selected video SSRC must go quiet before switching to an
+/// active unannounced primary video SSRC.
+const UNANNOUNCED_SSRC_SWITCH_GAP: Duration = Duration::from_millis(250);
+/// Encoded frames buffered before the pacer drops and requests a keyframe.
+const SEND_QUEUE_CAPACITY: usize = 16;
+/// Maximum paced RTP packets buffered across frames while sending a large keyframe.
+const MAX_PENDING_PACKETS: usize = 192;
+/// Decrypted frames buffered between network receiver and video decoder.
+const RECEIVE_QUEUE_CAPACITY: usize = 64;
 /// How often a streamer sends an RTCP sender report.
 const SENDER_REPORTS: Duration = Duration::from_secs(1);
 /// How often a streamer sends an RTCP keepalive even when the shared screen is static.
@@ -288,8 +297,8 @@ impl StreamSender {
         let (user, channel, _) = ids(&server)?;
         let shared = Shared::new((width, height));
         *lock(&shared.offers) = offers;
-        // A few frames of slack; beyond that the network can't keep up.
-        let (frames, receiver) = mpsc::channel(4);
+        // Enough slack to absorb keyframe pacing bursts without cascading drops.
+        let (frames, receiver) = mpsc::channel(SEND_QUEUE_CAPACITY);
         // 160 ms of sound.
         let (sounds, heard) = mpsc::channel(8);
         spawn("yapfast-stream-send", shared.clone(), move |shared| {
@@ -404,10 +413,10 @@ impl StreamReceiver {
         let (user, channel, streamer) = ids(&server)?;
         let shared = Shared::new((0, 0));
         *lock(&shared.offers) = decodes;
-        // Frames waiting to be decoded; more means decoding can't keep up.
-        let (frames, receiver) = channel::sync_channel(16);
-        // Opus frames waiting to be played: 320 ms.
-        let (sounds, heard) = channel::sync_channel(16);
+        // Frames waiting to be decoded; cushion reorder release bursts cleanly.
+        let (frames, receiver) = channel::sync_channel(RECEIVE_QUEUE_CAPACITY);
+        // Opus frames waiting to be played: 640 ms.
+        let (sounds, heard) = channel::sync_channel(32);
         let (stop, stopped) = oneshot::channel();
         spawn("yapfast-stream-receive", shared.clone(), move |shared| {
             Box::pin(async move {
@@ -728,7 +737,7 @@ async fn send_once(
             _ = tokio::time::sleep_until(ack_deadline.unwrap_or_else(Instant::now)), if ack_deadline.is_some() => {
                 connection.check_heartbeat_ack()?;
             }
-            frame = frames.recv(), if pending.is_empty() => {
+            frame = frames.recv(), if pending.len() < MAX_PENDING_PACKETS => {
                 let Some(frame) = frame else {
                     let _ = connection.ws.close(None).await;
                     return Ok(());
@@ -769,7 +778,9 @@ async fn send_once(
                 let packets_of_frame = packetizer.packets(&payload, frame.timestamp, frame.keyframe);
                 let bytes: usize = packets_of_frame.iter().map(Vec::len).sum();
                 let rate = pacing_rate(pacing.target(), bytes, fps);
-                pending.extend(schedule(Instant::now(), packets_of_frame, rate));
+                let now = Instant::now();
+                let start_at = pending.back().map_or(now, |&(due, _)| due.max(now));
+                pending.extend(schedule(start_at, packets_of_frame, rate));
                 pending_timestamp = frame.timestamp;
             }
             _ = tokio::time::sleep_until(pending.front().map_or_else(Instant::now, |&(due, _)| due)), if !pending.is_empty() => {
@@ -1265,29 +1276,32 @@ struct Video {
 }
 
 impl Video {
-    fn push_ordered(
-        &mut self,
-        codec: Codec,
-        packet: &rtp::Packet<'_>,
-        decoded_picture: bool,
-    ) -> (rtp::Pushed, bool) {
+    fn push_ordered(&mut self, codec: Codec, packet: &rtp::Packet<'_>) -> (rtp::Pushed, bool) {
         let changed = self.assembler.codec() != codec;
         if changed {
             self.assembler = Assembler::new(codec);
             self.keyframe_queued = false;
         }
-        let continue_playback = decoded_picture && self.keyframe_queued;
-        (
-            self.assembler
-                .push_for_decryption(packet, continue_playback),
-            changed,
-        )
+        // Always gate broken reference chains behind a clean keyframe so packet
+        // loss or encoder restarts never push damaged P-frames into the decoder.
+        (self.assembler.push_for_decryption(packet, false), changed)
     }
 
     fn require_keyframe(&mut self) {
         self.assembler.wait_for_keyframe();
         self.keyframe_queued = false;
     }
+}
+
+fn should_switch_video_ssrc(
+    upgrade_layer: bool,
+    known_alt: bool,
+    primary_video: bool,
+    quiet_for: Duration,
+) -> bool {
+    upgrade_layer
+        || (known_alt && quiet_for >= SIMULCAST_SWITCH_GAP)
+        || (primary_video && quiet_for >= UNANNOUNCED_SSRC_SWITCH_GAP)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1446,7 +1460,8 @@ async fn receive_stream_once(
     let mut hard_keyframe = recovering;
     // Gives up on missing packets and asks for them again even while
     // nothing arrives.
-    let mut repairs = tokio::time::interval(Duration::from_millis(20));
+    let mut repairs = tokio::time::interval(Duration::from_millis(10));
+    repairs.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reports = tokio::time::interval(Duration::from_secs(1));
     let mut twcc = rtp::TwccFeedback::new(std::time::Instant::now());
     let mut twcc_tick = tokio::time::interval(TWCC_INTERVAL);
@@ -1769,10 +1784,12 @@ async fn receive_stream_once(
                             let upgrade_layer = !resent
                                 && !held.payload.is_empty()
                                 && streamer.is_higher_quality_layer(held.ssrc);
-                            if upgrade_layer
-                                || (known_alt && quiet_for >= SIMULCAST_SWITCH_GAP)
-                                || (primary_video && quiet_for >= VIDEO_PACKET_GAP)
-                            {
+                            if should_switch_video_ssrc(
+                                upgrade_layer,
+                                known_alt,
+                                primary_video,
+                                quiet_for,
+                            ) {
                                 streamer.select_layer(held.ssrc);
                                 ssrc_switched = true;
                                 // Only the selected layer can feed the decoder.
@@ -1845,11 +1862,18 @@ async fn receive_stream_once(
                             keyframe_queued: false,
                             reported: (0, 0),
                         });
+                        let resyncs_before = video.reorder.resyncs();
                         match video.reorder.insert(held, arrived_std) {
                             rtp::Arrival::New if !resent => {}
                             rtp::Arrival::New | rtp::Arrival::Recovered if resent => received.recovered += 1,
                             rtp::Arrival::New | rtp::Arrival::Recovered => received.reordered += 1,
                             rtp::Arrival::Late => received.late += 1,
+                        }
+                        if video.reorder.resyncs() != resyncs_before {
+                            video.require_keyframe();
+                            recovering = true;
+                            hard_keyframe = true;
+                            asked = arrived - KEYFRAME_REQUESTS;
                         }
                     }
                     drained += 1;
@@ -1898,10 +1922,7 @@ async fn receive_stream_once(
         {
             recovering = true;
             hard_keyframe = true;
-            if let Some(video) = incoming.get_mut(&media)
-                && !(decoded_picture && video.keyframe_queued)
-                && video.assembler.codec() != Codec::H264
-            {
+            if let Some(video) = incoming.get_mut(&media) {
                 video.require_keyframe();
             }
         }
@@ -1925,19 +1946,15 @@ async fn receive_stream_once(
                 let Some(codec) = streamer.codec(&held.packet()) else {
                     continue;
                 };
-                let (pushed, changed) = video.push_ordered(codec, &held.packet(), decoded_picture);
+                let (pushed, changed) = video.push_ordered(codec, &held.packet());
                 recovering |= changed || pushed.lost;
-                hard_keyframe |= changed;
+                hard_keyframe |= changed || (pushed.lost && video.assembler.is_waiting());
                 let Some(frame) = pushed.frame else { continue };
                 received.frames += 1;
                 let Some(data) = connection.dave.decrypt(streamer_id, frame.data) else {
                     received.unreadable += 1;
                     shared.transport_errors.fetch_add(1, Ordering::Relaxed);
-                    // A single DAVE failure does not imply packet loss. Keep
-                    // H264 frames flowing while asking the sender for an IDR.
-                    if codec != Codec::H264 {
-                        video.require_keyframe();
-                    }
+                    video.require_keyframe();
                     recovering = true;
                     hard_keyframe = true;
                     if connection.dave.protocol_version() != 0 {
@@ -1963,8 +1980,7 @@ async fn receive_stream_once(
                     codec == Codec::Av1 && (recovering || !video.keyframe_queued);
                 let keyframe =
                     frame.keyframe || checking_av1_keyframe && rtp::av1_recovery_keyframe(&data);
-                let continue_playback = decoded_picture && video.keyframe_queued;
-                if checking_av1_keyframe && !continue_playback && !keyframe {
+                if checking_av1_keyframe && !keyframe {
                     received.av1_waiting += 1;
                     continue;
                 }
@@ -1988,10 +2004,9 @@ async fn receive_stream_once(
                     Err(channel::TrySendError::Full(_)) => {
                         received.behind += 1;
                         shared.transport_errors.fetch_add(1, Ordering::Relaxed);
-                        if !(continue_playback && matches!(codec, Codec::H264 | Codec::H265)) {
-                            video.require_keyframe();
-                        }
+                        video.require_keyframe();
                         recovering = true;
+                        hard_keyframe = true;
                     }
                     Err(channel::TrySendError::Disconnected(_)) => return Ok(false),
                 }
@@ -2198,7 +2213,7 @@ mod tests {
                 .map(|held| {
                     let packet = held.packet();
                     let codec = streamer.codec(&packet).unwrap();
-                    let (pushed, _) = video.push_ordered(codec, &packet, false);
+                    let (pushed, _) = video.push_ordered(codec, &packet);
                     (codec, pushed.frame.expect("ordered frame").keyframe)
                 })
                 .collect::<Vec<_>>()
@@ -2367,5 +2382,84 @@ mod tests {
             ]
         );
         assert_eq!(fir_seq.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn video_gates_broken_pframes_after_loss_or_dave_failure_until_idr() {
+        let mut video = Video {
+            reorder: rtp::Reorder::default(),
+            assembler: Assembler::new(Codec::H264),
+            keyframe_queued: false,
+            reported: (0, 0),
+        };
+        fn pkt(sequence: u16, timestamp: u32, marker: bool, payload: &[u8]) -> rtp::Packet<'_> {
+            rtp::Packet {
+                payload_type: Codec::H264.payload_types().0,
+                marker,
+                sequence,
+                timestamp,
+                ssrc: 11,
+                payload,
+            }
+        }
+
+        // Initial clean IDR establishes playback.
+        let (first, _) = video.push_ordered(Codec::H264, &pkt(1, 90, true, &[0x65, 1]));
+        assert!(first.frame.is_some_and(|f| f.keyframe));
+        video.keyframe_queued = true;
+
+        // Packet loss (seq 2 missing): P-frame on seq 3 must NOT pass to the decoder,
+        // and assembler must stay waiting for a clean keyframe.
+        let (lost_p, _) = video.push_ordered(Codec::H264, &pkt(3, 180, true, &[0x41, 2]));
+        assert!(lost_p.frame.is_none() && lost_p.lost);
+        assert!(video.assembler.is_waiting());
+
+        // Subsequent P-frame (even with no new gap) stays gated while waiting for IDR.
+        let (next_p, _) = video.push_ordered(Codec::H264, &pkt(4, 270, true, &[0x41, 3]));
+        assert!(next_p.frame.is_none() && next_p.lost);
+        assert!(video.assembler.is_waiting());
+
+        // Clean IDR immediately unlocks playback.
+        let (idr, _) = video.push_ordered(Codec::H264, &pkt(5, 360, true, &[0x65, 4]));
+        assert!(idr.frame.is_some_and(|f| f.keyframe));
+        assert!(!video.assembler.is_waiting());
+        video.keyframe_queued = true;
+
+        // Explicit require_keyframe (e.g. DAVE decrypt failure or queue overflow on H264)
+        // must also gate P-frames until the next IDR arrives.
+        video.require_keyframe();
+        assert!(!video.keyframe_queued);
+        let (gated_p, _) = video.push_ordered(Codec::H264, &pkt(6, 450, true, &[0x41, 5]));
+        assert!(gated_p.frame.is_none() && gated_p.lost);
+        let (idr2, _) = video.push_ordered(Codec::H264, &pkt(7, 540, true, &[0x65, 6]));
+        assert!(idr2.frame.is_some_and(|f| f.keyframe));
+    }
+
+    #[test]
+    fn unannounced_ssrc_switch_and_keyframe_cooldowns_avoid_1s_freezes() {
+        assert!(UNANNOUNCED_SSRC_SWITCH_GAP < Duration::from_millis(500));
+        assert!(SIMULCAST_SWITCH_GAP < Duration::from_millis(500));
+        assert!(KEYFRAME_REQUESTS < Duration::from_millis(500));
+        assert!(SOFT_PLI_COOLDOWN < Duration::from_millis(500));
+
+        assert!(!should_switch_video_ssrc(
+            false,
+            false,
+            true,
+            Duration::from_millis(100)
+        ));
+        assert!(should_switch_video_ssrc(
+            false,
+            false,
+            true,
+            UNANNOUNCED_SSRC_SWITCH_GAP
+        ));
+        assert!(should_switch_video_ssrc(
+            false,
+            true,
+            false,
+            SIMULCAST_SWITCH_GAP
+        ));
+        assert!(should_switch_video_ssrc(true, false, false, Duration::ZERO));
     }
 }

@@ -56,6 +56,15 @@ struct yapfast_av1 *yapfast_av1_new(unsigned threads) {
   return decoder;
 }
 
+void yapfast_av1_flush(struct yapfast_av1 *decoder) {
+  if (!decoder || !decoder->context) return;
+  if (decoder->holds) {
+    dav1d_picture_unref(&decoder->picture);
+    decoder->holds = 0;
+  }
+  dav1d_flush(decoder->context);
+}
+
 /* Decodes one temporal unit. Returns 1 with a picture, 0 when the decoder
  * has none yet, or a negative number when the unit couldn't be decoded. */
 int yapfast_av1_decode(struct yapfast_av1 *decoder, const unsigned char *data, size_t size,

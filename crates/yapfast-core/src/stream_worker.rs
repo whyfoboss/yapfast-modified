@@ -493,6 +493,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
             include_audio_pid,
             enhanced_preview,
         } => {
+            let _high_res_timer = crate::timer::HighResTimerGuard::acquire();
             let fps = fps.clamp(1, 60);
             let preview_bounds = if enhanced_preview {
                 (width, height)
@@ -534,6 +535,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
             volume,
             paused,
         } => {
+            let _high_res_timer = crate::timer::HighResTimerGuard::acquire();
             let writer = Writer::open(&frames)?;
             report(Report::Ready);
             let hearing = Arc::new(AtomicBool::new(!deafened));
@@ -562,6 +564,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
             speakers,
             volume,
         } => {
+            let _high_res_timer = crate::timer::HighResTimerGuard::acquire();
             let writer = Writer::open(&frames)?;
             report(Report::Ready);
             let job = crate::video_player::Playing {
@@ -778,7 +781,8 @@ impl Sink {
         };
         #[cfg(not(all(windows, hwenc)))]
         let changed_input = false;
-        if resized || changed_input || codec != video.encoder.codec() {
+        let encoder_recreated = resized || changed_input || codec != video.encoder.codec();
+        if encoder_recreated {
             let opened = self.encoder(codec, input);
             let video = self.video.as_mut().expect("checked above");
             match opened {
@@ -822,7 +826,7 @@ impl Sink {
             }
         }
         let pts = self.started.elapsed().as_micros() as u64 * encode::CLOCK / 1_000_000;
-        let keyframe = video.sender.take_keyframe_request() || changed_input;
+        let keyframe = video.sender.take_keyframe_request() || encoder_recreated;
         let codec = video.encoder.codec();
         let encode_started = (*CAPTURE_PROFILE).then(Instant::now);
         let encoded = match input {
@@ -1114,9 +1118,17 @@ impl WatchStallMonitor {
         }
         let active_video_stall = shown && stalled_video;
         let (keyframe, reset, reconnect) = if active_video_stall {
-            (1, 3, 5)
+            (
+                Duration::from_millis(450),
+                Duration::from_millis(2000),
+                Duration::from_secs(5),
+            )
         } else {
-            (3, 6, 12)
+            (
+                Duration::from_millis(1500),
+                Duration::from_secs(4),
+                Duration::from_secs(10),
+            )
         };
         let (started, was_active_video_stall) =
             *self.stall.get_or_insert((now, active_video_stall));
@@ -1126,13 +1138,13 @@ impl WatchStallMonitor {
             return None;
         }
         let stalled_for = now.saturating_duration_since(started);
-        if self.stage < 1 && stalled_for >= Duration::from_secs(keyframe) {
+        if self.stage < 1 && stalled_for >= keyframe {
             self.stage = 1;
             Some(StallAction::RequestKeyframe)
-        } else if self.stage < 2 && stalled_for >= Duration::from_secs(reset) {
+        } else if self.stage < 2 && stalled_for >= reset {
             self.stage = 2;
             Some(StallAction::ResetPipeline)
-        } else if self.stage < 3 && stalled_for >= Duration::from_secs(reconnect) {
+        } else if self.stage < 3 && stalled_for >= reconnect {
             self.stage = 3;
             Some(StallAction::ReconnectWatch)
         } else {
@@ -1167,6 +1179,8 @@ fn watch(
     });
     let mut decoder: Option<Decoder> = None;
     let mut decoder_has_picture = false;
+    let mut needs_flush = false;
+    let mut last_params: Option<Vec<u8>> = None;
     let mut waiting = true;
     // A frame that doesn't fit scales through this, a picture of the size
     // shown; one that does goes straight into the shared frame.
@@ -1185,6 +1199,7 @@ fn watch(
     let mut stats_at = started;
     let mut stats_frames = 0u32;
     let mut stats_bytes = 0u64;
+    let mut stats_taken_base = writer.taken_frames();
     while !stop.load(Ordering::Relaxed) {
         while let Ok(control) = sound.controls.try_recv() {
             match control {
@@ -1218,9 +1233,15 @@ fn watch(
                     codec = ?decoder.as_ref().map(|d| d.codec()),
                     "watched stream video stalled (stage 2); resetting RTP pipeline"
                 );
-                // Preserve parameter sets when the decoder was starved of input.
+                // Preserve parameter sets when the decoder was starved of input,
+                // otherwise recreate it cleanly.
                 if frames_fed_since_picture > 0 {
                     decoder = None;
+                    last_params = None;
+                    needs_flush = false;
+                } else if let Some(dec) = decoder.as_mut() {
+                    dec.flush();
+                    needs_flush = false;
                 }
                 decoder_has_picture = false;
                 waiting = true;
@@ -1243,8 +1264,17 @@ fn watch(
             None => {}
         }
         if measured.elapsed() >= Duration::from_secs(5) {
-            tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64,
-                input, published, failures, waiting, codec = ?decoder.as_ref().map(|decoder| decoder.codec()), "stream decoder status");
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                input,
+                published,
+                taken = writer.taken_frames(),
+                overwritten = writer.overwritten_frames(),
+                failures,
+                waiting,
+                codec = ?decoder.as_ref().map(|decoder| decoder.codec()),
+                "stream decoder status"
+            );
             measured = Instant::now();
         }
         match receiver.link() {
@@ -1264,7 +1294,7 @@ fn watch(
             }
             _ => {}
         }
-        let Some(frame) = receiver.next(Duration::from_millis(100)) else {
+        let Some(frame) = receiver.next(Duration::from_millis(50)) else {
             continue;
         };
         stats_bytes = stats_bytes.saturating_add(frame.data.len() as u64);
@@ -1277,6 +1307,24 @@ fn watch(
         if codec_changed {
             decoder = Some(Decoder::new(frame.codec)?);
             decoder_has_picture = false;
+            needs_flush = false;
+            last_params = None;
+        }
+        if frame.keyframe {
+            if let Some(params) = crate::decode::extract_stream_params(frame.codec, &frame.data)
+                && last_params.as_deref() != Some(params.as_slice())
+            {
+                if last_params.is_some() {
+                    needs_flush = true;
+                }
+                last_params = Some(params);
+            }
+            if needs_flush {
+                if let Some(dec) = decoder.as_mut() {
+                    dec.flush();
+                }
+                needs_flush = false;
+            }
         }
         waiting = false;
         input += 1;
@@ -1298,6 +1346,7 @@ fn watch(
                     tracing::warn!(
                         error = format!("{error:#}"),
                         failures,
+                        corrupt = crate::decode::is_corrupt_frame(&error),
                         keyframe = frame.keyframe,
                         size = frame.data.len(),
                         "a stream frame didn't decode"
@@ -1306,16 +1355,24 @@ fn watch(
                 if crate::decode::is_unsupported_format(&error) {
                     decoder = None;
                     decoder_has_picture = false;
+                    last_params = None;
+                    needs_flush = false;
                     waiting = true;
                     receiver.reject_codec();
                     continue;
                 }
-                // Keep the reference pictures while complete frames can still
-                // arrive. The stall monitor resets a decoder that stays stuck.
-                if !decoder_has_picture && (frame.codec != Codec::H264 || consecutive_failures >= 3)
+                // Hold the last clean picture on screen and flush stale references
+                // until a fresh keyframe arrives via immediate PLI+FIR.
+                waiting = true;
+                needs_flush = true;
+                if consecutive_failures >= 3 || (!decoder_has_picture && frame.codec != Codec::H264)
                 {
                     decoder = None;
-                    waiting = true;
+                    decoder_has_picture = false;
+                    last_params = None;
+                    needs_flush = false;
+                } else if let Some(dec) = decoder.as_mut() {
+                    dec.flush();
                 }
                 receiver.request_keyframe();
                 continue;
@@ -1345,7 +1402,15 @@ fn watch(
         let stats_elapsed = now_picture.saturating_duration_since(stats_at);
         if stats_elapsed >= Duration::from_secs(1) {
             let elapsed_ms = stats_elapsed.as_millis().max(1) as u64;
-            let fps = ((u64::from(stats_frames) * 1000 + elapsed_ms / 2) / elapsed_ms) as u32;
+            let taken_now = writer.taken_frames();
+            let taken_delta = taken_now.saturating_sub(stats_taken_base);
+            stats_taken_base = taken_now;
+            let measured_frames = if taken_delta > 0 {
+                taken_delta.min(u64::from(stats_frames))
+            } else {
+                u64::from(stats_frames)
+            };
+            let fps = ((measured_frames * 1000 + elapsed_ms / 2) / elapsed_ms) as u32;
             let kbps = (stats_bytes.saturating_mul(8) / elapsed_ms) as u32;
             let codec = match frame.codec {
                 Codec::H264 => "H264",
@@ -3303,19 +3368,19 @@ mod tests {
             "first suspected tick only starts the stall clock"
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_millis(900), true, 0, (18, 20, 0)),
+            monitor.poll(t_static + Duration::from_millis(400), true, 0, (18, 20, 0)),
             None
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_secs(1), true, 0, (20, 20, 0)),
+            monitor.poll(t_static + Duration::from_millis(450), true, 0, (20, 20, 0)),
             Some(StallAction::RequestKeyframe)
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_millis(2900), true, 0, (25, 20, 0)),
+            monitor.poll(t_static + Duration::from_millis(1900), true, 0, (25, 20, 0)),
             None
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_secs(3), true, 0, (30, 20, 0)),
+            monitor.poll(t_static + Duration::from_secs(2), true, 0, (30, 20, 0)),
             Some(StallAction::ResetPipeline)
         );
         assert_eq!(
@@ -3332,7 +3397,7 @@ mod tests {
             "decoder Ok(None) stall starts at t1"
         );
         assert_eq!(
-            monitor.poll(t1 + Duration::from_secs(1), true, 5, (40, 20, 0)),
+            monitor.poll(t1 + Duration::from_millis(450), true, 5, (40, 20, 0)),
             Some(StallAction::RequestKeyframe)
         );
 
@@ -3341,15 +3406,15 @@ mod tests {
         monitor.note_picture(t2, (50, 100, 0));
         assert_eq!(monitor.poll(t2, true, 0, (50, 110, 0)), None);
         assert_eq!(
-            monitor.poll(t2 + Duration::from_secs(3), true, 0, (50, 160, 1)),
+            monitor.poll(t2 + Duration::from_millis(1500), true, 0, (50, 160, 1)),
             Some(StallAction::RequestKeyframe)
         );
         assert_eq!(
-            monitor.poll(t2 + Duration::from_secs(6), true, 0, (50, 210, 1)),
+            monitor.poll(t2 + Duration::from_secs(4), true, 0, (50, 210, 1)),
             Some(StallAction::ResetPipeline)
         );
         assert_eq!(
-            monitor.poll(t2 + Duration::from_secs(12), true, 0, (50, 310, 1)),
+            monitor.poll(t2 + Duration::from_secs(10), true, 0, (50, 310, 1)),
             Some(StallAction::ReconnectWatch)
         );
 
@@ -3367,7 +3432,12 @@ mod tests {
             None
         );
         assert_eq!(
-            monitor.poll(t3 + Duration::from_secs(17), true, 0, (90, 520, 5)),
+            monitor.poll(
+                t3 + Duration::from_secs(16) + Duration::from_millis(450),
+                true,
+                0,
+                (90, 520, 5)
+            ),
             Some(StallAction::RequestKeyframe)
         );
 
@@ -3376,7 +3446,7 @@ mod tests {
         monitor.note_picture(t4, (90, 520, 5));
         assert_eq!(monitor.poll(t4, true, 0, (90, 530, 5)), None);
         assert_eq!(
-            monitor.poll(t4 + Duration::from_secs(3), true, 0, (90, 580, 5)),
+            monitor.poll(t4 + Duration::from_millis(1500), true, 0, (90, 580, 5)),
             Some(StallAction::RequestKeyframe)
         );
         assert_eq!(
@@ -3384,7 +3454,12 @@ mod tests {
             None
         );
         assert_eq!(
-            monitor.poll(t4 + Duration::from_secs(5), true, 0, (95, 660, 6)),
+            monitor.poll(
+                t4 + Duration::from_secs(4) + Duration::from_millis(450),
+                true,
+                0,
+                (95, 660, 6)
+            ),
             Some(StallAction::RequestKeyframe)
         );
     }

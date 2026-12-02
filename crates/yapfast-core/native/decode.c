@@ -78,14 +78,23 @@ struct yapfast_decoder *yapfast_decoder_new(int codec, unsigned threads) {
   }
   decoder->context->thread_count = (int)threads;
   decoder->context->max_pixels = (int64_t)MAX_SIDE * MAX_SIDE;
-  /* Show each frame as soon as it's decoded, including complete pictures whose
-   * references went missing on RTP while PLI/FIR fetches a clean IDR. */
-  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_OUTPUT_CORRUPT;
+  /* Show each intact frame as soon as it's decoded; never emit error-concealed
+   * corrupt pictures that mask loss from recovery. */
+  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY;
   if (avcodec_open2(decoder->context, h264, NULL) < 0) {
     yapfast_decoder_free(decoder);
     return NULL;
   }
   return decoder;
+}
+
+void yapfast_decoder_flush(struct yapfast_decoder *decoder) {
+  if (!decoder) return;
+  if (decoder->codec == YAPFAST_H264 && decoder->context) {
+    av_frame_unref(decoder->frame);
+    av_frame_unref(decoder->scratch);
+    avcodec_flush_buffers(decoder->context);
+  }
 }
 
 static int drain_h264_frames(AVCodecContext *context, AVFrame **latest, AVFrame **scratch,
@@ -109,6 +118,11 @@ int yapfast_decoder_decode(struct yapfast_decoder *decoder, const unsigned char 
   if (size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) return -1;
   if (decoder->codec == YAPFAST_VP8) {
     if (vpx_codec_decode(&decoder->vpx, data, (unsigned int)size, NULL, 0)) return -1;
+    int corrupted = 0;
+    if (vpx_codec_control(&decoder->vpx, VP8D_GET_FRAME_CORRUPTED, &corrupted) == VPX_CODEC_OK &&
+        corrupted) {
+      return -4;
+    }
     vpx_codec_iter_t iter = NULL;
     vpx_image_t *image = vpx_codec_get_frame(&decoder->vpx, &iter);
     if (!image) return 0;
@@ -146,13 +160,17 @@ int yapfast_decoder_decode(struct yapfast_decoder *decoder, const unsigned char 
     sent = avcodec_send_packet(decoder->context, decoder->packet);
   }
   if (sent < 0 && sent != AVERROR(EAGAIN)) {
-    if (!got) return -1;
-  } else {
-    int drained = drain_h264_frames(decoder->context, &decoder->frame, &decoder->scratch, &got);
-    if (drained < 0 && !got) return -1;
+    av_frame_unref(decoder->frame);
+    return -1;
   }
+  int drained = drain_h264_frames(decoder->context, &decoder->frame, &decoder->scratch, &got);
+  if (drained < 0 && !got) return -1;
   if (!got) return 0;
   AVFrame *frame = decoder->frame;
+  if ((frame->flags & AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags != 0) {
+    av_frame_unref(decoder->frame);
+    return -4;
+  }
   if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P) return -2;
   if (frame->width > MAX_SIDE || frame->height > MAX_SIDE) return -2;
   picture->width = frame->width;

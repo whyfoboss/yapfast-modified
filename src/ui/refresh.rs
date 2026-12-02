@@ -5319,11 +5319,19 @@ impl Adapter {
         let primary_watching = watching_users.first().map(|s| s.as_str());
 
         // Focus handling:
-        // If focus was on a stream that was watched and is no longer watched, switch to another watched stream or None
+        // If focus was on a stream that was watched and is no longer watched, switch to another watched stream or None;
+        // if focus was on a participant's webcam that stopped (or left), fall back to an active stream or None.
         if let Some(Focus::Stream(user)) = &self.call_focus {
             if !watching_users.contains(user) && self.watched_streams.contains(user) {
                 self.call_focus = watching_users.first().map(|u| Focus::Stream(u.clone()));
             }
+        } else if let Some(Focus::Person(user)) = &self.call_focus
+            && !voice
+                .participants
+                .iter()
+                .any(|person| person.id == *user && person.video.is_some())
+        {
+            self.call_focus = watching_users.first().map(|u| Focus::Stream(u.clone()));
         } else if self.call_focus.is_none() && !watching_users.is_empty() && self.watched.is_none()
         {
             // First time watching a stream: start focused on it
@@ -5414,6 +5422,7 @@ impl Adapter {
     /// The call: the voice dock, sharing and watching a screen, a DM's call,
     /// ringing, and the devices.
     pub(super) fn show_voice(&mut self, window: &YapfastWindow) {
+        self.sync_high_res_timer();
         self.show_stage(window);
         self.ring();
         let role_colors = self.layout.role_colors_everywhere;
@@ -6303,12 +6312,13 @@ impl Adapter {
     /// The video playing, which its cell shows through [`VideoPlayer`]; its
     /// pictures come with each stream tick.
     fn show_video(&mut self, window: &YapfastWindow) {
+        self.sync_high_res_timer();
         let player = window.global::<VideoPlayer>();
         let video = self.app.state.video.as_ref();
         // Stream ticks bring its pictures, until a quiet moment while it
         // isn't playing.
         window.set_video_active(video.is_some_and(|video| video.frames.is_some()));
-        self.video_quiet.set(0);
+        self.video_quiet_since.set(None);
         let same = video.is_some_and(|video| {
             player.get_item() == video.item.as_str() && player.get_index() == video.index as i32
         });

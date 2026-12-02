@@ -320,4 +320,44 @@ mod tests {
         );
         assert_eq!(sharing.pip_slot(Pip::Shared, None), Some(0));
     }
+
+    #[test]
+    fn strip_layout_keeps_all_participants_visible_even_with_four_plus_users() {
+        // Go Live stream in focus (slot 0) + 4 participant tiles (slots 1..=4) in the bottom strip.
+        let strip = Tiles {
+            columns: 5,
+            width: 140.0,
+            height: 82.0,
+            gap: 8.0,
+            top: 510.0,
+            scrolled: 0.0,
+            shown: 600.0,
+            focused: Some(0),
+            focus_width: 900.0,
+            focus_height: 490.0,
+        };
+        assert_eq!(strip.shown_at(0, 1.0), Some((900, 490)));
+        for slot in 1..=4 {
+            assert_eq!(
+                strip.shown_at(slot, 1.0),
+                Some((140, 82)),
+                "strip participant slot {slot} must stay visible"
+            );
+        }
+
+        // Fullscreen mode (`columns == 0`) focuses a single webcam and pauses background feeds.
+        let full_webcam = Tiles {
+            columns: 0,
+            width: 0.0,
+            height: 0.0,
+            focused: Some(3),
+            focus_width: 1280.0,
+            focus_height: 720.0,
+            ..strip
+        };
+        assert_eq!(full_webcam.shown_at(3, 1.0), Some((1280, 720)));
+        for other in [0, 1, 2, 4] {
+            assert_eq!(full_webcam.shown_at(other, 1.0), None);
+        }
+    }
 }

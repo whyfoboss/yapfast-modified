@@ -1,8 +1,25 @@
 /* Showing a picture at the size it's shown: an I420 picture scaled and
  * converted to RGBA through the libyuv inside Yapfast's libwebrtc archive, into
  * buffers the caller keeps, so no frame needs a buffer of its own. */
+#include <string.h>
+
 #include "libyuv/convert_argb.h"
 #include "libyuv/scale.h"
+
+static void copy_plane(const unsigned char *src, int src_stride,
+                       unsigned char *dst, int dst_stride,
+                       int width, int height) {
+  if (width <= 0 || height <= 0) return;
+  if (src_stride == dst_stride && src_stride == width) {
+    memcpy(dst, src, (size_t)width * (size_t)height);
+    return;
+  }
+  for (int row = 0; row < height; ++row) {
+    memcpy(dst + (size_t)row * (size_t)dst_stride,
+           src + (size_t)row * (size_t)src_stride,
+           (size_t)width);
+  }
+}
 
 /* The same layout as decode.c's. */
 struct yapfast_picture {
@@ -20,11 +37,21 @@ struct yapfast_picture {
 void yapfast_i420_pack(const struct yapfast_picture *picture, unsigned char *out,
                        int width, int height) {
   int chroma = (width + 1) / 2;
-  unsigned char *u = out + (size_t)width * height;
-  unsigned char *v = u + (size_t)chroma * ((height + 1) / 2);
+  int chroma_h = (height + 1) / 2;
+  unsigned char *u = out + (size_t)width * (size_t)height;
+  unsigned char *v = u + (size_t)chroma * (size_t)chroma_h;
+  if (picture->width == width && picture->height == height) {
+    copy_plane(picture->y, picture->y_stride, out, width, width, height);
+    copy_plane(picture->u, picture->u_stride, u, chroma, chroma, chroma_h);
+    copy_plane(picture->v, picture->v_stride, v, chroma, chroma, chroma_h);
+    return;
+  }
   I420Scale(picture->y, picture->y_stride, picture->u, picture->u_stride,
             picture->v, picture->v_stride, picture->width, picture->height,
-            out, width, u, chroma, v, chroma, width, height, kFilterBilinear);
+            out, width, u, chroma, v, chroma, width, height,
+            (picture->width > width || picture->height > height)
+                ? kFilterBox
+                : kFilterBilinear);
 }
 
 /* Scales `picture` into caller-owned I420 planes without allocating per frame. */
@@ -33,10 +60,21 @@ void yapfast_i420_scale(const struct yapfast_picture *picture,
                         unsigned char *dst_u, int dst_u_stride,
                         unsigned char *dst_v, int dst_v_stride,
                         int width, int height) {
+  if (picture->width == width && picture->height == height) {
+    int chroma = (width + 1) / 2;
+    int chroma_h = (height + 1) / 2;
+    copy_plane(picture->y, picture->y_stride, dst_y, dst_y_stride, width, height);
+    copy_plane(picture->u, picture->u_stride, dst_u, dst_u_stride, chroma, chroma_h);
+    copy_plane(picture->v, picture->v_stride, dst_v, dst_v_stride, chroma, chroma_h);
+    return;
+  }
   I420Scale(picture->y, picture->y_stride, picture->u, picture->u_stride,
             picture->v, picture->v_stride, picture->width, picture->height,
             dst_y, dst_y_stride, dst_u, dst_u_stride, dst_v, dst_v_stride,
-            width, height, kFilterBilinear);
+            width, height,
+            (picture->width > width || picture->height > height)
+                ? kFilterBox
+                : kFilterBilinear);
 }
 
 /* Scales `picture` into `scratch`, an I420 buffer of `width` by `height`,
@@ -52,7 +90,10 @@ void yapfast_i420_to_rgba(const struct yapfast_picture *picture, unsigned char *
     unsigned char *su = sy + (size_t)width * height;
     unsigned char *sv = su + (size_t)chroma * ((height + 1) / 2);
     I420Scale(y, y_stride, u, u_stride, v, v_stride, picture->width, picture->height, sy,
-              width, su, chroma, sv, chroma, width, height, kFilterBilinear);
+              width, su, chroma, sv, chroma, width, height,
+              (picture->width > width || picture->height > height)
+                  ? kFilterBox
+                  : kFilterBilinear);
     y = sy;
     u = su;
     v = sv;

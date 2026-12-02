@@ -82,6 +82,7 @@ pub mod spoiler;
 pub mod stream_audio;
 #[cfg(feature = "discord")]
 pub mod stream_worker;
+pub mod timer;
 #[cfg(feature = "discord")]
 pub mod video;
 #[cfg(feature = "discord")]

@@ -2728,7 +2728,7 @@ export component YapfastWindow inherits Window {
     changed gate-metered => { root.gate-level = -100; root.gate-sending = false; root.gate-meter-note = ""; root.gate-metering(self.gate-metered); }
     Timer { interval: 50ms; running: root.gate-metered; triggered => { root.gate-meter-tick(); } }
     Timer {
-        interval: root.limit-background-share-preview && !root.window-focused && !root.stream-fast-timer ? 150ms : 33ms;
+        interval: root.limit-background-share-preview && !root.window-focused && !root.stream-fast-timer ? 150ms : 8ms;
         running: !Motion.surface-paused && !root.stream-surface-hidden
             && (root.stream-fast-timer || root.share-preview-timer);
         triggered => { root.stream-tick(); }
@@ -6286,6 +6286,7 @@ export component YapfastWindow inherits Window {
                 single-watched-slot: root.single-watched-slot;
                 voice-channel: root.voice-channel;
                 grid-mode: root.voice-grid-mode;
+                focus-tile(slot) => { root.focus-tile(slot); }
                 full-screen(on) => { root.stage-full = on; }
                 watch-stream(id) => { root.watch-stream(id); }
                 add-stream(id) => { root.add-stream(id); }

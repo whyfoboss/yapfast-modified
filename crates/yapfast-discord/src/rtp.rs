@@ -625,6 +625,7 @@ pub struct Assembler {
     timestamp: Option<u32>,
     expected: Option<u16>,
     damaged: bool,
+    awaiting_key_after_prefix: bool,
     keyframe: bool,
     waiting: bool,
     /// AV1: the frame's latest OBU element, written once the next begins
@@ -650,6 +651,7 @@ impl Assembler {
             timestamp: None,
             expected: None,
             damaged: false,
+            awaiting_key_after_prefix: false,
             keyframe: false,
             waiting: true,
             obu: vec![],
@@ -659,6 +661,10 @@ impl Assembler {
 
     pub fn codec(&self) -> Codec {
         self.codec
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.waiting
     }
 
     /// Drops frames until the next keyframe, as after one the decoder never
@@ -673,6 +679,7 @@ impl Assembler {
         self.timestamp = None;
         self.expected = None;
         self.damaged = false;
+        self.awaiting_key_after_prefix = false;
         self.keyframe = false;
         self.waiting = true;
         self.obu.clear();
@@ -725,10 +732,20 @@ impl Assembler {
             // A preceding gap only damaged older frames when this packet
             // cleanly starts a recovery/keyframe boundary for its codec.
             let starts_sequence = starts_clean_keyframe(self.codec, packet.payload);
+            self.awaiting_key_after_prefix =
+                gap && !starts_sequence && is_prefix_only_access_unit(self.codec, packet.payload);
             self.damaged = gap && !starts_sequence;
             self.keyframe = false;
-        } else {
-            self.damaged |= gap;
+        } else if gap {
+            self.damaged = true;
+            self.awaiting_key_after_prefix = false;
+        } else if self.awaiting_key_after_prefix {
+            if starts_clean_keyframe(self.codec, packet.payload) {
+                self.damaged = false;
+                self.awaiting_key_after_prefix = false;
+            } else if !is_prefix_only_access_unit(self.codec, packet.payload) {
+                self.awaiting_key_after_prefix = false;
+            }
         }
         let first = self.frame.is_empty();
         match self.codec {
@@ -992,6 +1009,83 @@ impl Assembler {
     }
 }
 
+fn h264_is_key_nal(nal_type: u8) -> bool {
+    matches!(nal_type, 5 | 7 | 8)
+}
+
+fn h264_is_prefix_nal(nal_type: u8) -> bool {
+    matches!(nal_type, 6 | 9)
+}
+
+fn h265_is_key_nal(nal_type: u8) -> bool {
+    matches!(nal_type, 16..=21 | 32..=34)
+}
+
+fn h265_is_prefix_nal(nal_type: u8) -> bool {
+    matches!(nal_type, 35 | 39 | 40)
+}
+
+/// Whether `payload` carries only non-VCL prefix NAL units (AUD / SEI) that
+/// precede either a keyframe or a P-frame in an access unit.
+fn is_prefix_only_access_unit(codec: Codec, payload: &[u8]) -> bool {
+    match codec {
+        Codec::H264 => {
+            let Some(&indicator) = payload.first() else {
+                return false;
+            };
+            match indicator & 0x1f {
+                kind @ 1..=23 => h264_is_prefix_nal(kind),
+                24 => {
+                    let mut rest = &payload[1..];
+                    let mut saw = false;
+                    while rest.len() >= 2 {
+                        let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+                        let Some(nal) = rest.get(2..2 + size) else {
+                            return false;
+                        };
+                        let Some(&header) = nal.first() else {
+                            return false;
+                        };
+                        if !h264_is_prefix_nal(header & 0x1f) {
+                            return false;
+                        }
+                        saw = true;
+                        rest = &rest[2 + size..];
+                    }
+                    saw && rest.is_empty()
+                }
+                _ => false,
+            }
+        }
+        Codec::H265 => {
+            let Some(&[first, _]) = payload.first_chunk::<2>() else {
+                return false;
+            };
+            match (first >> 1) & 0x3f {
+                kind @ 0..=47 => h265_is_prefix_nal(kind),
+                48 => {
+                    let mut rest = &payload[2..];
+                    let mut saw = false;
+                    while rest.len() >= 2 {
+                        let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+                        let Some(nal) = rest.get(2..2 + size) else {
+                            return false;
+                        };
+                        if nal.len() < 2 || !h265_is_prefix_nal((nal[0] >> 1) & 0x3f) {
+                            return false;
+                        }
+                        saw = true;
+                        rest = &rest[2 + size..];
+                    }
+                    saw && rest.is_empty()
+                }
+                _ => false,
+            }
+        }
+        Codec::Av1 | Codec::Vp8 => false,
+    }
+}
+
 /// Whether `payload` begins an intact keyframe or parameter set boundary, so a
 /// packet gap in an earlier frame does not poison this new frame.
 fn starts_clean_keyframe(codec: Codec, payload: &[u8]) -> bool {
@@ -1002,20 +1096,35 @@ fn starts_clean_keyframe(codec: Codec, payload: &[u8]) -> bool {
             let Some(&indicator) = payload.first() else {
                 return false;
             };
-            let is_key_boundary = |nal_type: u8| matches!(nal_type, 5 | 7 | 8 | 9);
             match indicator & 0x1f {
-                1..=23 => is_key_boundary(indicator & 0x1f),
-                // STAP-A: check the first aggregated NAL unit.
+                kind @ 1..=23 => h264_is_key_nal(kind),
+                // STAP-A: skip prefix AUD/SEI NALs and check the first substantive NAL.
                 24 => {
-                    payload.len() >= 4
-                        && u16::from_be_bytes([payload[1], payload[2]]) >= 1
-                        && is_key_boundary(payload[3] & 0x1f)
+                    let mut rest = &payload[1..];
+                    while rest.len() >= 2 {
+                        let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+                        let Some(nal) = rest.get(2..2 + size) else {
+                            return false;
+                        };
+                        let Some(&header) = nal.first() else {
+                            return false;
+                        };
+                        let nal_type = header & 0x1f;
+                        if h264_is_key_nal(nal_type) {
+                            return true;
+                        }
+                        if !h264_is_prefix_nal(nal_type) {
+                            return false;
+                        }
+                        rest = &rest[2 + size..];
+                    }
+                    false
                 }
                 // FU-A: must have the Start bit set.
                 28 => {
                     payload.len() >= 2
                         && (payload[1] & 0x80) != 0
-                        && is_key_boundary(payload[1] & 0x1f)
+                        && h264_is_key_nal(payload[1] & 0x1f)
                 }
                 _ => false,
             }
@@ -1024,20 +1133,35 @@ fn starts_clean_keyframe(codec: Codec, payload: &[u8]) -> bool {
             let Some(&[first, _]) = payload.first_chunk::<2>() else {
                 return false;
             };
-            let is_key_boundary = |nal_type: u8| matches!(nal_type, 16..=21 | 32..=35);
             match (first >> 1) & 0x3f {
-                kind @ 0..=47 => is_key_boundary(kind),
-                // AP: check the first aggregated NAL unit.
+                kind @ 0..=47 => h265_is_key_nal(kind),
+                // AP: skip prefix AUD/SEI NALs and check the first substantive NAL.
                 48 => {
-                    payload.len() >= 6
-                        && u16::from_be_bytes([payload[2], payload[3]]) >= 2
-                        && is_key_boundary((payload[4] >> 1) & 0x3f)
+                    let mut rest = &payload[2..];
+                    while rest.len() >= 2 {
+                        let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+                        let Some(nal) = rest.get(2..2 + size) else {
+                            return false;
+                        };
+                        if nal.len() < 2 {
+                            return false;
+                        }
+                        let kind = (nal[0] >> 1) & 0x3f;
+                        if h265_is_key_nal(kind) {
+                            return true;
+                        }
+                        if !h265_is_prefix_nal(kind) {
+                            return false;
+                        }
+                        rest = &rest[2 + size..];
+                    }
+                    false
                 }
                 // FU: must have the Start bit set.
                 49 => {
                     payload.len() >= 3
                         && (payload[2] & 0x80) != 0
-                        && is_key_boundary(payload[2] & 0x3f)
+                        && h265_is_key_nal(payload[2] & 0x3f)
                 }
                 _ => false,
             }
@@ -1705,12 +1829,12 @@ impl Held {
 /// How long a missing packet is waited for, how often it's asked for again,
 /// and how many times, before the frames after it go to the assembler
 /// without it. Discord's servers are a few tens of milliseconds away.
-const GIVE_UP: std::time::Duration = std::time::Duration::from_millis(300);
-/// A running decoder can hide some losses. Leave time for two NACKs without
-/// holding all subsequent video for the longer startup repair window.
-const LIVE_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(150);
-const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(80);
-const ASKS: u32 = 3;
+const GIVE_UP: std::time::Duration = std::time::Duration::from_millis(200);
+/// Tight repair window during live playback: enough for three NACKs (0 / 30 / 60 ms)
+/// without freezing video for hundreds of milliseconds if a packet is unrecoverable.
+const LIVE_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(90);
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(30);
+const ASKS: u32 = 4;
 /// Packets held at most while one is missing, about a second at 9 Mbit/s.
 const HELD: usize = 1000;
 /// Missing packets waited for at most, and asked for at once: a sender
@@ -1721,8 +1845,8 @@ const MAX_ASKED: usize = 256;
 
 /// How long a reorder buffer tolerates consecutive backward-looking packets
 /// after forward progress stops before treating the sequence space as jumped.
-const RESYNC_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
-const RESYNC_PACKETS: u32 = 32;
+const RESYNC_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
+const RESYNC_PACKETS: u32 = 12;
 
 /// Puts one SSRC's packets back in sequence for the assembler, as they can
 /// arrive out of order, and asks for missing ones again (NACK), as Discord's
@@ -2331,16 +2455,22 @@ mod tests {
         assert_eq!(sequences(reorder.ready(at(20)).0), [0, 1]);
         assert_eq!(reorder.insert(held(0), at(30)), Arrival::Late);
 
-        // 2 and 3 never come: asked for three times, then given up on.
+        // 2 and 3 never come: asked for ASKS times at ASK_AGAIN cadence, then given up on.
         reorder.insert(held(4), at(100));
-        assert_eq!(reorder.to_ask(at(100)), [2, 3]);
-        assert_eq!(reorder.to_ask(at(180)), [2, 3]);
-        assert_eq!(reorder.to_ask(at(260)), [2, 3]);
-        assert!(reorder.to_ask(at(340)).is_empty());
-        assert_eq!(reorder.ready(at(399)), (vec![], 0));
-        let (ready, skipped) = reorder.ready(at(400));
+        for ask in 0..ASKS {
+            let t = 100 + u64::from(ask) * ASK_AGAIN.as_millis() as u64;
+            assert_eq!(reorder.to_ask(at(t)), [2, 3]);
+        }
+        let after_asks = 100 + u64::from(ASKS) * ASK_AGAIN.as_millis() as u64;
+        assert!(reorder.to_ask(at(after_asks)).is_empty());
+        let give_up_ms = GIVE_UP.as_millis() as u64;
+        assert_eq!(reorder.ready(at(100 + give_up_ms - 1)), (vec![], 0));
+        let (ready, skipped) = reorder.ready(at(100 + give_up_ms));
         assert_eq!((sequences(ready), skipped), (vec![4], 2));
-        assert_eq!(reorder.insert(held(3), at(410)), Arrival::Late);
+        assert_eq!(
+            reorder.insert(held(3), at(100 + give_up_ms + 10)),
+            Arrival::Late
+        );
         assert_eq!(reorder.counts(), Some((65536 + 4, 2)), "one wrap, two lost");
     }
 
@@ -3322,5 +3452,172 @@ mod tests {
         let mut stale_twcc = TwccFeedback::new(epoch);
         stale_twcc.record(50, at_us(1_000));
         assert!(stale_twcc.build_feedback(7, 88, at_us(1_500_000)).is_none());
+    }
+
+    #[test]
+    fn h264_and_h265_aud_before_pframe_never_clears_damage_or_waiting() {
+        // --- H264 ---
+        let mut h264 = Assembler::new(Codec::H264);
+        assert!(
+            h264.push(&parse(&packet(1, 90, true, &[0x65, 1])).unwrap())
+                .frame
+                .is_some()
+        );
+        // Unfinished delta loses seq 3 -> assembler enters damaged/waiting.
+        assert!(
+            h264.push(&parse(&packet(2, 180, false, &[0x41, 2])).unwrap())
+                .frame
+                .is_none()
+        );
+        // Single-NAL AUD (NAL 9) + P-slice (NAL 1) after gap must NOT pass.
+        let aud_h264 = [0x09, 0x10];
+        let p_h264 = [0x41, 0x9a, 0x01];
+        assert!(!starts_clean_keyframe(Codec::H264, &aud_h264));
+        assert!(
+            h264.push(&parse(&packet(4, 270, false, &aud_h264)).unwrap())
+                .frame
+                .is_none()
+        );
+        let p_after_aud = h264.push(&parse(&packet(5, 270, true, &p_h264)).unwrap());
+        assert!(p_after_aud.frame.is_none() && p_after_aud.lost);
+        assert!(h264.is_waiting());
+
+        // STAP-A aggregating [AUD (9), P-slice (1)] must NOT count as a clean keyframe.
+        let stap_aud_p = [24, 0, 2, 0x09, 0x10, 0, 3, 0x41, 0x9a, 0x02];
+        assert!(!starts_clean_keyframe(Codec::H264, &stap_aud_p));
+        let pushed_stap_p = h264.push(&parse(&packet(7, 360, true, &stap_aud_p)).unwrap());
+        assert!(pushed_stap_p.frame.is_none() && pushed_stap_p.lost);
+        assert!(h264.is_waiting());
+
+        // Standalone AUD (9) followed by SPS+PPS and IDR recovers cleanly after a gap.
+        let stap_sps_pps = [24, 0, 2, 0x67, 1, 0, 2, 0x68, 2];
+        assert!(
+            h264.push(&parse(&packet(9, 450, false, &aud_h264)).unwrap())
+                .frame
+                .is_none()
+        );
+        assert!(
+            h264.push(&parse(&packet(10, 450, false, &stap_sps_pps)).unwrap())
+                .frame
+                .is_none()
+        );
+        let recovered = h264.push(&parse(&packet(11, 450, true, &[0x65, 9])).unwrap());
+        assert!(recovered.frame.is_some_and(|f| f.keyframe));
+        assert!(!h264.is_waiting());
+
+        // STAP-A aggregating [AUD (9), SPS (7), PPS (8), IDR (5)] also recovers cleanly.
+        let stap_aud_idr = [
+            24, 0, 2, 0x09, 0x10, 0, 2, 0x67, 1, 0, 2, 0x68, 2, 0, 2, 0x65, 7,
+        ];
+        assert!(starts_clean_keyframe(Codec::H264, &stap_aud_idr));
+        let recovered2 = h264.push(&parse(&packet(13, 540, true, &stap_aud_idr)).unwrap());
+        assert!(recovered2.frame.is_some_and(|f| f.keyframe));
+
+        // --- H265 ---
+        let mut h265 = Assembler::new(Codec::H265);
+        let h265_idr = [38u8, 1, 0xaa]; // NAL type 19 (IDR_W_RADL): (19 << 1) = 38
+        let h265_aud = [35u8 << 1, 1, 0x50]; // NAL type 35 (AUD)
+        let h265_p = [1u8 << 1, 1, 0xbb]; // NAL type 1 (TRAIL_R)
+        assert!(
+            h265.push(&parse(&packet(1, 90, true, &h265_idr)).unwrap())
+                .frame
+                .is_some()
+        );
+        assert!(
+            h265.push(&parse(&packet(2, 180, false, &h265_p)).unwrap())
+                .frame
+                .is_none()
+        );
+        assert!(!starts_clean_keyframe(Codec::H265, &h265_aud));
+        assert!(
+            h265.push(&parse(&packet(4, 270, false, &h265_aud)).unwrap())
+                .frame
+                .is_none()
+        );
+        let h265_p_after_aud = h265.push(&parse(&packet(5, 270, true, &h265_p)).unwrap());
+        assert!(h265_p_after_aud.frame.is_none() && h265_p_after_aud.lost);
+        assert!(h265.is_waiting());
+
+        // H265 AP aggregating [AUD (35), TRAIL_R (1)] must NOT count as clean keyframe.
+        let ap_aud_p = [
+            48u8 << 1,
+            1,
+            0,
+            3,
+            35u8 << 1,
+            1,
+            0x50,
+            0,
+            3,
+            1u8 << 1,
+            1,
+            0xcc,
+        ];
+        assert!(!starts_clean_keyframe(Codec::H265, &ap_aud_p));
+        let pushed_ap_p = h265.push(&parse(&packet(7, 360, true, &ap_aud_p)).unwrap());
+        assert!(pushed_ap_p.frame.is_none() && pushed_ap_p.lost);
+
+        // H265 AP aggregating [AUD (35), VPS (32), IDR (19)] recovers cleanly after gap.
+        let ap_aud_idr = [
+            48u8 << 1,
+            1,
+            0,
+            3,
+            35u8 << 1,
+            1,
+            0x50,
+            0,
+            3,
+            32u8 << 1,
+            1,
+            0x11,
+            0,
+            3,
+            19u8 << 1,
+            1,
+            0xdd,
+        ];
+        assert!(starts_clean_keyframe(Codec::H265, &ap_aud_idr));
+        let recovered_h265 = h265.push(&parse(&packet(9, 450, true, &ap_aud_idr)).unwrap());
+        assert!(recovered_h265.frame.is_some_and(|f| f.keyframe));
+        assert!(!h265.is_waiting());
+    }
+
+    #[test]
+    fn reorder_resyncs_quickly_after_sequence_jump_without_1s_freeze() {
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let held = |sequence: u16| Held {
+            payload_type: H264,
+            marker: false,
+            sequence,
+            timestamp: 0,
+            ssrc: 9,
+            payload: vec![sequence as u8],
+        };
+        let mut reorder = Reorder::default();
+        assert_eq!(reorder.insert(held(500), at(0)), Arrival::New);
+        assert_eq!(reorder.ready(at(0)).0.len(), 1);
+
+        // Short late burst before RESYNC_AFTER must NOT falsely resync.
+        let jumped = 500u16.wrapping_add(40_000);
+        for offset in 0..RESYNC_PACKETS as u16 {
+            assert_eq!(
+                reorder.insert(held(jumped.wrapping_add(offset)), at(50)),
+                Arrival::Late
+            );
+        }
+        assert_eq!(reorder.resyncs(), 0);
+
+        // Once RESYNC_AFTER (150ms, well below 1s) passes, the jump resyncs cleanly.
+        assert!(RESYNC_AFTER < std::time::Duration::from_millis(500));
+        assert_eq!(
+            reorder.insert(
+                held(jumped.wrapping_add(RESYNC_PACKETS as u16)),
+                at(RESYNC_AFTER.as_millis() as u64)
+            ),
+            Arrival::New
+        );
+        assert_eq!(reorder.resyncs(), 1);
     }
 }

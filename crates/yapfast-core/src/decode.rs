@@ -34,6 +34,7 @@ unsafe extern "C" {
         size: usize,
         picture: *mut RawPicture,
     ) -> c_int;
+    fn yapfast_decoder_flush(decoder: *mut Raw);
     fn yapfast_decoder_free(decoder: *mut Raw);
     fn yapfast_av1_new(threads: c_uint) -> *mut Raw;
     fn yapfast_av1_decode(
@@ -42,6 +43,7 @@ unsafe extern "C" {
         size: usize,
         picture: *mut RawPicture,
     ) -> c_int;
+    fn yapfast_av1_flush(decoder: *mut Raw);
     fn yapfast_av1_free(decoder: *mut Raw);
 }
 
@@ -54,10 +56,12 @@ unsafe extern "C" {
         size: usize,
         picture: *mut RawPicture,
     ) -> c_int;
+    fn yapfast_hevc_flush(decoder: *mut Raw);
     fn yapfast_hevc_free(decoder: *mut Raw);
 }
 
 type DecodeFn = unsafe extern "C" fn(*mut Raw, *const c_uchar, usize, *mut RawPicture) -> c_int;
+type FlushFn = unsafe extern "C" fn(*mut Raw);
 type FreeFn = unsafe extern "C" fn(*mut Raw);
 
 #[derive(Debug)]
@@ -78,10 +82,29 @@ impl std::fmt::Display for UnsupportedFormat {
 
 impl std::error::Error for UnsupportedFormat {}
 
+#[derive(Debug)]
+pub struct CorruptFrame {
+    codec: Codec,
+}
+
+impl std::fmt::Display for CorruptFrame {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "discarded a corrupt {:?} picture", self.codec)
+    }
+}
+
+impl std::error::Error for CorruptFrame {}
+
 /// Whether `error` came from a valid frame whose pixel format or dimensions
 /// this decoder does not render (such as 10-bit Main 10 HDR).
 pub fn is_unsupported_format(error: &anyhow::Error) -> bool {
     error.downcast_ref::<UnsupportedFormat>().is_some()
+}
+
+/// Whether `error` indicates the decoder discarded an error-concealed or
+/// reference-damaged picture rather than showing artifacts.
+pub fn is_corrupt_frame(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<CorruptFrame>().is_some()
 }
 /// The codecs a viewer tells Discord it decodes, most wanted first: AV1
 /// everywhere, H265 only where FFmpeg's HEVC decoder is built in, on Linux
@@ -96,6 +119,7 @@ pub struct Decoder {
     raw: *mut Raw,
     codec: Codec,
     decode: DecodeFn,
+    flush: FlushFn,
     free: FreeFn,
 }
 
@@ -123,21 +147,24 @@ impl Decoder {
     pub fn with_threads(codec: Codec, threads: u32) -> Result<Self> {
         let threads = threads.max(1) as c_uint;
         // SAFETY: plain values; null means the codec couldn't start.
-        let (raw, decode, free): (_, DecodeFn, FreeFn) = match codec {
+        let (raw, decode, flush, free): (_, DecodeFn, FlushFn, FreeFn) = match codec {
             Codec::Vp8 => (
                 unsafe { yapfast_decoder_new(0, threads) },
                 yapfast_decoder_decode,
+                yapfast_decoder_flush,
                 yapfast_decoder_free,
             ),
             Codec::H264 => (
                 unsafe { yapfast_decoder_new(1, threads) },
                 yapfast_decoder_decode,
+                yapfast_decoder_flush,
                 yapfast_decoder_free,
             ),
             #[cfg(hevcdec)]
             Codec::H265 => (
                 unsafe { yapfast_hevc_new(threads) },
                 yapfast_hevc_decode,
+                yapfast_hevc_flush,
                 yapfast_hevc_free,
             ),
             // Not in DECODES, so Discord sends this viewer H264.
@@ -146,6 +173,7 @@ impl Decoder {
             Codec::Av1 => (
                 unsafe { yapfast_av1_new(threads) },
                 yapfast_av1_decode,
+                yapfast_av1_flush,
                 yapfast_av1_free,
             ),
         };
@@ -156,12 +184,21 @@ impl Decoder {
             raw,
             codec,
             decode,
+            flush,
             free,
         })
     }
 
     pub fn codec(&self) -> Codec {
         self.codec
+    }
+
+    /// Discards queued/reference decoder state before decoding a fresh
+    /// keyframe (for example after packet loss, decode error, or parameter/size
+    /// changes when the sender restarts its encoder).
+    pub fn flush(&mut self) {
+        // SAFETY: `self.raw` is a valid live decoder matching `self.flush`.
+        unsafe { (self.flush)(self.raw) };
     }
 
     /// Decodes a whole frame. None while the decoder holds it back.
@@ -180,6 +217,7 @@ impl Decoder {
         // decoder, which `Picture` borrows.
         let decoded = unsafe { (self.decode)(self.raw, frame.as_ptr(), frame.len(), &mut raw) };
         match decoded {
+            -4 => bail!(CorruptFrame { codec: self.codec }),
             -2 => bail!(UnsupportedFormat {
                 codec: self.codec,
                 code: decoded,
@@ -256,6 +294,71 @@ impl Drop for Decoder {
         // is freed once.
         unsafe { (self.free)(self.raw) };
     }
+}
+
+/// Extracts parameter-set NAL units / sequence headers carried inside a
+/// keyframe so callers can detect encoder restarts or resolution/profile
+/// switches (for example when a streamer Alt-Tabs) and flush reference state.
+pub(crate) fn extract_stream_params(codec: Codec, frame: &[u8]) -> Option<Vec<u8>> {
+    match codec {
+        Codec::H264 => extract_annexb_params(frame, |header| matches!(header & 0x1f, 7 | 8)),
+        Codec::H265 => {
+            extract_annexb_params(frame, |header| matches!((header >> 1) & 0x3f, 32..=34))
+        }
+        Codec::Av1 => {
+            let elements = yapfast_discord::rtp::obu_elements(frame)?;
+            let mut out = Vec::new();
+            for element in elements {
+                if element.first().is_some_and(|h| (h >> 3) & 0x0f == 1) {
+                    out.extend_from_slice(&(element.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&element);
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        Codec::Vp8 => None,
+    }
+}
+
+fn extract_annexb_params(frame: &[u8], keep: impl Fn(u8) -> bool) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut nal_start: Option<usize> = None;
+    let len = frame.len();
+    while i < len {
+        let sc = if i + 4 <= len && frame[i..i + 4] == [0, 0, 0, 1] {
+            Some(4)
+        } else if i + 3 <= len && frame[i..i + 3] == [0, 0, 1] {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(sc_len) = sc {
+            if let Some(start) = nal_start {
+                let nal = &frame[start..i];
+                if let Some(&header) = nal.first()
+                    && keep(header)
+                {
+                    out.extend_from_slice(&(nal.len() as u32).to_le_bytes());
+                    out.extend_from_slice(nal);
+                }
+            }
+            i += sc_len;
+            nal_start = Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(start) = nal_start {
+        let nal = &frame[start..len];
+        if let Some(&header) = nal.first()
+            && keep(header)
+        {
+            out.extend_from_slice(&(nal.len() as u32).to_le_bytes());
+            out.extend_from_slice(nal);
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(test)]
@@ -393,5 +496,80 @@ mod tests {
                 "round {round} produced too few pictures ({pictures} vs {before})"
             );
         }
+    }
+
+    #[test]
+    fn decoders_reject_corrupt_frames_and_recover_cleanly_after_flush() {
+        let h264_raw = fixture("stream-h264.h264");
+        let h264_idr = first_unit(&h264_raw, 9);
+        let mut h264 = Decoder::new(Codec::H264).unwrap();
+        let first = h264.decode(h264_idr).unwrap().expect("clean H264 IDR");
+        assert_eq!((first.width, first.height), (320, 180));
+
+        // Feed a truncated/corrupted P-slice NAL (missing macroblocks) after the IDR:
+        // decoder must NOT emit a corrupt picture.
+        let corrupt_p = [0, 0, 0, 1, 0x41, 0x9a, 0xff, 0x00, 0x7f, 0x13, 0xaa];
+        assert!(
+            !matches!(h264.decode(&corrupt_p), Ok(Some(_))),
+            "corrupt H264 slice must not emit an output picture"
+        );
+
+        // Flush stale references and decode a fresh IDR cleanly.
+        h264.flush();
+        let recovered = h264
+            .decode(h264_idr)
+            .unwrap()
+            .expect("clean H264 IDR after flush");
+        assert_eq!((recovered.width, recovered.height), (320, 180));
+
+        // AV1 flush + clean keyframe recovery.
+        let av1_unit = first_temporal_unit(&fixture("stream-av1.obu"));
+        let mut av1 = Decoder::new(Codec::Av1).unwrap();
+        assert!(av1.decode(&av1_unit).unwrap().is_some());
+        let _ = av1.decode(&[0x32, 0x03, 0xff, 0xff, 0xff]);
+        av1.flush();
+        assert!(av1.decode(&av1_unit).unwrap().is_some());
+
+        #[cfg(hevcdec)]
+        {
+            let h265_raw = fixture("stream-h265.h265");
+            let h265_idr = first_unit(&h265_raw, 35 << 1);
+            let mut h265 = Decoder::new(Codec::H265).unwrap();
+            assert!(h265.decode(h265_idr).unwrap().is_some());
+            let corrupt_hevc = [0, 0, 0, 1, 0x02, 0x01, 0xff, 0xee, 0xdd, 0x11];
+            assert!(
+                !matches!(h265.decode(&corrupt_hevc), Ok(Some(_))),
+                "corrupt H265 slice must not emit an output picture"
+            );
+            h265.flush();
+            let recovered = h265
+                .decode(h265_idr)
+                .unwrap()
+                .expect("clean H265 IDR after flush");
+            assert_eq!((recovered.width, recovered.height), (320, 180));
+        }
+    }
+
+    #[test]
+    fn extract_stream_params_detects_parameter_set_changes() {
+        let a = [
+            0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9,
+        ];
+        let b = [
+            0, 0, 0, 1, 0x67, 1, 9, 0, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9,
+        ];
+        let p_only = [0, 0, 0, 1, 0x41, 1, 2, 3];
+        assert_ne!(
+            extract_stream_params(Codec::H264, &a),
+            extract_stream_params(Codec::H264, &b)
+        );
+        assert_eq!(extract_stream_params(Codec::H264, &p_only), None);
+
+        let h265_a = [0, 0, 0, 1, 32 << 1, 1, 5, 0, 0, 0, 1, 33 << 1, 1, 6];
+        let h265_b = [0, 0, 0, 1, 32 << 1, 1, 5, 0, 0, 0, 1, 33 << 1, 1, 7];
+        assert_ne!(
+            extract_stream_params(Codec::H265, &h265_a),
+            extract_stream_params(Codec::H265, &h265_b)
+        );
     }
 }

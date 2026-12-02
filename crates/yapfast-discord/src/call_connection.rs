@@ -96,6 +96,8 @@ pub(crate) enum Order {
     /// Ask for these people's cameras, at a quality from 0 to 100 and the
     /// pixels they show at; no others.
     Want(HashMap<u64, (u8, u32)>),
+    /// Immediately request a keyframe (PLI+FIR) for a user's active camera SSRC.
+    RequestKeyframe(u64),
     Leave,
 }
 
@@ -212,6 +214,9 @@ async fn run(
                                         media.filming = camera.map(|camera| call_video::Sending::new(camera, &connection));
                                     }
                                     Some(Order::Want(wants)) => media.watching.want(wants),
+                                    Some(Order::RequestKeyframe(user)) => {
+                                        media.watching.request_keyframe(user);
+                                    }
                                 },
                             result = &mut opening => break Ok(result),
                             }
@@ -422,6 +427,10 @@ impl Media {
                             self.watching.want(wants);
                             self.watching.ask(connection).await?;
                         }
+                        Some(Order::RequestKeyframe(user)) => {
+                            self.watching.request_keyframe(user);
+                            self.watching.repair(connection).await?;
+                        }
                     },
                     frame = async {
                         match self.filming.as_mut() {
@@ -452,17 +461,7 @@ impl Media {
                         // came meanwhile are read: the speakers would then
                         // conceal audio that's sitting in the socket, and
                         // play it late afterwards.
-                        for _ in 0..CATCH_UP {
-                            match connection.udp.try_recv(&mut datagram) {
-                                Ok(length) => self.receive(connection, &datagram[..length]).await?,
-                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                                Err(error) if is_transient_udp_error(&error) => {
-                                    tracing::debug!(%error, "ignoring transient UDP receive error");
-                                    continue;
-                                }
-                                Err(error) => return Err(error.into()),
-                            }
-                        }
+                        self.drain_udp(connection, &mut datagram).await?;
                         self.hear(listener);
                         self.watching.repair(connection).await?;
                     }
@@ -490,7 +489,11 @@ impl Media {
                         }
                     }
                     length = recv_udp(&connection.udp, &mut datagram) => {
-                        self.receive(connection, &datagram[..length?]).await?;
+                        let mut video = self.receive(connection, &datagram[..length?]).await?;
+                        video |= self.drain_udp(connection, &mut datagram).await?;
+                        if video {
+                            self.watching.repair(connection).await?;
+                        }
                     }
                 }
             }
@@ -519,6 +522,9 @@ impl Media {
                         self.filming = camera.map(|camera| call_video::Sending::new(camera, connection));
                     }
                     Some(Order::Want(wants)) => self.watching.want(wants),
+                    Some(Order::RequestKeyframe(user)) => {
+                        self.watching.request_keyframe(user);
+                    }
                 },
                 () = &mut given_up => return Ended::Left,
             }
@@ -671,32 +677,54 @@ impl Media {
         Ok(())
     }
 
+    /// Drains queued UDP datagrams and reports whether any camera packets arrived.
+    async fn drain_udp(
+        &mut self,
+        connection: &mut Connection,
+        datagram: &mut [u8],
+    ) -> Result<bool> {
+        let mut video = false;
+        for _ in 0..CATCH_UP {
+            match connection.udp.try_recv(datagram) {
+                Ok(length) => video |= self.receive(connection, &datagram[..length]).await?,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if is_transient_udp_error(&error) => {
+                    tracing::debug!(%error, "ignoring transient UDP receive error");
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(video)
+    }
+
     /// Queues a received Opus packet for its speaker, hands a camera's
     /// packet on, and reads RTCP about this account's packets: their loss,
-    /// and what the camera's viewers ask of it.
-    async fn receive(&mut self, connection: &mut Connection, datagram: &[u8]) -> Result<()> {
+    /// and what the camera's viewers ask of it. Returns whether the datagram
+    /// belonged to an incoming camera stream.
+    async fn receive(&mut self, connection: &mut Connection, datagram: &[u8]) -> Result<bool> {
         if rtp::is_rtcp(datagram) {
             if let Some(rtcp) = connection.transport.open(datagram, rtp::RTCP_CLEAR) {
                 let ours = [connection.ssrc, connection.video];
                 self.reported.learn(&self.stats, &rtcp, &ours);
+                self.watching.sender_reports(&rtcp);
                 if let Some(filming) = self.filming.as_mut() {
                     filming.feedback(connection, &rtcp).await?;
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
         let Some(clear) = rtp::rtp_clear_len(datagram) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(plain) = connection.transport.open(datagram, clear) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(packet) = rtp::parse(&plain) else {
-            return Ok(());
+            return Ok(false);
         };
         if packet.payload_type != rtp::OPUS {
-            self.watching.receive(connection, &packet).await?;
-            return Ok(());
+            return self.watching.receive(connection, &packet).await;
         }
         // DAVE keys each sender's frames by who they are, which only the
         // voice gateway tells.
@@ -707,7 +735,7 @@ impl Media {
                 &connection.dave,
                 packet.payload,
             );
-            return Ok(());
+            return Ok(false);
         };
         // Silence passes in the clear even while sealed audio fails.
         let sealed = packet.payload.ends_with(&[0xfa, 0xfa]);
@@ -720,7 +748,7 @@ impl Media {
             if let Some(speaker) = self.speakers.get_mut(&packet.ssrc) {
                 speaker.skip(packet.sequence);
             }
-            return Ok(());
+            return Ok(false);
         };
         if sealed && let Some((reason, dropped)) = self.dropped.remove(&packet.ssrc) {
             tracing::info!(
@@ -737,13 +765,13 @@ impl Media {
                 Ok(speaker) => entry.insert(speaker),
                 Err(error) => {
                     tracing::warn!(%error, "couldn't decode a speaker");
-                    return Ok(());
+                    return Ok(false);
                 }
             },
         };
         speaker.user = user;
         speaker.push(packet.sequence, opus);
-        Ok(())
+        Ok(false)
     }
 
     /// Plays everyone's next 20 ms, and forgets those long gone.

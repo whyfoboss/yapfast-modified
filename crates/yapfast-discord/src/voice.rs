@@ -128,7 +128,7 @@ pub struct Call {
 
 /// Cameras' frames waiting to be decoded; beyond this many, decoding is
 /// behind and the call waits for a keyframe.
-const VIDEO_BACKLOG: usize = 8;
+const VIDEO_BACKLOG: usize = 48;
 
 impl Call {
     /// Connects to the voice server for a channel in `guild_id`, or with
@@ -215,6 +215,15 @@ impl Call {
     /// quality from 0 to 100, for a tile `pixels` in size. No others come.
     pub fn want_video(&mut self, wants: HashMap<u64, (u8, u32)>) {
         let _ = self.orders.send(Order::Want(wants));
+    }
+
+    /// Returns a lightweight thread-safe callback that asks the call's voice
+    /// connection to immediately request a keyframe (PLI+FIR) for a camera user.
+    pub fn video_keyframe_requester(&self) -> Arc<dyn Fn(u64) + Send + Sync> {
+        let orders = self.orders.clone();
+        Arc::new(move |user| {
+            let _ = orders.send(Order::RequestKeyframe(user));
+        })
     }
 
     /// How the call's connection is doing, as the call measures it.

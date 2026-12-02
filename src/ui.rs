@@ -3582,9 +3582,11 @@ struct Adapter {
     search_found_members_sig: u64,
     /// Writes the layout once the window holds still after moving or resizing.
     placement_due: slint::Timer,
-    /// Stream ticks without a new picture of a video that isn't playing,
-    /// after which they stop until the video changes.
-    video_quiet: Cell<u32>,
+    /// When a paused video last stopped delivering pictures, after which ticks stop.
+    video_quiet_since: Cell<Option<std::time::Instant>>,
+    /// Keeps Windows' multimedia timer at 1 ms while a call, stream, camera, or
+    /// video player is active so 60+ FPS frame pacing is not quantized to ~32 FPS.
+    high_res_timer: Option<yapfast_core::timer::HighResTimerGuard>,
     /// Forces the next `stream_tick` after leaving low-memory visibility mode
     /// to re-read the latest frame from every active stream's `Frames` buffer.
     stream_refresh_needed: Cell<bool>,
@@ -3734,6 +3736,23 @@ struct Adapter {
 }
 
 impl Adapter {
+    /// Keeps Windows' 1 ms timer resolution active whenever live calls,
+    /// streams, cameras, or video playback are running.
+    fn sync_high_res_timer(&mut self) {
+        let needed = self.app.state.voice.active()
+            || self.app.state.video.is_some()
+            || self.camera_test.is_some();
+        match (needed, self.high_res_timer.is_some()) {
+            (true, false) => {
+                self.high_res_timer = Some(yapfast_core::timer::HighResTimerGuard::acquire());
+            }
+            (false, true) => {
+                self.high_res_timer = None;
+            }
+            _ => {}
+        }
+    }
+
     /// What the channel's composer holds, or the thread's beside it with `aside`.
     fn composer_text(&self, aside: bool) -> String {
         let state = &self.app.state;
@@ -4024,7 +4043,8 @@ impl Adapter {
                 saved_accounts_sig: u64::MAX,
                 avatar_sources_version: u64::MAX,
                 placement_due: slint::Timer::default(),
-                video_quiet: Cell::new(0),
+                video_quiet_since: Cell::new(None),
+                high_res_timer: None,
                 stream_refresh_needed: Cell::new(false),
                 video_cell: Cell::new((0, 0)),
                 pictures: HashMap::new(),
@@ -4581,13 +4601,11 @@ impl Adapter {
     }
 
     /// Plays one of Yapfast's sounds as the person set them. While deafened, only
-    /// deafening's own sounds play.
+    /// deafening toggles and leaving the call itself play.
     fn sound(&self, sound: Sound) {
-        let voice = &self.app.state.voice;
-        if voice.active() && voice.deafened && !matches!(sound, Sound::Deafen | Sound::Undeafen) {
-            return;
+        if should_play_sound(&self.app.state.voice, sound) {
+            self.play(sound);
         }
-        self.play(sound);
     }
 
     /// Out of a call, mutes or deafens the next one, or stops doing so, with
@@ -5817,6 +5835,16 @@ fn update_model_by_id<T: Clone + PartialEq + 'static>(
             model.set_row_data(index, row);
         }
     }
+}
+
+/// Whether `sound` should play given the current voice state. While deafened
+/// in a call, only deafen toggles and leaving the call itself play; remote
+/// call events and chat notifications stay silent.
+fn should_play_sound(voice: &voice::State, sound: Sound) -> bool {
+    !(voice.active()
+        && voice.deafened
+        && !matches!(sound, Sound::Deafen | Sound::Undeafen)
+        && !(voice.phase == Phase::Leaving && sound == Sound::Leave))
 }
 
 #[cfg(test)]

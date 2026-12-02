@@ -26,7 +26,7 @@ use memmap2::MmapMut;
 use crate::picture::I420;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TKFR");
-const HEADER: usize = 64;
+const HEADER: usize = 128;
 const SLOTS: u32 = 3;
 /// Set beside the middle slot's index when the worker put a frame there that
 /// the UI hasn't taken.
@@ -52,6 +52,10 @@ struct Header {
     sizes: [[AtomicU32; 2]; SLOTS as usize],
     /// When each slot's frame shows in a video file, in milliseconds.
     times: [AtomicU64; SLOTS as usize],
+    /// Count of fresh frames consumed by the UI reader.
+    taken: AtomicU64,
+    /// Count of fresh frames overwritten by the writer before the UI consumed them.
+    overwritten: AtomicU64,
 }
 
 const _: () = assert!(size_of::<Header>() <= HEADER);
@@ -73,11 +77,15 @@ mod win_section {
     use anyhow::{Context, Result, ensure};
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0,
     };
     use windows::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION,
         MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW, PAGE_READWRITE,
         UnmapViewOfFile, VirtualQuery,
+    };
+    use windows::Win32::System::Threading::{
+        CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
     };
     use windows::core::HSTRING;
 
@@ -88,7 +96,7 @@ mod win_section {
 
     impl Drop for HandleGuard {
         fn drop(&mut self) {
-            // SAFETY: owned section handle closed at most once.
+            // SAFETY: owned kernel handle closed at most once.
             unsafe {
                 let _ = CloseHandle(self.0);
             }
@@ -97,11 +105,12 @@ mod win_section {
 
     pub(super) struct SectionMap {
         _handle: HandleGuard,
+        ready_event: Option<HandleGuard>,
         view: MEMORY_MAPPED_VIEW_ADDRESS,
         len: usize,
     }
 
-    // SAFETY: view and kernel section handle remain valid until SectionMap
+    // SAFETY: view and kernel section/event handles remain valid until SectionMap
     // drops, and concurrent access uses the triple-buffer atomic header.
     unsafe impl Send for SectionMap {}
     unsafe impl Sync for SectionMap {}
@@ -113,6 +122,10 @@ mod win_section {
                 let _ = UnmapViewOfFile(self.view);
             }
         }
+    }
+
+    fn event_name(section_name: &str) -> HSTRING {
+        HSTRING::from(format!("{section_name}-evt"))
     }
 
     impl SectionMap {
@@ -139,7 +152,12 @@ mod win_section {
                 if existed {
                     continue;
                 }
-                let map = Self::map_guard(guard, total)?;
+                let evt_wide = event_name(&name);
+                // SAFETY: auto-reset named event paired with this fresh section.
+                let ready_event = unsafe { CreateEventW(None, false, false, &evt_wide) }
+                    .ok()
+                    .map(HandleGuard);
+                let map = Self::map_guard(guard, ready_event, total)?;
                 return Ok((map, name));
             }
         }
@@ -149,10 +167,19 @@ mod win_section {
             // SAFETY: opens the existing named section created by Frames.
             let handle = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, &wide) }
                 .context("could not open the video frames mapping")?;
-            Self::map_guard(HandleGuard(handle), 0)
+            let evt_wide = event_name(name);
+            // SAFETY: opens the paired auto-reset event for signaling new frames.
+            let ready_event = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &evt_wide) }
+                .ok()
+                .map(HandleGuard);
+            Self::map_guard(HandleGuard(handle), ready_event, 0)
         }
 
-        fn map_guard(guard: HandleGuard, requested: usize) -> Result<Self> {
+        fn map_guard(
+            guard: HandleGuard,
+            ready_event: Option<HandleGuard>,
+            requested: usize,
+        ) -> Result<Self> {
             // SAFETY: maps the validated section handle into this process.
             let view = unsafe { MapViewOfFile(guard.0, FILE_MAP_ALL_ACCESS, 0, 0, requested) };
             if view.Value.is_null() {
@@ -183,9 +210,29 @@ mod win_section {
             };
             Ok(Self {
                 _handle: guard,
+                ready_event,
                 view,
                 len,
             })
+        }
+
+        pub(super) fn signal_fresh(&self) {
+            if let Some(event) = &self.ready_event {
+                // SAFETY: `event.0` is an owned event handle with `EVENT_MODIFY_STATE`.
+                unsafe {
+                    let _ = SetEvent(event.0);
+                }
+            }
+        }
+
+        pub(super) fn wait_fresh(&self, timeout: std::time::Duration) -> bool {
+            let Some(event) = &self.ready_event else {
+                std::thread::sleep(timeout.min(std::time::Duration::from_millis(2)));
+                return false;
+            };
+            let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+            // SAFETY: `event.0` is an owned event handle created by this process.
+            unsafe { WaitForSingleObject(event.0, ms) == WAIT_OBJECT_0 }
         }
 
         pub(super) fn as_ptr(&self) -> *const u8 {
@@ -277,6 +324,22 @@ impl Mapping {
                 .add(HEADER + index as usize * self.capacity)
         }
     }
+
+    fn signal_fresh(&self) {
+        #[cfg(windows)]
+        if let MapBacking::Section(section) = &self.map {
+            section.signal_fresh();
+        }
+    }
+
+    fn wait_fresh(&self, timeout: std::time::Duration) -> bool {
+        #[cfg(windows)]
+        if let MapBacking::Section(section) = &self.map {
+            return section.wait_fresh(timeout);
+        }
+        std::thread::sleep(timeout.min(std::time::Duration::from_millis(2)));
+        false
+    }
 }
 
 /// The UI's side: it creates the file and shows the newest frame.
@@ -285,6 +348,9 @@ pub struct Frames {
     /// The slot the UI reads, while it reads it.
     front: Mutex<u32>,
     name: Mutex<Option<Name>>,
+    /// Incremented by [`Self::wake_waiter`] so [`Self::wait_fresh`] can tell an
+    /// explicit shutdown/retarget wakeup apart from a stale pre-consumed event.
+    wake_seq: AtomicU64,
 }
 
 /// What keeps the file's name until [`Frames::unlink`].
@@ -356,6 +422,7 @@ impl Frames {
             mapping: Mapping::open(&file)?,
             front: Mutex::new(2),
             name: Mutex::new(Some(name)),
+            wake_seq: AtomicU64::new(0),
         })
     }
 
@@ -376,6 +443,7 @@ impl Frames {
             mapping: Mapping::from_backing(MapBacking::Section(section))?,
             front: Mutex::new(2),
             name: Mutex::new(Some(Name(PathBuf::from(name)))),
+            wake_seq: AtomicU64::new(0),
         })
     }
 
@@ -481,6 +549,47 @@ impl Frames {
         Some(show(width, height, pixels, picture))
     }
 
+    /// Whether the writer has published a frame that the UI has not taken yet.
+    pub fn has_fresh(&self) -> bool {
+        self.mapping.header().middle.load(Ordering::Acquire) & FRESH != 0
+    }
+
+    /// Blocks up to `timeout` until a fresh frame arrives (or a waiter wakeup
+    /// is signaled). Returns whether a fresh frame is currently waiting.
+    pub fn wait_fresh(&self, timeout: std::time::Duration) -> bool {
+        if self.has_fresh() {
+            return true;
+        }
+        let start_wake = self.wake_seq.load(Ordering::Acquire);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return self.has_fresh();
+            };
+            if remaining.is_zero() {
+                return self.has_fresh();
+            }
+            let signaled = self.mapping.wait_fresh(remaining);
+            if self.has_fresh() {
+                return true;
+            }
+            if self.wake_seq.load(Ordering::Acquire) != start_wake || !signaled {
+                return false;
+            }
+        }
+    }
+
+    /// Wakes a thread blocked in [`Self::wait_fresh`] (for target changes or shutdown).
+    pub fn wake_waiter(&self) {
+        self.wake_seq.fetch_add(1, Ordering::Release);
+        self.mapping.signal_fresh();
+    }
+
+    /// Total number of fresh frames consumed from this shared mapping.
+    pub fn taken_frames(&self) -> u64 {
+        self.mapping.header().taken.load(Ordering::Relaxed)
+    }
+
     /// As [`Self::take`], with when the frame shows in a video file.
     pub fn take_timed<T>(&self, show: impl FnOnce(u32, u32, &[u8]) -> T) -> Option<(T, u64)> {
         let header = self.mapping.header();
@@ -495,6 +604,7 @@ impl Frames {
             return None;
         }
         *front = header.middle.swap(*front, Ordering::AcqRel) & !FRESH;
+        header.taken.fetch_add(1, Ordering::Relaxed);
         let [width, height] = &header.sizes[*front as usize];
         let (width, height) = (
             width.load(Ordering::Relaxed),
@@ -605,6 +715,16 @@ impl Writer {
         true
     }
 
+    /// Total number of fresh frames consumed by the reader side.
+    pub fn taken_frames(&self) -> u64 {
+        self.mapping.header().taken.load(Ordering::Relaxed)
+    }
+
+    /// Total number of fresh frames overwritten before the reader consumed them.
+    pub fn overwritten_frames(&self) -> u64 {
+        self.mapping.header().overwritten.load(Ordering::Relaxed)
+    }
+
     /// As [`Self::write`], for a frame of a video file showing at `time_ms`.
     pub fn write_timed(
         &mut self,
@@ -627,7 +747,12 @@ impl Writer {
         w.store(width, Ordering::Relaxed);
         h.store(height, Ordering::Relaxed);
         header.times[self.back as usize].store(time_ms, Ordering::Relaxed);
-        self.back = header.middle.swap(self.back | FRESH, Ordering::AcqRel) & !FRESH;
+        let previous = header.middle.swap(self.back | FRESH, Ordering::AcqRel);
+        if previous & FRESH != 0 {
+            header.overwritten.fetch_add(1, Ordering::Relaxed);
+        }
+        self.back = previous & !FRESH;
+        self.mapping.signal_fresh();
     }
 }
 
@@ -720,6 +845,7 @@ mod tests {
             mapping: Mapping::open(temp.as_file()).unwrap(),
             front: Mutex::new(2),
             name: Mutex::new(None),
+            wake_seq: AtomicU64::new(0),
         };
         let mut writer = Writer::open(temp.path()).unwrap();
         writer.write(2, 2, |pixels| pixels.fill(7));
@@ -787,5 +913,35 @@ mod tests {
         frames.set_preview_demand(true, false);
         assert!(writer.preview_refresh_requested());
         assert!(writer.preview_ready(Some(std::time::Instant::now())));
+    }
+
+    #[test]
+    fn tracks_taken_overwritten_and_wakes_waiter_on_fresh_frame() {
+        let frames = std::sync::Arc::new(Frames::create(4, 2).unwrap());
+        let path = frames.path().unwrap();
+        let mut writer = Writer::open(&path).unwrap();
+        frames.unlink();
+
+        assert_eq!(writer.taken_frames(), 0);
+        assert_eq!(writer.overwritten_frames(), 0);
+        assert!(!frames.has_fresh());
+
+        writer.write(4, 2, |buf| buf.fill(1));
+        assert!(frames.has_fresh());
+        writer.write(4, 2, |buf| buf.fill(2));
+        assert_eq!(writer.overwritten_frames(), 1);
+        assert_eq!(frames.take(|_, _, p| p[0]), Some(2));
+        assert_eq!(writer.taken_frames(), 1);
+        assert_eq!(frames.taken_frames(), 1);
+        assert!(!frames.has_fresh());
+
+        let reader = frames.clone();
+        let waiter =
+            std::thread::spawn(move || reader.wait_fresh(std::time::Duration::from_millis(500)));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        writer.write(4, 2, |buf| buf.fill(9));
+        assert!(waiter.join().unwrap());
+        assert_eq!(frames.take(|_, _, p| p[0]), Some(9));
+        assert_eq!(writer.taken_frames(), 2);
     }
 }
