@@ -574,50 +574,83 @@ pub(super) fn plain_with_links(body: &str) -> Option<slint::StyledText> {
         .and_then(|markdown| slint::StyledText::from_markdown(&markdown).ok())
 }
 
-/// Shows and highlights a reply target, or puts the first unread message at the
-/// top. The list builds rows as they come into view, so their positions can
-/// change while the jump settles.
+thread_local! {
+    static JUMP_TIMER: slint::Timer = slint::Timer::default();
+}
+
+/// Shows a reply or search target, or brings the first unread row to the top.
 pub(super) fn show_message(window: &YapfastWindow, index: usize, item: &str, lit: bool) {
-    // At once, so the list stops following the newest message before anything
-    // else scrolls it.
-    let request =
-        window.invoke_show_message(i32::try_from(index).unwrap_or(i32::MAX), item.into(), lit);
-    let shown: SharedString = item.into();
-    const FINAL_PASS: u64 = 560;
-    for delay in [0, 60, 160, 320, FINAL_PASS] {
-        let weak = window.as_weak();
-        let shown = shown.clone();
-        slint::Timer::single_shot(Duration::from_millis(delay), move || {
-            if let Some(window) = weak.upgrade()
-                && window.get_jump_request() == request
-                && window.get_jump_settling()
-                && window.get_jump_item() == shown
-            {
-                // History may have loaded above it since.
-                let index = window
+    const TICK: Duration = Duration::from_millis(40);
+    const MAX_UNPLACED_TICKS: u32 = 75;
+    let weak = window.as_weak();
+    let lookup = weak.clone();
+    window.on_find_jump_row(move |item| {
+        lookup
+            .upgrade()
+            .and_then(|window| {
+                window
                     .get_messages()
                     .iter()
-                    .position(|row| row.item == shown)
-                    .map_or(-1, |index| i32::try_from(index).unwrap_or(i32::MAX));
-                window.invoke_settle_jump(index);
+                    .position(|row| row.item == item)
+            })
+            .and_then(|index| i32::try_from(index).ok())
+            .unwrap_or(-1)
+    });
+    let request = window.invoke_show_message(i32::try_from(index).unwrap_or(-1), item.into(), lit);
+    let mut unplaced = 0;
+    let mut steady = 0;
+    let mut previous: Option<[f32; 3]> = None;
+    JUMP_TIMER.with(|timer| {
+        timer.start(slint::TimerMode::Repeated, TICK, move || {
+            let Some(window) = weak.upgrade().filter(|window| {
+                window.get_jump_request() == request && window.get_jump_settling()
+            }) else {
+                JUMP_TIMER.with(slint::Timer::stop);
+                return;
+            };
+            window.invoke_settle_jump();
+            if window.get_jump_request() != request {
+                return;
+            }
+            if !window.get_jump_placed() {
+                unplaced += 1;
+                steady = 0;
+                previous = None;
+                if unplaced >= MAX_UNPLACED_TICKS {
+                    JUMP_TIMER.with(slint::Timer::stop);
+                    window.invoke_cancel_jump();
+                }
+                return;
+            }
+            unplaced = 0;
+
+            let current = [
+                window.get_jump_view_start(),
+                window.get_jump_view_height(),
+                window.get_timeline_scroll_y(),
+            ];
+            let unchanged = previous.replace(current).is_some_and(|previous| {
+                previous
+                    .iter()
+                    .zip(current)
+                    .all(|(before, after)| (before - after).abs() <= 0.5)
+            });
+            steady = if unchanged { steady + 1 } else { 0 };
+            if steady >= 3 {
+                JUMP_TIMER.with(slint::Timer::stop);
+                window.invoke_finish_jump(request);
+                if lit {
+                    let weak = window.as_weak();
+                    slint::Timer::single_shot(Duration::from_millis(2500), move || {
+                        if let Some(window) = weak.upgrade() {
+                            window.invoke_clear_jump_highlight(request);
+                        }
+                    });
+                } else {
+                    window.invoke_clear_jump_highlight(request);
+                }
             }
         });
-    }
-    let weak = window.as_weak();
-    slint::Timer::single_shot(Duration::from_millis(FINAL_PASS + 80), move || {
-        if let Some(window) = weak.upgrade() {
-            window.invoke_finish_jump(request);
-        }
-    });
-    let weak = window.as_weak();
-    slint::Timer::single_shot(Duration::from_millis(2500), move || {
-        if let Some(window) = weak.upgrade()
-            && window.get_jump_request() == request
-            && window.get_jump_item() == shown
-        {
-            window.set_jump_item(SharedString::default());
-            window.invoke_follow_at_end();
-        }
     });
 }
 
@@ -1124,6 +1157,12 @@ pub(super) fn message_row_within_with_role_colors(
             })
             .unwrap_or_default(),
         has_poll: message.poll.is_some(),
+        game_invite: message
+            .game_invite
+            .as_deref()
+            .map(game_invite_card)
+            .unwrap_or_default(),
+        has_game_invite: message.game_invite.is_some(),
         ephemeral: message.flags & EPHEMERAL != 0,
         thinking: message.flags & LOADING != 0,
         timed_out: message.flags & LOADING != 0
@@ -1170,6 +1209,8 @@ pub(super) fn message_row_within_with_role_colors(
             embeds: ModelRc::default(),
             cards: ModelRc::default(),
             has_poll: false,
+            has_game_invite: false,
+            game_invite: GameInviteCard::default(),
             can_reply: false,
             can_edit: false,
             can_react: false,
@@ -1179,6 +1220,40 @@ pub(super) fn message_row_within_with_role_colors(
         };
     }
     row
+}
+
+fn game_invite_card(invite: &yapfast_core::chat::GameInvite) -> GameInviteCard {
+    use yapfast_core::chat::GameInviteKind;
+    let header = match invite.kind {
+        GameInviteKind::Join | GameInviteKind::JoinRequest => {
+            super::i18n::tr("Game Invite", "Приглашение в игру")
+        }
+        GameInviteKind::Spectate => super::i18n::tr("Watch Invite", "Приглашение к просмотру"),
+        GameInviteKind::Listen => super::i18n::tr("Listen Invite", "Приглашение послушать"),
+    };
+    let status = if !invite.active {
+        super::i18n::tr("This invite has expired", "Срок действия приглашения истёк").to_owned()
+    } else if let Some((cur, max)) = invite.party_size
+        && max > 0
+    {
+        if super::i18n::is_ru() {
+            format!("Активная группа · {cur} из {max}")
+        } else {
+            format!("Active party · {cur} of {max}")
+        }
+    } else {
+        super::i18n::tr("Active game invite", "Активное приглашение в игру").to_owned()
+    };
+    GameInviteCard {
+        header: header.into(),
+        name: invite.name.as_str().into(),
+        status: status.into(),
+        icon_url: invite.icon_url.as_deref().unwrap_or_default().into(),
+        cover_url: invite.cover_url.as_deref().unwrap_or_default().into(),
+        active: invite.active,
+        initial: initial(&invite.name),
+        tint: tint(&invite.name),
+    }
 }
 
 /// Marks whether `row` can open Discord's Report Message dialog.

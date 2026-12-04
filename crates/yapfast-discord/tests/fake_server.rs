@@ -100,8 +100,10 @@ async fn cameras_in_call(
             })
         }
     };
-    let frames = call.video_frames().expect("the call's camera frames");
-    assert!(call.video_frames().is_none(), "one taker");
+    let (camera_frames, frames) = std::sync::mpsc::sync_channel(48);
+    call.on_video_frame(move |frame| {
+        let _ = camera_frames.try_send(frame);
+    });
 
     discord.set_self(guild, channel, false, false, true);
     snapshot_where(discord, filming(&me, true)).await;
@@ -828,7 +830,7 @@ async fn joins_by_an_invite_as_discords_client_does(
     server: &str,
     general: &str,
 ) {
-    use yapfast_discord::invite::JoinFrom;
+    use yapfast_discord::invite::{JoinFrom, JoinOutcome};
 
     let unknown = discord.invite("gone", None).await.unwrap_err();
     assert_eq!(
@@ -842,23 +844,25 @@ async fn joins_by_an_invite_as_discords_client_does(
     );
     assert!(preview.members.is_some());
 
+    // When Discord demands a captcha on POST /invites/{code}, join_invite
+    // returns CaptchaRequired directly instead of running a local hCaptcha
+    // challenge or replaying X-Captcha-Key.
     post_control(server, "/_control/invite-captcha", "");
-    let mut pages = Vec::new();
-    let joined = discord
-        .join_invite(&preview, JoinFrom::Dialog, |page| {
-            pages.push(page.to_owned());
-            let page = page.to_owned();
-            tokio::spawn(async move {
-                reqwest::Client::new()
-                    .post(page)
-                    .body("solved")
-                    .send()
-                    .await
-            });
-        })
+    let outcome = discord
+        .join_invite(&preview, JoinFrom::Dialog)
         .await
         .unwrap();
-    assert_eq!(pages.len(), 1);
+    assert_eq!(outcome, JoinOutcome::CaptchaRequired);
+
+    // Without captcha pending, joining succeeds and records web-consistent context.
+    let joined = match discord
+        .join_invite(&preview, JoinFrom::Dialog)
+        .await
+        .unwrap()
+    {
+        JoinOutcome::Joined(joined) => joined,
+        JoinOutcome::CaptchaRequired => panic!("expected join without captcha"),
+    };
     assert_eq!(
         (joined.guild.as_str(), joined.channel.as_str()),
         (preview.guild.as_str(), general)
@@ -878,20 +882,43 @@ async fn joins_by_an_invite_as_discords_client_does(
         })
     );
 
-    // A server with a form to fill in says so; she's in it already, which
-    // joins nothing more.
+    // A server with a form to fill in reports verification_form and exposes its
+    // membership verification form for in-app completion.
     post_control(server, "/_control/invite-form", "");
-    let joined = discord
-        .join_invite(&preview, JoinFrom::Link, |_| panic!("no captcha"))
-        .await
-        .unwrap();
+    let joined = match discord.join_invite(&preview, JoinFrom::Link).await.unwrap() {
+        JoinOutcome::Joined(joined) => joined,
+        JoinOutcome::CaptchaRequired => panic!("no captcha"),
+    };
     assert!(joined.verification_form);
     let joins: serde_json::Value =
         serde_json::from_str(&control(server, "GET", "/_control/invite-joins", "")).unwrap();
     assert_eq!(
         joins.as_array().unwrap().last().unwrap()["context"]["location"],
-        "Desktop Invite Modal"
+        "Accept Invite Page"
     );
+
+    let mut form = discord
+        .member_verification(&preview.guild, Some(&preview.code))
+        .await
+        .unwrap();
+    for field in &mut form.fields {
+        match &mut field.kind {
+            yapfast_discord::verification::FieldKind::Terms { response, .. } => *response = true,
+            yapfast_discord::verification::FieldKind::TextInput { response, .. }
+            | yapfast_discord::verification::FieldKind::Paragraph { response, .. } => {
+                *response = "Alice".into();
+            }
+            yapfast_discord::verification::FieldKind::MultipleChoice { response, .. } => {
+                *response = Some(0);
+            }
+            yapfast_discord::verification::FieldKind::Unsupported { .. } => {}
+        }
+    }
+    let status = discord
+        .submit_member_verification(&preview.guild, &form)
+        .await
+        .unwrap();
+    assert_eq!(status, yapfast_discord::verification::Status::Approved);
 }
 
 /// Posts `body` to one of the fake's controls.
@@ -4351,6 +4378,21 @@ async fn calls_and_goes_live() {
         previews["previews"],
         serde_json::json!([{"stream": mine.stream_key, "bytes": 4, "jpeg": true}])
     );
+    let preview_url = discord
+        .get_stream_preview(&mine.stream_key, 1)
+        .await
+        .unwrap()
+        .expect("uploaded preview should be retrievable");
+    let preview_bytes = discord
+        .download_ephemeral(&preview_url, 1 << 16)
+        .await
+        .unwrap();
+    assert_eq!(preview_bytes, [0xff, 0xd8, 0xff, 0xd9]);
+    assert_eq!(
+        discord.get_stream_preview(&bob_stream, 1).await.unwrap(),
+        None,
+        "stream without uploaded preview returns None"
+    );
     assert_eq!(video["senderReports"], 1, "one report in the first second");
     assert!(video["reportedPackets"].as_u64() >= Some(1));
     assert_eq!(
@@ -6525,6 +6567,333 @@ async fn refreshes_the_login_and_signs_out() {
     assert_eq!(self::control(server, "GET", "/_control/logouts", ""), "1");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun"]
+async fn account_settings_verifies_contacts_and_reauthenticates_after_rotation() {
+    use yapfast_discord::{
+        account::{AccountOperation as Edit, AccountOutcome as Outcome},
+        api::Api,
+        mfa::Method,
+    };
+
+    let fixture = Fixture::start("account_settings_verifies_contacts_and_rotates").await;
+    let discord = &fixture.discord;
+    let server = fixture.server;
+    const PASSWORD: &str = "account-password";
+    let password = || PASSWORD.to_owned();
+    let account = fixture.snapshot.account.as_ref().unwrap();
+    assert!(account.email.as_deref() == Some("alice@example.org"));
+    assert!(account.email_verified && account.phone.is_none());
+    let display_name = account.name.clone();
+
+    let Outcome::Refreshed(fresh) = discord.account_operation(Edit::Refresh).await.unwrap() else {
+        panic!("GET /users/@me returned no account settings");
+    };
+    assert!(fresh.email == account.email && fresh.email_verified);
+
+    let error = discord
+        .account_operation(Edit::Username {
+            username: "alice_fixture".into(),
+            password: "fictional-wrong-password".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("Password does not match"));
+    assert!(!format!("{error:?}").contains("fictional-wrong-password"));
+
+    post_control(server, "/_control/mfa", r#"{"methods":["totp"]}"#);
+    let mut live = discord.live();
+    let changing = tokio::spawn({
+        let discord = discord.clone();
+        async move {
+            discord
+                .account_operation_for(
+                    Edit::Username {
+                        username: "alice_fixture".into(),
+                        password: password(),
+                    },
+                    42,
+                )
+                .await
+        }
+    });
+    let id = live_where(&mut live, |event| match event {
+        Live::MfaRequired {
+            id,
+            account_request: Some(42),
+            ..
+        } => Some(id),
+        _ => None,
+    })
+    .await;
+    discord
+        .finish_mfa(id, Method::Totp, "123456")
+        .await
+        .unwrap();
+    assert_eq!(changing.await.unwrap().unwrap(), Outcome::Done);
+    let snapshot = snapshot_where(discord, |snapshot| {
+        snapshot
+            .account
+            .as_ref()
+            .is_some_and(|account| account.username == "alice_fixture")
+    })
+    .await;
+    assert_eq!(snapshot.account.as_ref().unwrap().name, display_name);
+    assert!(token::load().unwrap() != client::TEST_TOKEN);
+    assert!(
+        Api::new(client::TEST_TOKEN.to_owned())
+            .unwrap()
+            .me()
+            .await
+            .is_err()
+    );
+
+    post_control(server, "/_control/gateway-reconnect", "");
+    live_where(&mut live, |event| {
+        matches!(event, Live::GatewayResumed).then_some(())
+    })
+    .await;
+    post_control(server, "/_control/mfa?off", "");
+
+    assert_eq!(
+        discord
+            .account_operation(Edit::SendEmailCode)
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    let Outcome::EmailToken(email_token) = discord
+        .account_operation(Edit::VerifyEmailCode {
+            code: "874201".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("email verification returned no token");
+    };
+    assert_eq!(
+        discord
+            .account_operation(Edit::Email {
+                email: "alice.updated@example.test".into(),
+                password: password(),
+                email_token: Some(email_token),
+            })
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    snapshot_where(discord, |snapshot| {
+        snapshot.account.as_ref().is_some_and(|account| {
+            account.email.as_deref() == Some("alice.updated@example.test")
+                && !account.email_verified
+        })
+    })
+    .await;
+    assert_eq!(
+        discord
+            .account_operation(Edit::ResendEmailVerification)
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+
+    let captcha = discord
+        .account_operation(Edit::SendPhoneCode {
+            phone: "+15550000000".into(),
+            resend: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(captcha.captcha);
+    let phone = "+12025550123";
+    for resend in [false, true] {
+        assert_eq!(
+            discord
+                .account_operation(Edit::SendPhoneCode {
+                    phone: phone.into(),
+                    resend
+                })
+                .await
+                .unwrap(),
+            Outcome::Done
+        );
+    }
+    let Outcome::PhoneToken(phone_token) = discord
+        .account_operation(Edit::VerifyPhoneCode {
+            phone: phone.into(),
+            code: "521394".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("phone verification returned no token");
+    };
+    assert_eq!(
+        discord
+            .account_operation(Edit::Phone {
+                phone_token,
+                password: password()
+            })
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    snapshot_where(discord, |snapshot| {
+        snapshot
+            .account
+            .as_ref()
+            .is_some_and(|account| account.phone.as_deref() == Some(phone))
+    })
+    .await;
+
+    // Start from a known coordinator state regardless of the fixture's default.
+    post_control(server, "/_control/guild", r#"{"alice_mfa":false}"#);
+    let before = token::load().unwrap();
+    let Outcome::BackupCodes(first_codes) = discord
+        .account_operation(Edit::EnableTotp {
+            secret: "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".into(),
+            code: "123456".into(),
+            password: password(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("TOTP setup returned no backup codes");
+    };
+    assert!(token::load().unwrap() != before);
+    assert_eq!(first_codes.len(), 2);
+    assert!(!first_codes[0].consumed && first_codes[1].consumed);
+    let Outcome::BackupCodes(new_codes) = discord
+        .account_operation(Edit::BackupCodes {
+            password: password(),
+            regenerate: true,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("regeneration returned no backup codes");
+    };
+    assert!(first_codes[0].code != new_codes[0].code);
+    for enabled in [true, false] {
+        assert_eq!(
+            discord
+                .account_operation(Edit::SmsMfa {
+                    enabled,
+                    password: password()
+                })
+                .await
+                .unwrap(),
+            Outcome::Done
+        );
+        snapshot_where(discord, |snapshot| {
+            snapshot
+                .account
+                .as_ref()
+                .is_some_and(|account| account.mfa_enabled && account.sms_mfa_enabled == enabled)
+        })
+        .await;
+    }
+    let before = token::load().unwrap();
+    assert_eq!(
+        discord
+            .account_operation(Edit::DisableTotp {
+                code: "123456".into()
+            })
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    assert!(token::load().unwrap() != before);
+    snapshot_where(discord, |snapshot| {
+        snapshot
+            .account
+            .as_ref()
+            .is_some_and(|account| !account.mfa_enabled)
+    })
+    .await;
+
+    let before = token::load().unwrap();
+    let new_password = "new-fixture-password";
+    assert_eq!(
+        discord
+            .account_operation(Edit::Password {
+                password: password(),
+                new_password: new_password.into(),
+            })
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    assert!(token::load().unwrap() != before);
+    assert_eq!(
+        discord
+            .account_operation(Edit::RemovePhone {
+                password: new_password.into()
+            })
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    snapshot_where(discord, |snapshot| {
+        snapshot
+            .account
+            .as_ref()
+            .is_some_and(|account| account.phone.is_none())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun"]
+async fn account_settings_disables_and_deletes_only_the_fixture_account() {
+    use yapfast_discord::{
+        account::{AccountOperation as Edit, AccountOutcome},
+        api::Api,
+    };
+
+    for (delete, name) in [
+        (false, "account_settings_disable"),
+        (true, "account_settings_delete"),
+    ] {
+        let fixture = Fixture::start(name).await;
+        let operation = |password: &str| {
+            if delete {
+                Edit::DeleteAccount {
+                    password: password.into(),
+                }
+            } else {
+                Edit::DisableAccount {
+                    password: password.into(),
+                }
+            }
+        };
+        assert!(
+            fixture
+                .discord
+                .account_operation(operation("wrong-fixture-password"))
+                .await
+                .is_err()
+        );
+        let api = Api::new(client::TEST_TOKEN.to_owned()).unwrap();
+        assert!(
+            api.me().await.is_ok(),
+            "a failed confirmation leaves the account accessible"
+        );
+        assert_eq!(
+            fixture
+                .discord
+                .account_operation(operation("account-password"))
+                .await
+                .unwrap(),
+            AccountOutcome::AccountClosed,
+        );
+        assert!(
+            api.me().await.is_err(),
+            "Discord invalidated the fixture session"
+        );
+    }
+}
+
 /// Changing "Server"'s profile in its settings as Discord's client does,
 /// which Crew's Manage Server allows, and confirming with 2FA what Discord
 /// holds back; part of [`talks_to_the_fake_server`], whose session it
@@ -6584,7 +6953,7 @@ async fn changes_server_settings_as_discords_client_does() {
     let dave = "1400000000000000004";
     let mut live = discord.live();
     let required = |live: Live| match live {
-        Live::MfaRequired { id, methods } => Some((id, methods)),
+        Live::MfaRequired { id, methods, .. } => Some((id, methods)),
         _ => None,
     };
     let kick = tokio::spawn({
@@ -9018,4 +9387,55 @@ async fn connects_to_fake_discord_through_http_proxy() {
     drop(proxied);
     proxy_task.abort();
     drop(fixture);
+}
+
+#[tokio::test]
+#[ignore = "runs against testing/fake_discord.ts"]
+async fn game_invite_message_parses_with_empty_content() {
+    let fixture = Fixture::start("game_invite_message_parses_with_empty_content").await;
+    let mut live = fixture.discord.live();
+
+    let created_id = control(fixture.server, "POST", "/_control/game-invite", "")
+        .trim()
+        .to_owned();
+    let received = live_where(&mut live, |event| match event {
+        Live::Created(message)
+            if message.channel_id == fixture.general && message.id == created_id =>
+        {
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+
+    assert!(received.content.is_empty());
+    assert!(!received.editable);
+    assert!(!received.forwardable);
+    let invite = received
+        .game_invite
+        .as_deref()
+        .expect("parsed game_invite payload");
+    assert_eq!(invite.kind, yapfast_discord::message::ActivityType::Join);
+    assert_eq!(invite.application_id, "432980957394370572");
+    assert_eq!(invite.name, "Fortnite");
+    assert_eq!(invite.party_id.as_deref(), Some("party-fortnite-1"));
+    assert!(invite.icon_url.as_deref().is_some_and(|u| {
+        u.ends_with("/app-icons/432980957394370572/fortniteicon123.png?size=128")
+    }));
+    assert!(invite.cover_url.as_deref().is_some_and(|u| {
+        u.ends_with("/app-icons/432980957394370572/fortnitecover456.png?size=512")
+    }));
+
+    // Also verify history endpoint returns the empty-content invite without filtering it out.
+    let page = fixture
+        .discord
+        .history(&fixture.guild, &fixture.general, Span::Latest)
+        .await
+        .expect("load messages with game invite");
+    let from_history = page
+        .messages
+        .iter()
+        .find(|m| m.id == created_id)
+        .expect("game invite present in history");
+    assert_eq!(from_history.game_invite, received.game_invite);
 }

@@ -248,7 +248,7 @@ the camera with op 12, its video and RTX SSRCs (those op 2 assigned) and one
 stream at rid "100", at most 1280×720 and 30 frames a second. Discord's
 clients offer a second layer at quality 50; Yapfast sends one, as its Go Live
 does. Turning it off sends op 12 again with a video SSRC of 0 and no
-streams. Yapfast offers H264 to encode, as for Go Live, and both H264 and VP8 to
+streams. Yapfast offers H264 to encode, as for Go Live, and H264, VP8 and AV1 to
 decode. The camera's pictures go to x264 on the camera's own thread, at Go
 Live's lighter effort and 1.5 Mbit/s, and each frame to the call's thread, which encrypts it with DAVE
 and sends it as Go Live's packetizer does: sender reports, a resend from RTX
@@ -262,17 +262,20 @@ SSRC, and Discord forwards a camera only to those who ask for it with op 15
 ladder Discord's clients work out from 1280×720: 100 is 1280×720 at up to
 2.5 Mbit/s, 90 896×504, 80 672×378, 70 640×360, 60 512×288, 50 416×234 at
 264 kbit/s, down to 20. Yapfast asks for each camera whose tile is in
-sight as Discord's desktop app does, with the tile's pixels: while more
-than one camera films, the tile in focus at 100; in a call with one other person, the first step larger
-than the tile, as far as all the cameras fit in 1280×720 together; in a
-larger call, the largest step at which they fit (90 for two cameras, 80
-for three). Any other camera, 0. Frames come together as Go Live's
-do (reordering, NACK, a PLI after a loss) and are decrypted with the
-sender's DAVE key. Whole frames go to one thread, `yapfast-discord-video`,
-which keeps an FFmpeg H264 or libvpx VP8 decoder on one thread for each
-camera in sight, and writes each picture straight into the tile's feed at the
-tile's size. A tile that leaves the screen loses its decoder within a second,
-and its buffers at once; a new decoder starts from a keyframe. The others'
+sight, with at least the pixel count for its requested quality. The focused
+tile and a call with one other person request 100. Group calls share a
+four-720p pixel budget. Any other camera gets 0. Frames use RTT-aware
+reordering and NACK repair, and the connection reports transport-wide
+arrival timing to Discord. The receiver periodically asks again for the
+desired quality when the active layer is lower and packet loss is low.
+
+Whole frames are decrypted with the sender's DAVE key and queued per camera.
+Up to four workers decode independently and write each picture straight
+into its tile's feed at the tile's size. Each queue drops its oldest frame
+when it backs up. One decoder error prompts a PLI without discarding the
+decoder's references. Repeated errors or a longer stall trigger a flush at
+the next keyframe and a PLI plus FIR. A tile temporarily out of sight keeps
+its decoder for at least a second while its picture buffers are released. The others'
 voice states say `self_video`, which marks them with a camera in the channel
 list and gives their tile a feed.
 

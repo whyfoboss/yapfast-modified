@@ -166,7 +166,7 @@ export component GifPicker inherits VerticalLayout {
                 else if tile.kind == 2 { root.show-view(1); }
                 else if tile.kind == 3 { root.category(tile.url); }
             }
-            Picture { width: parent.width; height: parent.height; still: tile.image; frames: tile.frames; delays: tile.delays; image-fit: cover; }
+            Picture { animation-viewport: { limited: true, top: grid.absolute-position.y, bottom: grid.absolute-position.y + grid.height }; width: parent.width; height: parent.height; still: tile.image; frames: tile.frames; delays: tile.delays; image-fit: cover; }
             touch := TouchArea {
                 enabled: tile.kind != 4;
                 mouse-cursor: MouseCursor.pointer;

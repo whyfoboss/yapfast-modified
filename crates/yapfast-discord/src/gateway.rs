@@ -242,6 +242,7 @@ enum Command {
 /// keeps up the heartbeats and resumes a lost connection, while commands
 /// wait their turn under Discord's send limit.
 pub struct Gateway {
+    token: std::sync::Arc<std::sync::RwLock<String>>,
     presence_preview: watch::Receiver<PresencePreview>,
     commands: mpsc::UnboundedSender<Command>,
     /// Dispatched events, and last, the error that ended the session.
@@ -312,6 +313,7 @@ impl Gateway {
         let _ = take_artwork_pending(&mut presence);
         let started = Instant::now();
         let (preview, presence_preview) = watch::channel(PresencePreview::default());
+        let credential = std::sync::Arc::new(std::sync::RwLock::new(token.to_owned()));
         let mut connection = Connection {
             preview,
             external_pending: false,
@@ -321,7 +323,7 @@ impl Gateway {
             interval: Duration::from_secs(40),
             next_heartbeat: Instant::now(),
             acked: true,
-            token: token.to_owned(),
+            token: credential.clone(),
             session_id: None,
             resume_url: None,
             limiter,
@@ -352,6 +354,7 @@ impl Gateway {
         let (events_sent, events) = mpsc::unbounded_channel();
         let task = tokio::spawn(connection.run(commands_received, events_sent));
         let mut gateway = Self {
+            token: credential,
             presence_preview,
             commands,
             events,
@@ -365,6 +368,11 @@ impl Gateway {
                 return Ok((gateway, event.data));
             }
         }
+    }
+
+    /// The next resume uses the credential returned by Discord's REST API.
+    pub(crate) fn relogin(&self, token: &str) {
+        set_token(&self.token, token);
     }
 
     /// Queues a command, which goes when Discord's send limit allows,
@@ -871,7 +879,7 @@ struct Connection {
     /// Discord acknowledged the last heartbeat; a connection that stops
     /// answering is dead, and resumes.
     acked: bool,
-    token: String,
+    token: std::sync::Arc<std::sync::RwLock<String>>,
     /// The session, and where it resumes, from READY.
     session_id: Option<String>,
     resume_url: Option<String>,
@@ -1186,7 +1194,7 @@ impl Connection {
                 match event {
                     Event::Ready => {
                         if let Some(token) = crate::ready::auth_token(&data) {
-                            self.token = token.to_owned();
+                            set_token(&self.token, token);
                         }
                         self.session_id = data["session_id"].as_str().map(str::to_owned);
                         self.resume_url = data["resume_gateway_url"]
@@ -1343,7 +1351,7 @@ impl Connection {
         self.limiter.sent.clear();
         self.greeted().await?;
         let resume = json!({
-            "token": self.token,
+            "token": self.token.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_str(),
             "session_id": session_id,
             "seq": self.sequence,
         });
@@ -1381,6 +1389,15 @@ impl Connection {
                 _ => {}
             }
         }
+    }
+}
+
+fn set_token(credential: &std::sync::RwLock<String>, token: &str) {
+    let mut current = credential
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if current.as_str() != token {
+        *current = token.to_owned();
     }
 }
 
@@ -1552,7 +1569,7 @@ mod tests {
             interval: SLOW_HEARTBEAT,
             next_heartbeat: Instant::now(),
             acked: true,
-            token: "token".into(),
+            token: std::sync::Arc::new(std::sync::RwLock::new("token".into())),
             session_id: None,
             resume_url: None,
             limiter: limiter(),
@@ -2333,7 +2350,7 @@ mod tests {
             interval: SLOW_HEARTBEAT,
             next_heartbeat: Instant::now() + SLOW_HEARTBEAT,
             acked: true,
-            token: "token".into(),
+            token: std::sync::Arc::new(std::sync::RwLock::new("token".into())),
             session_id: Some("session".into()),
             resume_url: Some(discord.url.clone()),
             limiter: limiter(),
@@ -2346,8 +2363,10 @@ mod tests {
             last_op3_written: None,
             resumes: 0,
         };
+        let token = connection.token.clone();
         let task = tokio::spawn(connection.run(commands_rx, events_tx));
         let mut gateway = Gateway {
+            token,
             presence_preview: preview.clone(),
             commands: commands_tx,
             events: events_rx,
@@ -2720,7 +2739,7 @@ mod tests {
             interval: SLOW_HEARTBEAT,
             next_heartbeat: Instant::now() + SLOW_HEARTBEAT,
             acked: true,
-            token: "token".into(),
+            token: std::sync::Arc::new(std::sync::RwLock::new("token".into())),
             session_id: Some("session".into()),
             resume_url: Some(discord.url.clone()),
             limiter: limiter(),
@@ -2733,8 +2752,10 @@ mod tests {
             last_op3_written: None,
             resumes: 0,
         };
+        let token = connection.token.clone();
         let task = tokio::spawn(connection.run(commands_rx, events_tx));
         let mut gateway = Gateway {
+            token,
             presence_preview: watch::channel(PresencePreview::default()).1,
             commands: commands_tx,
             events: events_rx,

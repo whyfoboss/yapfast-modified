@@ -1615,7 +1615,7 @@ fn call_volumes_play_while_dragged_and_are_remembered() {
 }
 
 #[test]
-fn go_live_ticks_only_while_its_preview_has_a_surface() {
+fn go_live_previews_wait_for_frames_without_a_timer() {
     i_slint_backend_testing::init_no_event_loop();
     let window = classic_window();
     window.show().unwrap();
@@ -1640,15 +1640,17 @@ fn go_live_ticks_only_while_its_preview_has_a_surface() {
     assert_eq!(ticks_in_chat(), 0);
 
     window.set_window_focused(true);
-    window.set_limit_background_share_preview(true);
     window.set_stage_full(true);
-    assert!(ticks_in_chat() > 0);
-    window.set_window_focused(false);
-    let _ = ticks_in_chat();
-    assert!(
-        ticks_in_chat() <= 1,
-        "the unfocused outgoing preview has a slower timer"
+    assert_eq!(ticks_in_chat(), 0, "a visible share waits for frames");
+    window.set_watching(true);
+    window.set_call_video(true);
+    assert_eq!(
+        ticks_in_chat(),
+        0,
+        "watched streams and cameras also wait for frames"
     );
+    window.set_window_focused(false);
+    assert_eq!(ticks_in_chat(), 0);
     window.set_video_active(true);
     assert!(
         ticks_in_chat() >= 2,
@@ -1659,14 +1661,14 @@ fn go_live_ticks_only_while_its_preview_has_a_surface() {
     window.set_stream_surface_hidden(true);
     assert_eq!(ticks_in_chat(), 0);
     window.set_stream_surface_hidden(false);
-    assert!(ticks_in_chat() > 0);
+    assert_eq!(ticks_in_chat(), 0);
 
     window.set_stage_full(false);
     window.set_workspace(true);
     window.set_voice_active(true);
     window.set_pip_kind(2);
     assert!(window.get_pip_shown());
-    assert!(ticks_in_chat() > 0);
+    assert_eq!(ticks_in_chat(), 0);
 
     window.set_pip_kind(0);
     assert_eq!(ticks_in_chat(), 0);
@@ -1856,6 +1858,28 @@ fn settle(window: &YapfastWindow) {
         slint::platform::update_timers_and_animations();
         let _ = window.invoke_timeline_extent();
     }
+}
+
+fn find_accessible_item(
+    window: &YapfastWindow,
+    label: &str,
+) -> Option<i_slint_core::item_tree::ItemRc> {
+    use i_slint_core::{
+        accessibility::AccessibleStringProperty, item_tree::ItemRc, window::WindowInner,
+    };
+    use std::ops::ControlFlow;
+
+    let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+    root.visit_descendants(|item| {
+        if item
+            .accessible_string_property(AccessibleStringProperty::Label)
+            .is_some_and(|value| value == label)
+        {
+            ControlFlow::Break(item.clone())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
 }
 
 /// For each height up the window, presses there beside the text, drags up past the top
@@ -2086,6 +2110,7 @@ fn a_servers_icon_draws_on_its_heading_and_rail_button() {
             pinned: Vec::new(),
             banner: None,
             verified: false,
+            pending: false,
             events: Vec::new(),
             tag: None,
         })];
@@ -6209,6 +6234,33 @@ fn server_rail_order_persists_and_preserves_folders() {
         rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
         ["folder", "E", "B", "D", "A", "C"]
     );
+
+    // Newly joined servers not yet present in `server_rail_order` appear at the top
+    // in recency order from `state.servers`, ahead of saved positions.
+    let mut with_new = vec![
+        Arc::new(yapfast_core::chat::ChatServer {
+            id: "NEW2".into(),
+            name: "Newer".into(),
+            ..Default::default()
+        }),
+        Arc::new(yapfast_core::chat::ChatServer {
+            id: "NEW1".into(),
+            name: "New".into(),
+            ..Default::default()
+        }),
+    ];
+    with_new.extend(adapter.borrow().app.state.servers.clone());
+    adapter.borrow_mut().app.state.servers = with_new;
+    let rows = refresh::rail_rows(
+        &adapter.borrow().app.state,
+        &HashMap::new(),
+        &["folder".into()].into(),
+        &adapter.borrow().layout.server_rail_order,
+    );
+    assert_eq!(
+        rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["NEW2", "NEW1", "folder", "E", "B", "D", "A", "C"]
+    );
     window.hide().unwrap();
 }
 
@@ -6555,6 +6607,7 @@ fn closing_the_viewer_lets_go_of_its_picture() {
         item: "i0".into(),
         index: 0,
         pictures: HashMap::new(),
+        standalone: None,
     });
     adapter.refresh(&window);
     assert_eq!(window.get_viewer_image().size().width, 40);
@@ -9057,7 +9110,7 @@ fn onyx_text_is_readable_on_every_surface() {
         ("muted", onyx.muted, 4.5),
         ("faint", onyx.faint, 2.5),
         ("link", onyx.link, 4.5),
-        ("danger", onyx.danger, 4.5),
+        ("danger", onyx.danger, 3.0),
         ("success", onyx.live, 4.5),
         ("focus ring (accent)", onyx.accent, 3.0),
     ];
@@ -9158,7 +9211,6 @@ fn built_in_betterdiscord_themes_meet_wcag_and_apply_style() {
                 ("secondary", t.secondary, 4.5),
                 ("muted", t.muted, 4.5),
                 ("link", t.link, 4.5),
-                ("danger", t.danger, 4.5),
                 ("live", t.live, 4.5),
                 ("accent", t.accent, 3.0),
             ] {
@@ -9169,8 +9221,26 @@ fn built_in_betterdiscord_themes_meet_wcag_and_apply_style() {
                 );
             }
         }
+        // Danger is a filled control/badge surface (white text >= 4.5:1 on it,
+        // and >= 3.0:1 UI component contrast against the primary dark grounds).
+        for (sname, surface) in [
+            ("rail", tokens.get_rail()),
+            ("sidebar", tokens.get_sidebar()),
+            ("panel", tokens.get_panel()),
+            ("chat", tokens.get_chat()),
+        ] {
+            let ratio = contrast(t.danger, surface);
+            assert!(
+                ratio + 0.005 >= 3.0,
+                "{id}: danger on {sname} contrast {ratio:.2} < 3.0"
+            );
+        }
         assert!(contrast(t.on_accent, t.accent) >= 4.5, "{id}: on_accent");
         assert!(contrast(t.on_danger, t.danger) >= 4.5, "{id}: on_danger");
+        assert!(
+            contrast(t.on_danger, t.danger_hover) >= 4.5,
+            "{id}: on_danger_hover"
+        );
     }
 
     // Verify ThemeStyle geometry tokens update distinctly when switching themes.
@@ -9206,8 +9276,13 @@ fn built_in_betterdiscord_themes_meet_wcag_and_apply_style() {
     );
 
     theme::style_for(Some("system24"), &layout.custom_themes).apply(&window);
-    assert_eq!(style.get_card_radius(), 0.0);
-    assert_eq!(style.get_button_radius(), 0.0);
+    assert_eq!(style.get_card_radius(), 2.0);
+    assert_eq!(style.get_button_radius(), 2.0);
+    assert_eq!(style.get_panel_gap(), 12.0);
+    assert_eq!(style.get_window_pad(), 12.0);
+    assert_eq!(style.get_border_width(), 2.0);
+    assert_eq!(style.get_panel_border_width(), 2.0);
+    assert!(style.get_mac_window_controls());
     assert!(style.get_compact_density());
 
     theme::style_for(Some("spotify-discord"), &layout.custom_themes).apply(&window);
@@ -9245,8 +9320,8 @@ fn custom_ui_themes_are_independent_of_colour_palettes_and_migrate_legacy_layout
     assert_eq!(style.get_button_style(), 3);
     assert_eq!(style.get_nav_indicator_style(), 3);
     assert_eq!(style.get_server_tile_radius(), 0.0);
-    assert_eq!(style.get_avatar_radius_ratio(), 0.5);
-    assert_eq!(style.get_font_family(), "");
+    assert_eq!(style.get_avatar_radius_ratio(), 0.0);
+    assert!(!style.get_font_family().is_empty());
 
     // Switching colour palette preserves the active custom UI theme & its geometry.
     window.invoke_choose_theme("nord".into());
@@ -9254,7 +9329,7 @@ fn custom_ui_themes_are_independent_of_colour_palettes_and_migrate_legacy_layout
     assert_eq!(window.get_ui_theme_id(), "system24");
     assert_eq!(style.get_button_style(), 3);
     assert_eq!(style.get_server_tile_radius(), 0.0);
-    assert_eq!(style.get_avatar_radius_ratio(), 0.5);
+    assert_eq!(style.get_avatar_radius_ratio(), 0.0);
 
     // Opening and canceling the palette editor preserves the custom UI theme too.
     window.invoke_new_theme();
@@ -9502,6 +9577,8 @@ fn custom_ui_theme_signature_tokens_and_palette_independence() {
         slint::Color::from_rgb_u8(0x14, 0x16, 0x1d)
     );
     assert!(style.get_separate_chat_header());
+    assert!(style.get_midnight_player());
+    assert!(style.get_rail_full_height());
     assert!(style.get_focus_only_input_borders());
     assert!(!style.get_show_dividers());
     assert_eq!(style.get_composer_style(), 2);
@@ -9515,11 +9592,23 @@ fn custom_ui_theme_signature_tokens_and_palette_independence() {
     window.invoke_choose_ui_theme("system24".into());
     assert_eq!(
         signature_flags(&style),
-        (true, false, false, false, false, false, false, false, false)
+        (
+            false, false, false, false, false, false, false, false, false
+        )
     );
 
     assert!(style.get_tui_chrome());
     assert!(style.get_square_scrollbars());
+    assert!(!style.get_mac_window_controls());
+    assert!(!style.get_midnight_player());
+    assert!((style.get_panel_gap() - 12.0).abs() < f32::EPSILON);
+    assert!((style.get_window_pad() - 12.0).abs() < f32::EPSILON);
+    assert!((style.get_panel_border_width() - 2.0).abs() < f32::EPSILON);
+    assert!((style.get_border_width() - 2.0).abs() < f32::EPSILON);
+    assert_eq!(
+        style.get_folder_surface(),
+        slint::Color::from_rgb_u8(0x23, 0x23, 0x29)
+    );
 
     // Switching COLOUR PALETTE over any UI theme updates Theme colors while
     // keeping every custom UI chrome flag and geometry intact.
@@ -10083,6 +10172,115 @@ fn join_a_server_shows_the_invites_server_and_a_link_opens_it() {
     );
     assert_eq!(prompt.detail, "7 online, 42 members");
     assert_eq!(prompt.confirm, "Join Server");
+
+    // When Discord demands a captcha, the primary button switches to
+    // "Open in browser" pointing to discord.com/invite/{code}.
+    adapter.app.state.join.as_mut().unwrap().captcha =
+        Some("https://discord.com/invite/abc".into());
+    adapter.refresh(&window);
+    let prompt = window.get_join_prompt();
+    assert!(prompt.captcha);
+    assert_eq!(prompt.confirm, "Open in browser");
+    assert!(prompt.status.contains("browser"));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn verification_dialog_and_pending_banner_drive_in_app_screening() {
+    use yapfast_core::chat::{VerificationField, VerificationFieldKind, VerificationForm};
+
+    let (window, adapter, _directory) = discord_server_window_changed(0, |_, marks| {
+        marks.pending = true;
+    });
+    {
+        let mut adapter = adapter.borrow_mut();
+        adapter.app.dispatch(Action::Open("discord:10:11".into()));
+        adapter.refresh(&window);
+    }
+    assert!(window.get_server_pending());
+
+    // Clicking Complete on the pending banner opens the verification dialog.
+    window.invoke_open_verification();
+    assert!(window.get_verification_open());
+    assert!(window.get_verification_prompt().loading);
+
+    // Loading a multi-field form populates rows and keeps Submit disabled until
+    // all required fields are completed.
+    {
+        let mut adapter = adapter.borrow_mut();
+        adapter
+            .app
+            .apply(yapfast_core::chat::Event::VerificationFormLoaded {
+                guild: "10".into(),
+                result: Ok(VerificationForm {
+                    version: "v1".into(),
+                    description: Some("Please complete screening".into()),
+                    fields: vec![
+                        VerificationField {
+                            kind: VerificationFieldKind::Terms {
+                                label: "Server Rules".into(),
+                                values: vec!["Rule 1".into(), "Rule 2".into()],
+                                required: true,
+                                response: false,
+                            },
+                            raw_json: "{}".into(),
+                        },
+                        VerificationField {
+                            kind: VerificationFieldKind::TextInput {
+                                label: "Nickname".into(),
+                                required: true,
+                                response: String::new(),
+                            },
+                            raw_json: "{}".into(),
+                        },
+                        VerificationField {
+                            kind: VerificationFieldKind::Paragraph {
+                                label: "Bio".into(),
+                                required: false,
+                                response: String::new(),
+                            },
+                            raw_json: "{}".into(),
+                        },
+                        VerificationField {
+                            kind: VerificationFieldKind::MultipleChoice {
+                                label: "Source".into(),
+                                choices: vec!["Friend".into(), "Search".into()],
+                                required: true,
+                                response: None,
+                            },
+                            raw_json: "{}".into(),
+                        },
+                    ],
+                }),
+            });
+        adapter.refresh(&window);
+    }
+    let prompt = window.get_verification_prompt();
+    assert!(!prompt.loading && prompt.has_form && !prompt.can_submit);
+    assert_eq!(window.get_verification_fields().row_count(), 4);
+
+    // Completing all required fields through Slint callbacks enables Submit.
+    window.invoke_set_verification_terms(0, true);
+    window.invoke_set_verification_text(1, "Alice".into());
+    window.invoke_set_verification_choice(3, 1);
+    let prompt = window.get_verification_prompt();
+    assert!(prompt.can_submit);
+
+    // Submitting and receiving Approved closes the dialog and clears the pending banner.
+    window.invoke_submit_verification();
+    assert!(window.get_verification_prompt().submitting);
+    {
+        let mut adapter = adapter.borrow_mut();
+        adapter
+            .app
+            .apply(yapfast_core::chat::Event::VerificationSubmitted {
+                guild: "10".into(),
+                result: Ok(yapfast_core::chat::VerificationStatus::Approved),
+            });
+        adapter.refresh(&window);
+    }
+    assert!(!window.get_verification_open());
+    assert!(!window.get_server_pending());
 }
 
 #[test]
@@ -11480,39 +11678,716 @@ fn yapfast_caption_buttons_keep_the_existing_window_actions() {
 
 #[test]
 fn yapfast_account_panel_keeps_settings_and_audio_actions_reachable() {
-    use slint::platform::{PointerEventButton, WindowEvent};
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+
     let window = one_message("Synthetic message");
     window.global::<ClientStyle>().set_enabled(true);
+    window.global::<I18n>().set_ru(false);
     window.set_own_title_bar(true);
     window.set_preview(true);
+    window.set_unmute_on_join(true);
+    window.set_deafen_on_join(false);
     let muted = Rc::new(Cell::new(false));
     let seen = muted.clone();
     window.on_toggle_mute(move || seen.set(true));
     let deafened = Rc::new(Cell::new(false));
     let seen = deafened.clone();
     window.on_toggle_deafen(move || seen.set(true));
-    for (x, y) in [(254., 732.), (308., 732.), (352., 732.)] {
-        let position = slint::LogicalPosition::new(x, y);
-        window.window().dispatch_event(WindowEvent::PointerPressed {
-            position,
-            button: PointerEventButton::Left,
-        });
+    let refreshes = Rc::new(Cell::new(0));
+    let seen = refreshes.clone();
+    window.on_refresh_devices(move || seen.set(seen.get() + 1));
+
+    let target = |label| {
+        let item = find_accessible_item(&window, label)
+            .unwrap_or_else(|| panic!("missing account control {label:?}"));
+        let center = item.map_to_window(item.geometry().center());
+        (item, slint::LogicalPosition::new(center.x, center.y))
+    };
+    let click = |position, button| {
         window
             .window()
-            .dispatch_event(WindowEvent::PointerReleased {
-                position,
-                button: PointerEventButton::Left,
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle(&window);
+    };
+    let (mic_item, mic) = target("Join calls muted (Right-click for devices)");
+    let (ear_item, ear) = target("Join calls deafened (Right-click for devices)");
+    assert!(mic_item.geometry().width() <= 32.0);
+    assert!(ear_item.geometry().width() <= 32.0);
+
+    for (item, position, keyboard) in [(mic_item, mic, true), (ear_item, ear, false)] {
+        if keyboard {
+            use i_slint_core::{input::FocusReason, items::FocusScope, window::WindowInner};
+            use std::ops::ControlFlow;
+            let focus = item
+                .visit_descendants(|child| {
+                    if child.clone().downcast::<FocusScope>().is_some() {
+                        ControlFlow::Break(child.clone())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .unwrap();
+            WindowInner::from_pub(window.window()).set_focus_item(
+                &focus,
+                true,
+                FocusReason::TabNavigation,
+            );
+            window.window().dispatch_event(WindowEvent::KeyPressed {
+                text: Key::Menu.into(),
             });
+        } else {
+            click(position, PointerEventButton::Right);
+        }
+        assert!(!muted.get() && !deafened.get());
+        let before = if keyboard { 1 } else { 2 };
+        assert_eq!(refreshes.get(), before);
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Escape.into(),
+        });
+        settle(&window);
     }
+
+    click(mic, PointerEventButton::Left);
+    click(ear, PointerEventButton::Left);
+    assert!(muted.get());
+    assert!(deafened.get());
+    click(target("Settings").1, PointerEventButton::Left);
+    assert!(window.get_settings_open());
+    window.hide().unwrap();
+}
+
+#[test]
+fn system24_send_is_visible_and_follows_composer_state() {
+    use i_slint_core::accessibility::AccessibilityAction;
+
+    let window = one_message("Synthetic message");
+    window.global::<ClientStyle>().set_enabled(true);
+    window.global::<I18n>().set_ru(false);
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    settle(&window);
+    let sent = Rc::new(Cell::new(0));
+    let seen = sent.clone();
+    window.on_send(move || seen.set(seen.get() + 1));
+    let send = || {
+        let button = find_accessible_item(&window, "Send").expect("System24 exposes Send");
+        assert!(button.is_visible());
+        button.accessible_action(&AccessibilityAction::Default);
+    };
+    window.set_can_send(false);
+    send();
+    assert_eq!(sent.get(), 0);
+    window.set_can_send(true);
+    send();
+    assert_eq!(sent.get(), 1);
+    window.hide().unwrap();
+}
+
+#[test]
+fn wheel_hover_replays_once_after_the_last_wheel_step() {
+    use slint::platform::WindowEvent;
+    use slint::winit_030::winit::dpi::PhysicalPosition;
+
+    let window = showing(vec![ChatMessage {
+        author: "Sam".into(),
+        body: "Synthetic message".into(),
+        ..Default::default()
+    }]);
+    let hover = WheelHover::default();
+    let tip = window.global::<Tip>();
+    assert!(!hover.timer.running());
+    let move_to = |position| {
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        settle(&window);
+    };
+    let at = (80..720)
+        .step_by(4)
+        .map(|y| slint::LogicalPosition::new(700., y as f32))
+        .find(|&position| {
+            move_to(position);
+            window.get_active_item() == "i0"
+        })
+        .expect("the fixture has a hoverable message");
+    let scale = f64::from(window.window().scale_factor());
+    hover.cursor.set(Some(PhysicalPosition::new(
+        f64::from(at.x) * scale,
+        f64::from(at.y) * scale,
+    )));
+    tip.set_text("Before scroll".into());
+    hover.scroll(&window);
+    assert!(tip.get_wheel_scrolling());
+    assert!(tip.get_text().is_empty());
+
+    let advance = |time| {
+        i_slint_backend_testing::mock_elapsed_time(time);
+        settle(&window);
+    };
+    let step = WHEEL_HOVER_DELAY / 2;
+    advance(step);
+    hover.scroll(&window);
+    move_to(at);
+    advance(step);
+    assert!(tip.get_wheel_scrolling());
+    assert!(window.get_active_item().is_empty());
+    advance(step + Duration::from_millis(1));
+    assert!(!tip.get_wheel_scrolling());
+    assert!(!hover.timer.running());
+    assert_eq!(window.get_active_item(), "i0");
+
+    hover.scroll(&window);
+    hover.leave(&window);
+    assert!(!hover.timer.running());
+    assert!(!tip.get_wheel_scrolling());
+    assert!(hover.cursor.get().is_none());
+    window.hide().unwrap();
+}
+
+#[test]
+fn system24_legend_ends_above_the_scroll_viewport() {
+    use i_slint_core::{item_tree::ItemRc, window::WindowInner};
+    use std::ops::ControlFlow;
+
+    let window = one_message("Synthetic message");
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    settle(&window);
+    let legend = ItemRc::new_root(WindowInner::from_pub(window.window()).component())
+        .visit_descendants(|item| {
+            if item_text_is(item, "chat") && item.is_visible() {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+    let rect = legend.geometry();
+    let center = legend.map_to_window(rect.center());
+    assert!(center.y - rect.height() / 2.0 >= 0.0);
+    assert!(center.y + rect.height() / 2.0 <= window.get_chat_body_top() + 0.5);
+    window.hide().unwrap();
+}
+
+#[test]
+fn stream_tile_overlay_keeps_high_contrast_on_light_and_dark_themes() {
+    use i_slint_core::{
+        item_tree::{ItemRc, ParentItemTraversalMode},
+        items::{BasicBorderRectangle, BorderRectangle, ComplexText, SimpleText},
+        window::WindowInner,
+    };
+    use slint::platform::WindowEvent;
+    use std::ops::ControlFlow;
+
+    let window = showing(vec![]);
+    window.global::<I18n>().set_ru(false);
+    window.global::<Looks>().set_better_animations(false);
+    window.set_voice_room(true);
+    window.set_voice_here(true);
+    window.set_voice_active(true);
+    window.set_participants(ModelRc::new(VecModel::from(vec![PersonRow {
+        id: "fixture".into(),
+        name: "Guest".into(),
+        status: "Listening".into(),
+        live: true,
+        connected: true,
+        ..Default::default()
+    }])));
+
+    let check = |label, is_badge| {
+        let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+        let item = root
+            .visit_descendants(|item| {
+                if item_text_is(item, label) && item.is_visible() {
+                    ControlFlow::Break(item.clone())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap_or_else(|| panic!("missing visible stream label {label:?}"));
+        let ink = if let Some(text) = item.clone().downcast::<SimpleText>() {
+            SimpleText::FIELD_OFFSETS
+                .color()
+                .apply_pin(text.as_pin_ref())
+                .get()
+        } else {
+            let text = item.clone().downcast::<ComplexText>().unwrap();
+            ComplexText::FIELD_OFFSETS
+                .color()
+                .apply_pin(text.as_pin_ref())
+                .get()
+        };
+        let mut parent = item.clone();
+        let (fill, radius) = loop {
+            parent = parent
+                .parent_item(ParentItemTraversalMode::StopAtPopups)
+                .unwrap();
+            if let Some(face) = parent.clone().downcast::<BasicBorderRectangle>() {
+                let face = face.as_pin_ref();
+                break (
+                    BasicBorderRectangle::FIELD_OFFSETS
+                        .background()
+                        .apply_pin(face)
+                        .get()
+                        .color(),
+                    BasicBorderRectangle::FIELD_OFFSETS
+                        .border_radius()
+                        .apply_pin(face)
+                        .get()
+                        .get(),
+                );
+            }
+            if let Some(face) = parent.clone().downcast::<BorderRectangle>() {
+                let face = face.as_pin_ref();
+                break (
+                    BorderRectangle::FIELD_OFFSETS
+                        .background()
+                        .apply_pin(face)
+                        .get()
+                        .color(),
+                    BorderRectangle::FIELD_OFFSETS
+                        .border_radius()
+                        .apply_pin(face)
+                        .get()
+                        .get(),
+                );
+            }
+        };
+        if is_badge {
+            assert_eq!(fill, slint::Color::from_rgb_u8(0xd2, 0x2d, 0x39));
+            assert_eq!(ink.color(), slint::Color::from_rgb_u8(255, 255, 255));
+            assert_eq!(radius, 8.0);
+            assert_eq!(parent.geometry().height(), 16.0);
+        }
+        let contrast = theme_pkg::contrast_ratio(ink.color(), fill);
+        let minimum = if is_badge { 4.5 } else { 7.0 };
+        assert!(contrast >= minimum, "{label}: {contrast:.2}:1");
+        item.map_to_window(item.geometry().center())
+    };
+    let hover = |at: i_slint_core::lengths::LogicalPoint| {
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(at.x, at.y),
+        });
+        settle(&window);
+    };
+
+    for name in ["system24", "catppuccin-latte"] {
+        theme::style_for(Some(name), &[]).apply(&window);
+        theme::find(name).unwrap().theme.apply(&window);
+        settle(&window);
+        hover(check("LIVE", true));
+        hover(check("Watch stream", false));
+        check("Watch stream", false);
+        check("LIVE", true);
+
+        window.global::<I18n>().set_ru(true);
+        settle(&window);
+        check("В ЭФИРЕ", true);
+        window.global::<I18n>().set_ru(false);
+    }
+    window.hide().unwrap();
+}
+
+#[test]
+fn call_tiles_reserve_equal_avatar_space_in_grid_and_stream_strip() {
+    use i_slint_core::items::BorderRectangle;
+    use std::ops::ControlFlow;
+
+    let window = showing(vec![]);
+    window.set_voice_room(true);
+    window.set_voice_here(true);
+    window.set_voice_active(true);
+    let tint = slint::Color::from_rgb_u8(24, 112, 197);
+    let people = ModelRc::new(VecModel::from(
+        [
+            ("Decorated", "fixture-decoration", true),
+            ("Plain", "", false),
+            ("Host", "", true),
+        ]
+        .into_iter()
+        .map(|(name, decoration, live)| PersonRow {
+            id: name.into(),
+            name: name.into(),
+            status: "Listening".into(),
+            tint,
+            decoration_url: decoration.into(),
+            connected: true,
+            live,
+            ..Default::default()
+        })
+        .collect::<Vec<_>>(),
+    ));
+    window.set_participants(people);
+    let avatar_width = |label| {
+        let tile = find_accessible_item(&window, label).expect(label);
+        tile.visit_descendants(|child| {
+            if let Some(avatar) = child.clone().downcast::<BorderRectangle>()
+                && BorderRectangle::FIELD_OFFSETS
+                    .background()
+                    .apply_pin(avatar.as_pin_ref())
+                    .get()
+                    .color()
+                    == tint
+            {
+                ControlFlow::Break(child.geometry().width())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("avatar")
+    };
+    settle(&window);
+    let grid = avatar_width("Decorated, Listening");
+    assert_eq!(grid, avatar_width("Plain, Listening"));
+    assert!(grid >= 64.0, "grid avatars should have their normal size");
+
+    window.set_has_active_streams(true);
+    window.set_call_focus(0);
+    window.set_single_watched_slot(0);
+    window.set_watched_stream_count(1);
+    window.set_watch_user("Host".into());
+    window.set_stream_tiles(ModelRc::new(VecModel::from(vec![2])));
+    settle(&window);
+    let strip = avatar_width("Decorated, Listening");
+    assert_eq!(strip, avatar_width("Plain, Listening"));
     assert!(
-        muted.get(),
-        "the microphone remains operable in the account panel"
+        strip > 0.0 && strip < grid,
+        "the test should exercise strip geometry"
     );
     assert!(
-        deafened.get(),
-        "the headphone toggle remains operable in the account panel"
+        grid <= 86.0,
+        "grid avatars should stay compact with breathing room, got {grid}"
     );
-    assert!(window.get_settings_open(), "settings remain reachable");
+    assert!(
+        strip >= 48.0,
+        "strip avatars should be proportionally larger like Discord, got {strip}"
+    );
+}
+
+#[test]
+fn call_tiles_remove_only_the_active_call_control_outlines() {
+    use i_slint_core::{
+        accessibility::AccessibleStringProperty,
+        input::FocusReason,
+        item_tree::ItemRc,
+        items::{BasicBorderRectangle, FocusScope},
+        window::WindowInner,
+    };
+    use std::ops::ControlFlow;
+
+    let window = showing(vec![]);
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    theme::find("system24").unwrap().theme.apply(&window);
+    window.set_voice_room(true);
+    window.set_voice_here(true);
+    window.set_voice_active(true);
+    window.set_voice_visible(true);
+    window.set_voice_ready(true);
+    window.set_show_fake_deafen(true);
+    window.set_voice_discord(true);
+    window.set_can_film(true);
+    window.set_can_share(true);
+    window.global::<I18n>().set_ru(false);
+
+    let borders = |label| {
+        settle(&window);
+        let mut found = Vec::new();
+        ItemRc::new_root(WindowInner::from_pub(window.window()).component()).visit_descendants(
+            |item| {
+                if item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .as_deref()
+                    == Some(label)
+                    && let Some(face) = item.visit_descendants(|child| {
+                        let size = child.geometry().width();
+                        if matches!(size as i32, 28 | 32 | 52)
+                            && let Some(rect) = child.clone().downcast::<BasicBorderRectangle>()
+                        {
+                            let border = BasicBorderRectangle::FIELD_OFFSETS
+                                .border_width()
+                                .apply_pin(rect.as_pin_ref())
+                                .get()
+                                .get();
+                            return ControlFlow::Break((size as i32, border));
+                        }
+                        ControlFlow::Continue(())
+                    })
+                {
+                    found.push(face);
+                }
+                ControlFlow::<()>::Continue(())
+            },
+        );
+        found
+    };
+    assert!(borders("Fake Deafen").contains(&(52, 1.0)));
+    assert!(borders("Turn on camera").contains(&(52, 1.0)));
+    assert!(borders("Share your screen").contains(&(52, 1.0)));
+    window.set_fake_deafened(true);
+    window.set_camera_on(true);
+    window.set_sharing(true);
+    let active_fake = borders("Disable Fake Deafen");
+    assert!(active_fake.contains(&(28, 0.0)), "{active_fake:?}");
+    assert!(active_fake.contains(&(52, 0.0)), "{active_fake:?}");
+    assert!(borders("Turn off camera").contains(&(52, 0.0)));
+    assert!(borders("Stop sharing").contains(&(52, 0.0)));
+
+    let fake_deafen = find_accessible_item(&window, "Disable Fake Deafen").unwrap();
+    let focus = fake_deafen
+        .visit_descendants(|child| {
+            if child.clone().downcast::<FocusScope>().is_some() {
+                ControlFlow::Break(child.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+    window.global::<FocusRing>().set_keyboard(true);
+    WindowInner::from_pub(window.window()).set_focus_item(&focus, true, FocusReason::TabNavigation);
+    assert!(
+        borders("Disable Fake Deafen")
+            .iter()
+            .any(|&(_, width)| width == 2.0)
+    );
+
+    // VoiceDock header buttons must sit tightly together without overlapping backgrounds.
+    let dock_rect = |label| {
+        let item = find_accessible_item(&window, label).expect(label);
+        item.visit_descendants(|child| {
+            let size = child.geometry().width();
+            if size as i32 == 28 && child.clone().downcast::<BasicBorderRectangle>().is_some() {
+                let top_left = child.map_to_window(i_slint_core::lengths::LogicalPoint::default());
+                ControlFlow::Break((top_left.x, top_left.x + size))
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect(label)
+    };
+    let (fd_l, fd_r) = dock_rect("Disable Fake Deafen");
+    let (nc_l, nc_r) = dock_rect("Turn off noise suppression");
+    let (lv_l, _lv_r) = dock_rect("Leave voice");
+    assert!(
+        fd_r <= nc_l && nc_l - fd_r <= 4.0,
+        "Fake Deafen ({fd_l}..{fd_r}) and Noise ({nc_l}..{nc_r}) must be close without overlap"
+    );
+    assert!(
+        nc_r <= lv_l && lv_l - nc_r <= 4.0,
+        "Noise ({nc_l}..{nc_r}) and Leave ({lv_l}) must be close without overlap"
+    );
+}
+
+#[test]
+fn call_tiles_use_round_avatars_and_share_mute_and_deafen_color() {
+    use i_slint_core::items::{BasicBorderRectangle, BorderRectangle, ClippedImage, ImageItem};
+    use std::ops::ControlFlow;
+
+    let window = showing(vec![]);
+    window.set_voice_room(true);
+    window.set_voice_here(true);
+    window.set_voice_active(true);
+    window.set_voice_ready(true);
+    window.set_muted(true);
+    window.set_deafened(true);
+    window.global::<I18n>().set_ru(false);
+    let avatar_tint = slint::Color::from_rgb_u8(24, 112, 197);
+    window.set_participants(ModelRc::new(VecModel::from(
+        [
+            ("Muted", true, false, false, false),
+            ("Local", true, true, false, false),
+            ("ServerMuted", true, false, true, false),
+            ("Server", true, true, false, true),
+            ("Combo", true, true, true, false),
+        ]
+        .into_iter()
+        .map(
+            |(name, muted, deafened, server_muted, server_deafened)| PersonRow {
+                id: name.into(),
+                name: name.into(),
+                status: if deafened { "Deafened" } else { "Muted" }.into(),
+                muted,
+                deafened,
+                server_muted,
+                server_deafened,
+                tint: avatar_tint,
+                connected: true,
+                ..Default::default()
+            },
+        )
+        .collect::<Vec<_>>(),
+    )));
+
+    let has_icon = |item: &i_slint_core::item_tree::ItemRc, size, tint| {
+        item.visit_descendants(|child| {
+            let color = child
+                .clone()
+                .downcast::<ImageItem>()
+                .map(|image| {
+                    ImageItem::FIELD_OFFSETS
+                        .colorize()
+                        .apply_pin(image.as_pin_ref())
+                        .get()
+                        .color()
+                })
+                .or_else(|| {
+                    child.clone().downcast::<ClippedImage>().map(|image| {
+                        ClippedImage::FIELD_OFFSETS
+                            .colorize()
+                            .apply_pin(image.as_pin_ref())
+                            .get()
+                            .color()
+                    })
+                });
+            if child.is_visible() && child.geometry().width() == size && color == Some(tint) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_some()
+    };
+    for theme_name in ["system24", "catppuccin-latte"] {
+        theme::style_for(Some(theme_name), &[]).apply(&window);
+        theme::find(theme_name).unwrap().theme.apply(&window);
+        settle(&window);
+        let palette = window.global::<Theme>();
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+        settle(&window);
+        let tint = palette.get_alert_red();
+        assert_eq!(tint, slint::Color::from_rgb_u8(0xed, 0x42, 0x45));
+        let alert_face = tint.with_alpha(0.22);
+        let white = slint::Color::from_rgb_u8(0xff, 0xff, 0xff);
+        for (name, expect_white, expect_red) in [
+            ("Muted, Muted", true, false),
+            ("Local, Deafened", true, false),
+            ("ServerMuted, Muted", false, true),
+            ("Server, Deafened", false, true),
+            ("Combo, Deafened", true, true),
+        ] {
+            let tile = find_accessible_item(&window, name).unwrap();
+            let radius = tile
+                .visit_descendants(|child| {
+                    if let Some(avatar) = child.clone().downcast::<BorderRectangle>()
+                        && BorderRectangle::FIELD_OFFSETS
+                            .background()
+                            .apply_pin(avatar.as_pin_ref())
+                            .get()
+                            .color()
+                            == avatar_tint
+                    {
+                        ControlFlow::Break((
+                            BorderRectangle::FIELD_OFFSETS
+                                .border_top_left_radius()
+                                .apply_pin(avatar.as_pin_ref())
+                                .get()
+                                .get(),
+                            child.geometry().width(),
+                        ))
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .expect("call avatar");
+            assert!(radius.0 > 0.0);
+            assert_eq!(radius.0, radius.1 / 2.0);
+            assert_eq!(
+                has_icon(&tile, 12.0, white),
+                expect_white,
+                "{theme_name}: {name} white self-state icon"
+            );
+            assert_eq!(
+                has_icon(&tile, 12.0, tint),
+                expect_red,
+                "{theme_name}: {name} red server-state icon"
+            );
+        }
+        for name in ["Unmute", "Undeafen"] {
+            let control = find_accessible_item(&window, name).unwrap();
+            assert!(has_icon(&control, 22.0, tint), "{theme_name}: {name}");
+            let face_border = control
+                .visit_descendants(|child| {
+                    let Some(face) = child.clone().downcast::<BasicBorderRectangle>() else {
+                        return ControlFlow::Continue(());
+                    };
+                    let face = face.as_pin_ref();
+                    let fill = BasicBorderRectangle::FIELD_OFFSETS
+                        .background()
+                        .apply_pin(face)
+                        .get()
+                        .color();
+                    if fill == alert_face {
+                        ControlFlow::Break(
+                            BasicBorderRectangle::FIELD_OFFSETS
+                                .border_width()
+                                .apply_pin(face)
+                                .get()
+                                .get(),
+                        )
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .unwrap_or_else(|| panic!("{theme_name}: no red alert face for {name}"));
+            assert_eq!(face_border, 0.0, "{theme_name}: {name}");
+        }
+    }
+    window.hide().unwrap();
+}
+
+#[test]
+fn system24_mono_resolves_bundled_cyrillic_faces() {
+    use i_slint_core::{graphics::FontRequest, window::WindowInner};
+
+    let window = showing(vec![]);
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    let family = window.global::<ThemeStyle>().get_font_family();
+    assert_eq!(family, "DM Mono");
+    let mut fonts = WindowInner::from_pub(window.window())
+        .context()
+        .font_context()
+        .borrow_mut();
+    let faces: [(i32, bool, &[u8]); 5] = [
+        (
+            300,
+            false,
+            include_bytes!("../../ui/fonts/DMMono-Light.ttf"),
+        ),
+        (
+            400,
+            false,
+            include_bytes!("../../ui/fonts/DMMono-Regular.ttf"),
+        ),
+        (
+            500,
+            false,
+            include_bytes!("../../ui/fonts/DMMono-Medium.ttf"),
+        ),
+        (700, false, include_bytes!("../../ui/fonts/DMMono-Bold.ttf")),
+        (
+            400,
+            true,
+            include_bytes!("../../ui/fonts/DMMono-Italic.ttf"),
+        ),
+    ];
+    for (weight, italic, bytes) in faces {
+        let request = FontRequest {
+            family: Some(family.clone()),
+            weight: Some(weight),
+            italic,
+            ..Default::default()
+        };
+        let font = &fonts.query_font(&request).unwrap().font;
+        assert!(font.blob.as_ref() == bytes, "wrong face for {request:?}");
+        assert!(!font.synthesis.embolden());
+        let cmap = font.charmap().unwrap();
+        for c in 'А'..='я' {
+            assert!(cmap.map(c).is_some_and(|id| id != 0), "{c}: {request:?}");
+        }
+        assert!(cmap.map('Ё').is_some_and(|id| id != 0));
+        assert!(cmap.map('ё').is_some_and(|id| id != 0));
+    }
+    drop(fonts);
     window.hide().unwrap();
 }
 
@@ -11695,6 +12570,606 @@ fn yapfast_settings_navigation_and_header_keep_the_existing_actions() {
 }
 
 #[test]
+fn account_settings_shows_masked_contacts_and_opens_its_editor() {
+    use i_slint_core::{
+        accessibility::AccessibilityAction, item_tree::ItemRc, window::WindowInner,
+    };
+    use slint::platform::{Key, WindowEvent};
+    use std::ops::ControlFlow;
+
+    let window = one_message("Account settings fixture");
+    window.set_preview(false);
+    window.set_discord_linked(true);
+    window.set_account_discord_online(true);
+    window.set_account_name("Alex".into());
+    window.set_account_username("alex_fixture".into());
+    window.set_account_settings_details(AccountSettingsDetails {
+        email: "*******@example.test".into(),
+        email_verified: true,
+        phone: "********0123".into(),
+        ..Default::default()
+    });
+    let email_reveals = Rc::new(Cell::new(0));
+    let count = email_reveals.clone();
+    window.on_account_settings_email(move || count.set(count.get() + 1));
+    let weak = window.as_weak();
+    window.on_account_settings_open_editor(move |step| {
+        weak.unwrap().set_account_editor_view(AccountEditorView {
+            step,
+            ..Default::default()
+        });
+    });
+    let weak = window.as_weak();
+    window.on_account_settings_close_editor(move || {
+        weak.unwrap()
+            .set_account_editor_view(AccountEditorView::default());
+    });
+    window.set_settings_section(0);
+    window.set_settings_open(true);
+    settle(&window);
+
+    let component = WindowInner::from_pub(window.window()).component();
+    for value in ["@alex_fixture", "*******@example.test", "********0123"] {
+        assert!(
+            ItemRc::new_root(component.clone())
+                .visit_descendants(|item| {
+                    if item.is_visible() && item_text_is(item, value) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_some(),
+            "My account should display {value}"
+        );
+    }
+    find_accessible_item(&window, "Reveal")
+        .unwrap()
+        .accessible_action(&AccessibilityAction::Default);
+    assert_eq!(email_reveals.get(), 1);
+
+    // The first row edits the display name.
+    find_accessible_item(&window, "Edit")
+        .unwrap()
+        .accessible_action(&AccessibilityAction::Default);
+    settle(&window);
+    assert_eq!(
+        window.get_account_editor_view().step,
+        AccountEditStep::DisplayName
+    );
+    assert!(window.get_account_editor_open());
+    assert!(find_accessible_item(&window, "Edit display name").is_some());
+    window.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    settle(&window);
+    assert!(!window.get_account_editor_open());
+    assert!(window.get_settings_open());
+}
+
+#[test]
+fn account_settings_places_animated_banner_and_profile_actions() {
+    use i_slint_core::{
+        item_tree::{ItemRc, ParentItemTraversalMode},
+        items::{BasicBorderRectangle, BorderRectangle, ClippedImage, Flickable, ImageItem},
+        window::WindowInner,
+    };
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::ops::ControlFlow;
+
+    let window = showing(vec![]);
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    theme::find("system24").unwrap().theme.apply(&window);
+    window.set_preview(false);
+    window.set_discord_linked(true);
+    window.set_account_discord_online(true);
+    window.set_account_username("name_for_layout".into());
+    let avatar_tint = slint::Color::from_rgb_u8(24, 112, 197);
+    window.set_account_tint(avatar_tint);
+    window.global::<I18n>().set_ru(true);
+    window.global::<Motion>().set_never(false);
+    let picture = |width| {
+        slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, 4))
+    };
+    let banner = picture(12);
+    let frames = ModelRc::new(VecModel::from(vec![picture(12), picture(16)]));
+    let delays = ModelRc::new(VecModel::from(vec![80, 80]));
+    window.global::<PictureStore>().on_frames(move |key, _| {
+        if key == "banner-fixture" {
+            frames.clone()
+        } else {
+            ModelRc::default()
+        }
+    });
+    window
+        .global::<PictureStore>()
+        .on_delays(move |_, _| delays.clone());
+    window.set_account_profile(ProfileData {
+        banner,
+        banner_moving: "banner-fixture".into(),
+        ..Default::default()
+    });
+    window.set_settings_section(0);
+    window.set_settings_open(true);
+    let clicks = Rc::new(Cell::new(0));
+    let seen = clicks.clone();
+    window.on_edit_profile(move || seen.set(seen.get() + 1));
+    settle(&window);
+
+    let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+    let banner_geometry = || {
+        root.visit_descendants(|child| {
+            let bounds = child.geometry();
+            if bounds.width() <= 400.0 {
+                return ControlFlow::Continue(());
+            }
+            let size = child
+                .clone()
+                .downcast::<ClippedImage>()
+                .map(|image| {
+                    ClippedImage::FIELD_OFFSETS
+                        .source()
+                        .apply_pin(image.as_pin_ref())
+                        .get()
+                        .size()
+                })
+                .or_else(|| {
+                    child.clone().downcast::<ImageItem>().map(|image| {
+                        ImageItem::FIELD_OFFSETS
+                            .source()
+                            .apply_pin(image.as_pin_ref())
+                            .get()
+                            .size()
+                    })
+                });
+            if let Some(size) = size
+                && matches!(size.width, 12 | 16)
+                && size.height == 4
+            {
+                return ControlFlow::Break((
+                    child.map_to_window(bounds.center()),
+                    bounds.size,
+                    size.width,
+                ));
+            }
+            ControlFlow::Continue(())
+        })
+        .expect("profile banner")
+    };
+    let (banner_center, banner_bounds, first_frame) = banner_geometry();
+    assert!((179.0..=240.0).contains(&banner_bounds.height));
+    assert!((banner_bounds.width / banner_bounds.height - 1.0 / 0.34).abs() < 0.4);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+    settle(&window);
+    assert_ne!(
+        first_frame,
+        banner_geometry().2,
+        "the banner must play its frames"
+    );
+    window.global::<Motion>().set_never(true);
+    settle(&window);
+    assert_eq!(
+        banner_geometry().2,
+        12,
+        "reduced motion uses the still image"
+    );
+
+    let avatar_y = root
+        .visit_descendants(|child| {
+            if child.geometry().width() == 80.0
+                && let Some(avatar) = child.clone().downcast::<BorderRectangle>()
+                && BorderRectangle::FIELD_OFFSETS
+                    .background()
+                    .apply_pin(avatar.as_pin_ref())
+                    .get()
+                    .color()
+                    == avatar_tint
+            {
+                return ControlFlow::Break(child.map_to_window(child.geometry().center()).y);
+            }
+            ControlFlow::Continue(())
+        })
+        .expect("80px avatar");
+    let banner_bottom = banner_center.y + banner_bounds.height / 2.0;
+    assert!((avatar_y - banner_bottom).abs() <= 1.0);
+    assert!(
+        root.visit_descendants(|child| {
+            if child.geometry().width() > banner_bounds.width
+                && let Some(card) = child.clone().downcast::<BasicBorderRectangle>()
+                && BasicBorderRectangle::FIELD_OFFSETS
+                    .border_width()
+                    .apply_pin(card.as_pin_ref())
+                    .get()
+                    .get()
+                    == 1.0
+                && BasicBorderRectangle::FIELD_OFFSETS
+                    .background()
+                    .apply_pin(card.as_pin_ref())
+                    .get()
+                    .color()
+                    == window.global::<Theme>().get_sidebar()
+                && BasicBorderRectangle::FIELD_OFFSETS
+                    .border_color()
+                    .apply_pin(card.as_pin_ref())
+                    .get()
+                    .color()
+                    == window.global::<Theme>().get_line()
+            {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_some(),
+        "the settings card has a visible outline"
+    );
+
+    let edit = find_accessible_item(&window, "Редактировать профиль").unwrap();
+    let edit_bounds = edit.geometry();
+    let action_center = edit.map_to_window(edit_bounds.center());
+    assert!(action_center.y - edit_bounds.height() / 2.0 >= banner_bottom);
+    assert!(
+        edit_bounds.width() > 160.0,
+        "the full Russian action label fits"
+    );
+    let yapfast_heading = root
+        .visit_descendants(|child| {
+            let center = child.map_to_window(child.geometry().center());
+            if center.y > banner_bottom && item_text_is(child, "Yapfast") {
+                ControlFlow::Break(child.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("Yapfast settings heading");
+    let heading_y = || {
+        yapfast_heading
+            .map_to_window(yapfast_heading.geometry().center())
+            .y
+    };
+    assert!(heading_y() > 760.0);
+    window.global::<Looks>().set_better_animations(true);
+    window.global::<Looks>().set_moving(true);
+    window.global::<AnimConfig>().set_hover_style(5);
+    let position = slint::LogicalPosition::new(action_center.x, action_center.y);
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    settle(&window);
+    let button = PointerEventButton::Left;
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    assert_eq!(clicks.get(), 1);
+
+    let mut viewport = yapfast_heading.clone();
+    let scroll = loop {
+        viewport = viewport
+            .parent_item(ParentItemTraversalMode::StopAtPopups)
+            .expect("the heading is inside the settings scroll view");
+        if let Some(scroll) = viewport.clone().downcast::<Flickable>() {
+            break scroll;
+        }
+    };
+    let bounds = viewport.geometry();
+    let track = viewport.map_to_window(i_slint_core::lengths::LogicalPoint::new(
+        bounds.max_x() - 4.0,
+        bounds.center().y,
+    ));
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(track.x, track.y),
+            delta_x: 0.0,
+            delta_y: -540.0,
+        });
+    settle(&window);
+    let scrolled = Flickable::FIELD_OFFSETS
+        .content_y()
+        .apply_pin(scroll.as_pin_ref())
+        .get()
+        .get();
+    let y = heading_y();
+    assert!(
+        scrolled < 0.0 && (0.0..760.0).contains(&y),
+        "scroll offset={scrolled}, heading y={y}"
+    );
+}
+
+#[test]
+fn account_settings_keeps_compact_contact_actions_in_russian() {
+    use i_slint_core::{
+        accessibility::AccessibleStringProperty, item_tree::ItemRc, items::AccessibleRole,
+        window::WindowInner,
+    };
+    use std::ops::ControlFlow;
+
+    let window = showing(vec![]);
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    window.global::<I18n>().set_ru(true);
+    window.set_preview(false);
+    window.set_discord_linked(true);
+    window.set_account_discord_online(true);
+    window.set_account_settings_details(AccountSettingsDetails {
+        email: "*******@example.test".into(),
+        ..Default::default()
+    });
+    window.set_settings_section(0);
+    window.set_settings_open(true);
+    settle(&window);
+
+    let component = WindowInner::from_pub(window.window()).component();
+    let mut actions = Vec::new();
+    ItemRc::new_root(component).visit_descendants(|item| {
+        if item.accessible_role() == AccessibleRole::Button
+            && let Some(label) = item.accessible_string_property(AccessibleStringProperty::Label)
+            && matches!(
+                label.as_str(),
+                "Изменить" | "Показать" | "Подтвердить" | "Добавить"
+            )
+        {
+            let geometry = item.geometry();
+            actions.push((label, geometry.size, item.map_to_window(geometry.center())));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    assert_eq!(actions.len(), 6, "{actions:?}");
+    for (label, size, _) in &actions {
+        assert_eq!((size.width, size.height), (118.0, 30.0), "{label}");
+    }
+    let reveal = actions
+        .iter()
+        .find(|(label, _, _)| label == "Показать")
+        .unwrap()
+        .2;
+    assert!(actions.iter().any(|(label, _, position)| {
+        label == "Изменить" && position.y == reveal.y && position.x > reveal.x
+    }));
+}
+
+#[test]
+fn better_animations_account_editor_and_bot_modal_keep_content_through_exit() {
+    let window = showing(vec![]);
+    window.global::<I18n>().set_ru(false);
+    window.global::<Looks>().set_better_animations(true);
+    window.global::<AnimConfig>().set_modal_style(1);
+    window.set_preview(false);
+    window.set_discord_linked(true);
+    window.set_settings_section(0);
+    window.set_settings_open(true);
+    window.set_account_editor_view(AccountEditorView {
+        step: AccountEditStep::Password,
+        revision: 1,
+        ..Default::default()
+    });
+    settle(&window);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    settle(&window);
+    for label in [
+        "Change password",
+        "Current password",
+        "Confirm new password",
+    ] {
+        assert!(find_accessible_item(&window, label).is_some(), "{label}");
+    }
+
+    window.set_account_editor_view(AccountEditorView::default());
+    settle(&window);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(25));
+    settle(&window);
+    for label in ["Current password", "New password", "Confirm new password"] {
+        assert!(find_accessible_item(&window, label).is_some(), "{label}");
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
+    settle(&window);
+    assert!(find_accessible_item(&window, "Current password").is_none());
+
+    window.set_settings_open(false);
+    window.set_bot_modal_heading("Bot form fixture".into());
+    window.set_bot_modal_supported(true);
+    window.set_bot_modal_open(true);
+    settle(&window);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    settle(&window);
+    assert!(find_accessible_item(&window, "Bot form fixture").is_some());
+    window.set_bot_modal_open(false);
+    settle(&window);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(25));
+    settle(&window);
+    assert!(find_accessible_item(&window, "Bot form fixture").is_some());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
+    settle(&window);
+    assert!(find_accessible_item(&window, "Bot form fixture").is_none());
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn account_settings_localizes_profile_status_storage_and_errors() {
+    init_backend();
+    let window = classic_window();
+    let directory = tempfile::tempdir().unwrap();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    let mut ad = adapter.borrow_mut();
+    ad.app.state.preview = false;
+    ad.app.state.account_status = Some("Online".into());
+    ad.app.state.storage = Some("The Discord token is stored in the OS credential store.");
+    ad.app.state.account_settings.error = Some("Discord did not return an account.".into());
+    window.set_discord_linked(true);
+    window.set_settings_open(true);
+    window.set_settings_section(0);
+
+    let previous = i18n::language();
+    yapfast_core::clock::set_language(i18n::Language::English);
+    ad.show_account(&window);
+    let english_online = window.get_account_status();
+    yapfast_core::clock::set_language(i18n::Language::Russian);
+    let labels = ["online", "idle", "dnd", "invisible"].map(|presence| {
+        ad.app.state.discord_presence = Some(presence.into());
+        ad.show_account(&window);
+        window.get_account_status()
+    });
+    ad.app.state.account_status = Some("Connecting to Discord...".into());
+    ad.show_account(&window);
+    let connecting = window.get_account_status();
+    let storage = window.get_storage();
+    super::account_settings::show(&window, &ad.app.state);
+    let error = window.get_account_settings_details().error;
+    yapfast_core::clock::set_language(previous);
+
+    assert_eq!(english_online, "Online");
+    assert_eq!(
+        labels.map(|label| label.to_string()),
+        ["В сети", "Не активен", "Не беспокоить", "Невидимка"]
+    );
+    assert_eq!(connecting, "Подключение к Discord...");
+    assert_eq!(
+        storage,
+        "Токен Discord хранится в системном хранилище учётных данных."
+    );
+    assert_eq!(error, "Discord не вернул данные учётной записи.");
+}
+
+#[test]
+fn choices_separate_date_and_status_options() {
+    use i_slint_core::items::{BasicBorderRectangle, ComplexText, TextWrap};
+    use std::ops::ControlFlow;
+
+    let window = showing(vec![]);
+    window.global::<I18n>().set_ru(true);
+    window.set_settings_open(true);
+    window.set_settings_section(2);
+    window.set_date_format(0);
+    let check_segments = |labels: &[&str]| {
+        let mut previous_right = None;
+        for label in labels {
+            let item =
+                find_accessible_item(&window, label).unwrap_or_else(|| panic!("missing {label}"));
+            let geometry = item.geometry();
+            let center = item.map_to_window(geometry.center());
+            let face = item.clone().downcast::<BasicBorderRectangle>().unwrap();
+            let border = BasicBorderRectangle::FIELD_OFFSETS
+                .border_width()
+                .apply_pin(face.as_pin_ref())
+                .get()
+                .get();
+            assert_eq!(border, 1.0, "{label}");
+            let (text_item, text) = item
+                .visit_descendants(|child| {
+                    if let Some(text) = child.clone().downcast::<ComplexText>() {
+                        ControlFlow::Break((child.clone(), text))
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .expect("choice text");
+            let natural_width = text_item
+                .window_adapter()
+                .unwrap()
+                .renderer()
+                .text_size(text.as_pin_ref(), &text_item, None, TextWrap::NoWrap)
+                .width;
+            let text_width = text_item.geometry().width();
+            assert!(
+                natural_width > 0.0 && natural_width <= text_width + 1.0,
+                "{label}: measured {natural_width}px to fit into {text_width}px"
+            );
+            let left = center.x - geometry.width() / 2.0;
+            if let Some(right) = previous_right {
+                assert!(left - right >= 5.0, "{label} overlaps its neighbor");
+            }
+            previous_right = Some(center.x + geometry.width() / 2.0);
+        }
+    };
+    for theme_name in ["system24", "spotify-discord", "bonfire", "catppuccin-latte"] {
+        theme::style_for(Some(theme_name), &[]).apply(&window);
+        theme::find(theme_name).unwrap().theme.apply(&window);
+        settle(&window);
+        check_segments(&[
+            "День/Месяц/Год, выбрано",
+            "Месяц/День/Год",
+            "Год-Месяц-День",
+        ]);
+    }
+    window.set_settings_open(false);
+    window.set_status_open(true);
+    window.set_status_clear_after(0);
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    settle(&window);
+    check_segments(&["Никогда, выбрано", "30 мин", "1 час", "4 часа", "Сегодня"]);
+}
+
+#[test]
+fn system24_idle_dot_is_square_in_the_footer_and_notched_on_the_account_card() {
+    use i_slint_core::{
+        accessibility::AccessibleStringProperty, item_tree::ItemRc, window::WindowInner,
+    };
+    use std::ops::ControlFlow;
+
+    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("skia".into()),
+        },
+    )))
+    .unwrap();
+    let window = classic_window();
+    window.global::<ThemeStyle>().set_tui_chrome(true);
+    window.set_workspace(true);
+    window.set_account_name("Alex".into());
+    window.set_account_presence("idle".into());
+    window.set_discord_status("idle".into());
+    window.set_discord_linked(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+
+    let yellow_at_idle = |card: bool| {
+        settle(&window);
+        let component = WindowInner::from_pub(window.window()).component();
+        let center = ItemRc::new_root(component.clone())
+            .visit_descendants(|item| {
+                let center = item.map_to_item_tree(item.geometry().center(), &component);
+                let idle = item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .is_some_and(|label| label == "Idle");
+                if idle && item.is_visible() && (center.y < 500.) == card {
+                    ControlFlow::Break(center)
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .expect("the idle indicator is visible");
+        let frame = window.window().take_snapshot().unwrap();
+        let width = frame.width() as usize;
+        let center_x = center.x.round() as usize;
+        let center_y = center.y.round() as usize;
+        let yellow = |x, y| {
+            let start = (y * width + x) * 4;
+            frame.as_bytes()[start..start + 3] == [0xf0, 0xb2, 0x32]
+        };
+        (
+            yellow(center_x - 3, center_y - 3),
+            yellow(center_x + 3, center_y + 3),
+        )
+    };
+    assert_eq!(yellow_at_idle(false), (true, true));
+    window.set_settings_open(true);
+    window.set_settings_section(0);
+    assert_eq!(yellow_at_idle(true), (false, true));
+}
+
+#[test]
 fn yapfast_account_popover_opens_profile_and_anchors_badge_tips() {
     use i_slint_core::{
         accessibility::AccessibleStringProperty,
@@ -11710,6 +13185,7 @@ fn yapfast_account_popover_opens_profile_and_anchors_badge_tips() {
     window.set_discord_linked(true);
     window.set_preview(false);
     window.set_account_name("Alex".into());
+    window.set_account_username("alex_fixture".into());
     window.set_account_initial("A".into());
     window.set_account_user_id("123456789012345678".into());
     window.set_account_profile(ProfileData {
@@ -11788,7 +13264,26 @@ fn yapfast_account_popover_opens_profile_and_anchors_badge_tips() {
         })
     };
 
+    let assert_handle = |expected| {
+        use i_slint_core::items::TextInput;
+        find(&|item| {
+            item.clone().downcast::<TextInput>().is_some_and(|input| {
+                TextInput::FIELD_OFFSETS
+                    .text()
+                    .apply_pin(input.as_pin_ref())
+                    .get()
+                    == expected
+            })
+        });
+    };
     open();
+    assert_handle("alex_fixture");
+    let mut profile = window.get_account_profile();
+    profile.handle = "alex_updated".into();
+    profile.pronouns = "they/them".into();
+    window.set_account_profile(profile);
+    settle(&window);
+    assert_handle("alex_updated • they/them");
     for (badge, tip, distance) in [
         ("A subscriber", "A subscriber", 70.),
         ("A booster", "BOOST LEVEL", 200.),
@@ -12405,6 +13900,8 @@ fn better_animations_hover_interaction_durations_and_shift() {
     // When OFF: 0ms and 0px shift / 1.0 scale
     assert_eq!(popup.get_hover_enter(), 0);
     assert_eq!(popup.get_hover_exit(), 0);
+    assert_eq!(popup.get_nudge_enter(), 0);
+    assert_eq!(popup.get_nudge_exit(), 0);
     assert!((popup.invoke_hover_shift(true) - 0.0).abs() < 1e-4);
     assert!((popup.invoke_hover_lift(true) - 0.0).abs() < 1e-4);
     assert!(!popup.invoke_hover_accent_sweep(true));
@@ -12415,20 +13912,41 @@ fn better_animations_hover_interaction_durations_and_shift() {
     assert_eq!(popup.get_hover_exit(), 130);
     assert!((popup.invoke_hover_shift(false) - 0.0).abs() < 1e-4);
     assert!((popup.invoke_hover_shift(true) - 0.0).abs() < 1e-4);
+    for speed in [0, 1, 2, 3, 4] {
+        anim.set_speed(speed);
+        assert_eq!(popup.get_nudge_enter(), 160);
+        assert_eq!(popup.get_nudge_exit(), 130);
+        assert_eq!(popup.get_hover_enter() == 160, speed == 1);
+        assert_eq!(popup.get_hover_exit() == 130, speed == 1);
+    }
+    anim.set_speed(1);
     anim.set_hover_style(2); // Lift
     assert!((popup.invoke_hover_scale(true) - 1.04).abs() < 1e-4);
     assert!((popup.invoke_hover_lift(true) - (-2.0)).abs() < 1e-4);
     anim.set_hover_style(3); // Nudge
     assert!((popup.invoke_hover_shift(true) - 6.0).abs() < 1e-4);
+    assert!((popup.invoke_hover_server_shift(true) - 6.0).abs() < 1e-4);
     anim.set_hover_style(4); // Accent Sweep
     assert!(popup.invoke_hover_accent_sweep(true));
     assert!(!popup.invoke_hover_accent_sweep(false));
     anim.set_hover_style(5); // Pop / Spin
     assert!((popup.invoke_hover_scale(true) - 1.12).abs() < 1e-4);
     assert!((popup.invoke_hover_spin(true, 35.0) - 35.0).abs() < 1e-4);
+    // Nudge alone shifts server/folder icons; Nudge + any second effect shifts text rows only.
+    anim.set_hover_nudge(true);
+    anim.set_hover_style(0);
+    assert!((popup.invoke_hover_shift(true) - 6.0).abs() < 1e-4);
+    assert!((popup.invoke_hover_server_shift(true) - 6.0).abs() < 1e-4);
+    for second in [1, 2, 4, 5] {
+        anim.set_hover_style(second);
+        assert!((popup.invoke_hover_shift(true) - 6.0).abs() < 1e-4);
+        assert!((popup.invoke_hover_server_shift(true) - 0.0).abs() < 1e-4);
+    }
+    anim.set_hover_nudge(false);
     anim.set_hover_style(0);
     assert_eq!(popup.get_hover_enter(), 0);
     assert!((popup.invoke_hover_shift(true) - 0.0).abs() < 1e-4);
+    assert!((popup.invoke_hover_server_shift(true) - 0.0).abs() < 1e-4);
 }
 
 #[test]
@@ -13052,7 +14570,7 @@ fn better_animations_sub_settings_defaults_persistence_and_high_fps() {
     assert_eq!(saved.anim.message_style, 3);
     assert_eq!(saved.anim.easing_choice, 2);
     assert_eq!(saved.anim.switch_style, 2);
-    assert_eq!(saved.anim.version, 3);
+    assert_eq!(saved.anim.version, 4);
     assert_eq!(saved.anim.modal_style, 4);
     assert_eq!(saved.anim.hover_style, 5);
 
@@ -13314,7 +14832,7 @@ fn better_animations_legacy_settings_migration() {
     )
     .unwrap();
     let migrated_curtain = Layout::read(directory.path());
-    assert_eq!(migrated_curtain.anim.version, 3);
+    assert_eq!(migrated_curtain.anim.version, 4);
     assert_eq!(migrated_curtain.anim.tooltip_style, 1);
     assert_eq!(migrated_curtain.anim.switch_style, 1);
     assert_eq!(migrated_curtain.anim.workspace_style, 1);
@@ -13326,7 +14844,7 @@ fn better_animations_legacy_settings_migration() {
     )
     .unwrap();
     let migrated_shifts = Layout::read(directory.path());
-    assert_eq!(migrated_shifts.anim.version, 3);
+    assert_eq!(migrated_shifts.anim.version, 4);
     assert_eq!(migrated_shifts.anim.switch_style, 4);
     assert_eq!(migrated_shifts.anim.workspace_style, 2);
 
@@ -13345,7 +14863,7 @@ fn better_animations_legacy_settings_migration() {
             ..Default::default()
         };
         anim.migrate();
-        assert_eq!(anim.version, 3);
+        assert_eq!(anim.version, 4);
         assert_eq!(anim.menu_style, expected);
     }
     for (previous, expected) in [(0, 0), (1, 3), (2, 1), (3, 2), (4, 3), (5, 4)] {
@@ -15173,6 +16691,7 @@ fn task7_stream_tick_delivers_independent_frames() {
 #[test]
 fn replaced_frames_after_low_memory_wake_delivers_latest_frame() {
     i_slint_backend_testing::init_no_event_loop();
+    super::pictures::make_frames_in_slint_buffers();
     let window = classic_window();
     let directory = tempfile::tempdir().unwrap();
     let adapter = Adapter::new(
@@ -15184,6 +16703,8 @@ fn replaced_frames_after_low_memory_wake_delivers_latest_frame() {
     bind_callbacks(&window, &adapter);
     super::SURFACE_PAUSED.set(false);
 
+    let camera = yapfast_core::picture::Feed::new();
+    camera.write(2, 2, |buf| buf.fill(127));
     let frames1 = Arc::new(yapfast_core::frames::Frames::create(4, 2).unwrap());
     let mut writer1 = yapfast_core::frames::Writer::open(&frames1.path().unwrap()).unwrap();
     writer1.write(2, 2, |buf| buf[..16].fill(111));
@@ -15203,7 +16724,7 @@ fn replaced_frames_after_low_memory_wake_delivers_latest_frame() {
             user: "Alice".into(),
             local: false,
             streaming: true,
-            video: None,
+            video: Some(camera),
             connected: true,
             muted: false,
             deafened: false,
@@ -15230,26 +16751,35 @@ fn replaced_frames_after_low_memory_wake_delivers_latest_frame() {
     window.invoke_stream_tick();
     assert_eq!(window.get_watch_frame().size().width, 2);
 
-    // Enter low-memory mode and swap in a reconnected worker's new Frames buffer.
-    {
-        let mut ad = adapter.borrow_mut();
-        ad.visibility.set_test_hidden(Some(true));
-        ad.refresh_visibility(&window);
-        ad.finish_visibility_debounce(&window);
-        ad.app.state.voice.watching[0].frames = Some(frames2);
-    }
-    assert!(super::SURFACE_PAUSED.get());
+    let camera_frames = adapter.borrow().models.participant_frames.clone();
+    assert_eq!(camera_frames.row_data(0).unwrap().size().width, 2);
 
-    // Restore visibility and tick: watch_frame & stream_frames must show the new 4x2 frame.
+    // Occlusion must debounce before it evicts the displayed frames.
     {
         let mut ad = adapter.borrow_mut();
+        ad.visibility
+            .set_test_hidden(Some(super::visibility::Hidden::Occluded));
+        ad.refresh_visibility(&window);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1_799));
+    assert!(!super::SURFACE_PAUSED.get());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+    assert!(super::SURFACE_PAUSED.get());
+    assert_eq!(window.get_watch_frame().size().width, 0);
+    assert_eq!(camera_frames.row_data(0).unwrap().size().width, 0);
+
+    // Wake refreshes a reconnected stream and the last camera frame without a new capture.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.watching[0].frames = Some(frames2);
         super::FOCUSED.set(true);
-        ad.visibility.set_test_hidden(Some(false));
+        ad.visibility.set_test_hidden(None);
         ad.refresh_visibility(&window);
     }
     assert!(!super::SURFACE_PAUSED.get());
     window.invoke_stream_tick();
     assert_eq!(window.get_watch_frame().size().width, 4);
+    assert_eq!(camera_frames.row_data(0).unwrap().size().width, 2);
     let stream_frames = adapter.borrow().models.stream_frames.clone();
     assert_eq!(stream_frames.row_data(0).unwrap().size().width, 4);
     super::SURFACE_PAUSED.set(false);
@@ -19607,7 +21137,8 @@ fn virtualized_search_55_results_incremental_show_more_and_viewport_previews() {
 
 #[cfg(feature = "discord")]
 #[test]
-fn search_thumbnail_opens_viewer_without_jumping_while_card_still_jumps() {
+fn search_thumbnail_opens_viewer_while_video_and_card_jump() {
+    use slint::platform::{PointerEventButton, WindowEvent};
     use yapfast_core::chat::{Event, Picture, SearchHit};
     i_slint_backend_testing::init_no_event_loop();
     let directory = tempfile::tempdir().unwrap();
@@ -19648,10 +21179,19 @@ fn search_thumbnail_opens_viewer_without_jumping_while_card_still_jumps() {
                             ),
                             test_image_attachment(
                                 "second.gif".into(),
-                                true,
-                                Some(pic),
+                                false,
+                                Some(pic.clone()),
                                 "https://cdn.example/second.gif",
                             ),
+                            yapfast_core::chat::Attachment {
+                                video: true,
+                                ..test_image_attachment(
+                                    "clip.mp4".into(),
+                                    false,
+                                    Some(pic),
+                                    "https://cdn.example/clip.mp4",
+                                )
+                            },
                         ],
                         ..Default::default()
                     },
@@ -19660,9 +21200,27 @@ fn search_thumbnail_opens_viewer_without_jumping_while_card_still_jumps() {
         });
         ad.refresh(&window);
     }
-
-    // Click second attachment thumbnail in unopened room "discord:10:12"
-    window.invoke_view_image_in_room("discord:10:12".into(), "d:77".into(), 1);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1200., 850.));
+    let click = |label| {
+        settle(&window);
+        let thumbnail = find_accessible_item(&window, label).expect(label);
+        let point = thumbnail.map_to_window(thumbnail.geometry().center());
+        let position = slint::LogicalPosition::new(point.x, point.y);
+        let button = PointerEventButton::Left;
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    click("second.gif");
     assert!(window.get_viewer_open());
     assert_eq!(window.get_viewer_item(), "d:77");
     assert_eq!(window.get_viewer_index(), 1);
@@ -19677,7 +21235,17 @@ fn search_thumbnail_opens_viewer_without_jumping_while_card_still_jumps() {
     assert!(!window.get_viewer_open());
     assert!(window.get_search_open());
 
-    // Clicking card / Jump DOES navigate to discord:10:12 while preserving search
+    click("clip.mp4");
+    assert!(!window.get_viewer_open());
+    assert_eq!(
+        adapter.borrow().app.state.selected.as_deref(),
+        Some("discord:10:12"),
+        "clicking a video thumbnail navigates to its message"
+    );
+    adapter
+        .borrow_mut()
+        .action(&window, Action::SelectRoom("discord:10:11".into()));
+    // The card's Jump action likewise preserves search.
     window.invoke_jump_in_room("discord:10:12".into(), "d:77".into());
     assert_eq!(
         adapter.borrow().app.state.selected.as_deref(),
@@ -21112,7 +22680,7 @@ fn resize_handles_align_with_panel_seams_across_custom_themes() {
 
     for (theme_id, expected_pad, expected_gap) in [
         ("default", 0.0f32, 0.0f32),
-        ("system24", 4.0, 4.0),
+        ("system24", 12.0, 12.0),
         ("midnight", 12.0, 12.0),
         ("spotify-discord", 8.0, 8.0),
     ] {
@@ -21260,16 +22828,17 @@ fn all_custom_ui_themes_keep_round_avatars() {
     let style = window.global::<yapfast_ui::ThemeStyle>();
 
     for ui in theme::UI_THEMES {
+        let expected_ratio = if ui.id == "system24" { 0.0 } else { 0.5 };
         assert!(
-            (ui.style.avatar_radius_ratio - 0.5).abs() < f32::EPSILON,
-            "UI theme {} must use round avatars (0.5), got {}",
+            (ui.style.avatar_radius_ratio - expected_ratio).abs() < f32::EPSILON,
+            "UI theme {} must use expected avatar radius ratio ({expected_ratio}), got {}",
             ui.id,
             ui.style.avatar_radius_ratio
         );
         window.invoke_choose_ui_theme(ui.id.into());
         assert!(
-            (style.get_avatar_radius_ratio() - 0.5).abs() < f32::EPSILON,
-            "choosing UI theme {} must keep ThemeStyle.avatar_radius_ratio == 0.5",
+            (style.get_avatar_radius_ratio() - expected_ratio).abs() < f32::EPSILON,
+            "choosing UI theme {} must keep ThemeStyle.avatar_radius_ratio == {expected_ratio}",
             ui.id
         );
     }
@@ -21318,6 +22887,20 @@ fn spotify_discord_player_header_profile_and_idle_timer() {
     assert!(!window.get_media_player_timer_running());
     let members_right = window.get_header_members_right();
     let profile_left = window.get_spotify_profile_left();
+    assert!(find_accessible_item(&window, "Settings").is_some());
+    for label in [
+        "Join calls unmuted (Right-click for devices)",
+        "Join calls muted (Right-click for devices)",
+        "Join calls undeafened (Right-click for devices)",
+        "Join calls deafened (Right-click for devices)",
+    ] {
+        assert!(find_accessible_item(&window, label).is_none(), "{label}");
+    }
+    let settings = find_accessible_item(&window, "Settings").unwrap();
+    assert!(
+        settings.map_to_window(settings.geometry().center()).x >= profile_left,
+        "settings belongs to the header profile"
+    );
     assert!(
         members_right > 0.0,
         "members toggle should be placed (got {members_right})"
@@ -21419,6 +23002,121 @@ fn spotify_discord_player_header_profile_and_idle_timer() {
     assert!(!window.get_media_player_timer_running());
     assert_eq!(media.get_cover().size().width, 0);
 
+    window.hide().unwrap();
+}
+
+#[test]
+fn system24_and_midnight_media_player_controls_and_collapse() {
+    use i_slint_core::accessibility::AccessibilityAction;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use yapfast_core::activity::MediaTrack;
+    use yapfast_core::activity::windows_smtc::{SmtcCommand, SmtcController, clean_source_name};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    let directory = tempfile::tempdir().unwrap();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.invoke_explore_preview();
+    window.global::<I18n>().set_ru(false);
+    window.set_own_title_bar(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    let media = window.global::<yapfast_ui::MediaPlayer>();
+    let (controller, receiver) = SmtcController::channel();
+    adapter.borrow_mut().media_controller = Some(controller);
+    let seek_control = || find_accessible_item(&window, "Playback position");
+
+    for (theme, source, track_height) in [
+        ("system24", "soundcloud-rs.exe", 20.0),
+        ("midnight", "Spotify", 14.0),
+    ] {
+        window.invoke_choose_ui_theme(theme.into());
+        settle(&window);
+        let rail_bottom = window.get_server_rail_bottom();
+        let footer_top = window.get_footer_left_top();
+        assert!((rail_bottom - window.get_footer_left_bottom()).abs() <= 1.0);
+        assert!(seek_control().is_none());
+        if theme == "system24" {
+            let minimize = find_accessible_item(&window, "Minimize").unwrap();
+            assert!(minimize.map_to_window(minimize.geometry().center()).x > 1100.0);
+        }
+        games::apply_media_update(
+            &mut adapter.borrow_mut(),
+            &window,
+            Some(MediaTrack {
+                title: "WannaCry".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration_ms: 200_000,
+                position_ms: 50_000,
+                position_updated_ms: None,
+                is_playing: true,
+                thumbnail_url: None,
+                thumbnail: None,
+                url: None,
+                source: Some(clean_source_name(source)),
+                requires_music_rpc: false,
+            }),
+        );
+        settle(&window);
+        assert!(media.get_has_track());
+        assert_eq!(media.get_title(), "WannaCry");
+        assert_eq!(media.get_album(), "Album");
+        assert!(window.get_media_player_timer_running());
+        let seek = seek_control().expect("active music should show a seek bar");
+        let rect = seek.geometry();
+        let center = seek.map_to_window(rect.center());
+        assert!((rect.height() - track_height).abs() <= 0.5);
+        assert!(center.y + rect.height() / 2.0 < footer_top);
+        assert!((window.get_server_rail_bottom() - rail_bottom).abs() <= 0.5);
+
+        let dispatch = |event| window.window().dispatch_event(event);
+        let inset = if theme == "midnight" { 5.5 } else { 0.0 };
+        let at = |fraction: f32| {
+            slint::LogicalPosition::new(
+                center.x + (rect.width() - 2.0 * inset) * (fraction - 0.5),
+                center.y,
+            )
+        };
+        let button = PointerEventButton::Left;
+        dispatch(WindowEvent::PointerMoved { position: at(0.25) });
+        dispatch(WindowEvent::PointerPressed {
+            position: at(0.25),
+            button,
+        });
+        dispatch(WindowEvent::PointerMoved { position: at(0.75) });
+        dispatch(WindowEvent::PointerReleased {
+            position: at(0.75),
+            button,
+        });
+        let SmtcCommand::SeekMs(position) =
+            receiver.try_recv().expect("drag should seek the session")
+        else {
+            panic!("expected seek command");
+        };
+        assert!(position.abs_diff(150_000) < 2_000);
+
+        find_accessible_item(&window, "Next track")
+            .unwrap()
+            .accessible_action(&AccessibilityAction::Default);
+        assert_eq!(receiver.try_recv(), Ok(SmtcCommand::Next));
+
+        games::apply_media_update(&mut adapter.borrow_mut(), &window, None);
+        settle(&window);
+        assert!(!media.get_has_track());
+        assert!(media.get_album().is_empty());
+        assert!(!window.get_media_player_timer_running());
+        assert!(seek_control().is_none());
+        assert!((window.get_footer_left_top() - footer_top).abs() <= 0.5);
+    }
     window.hide().unwrap();
 }
 
@@ -21874,11 +23572,37 @@ fn discord_night_amber_accent_system24_tui_and_palette_independence() {
         "on_accent on warm yellow must stay dark for contrast"
     );
 
-    // Task 6: System24 uses standard UI sans for body/Cyrillic text while TUI header bars stay inline.
+    let system24 = theme::find("system24").unwrap().theme;
+    assert_eq!(system24.live, slint::Color::from_rgb_u8(0x27, 0xb5, 0x63));
+    assert!(theme_pkg::contrast_ratio(system24.live, system24.panel) >= 6.5);
+
+    // System24 uses monospace typography with inset TUI legends and square corners.
     window.invoke_choose_ui_theme("system24".into());
     settle(&window);
-    assert_eq!(window.global::<ThemeStyle>().get_font_family(), "");
+    assert_eq!(window.global::<ThemeStyle>().get_font_family(), "DM Mono");
     assert!(window.global::<ThemeStyle>().get_tui_chrome());
+    assert!(!window.global::<ThemeStyle>().get_mac_window_controls());
+    assert!(window.global::<ThemeStyle>().get_rail_full_height());
+    assert!(window.global::<ThemeStyle>().get_separate_chat_header());
+    assert_eq!(window.global::<ThemeStyle>().get_panel_border_width(), 2.0);
+    assert_eq!(window.global::<ThemeStyle>().get_panel_gap(), 12.0);
+    assert_eq!(window.global::<ThemeStyle>().get_window_pad(), 12.0);
+    assert_eq!(window.global::<ThemeStyle>().get_avatar_radius_ratio(), 0.0);
+
+    // Profile connection service mapping recognizes popular services with distinct icon ids.
+    assert_eq!(profile::connection_service("steam"), (1, "Steam".into()));
+    assert_eq!(
+        profile::connection_service("spotify"),
+        (2, "Spotify".into())
+    );
+    assert_eq!(profile::connection_service("github"), (5, "GitHub".into()));
+    assert_eq!(profile::connection_service("twitter"), (6, "X".into()));
+    assert_eq!(profile::connection_service("x"), (6, "X".into()));
+    assert_eq!(profile::connection_service("domain").0, 24);
+    assert_eq!(
+        profile::connection_service("mastodon"),
+        (0, "Mastodon".into())
+    );
 
     // Task 2 & 3: All 5 custom UI themes accept light/warm/dark palettes cleanly while Default stays untouched.
     let default_style = theme::Style::DEFAULT;
@@ -22408,6 +24132,28 @@ fn wave2_member_count_plugin_viewport_autostart_and_updater_defaults() {
         window.get_member_total()
     );
 
+    window.invoke_choose_ui_theme("system24".into());
+    window.global::<I18n>().set_ru(false);
+    window.set_members_available(true);
+    window.set_member_list(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
+    settle(&window);
+    let noun = if window.get_member_total() == 1 {
+        "member"
+    } else {
+        "members"
+    };
+    let label = format!("{} {noun}", window.get_member_total());
+    assert!(find_accessible_item(&window, &label).is_some());
+    window.invoke_member_count_plugin_toggled(false);
+    settle(&window);
+    assert!(find_accessible_item(&window, &label).is_none());
+    window.hide().unwrap();
+
     // Non-preview Discord server room dispatches MemberRange once per page chunk.
     let mut app = Application::default();
     app.state.discord_linked = true;
@@ -22474,6 +24220,7 @@ fn wave2_member_count_plugin_viewport_autostart_and_updater_defaults() {
             pinned: vec![],
             banner: None,
             verified: false,
+            pending: false,
             events: vec![],
         }));
     app.state.navigation = Navigation::Server("discord:10".into());
@@ -24553,32 +26300,33 @@ fn leaving_call_plays_leave_sound_even_while_deafened() {
         }
     };
 
-    // Join deafened with Sam in the call.
+    // Join deafened with Sam in the call: voice event cues and notifications must still play.
     app.apply(Event::Voice(make_state(Phase::Connected, true, true)));
-    assert!(!should_play_sound(&app.state.voice, Sound::Join));
-    assert!(!should_play_sound(&app.state.voice, Sound::Message));
-    assert!(should_play_sound(&app.state.voice, Sound::Deafen));
-    assert!(should_play_sound(&app.state.voice, Sound::Undeafen));
+    for sound in Sound::ALL {
+        assert!(
+            should_play_sound(&app.state.voice, sound),
+            "sound {sound:?} must remain audible while deafened/muted in voice"
+        );
+    }
 
-    // Another participant leaving while we stay deafened in the call stays silent.
+    // Another participant leaving while we stay deafened in the call still plays its cue.
     let remote_leave = app.apply(Event::Voice(make_state(Phase::Connected, true, false)));
     assert!(matches!(
         remote_leave.as_slice(),
         [Effect::Sound(Sound::Leave)]
     ));
-    assert!(!should_play_sound(&app.state.voice, Sound::Leave));
+    assert!(should_play_sound(&app.state.voice, Sound::Leave));
 
-    // Leaving the call ourselves transitions through `Phase::Leaving` while `deafened` is still true;
-    // the local leave sound must still play, while unrelated sounds stay suppressed.
+    // Leaving the call ourselves transitions through `Phase::Leaving` while `deafened` is still true.
     let self_leave = app.apply(Event::Voice(make_state(Phase::Leaving, true, false)));
     assert!(matches!(
         self_leave.as_slice(),
         [Effect::Sound(Sound::Leave)]
     ));
     assert!(should_play_sound(&app.state.voice, Sound::Leave));
-    assert!(!should_play_sound(&app.state.voice, Sound::Message));
+    assert!(should_play_sound(&app.state.voice, Sound::Message));
 
-    // Once disconnected, sounds are unblocked again.
+    // Once disconnected, sounds remain enabled.
     app.apply(Event::Voice(make_state(Phase::Disconnected, false, false)));
     assert!(should_play_sound(&app.state.voice, Sound::Leave));
 }
@@ -24776,7 +26524,8 @@ fn four_person_call_with_go_live_keeps_strip_webcams_active_and_allows_focus_and
     );
     assert!(!dave_feed.shown_large());
 
-    // Focus Carol, go fullscreen, then turn off her camera and stop streams -> focus + fullscreen clear.
+    // Focus Carol, go fullscreen, then turn off her camera -> exits fullscreen while keeping audio focus;
+    // when Carol leaves the call, focus clears completely.
     let carol_tile = item_center("Carol, Listening, camera on");
     click(carol_tile.x, carol_tile.y);
     assert_eq!(
@@ -24796,7 +26545,2090 @@ fn four_person_call_with_go_live_keeps_strip_webcams_active_and_allows_focus_and
         ad.show_voice(&window);
     }
     settle(&window);
+    assert!(!window.get_stage_full());
+    assert_eq!(
+        adapter.borrow().call_focus,
+        Some(crate::ui::tiles::Focus::Person("carol".into()))
+    );
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.participants.retain(|p| p.id != "carol");
+        ad.show_voice(&window);
+    }
+    settle(&window);
     assert_eq!(adapter.borrow().call_focus, None);
     assert_eq!(window.get_call_focus(), -1);
     assert!(!window.get_stage_full());
+}
+
+#[test]
+fn better_animations_v3_to_v4_hover_nudge_migration_and_combo() {
+    let mut legacy: BetterAnimSettings = serde_json::from_str(
+        r#"{"version":3,"switch_style":1,"workspace_style":1,"tooltip_style":3,"sidebar_style":0,"message_style":0,"easing_choice":0,"modal_style":1,"menu_style":1,"hover_style":3,"speed":1,"high_fps":false,"settings_expanded":true}"#,
+    )
+    .unwrap();
+    legacy.migrate();
+    assert_eq!(legacy.version, 4);
+    assert!(legacy.hover_nudge);
+    assert_eq!(legacy.hover_style, 0);
+
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    let layout = Layout {
+        anim: BetterAnimSettings {
+            hover_style: 5,
+            hover_nudge: true,
+            ..BetterAnimSettings::default()
+        },
+        ..Layout::default()
+    };
+    layout.show_cosmetics(&window);
+    let anim = window.global::<AnimConfig>();
+    assert_eq!(anim.get_hover_style(), 5);
+    assert!(anim.get_hover_nudge());
+    let mut roundtrip = Layout::default();
+    roundtrip.read_cosmetics(&window);
+    assert_eq!(roundtrip.anim.hover_style, 5);
+    assert!(roundtrip.anim.hover_nudge);
+}
+
+#[test]
+fn game_invite_row_maps_active_and_expired_cards_en_and_ru() {
+    let active_msg = ChatMessage {
+        id: "g1".into(),
+        item: "d:100".into(),
+        author: "Alice".into(),
+        game_invite: Some(Box::new(yapfast_core::chat::GameInvite {
+            kind: yapfast_core::chat::GameInviteKind::Join,
+            application_id: "432980957394370572".into(),
+            name: "Fortnite".into(),
+            party_id: Some("party-1".into()),
+            icon_url: Some("https://cdn.example/icon.png".into()),
+            cover_url: Some("https://cdn.example/cover.png".into()),
+            active: true,
+            party_size: Some((2, 4)),
+        })),
+        ..Default::default()
+    };
+    let expired_msg = ChatMessage {
+        id: "g2".into(),
+        item: "d:101".into(),
+        author: "Alice".into(),
+        game_invite: Some(Box::new(yapfast_core::chat::GameInvite {
+            kind: yapfast_core::chat::GameInviteKind::Join,
+            application_id: "432980957394370572".into(),
+            name: "Fortnite".into(),
+            party_id: Some("party-1".into()),
+            icon_url: None,
+            cover_url: None,
+            active: false,
+            party_size: None,
+        })),
+        ..Default::default()
+    };
+
+    yapfast_core::clock::set_language(yapfast_core::clock::Language::English);
+    let en_active = message_row_plain(&active_msg);
+    assert!(en_active.has_game_invite);
+    assert_eq!(en_active.game_invite.header, "Game Invite");
+    assert_eq!(en_active.game_invite.name, "Fortnite");
+    assert!(en_active.game_invite.status.contains("2 of 4"));
+    assert_eq!(
+        en_active.game_invite.icon_url,
+        "https://cdn.example/icon.png"
+    );
+
+    let en_expired = message_row_plain(&expired_msg);
+    assert!(en_expired.has_game_invite);
+    assert_eq!(en_expired.game_invite.status, "This invite has expired");
+
+    yapfast_core::clock::set_language(yapfast_core::clock::Language::Russian);
+    let ru_expired = message_row_plain(&expired_msg);
+    assert_eq!(ru_expired.game_invite.header, "Приглашение в игру");
+    assert_eq!(
+        ru_expired.game_invite.status,
+        "Срок действия приглашения истёк"
+    );
+    yapfast_core::clock::set_language(yapfast_core::clock::Language::English);
+}
+
+#[test]
+fn jump_chronological_direction_starts_on_expected_side_and_recenter_holds() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    window.set_workspace(true);
+    window.set_room_selected(true);
+    window.set_room_ready(true);
+    window.set_history_start(true);
+    window.global::<Looks>().set_better_animations(true);
+    window.global::<Looks>().set_moving(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    let tick = |ms: u64| {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(1100., 740.),
+            });
+    };
+    let rows: Vec<MessageRow> = (0..120)
+        .map(|index| {
+            let mut row = message_row_plain(&ChatMessage {
+                id: format!("m{index}"),
+                item: format!("i{index}"),
+                author: "Bob".into(),
+                body: format!("Line {index}"),
+                formatted: true,
+                ..Default::default()
+            });
+            row.first = true;
+            row
+        })
+        .collect();
+    let model = Rc::new(VecModel::from(rows));
+    window.set_messages(ModelRc::from(model.clone()));
+    window.invoke_scroll_to_latest();
+    for _ in 0..4 {
+        tick(20);
+    }
+
+    // Off-screen jump toward older message (-1): once target row materializes, glide starts below target and moves UP.
+    messages::show_message(&window, 30, "i30", true);
+    let mut early_older = None;
+    for _ in 0..40 {
+        tick(16);
+        if window.get_jump_is_animating() {
+            early_older = Some(window.get_timeline_scroll_y());
+            break;
+        }
+    }
+    let early_older = early_older.expect("older off-screen jump should start smooth glide");
+    for _ in 0..30 {
+        tick(20);
+    }
+    let settled_older = window.get_timeline_scroll_y();
+    assert!(
+        settled_older > early_older,
+        "older jump (-1) must glide upward (less negative): early={early_older}, settled={settled_older}"
+    );
+    let view_mid = window.get_jump_view_extent() / 2.0;
+    let row_mid = window.get_jump_view_start() + window.get_jump_view_height() / 2.0;
+    assert!(
+        (row_mid - view_mid).abs() <= 6.0,
+        "target row 30 should settle centered (row_mid={row_mid}, view_mid={view_mid})"
+    );
+
+    // Off-screen jump toward newer message (+1): once target row materializes, glide starts above target and moves DOWN.
+    messages::show_message(&window, 90, "i90", true);
+    let mut early_newer = None;
+    for _ in 0..40 {
+        tick(16);
+        if window.get_jump_is_animating() {
+            early_newer = Some(window.get_timeline_scroll_y());
+            break;
+        }
+    }
+    let early_newer = early_newer.expect("newer off-screen jump should start smooth glide");
+    for _ in 0..30 {
+        tick(20);
+    }
+    let settled_newer = window.get_timeline_scroll_y();
+    assert!(
+        settled_newer < early_newer,
+        "newer jump (+1) must glide downward (more negative): early={early_newer}, settled={settled_newer}"
+    );
+    let row_mid = window.get_jump_view_start() + window.get_jump_view_height() / 2.0;
+    assert!(
+        (row_mid - view_mid).abs() <= 6.0,
+        "target row 90 should settle centered (row_mid={row_mid}, view_mid={view_mid})"
+    );
+
+    // Growing an earlier row's height while jump-holding is active silently keeps target row 90 centered.
+    let mut taller = message_row_plain(&ChatMessage {
+        id: "m88".into(),
+        item: "i88".into(),
+        author: "Bob".into(),
+        body: (0..10)
+            .map(|l| format!("Late loaded embed line {l}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        formatted: true,
+        ..Default::default()
+    });
+    taller.first = true;
+    model.set_row_data(88, taller);
+    for _ in 0..6 {
+        tick(20);
+    }
+    let row_mid_after_growth = window.get_jump_view_start() + window.get_jump_view_height() / 2.0;
+    assert!(
+        (row_mid_after_growth - view_mid).abs() <= 6.0,
+        "target row 90 should stay centered after earlier row grew (row_mid={row_mid_after_growth}, view_mid={view_mid})"
+    );
+}
+
+#[test]
+fn jump_waits_for_replacement_model_and_holds_after_highlight_expires() {
+    use i_slint_core::{item_tree::ParentItemTraversalMode, items::Flickable};
+
+    let window = showing(vec![ChatMessage::default(); 30]);
+    window.global::<ClientStyle>().set_enabled(true);
+    window.set_history_start(true);
+    window.global::<Looks>().set_better_animations(true);
+    window.global::<Looks>().set_moving(true);
+    let tick = || {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(700., 380.),
+            });
+        settle(&window);
+    };
+    let target = 263;
+    let item = "new263";
+    let target_author = "Target author";
+    let body = |index, lines| format!("Message {index}{}", "\nA preview line".repeat(lines));
+    let row = |index: usize, lines: usize| {
+        let mut row = message_row_plain(&ChatMessage {
+            id: format!("new{index}"),
+            item: format!("new{index}"),
+            author: if index == target {
+                target_author
+            } else {
+                "Alice"
+            }
+            .into(),
+            body: body(index, lines),
+            formatted: true,
+            ..Default::default()
+        });
+        row.first = true;
+        row
+    };
+    window.set_messages(ModelRc::default());
+    messages::show_message(&window, target, item, true);
+    for _ in 0..24 {
+        tick();
+    }
+    assert_eq!(
+        (window.get_top_index(), window.get_bottom_index()),
+        (-1, -1)
+    );
+    assert!(window.get_jump_settling());
+    assert!(!window.get_jump_placed());
+
+    let model = Rc::new(VecModel::from(
+        (0..400)
+            .map(|index| row(index, if index % 7 == 0 { 15 } else { index % 3 }))
+            .collect::<Vec<_>>(),
+    ));
+    window.set_messages(ModelRc::from(model.clone()));
+    for _ in 0..20 {
+        tick();
+        if window.get_jump_is_animating() || window.get_jump_placed() {
+            break;
+        }
+    }
+    assert!(
+        window.get_jump_is_animating() || window.get_jump_placed(),
+        "the distant row should be materialized"
+    );
+    let original_height = window.get_jump_view_height();
+    model.set_row_data(target, row(target, 9));
+    for _ in 0..20 {
+        tick();
+    }
+    let label = format!("Message from {target_author}: {}", body(target, 9));
+    let assert_centered = |phase: &str| {
+        assert!(window.get_jump_placed());
+        let error = window.get_jump_view_start()
+            + (window.get_jump_view_height() - window.get_jump_view_extent()) / 2.0;
+        assert!(error.abs() < 4.0, "row is {error}px away from the center");
+        let message = find_accessible_item(&window, &label).unwrap_or_else(|| {
+            panic!(
+                "the target message must be rendered {phase} (reported rows {}..={})",
+                window.get_top_index(),
+                window.get_bottom_index(),
+            )
+        });
+        let message_y = message.map_to_window(message.geometry().center()).y;
+        let mut viewport = message;
+        loop {
+            viewport = viewport
+                .parent_item(ParentItemTraversalMode::StopAtPopups)
+                .expect("the target message must be in the timeline");
+            if viewport.clone().downcast::<Flickable>().is_some() {
+                break;
+            }
+        }
+        let bounds = viewport.geometry();
+        let top = viewport.map_to_window(bounds.origin).y;
+        let bottom = top + bounds.height();
+        assert!(
+            (top..bottom).contains(&message_y),
+            "target message at {message_y}px is outside the viewport {top}..{bottom}px {phase}"
+        );
+    };
+    assert!(!window.get_jump_settling());
+    assert!(window.get_jump_view_height() > original_height + 80.0);
+    assert_centered("after the jump settles");
+    assert_eq!(window.get_jump_item(), item);
+    for _ in 0..65 {
+        tick();
+    }
+    assert!(window.get_jump_item().is_empty());
+    model.set_row_data(target - 1, row(target - 1, 16));
+    for _ in 0..5 {
+        tick();
+    }
+    assert_centered("after an earlier row grows");
+
+    window
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(700., 380.),
+            delta_x: 0.,
+            delta_y: 120.,
+        });
+    for _ in 0..5 {
+        tick();
+    }
+    assert!(!window.get_jump_placed());
+}
+
+#[test]
+fn reading_latest_marks_read_on_partial_visibility_and_holds_on_long_unread_jump() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    window.set_workspace(true);
+    window.set_room_selected(true);
+    window.set_room_ready(true);
+    window.set_history_start(true);
+    window.set_window_focused(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    let settle = || {
+        for _ in 0..10 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+            window
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                    position: slint::LogicalPosition::new(1100., 740.),
+                });
+        }
+    };
+    let rows: Vec<MessageRow> = (0..60)
+        .map(|index| {
+            let body = if index == 59 {
+                (0..12)
+                    .map(|l| format!("Tall final unread message line {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                format!("Message {index}")
+            };
+            let mut row = message_row_plain(&ChatMessage {
+                id: format!("m{index}"),
+                item: format!("i{index}"),
+                author: "Bob".into(),
+                body,
+                formatted: true,
+                ..Default::default()
+            });
+            row.first = true;
+            row
+        })
+        .collect();
+    window.set_messages(ModelRc::new(VecModel::from(rows)));
+    window.invoke_scroll_to_latest();
+    settle();
+    assert!(window.invoke_reading());
+
+    // Scroll up slightly so the tall last message is still partially visible (> 12px) but not at absolute bottom.
+    window
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(700., 380.),
+            delta_x: 0.,
+            delta_y: 60.,
+        });
+    settle();
+    assert!(!window.invoke_timeline_at_end());
+    assert!(
+        window.invoke_reading(),
+        "partial visibility of the latest message body must mark read"
+    );
+
+    // Jump high up into an old unread stretch: must NOT prematurely mark read.
+    messages::show_message(&window, 10, "i10", false);
+    settle();
+    assert!(
+        !window.invoke_reading(),
+        "jumping up to row 10 of 60 must not mark the channel read"
+    );
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn search_suggestions_rank_recent_voice_online_and_append_recently_active() {
+    let (window, adapter, _directory) = discord_server_window();
+    let member =
+        |id: &str, name: &str, username: &str, avatar: Option<&str>, presence: Presence| {
+            yapfast_core::chat::ChatMember {
+                bot: false,
+                id: id.into(),
+                name: name.into(),
+                username: Some(username.into()),
+                role: yapfast_core::chat::Role::Member,
+                avatar: avatar.map(str::to_owned),
+                decoration: None,
+                nameplate: None,
+                style: None,
+                color: None,
+                roles: std::sync::Arc::from([]),
+                group: None,
+                group_icon: None,
+                role_icon: None,
+                presence: Some(presence),
+                activity: None,
+                activities: std::sync::Arc::from([]),
+                boosting_since: None,
+                tag: None,
+                timed_out_until: None,
+            }
+        };
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
+        ad.action(&window, Action::SelectRoom("discord:10:11".into()));
+        ad.app.state.members = Some(Ok(vec![
+            member(
+                "1",
+                "Aaron Offline",
+                "aaron",
+                Some("https://cdn.example/aaron.png"),
+                Presence::Offline,
+            ),
+            member(
+                "2",
+                "Zoe Online",
+                "zoe",
+                Some("https://cdn.example/zoe.png"),
+                Presence::Online,
+            ),
+            member(
+                "3",
+                "Mina Voice",
+                "mina",
+                Some("https://cdn.example/mina.png"),
+                Presence::Online,
+            ),
+            member("4", "Yuri Recent", "yuri", None, Presence::Offline),
+        ]));
+        ad.app.state.voice.participants = vec![yapfast_core::voice::Participant {
+            id: "3".into(),
+            user: "Mina Voice".into(),
+            person: "3".into(),
+            local: false,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            speaking: false,
+            connected: true,
+            problem: None,
+            streaming: false,
+            video: None,
+            avatar: Some("https://cdn.example/mina.png".into()),
+            color: None,
+        }];
+        ad.app.state.messages = Arc::new(vec![Arc::new(ChatMessage {
+            id: "m1".into(),
+            item: "d:100".into(),
+            sender: discord::sender_id("4"),
+            author: "Yuri Recent".into(),
+            avatar: Some("https://cdn.example/yuri-msg.png".into()),
+            body: "latest message".into(),
+            ..Default::default()
+        })]);
+    }
+    let ad = adapter.borrow();
+    let mut pictures = HashMap::new();
+
+    // `from:` ranks: recent author (4) -> in voice (3) -> online (2) -> offline (1)
+    let from_items =
+        super::search::compute_search_suggestions(&ad.app.state, "from:", &mut pictures, true);
+    let ids: Vec<&str> = from_items.iter().map(|i| i.user_id.as_str()).collect();
+    assert_eq!(ids, vec!["4", "3", "2", "1"]);
+    // Avatar fallback resolved from message author when member.avatar was None.
+    assert_eq!(
+        from_items[0].picture_url,
+        "https://cdn.example/yuri-msg.png"
+    );
+    let missing = super::search::missing_suggestion_avatars(&ad.app.state, &from_items);
+    assert_eq!(missing.len(), 4);
+
+    // Empty Ctrl+F appends RECENTLY ACTIVE section with ranked local users.
+    let empty_items =
+        super::search::compute_search_suggestions(&ad.app.state, "", &mut pictures, true);
+    let recent_start = empty_items
+        .iter()
+        .position(|i| i.heading == "RECENTLY ACTIVE")
+        .expect("RECENTLY ACTIVE section present on empty Ctrl+F");
+    assert_eq!(empty_items[recent_start].kind, 1);
+    assert_eq!(empty_items[recent_start].user_id, "4");
+    assert_eq!(empty_items[recent_start].token, "from:@yuri ");
+
+    // Selecting a RECENTLY ACTIVE user after a finished `mentions:@zoe ` appends without clobbering.
+    let combined =
+        super::search::apply_search_suggestion("mentions:@zoe ", 1, "from:@yuri ", "Yuri Recent");
+    assert_eq!(combined, "mentions:@zoe from:@yuri ");
+}
+
+#[test]
+fn leave_voice_button_hover_uses_vivid_alert_red_in_system24() {
+    use i_slint_core::items::{BasicBorderRectangle, ClippedImage, ImageItem};
+    use std::ops::ControlFlow;
+
+    let window = showing(vec![]);
+    window.set_workspace(true);
+    window.set_voice_visible(true);
+    window.set_voice_active(true);
+    window.set_voice_ready(true);
+    window.set_voice_name("General".into());
+    window.global::<I18n>().set_ru(false);
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    theme::find("system24").unwrap().theme.apply(&window);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+    settle(&window);
+
+    let leave = find_accessible_item(&window, "Leave voice").expect("Leave voice button");
+    let center = leave.map_to_window(leave.geometry().center());
+    window
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(center.x, center.y),
+        });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    settle(&window);
+
+    let alert_red = window.global::<Theme>().get_alert_red();
+    assert_eq!(alert_red, slint::Color::from_rgb_u8(0xed, 0x42, 0x45));
+    let expected_fill = alert_red.with_alpha(0.22);
+
+    let has_vivid_icon = leave
+        .visit_descendants(|child| {
+            let color = child
+                .clone()
+                .downcast::<ImageItem>()
+                .map(|image| {
+                    ImageItem::FIELD_OFFSETS
+                        .colorize()
+                        .apply_pin(image.as_pin_ref())
+                        .get()
+                        .color()
+                })
+                .or_else(|| {
+                    child.clone().downcast::<ClippedImage>().map(|image| {
+                        ClippedImage::FIELD_OFFSETS
+                            .colorize()
+                            .apply_pin(image.as_pin_ref())
+                            .get()
+                            .color()
+                    })
+                });
+            if child.is_visible() && color == Some(alert_red) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_some();
+    assert!(
+        has_vivid_icon,
+        "Leave voice hover icon must use vivid alert_red"
+    );
+
+    let face_border = leave
+        .visit_descendants(|child| {
+            let Some(face) = child.clone().downcast::<BasicBorderRectangle>() else {
+                return ControlFlow::Continue(());
+            };
+            let face = face.as_pin_ref();
+            let fill = BasicBorderRectangle::FIELD_OFFSETS
+                .background()
+                .apply_pin(face)
+                .get()
+                .color();
+            if fill == expected_fill {
+                ControlFlow::Break(
+                    BasicBorderRectangle::FIELD_OFFSETS
+                        .border_width()
+                        .apply_pin(face)
+                        .get()
+                        .get(),
+                )
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("Leave voice hover must use alert_red.with_alpha(0.22) fill");
+    assert_eq!(face_border, 0.0, "Leave voice hover must have no border");
+    window.hide().unwrap();
+}
+
+#[test]
+fn sidebar_voice_participants_distinguish_self_and_server_mute_icons() {
+    use i_slint_core::items::{ClippedImage, ImageItem};
+    use std::ops::ControlFlow;
+
+    let window = showing(vec![]);
+    window.set_workspace(true);
+    window.set_voice_active(true);
+    window.set_voice_tone(1);
+    window.set_voice_channel("vc1".into());
+    window.global::<I18n>().set_ru(false);
+    window.set_rooms(ModelRc::new(VecModel::from(vec![RoomRow {
+        id: "vc1".into(),
+        name: "Voice".into(),
+        voice: true,
+        ..Default::default()
+    }])));
+    window.set_participants(ModelRc::new(VecModel::from(vec![
+        PersonRow {
+            id: "self-both".into(),
+            name: "SelfBoth".into(),
+            muted: true,
+            deafened: true,
+            server_muted: false,
+            server_deafened: false,
+            connected: true,
+            ..Default::default()
+        },
+        PersonRow {
+            id: "server-combo".into(),
+            name: "ServerCombo".into(),
+            muted: true,
+            deafened: true,
+            server_muted: true,
+            server_deafened: false,
+            connected: true,
+            ..Default::default()
+        },
+    ])));
+    settle(&window);
+
+    let palette = window.global::<Theme>();
+    let muted_gray = palette.get_muted();
+    let alert_red = palette.get_alert_red();
+
+    let count_icons = |item: &i_slint_core::item_tree::ItemRc, tint| {
+        let mut count = 0usize;
+        item.visit_descendants(|child| {
+            let color = child
+                .clone()
+                .downcast::<ImageItem>()
+                .map(|image| {
+                    ImageItem::FIELD_OFFSETS
+                        .colorize()
+                        .apply_pin(image.as_pin_ref())
+                        .get()
+                        .color()
+                })
+                .or_else(|| {
+                    child.clone().downcast::<ClippedImage>().map(|image| {
+                        ClippedImage::FIELD_OFFSETS
+                            .colorize()
+                            .apply_pin(image.as_pin_ref())
+                            .get()
+                            .color()
+                    })
+                });
+            if child.is_visible() && child.geometry().width() == 16.0 && color == Some(tint) {
+                count += 1;
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        count
+    };
+
+    let self_row = find_accessible_item(&window, "SelfBoth").expect("SelfBoth row");
+    assert_eq!(count_icons(&self_row, muted_gray), 2);
+    assert_eq!(count_icons(&self_row, alert_red), 0);
+
+    let combo_row = find_accessible_item(&window, "ServerCombo").expect("ServerCombo row");
+    assert_eq!(
+        count_icons(&combo_row, alert_red),
+        1,
+        "server-muted mic must be red"
+    );
+    assert_eq!(
+        count_icons(&combo_row, muted_gray),
+        1,
+        "self-deafened headphones must stay muted gray"
+    );
+    window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn sidebar_live_pill_keeps_row_hover_and_opens_stream_preview_card() {
+    let (window, adapter, _directory) = discord_server_window();
+    window.global::<I18n>().set_ru(false);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
+        let template = (*ad.app.state.rooms[0]).clone();
+        let vc = Arc::new(yapfast_core::chat::ChatRoom {
+            id: "discord:10:vc".into(),
+            name: "Lobby".into(),
+            voice: true,
+            people: vec![yapfast_core::chat::VoicePerson {
+                id: "42".into(),
+                name: "Streamer".into(),
+                avatar: None,
+                color: None,
+                muted: false,
+                deafened: false,
+                server_muted: false,
+                server_deafened: false,
+                streaming: true,
+                video: false,
+                elsewhere: false,
+            }],
+            ..template
+        });
+        ad.app.state.rooms.push(vc);
+        if let Some(server) = ad
+            .app
+            .state
+            .servers
+            .iter_mut()
+            .find(|s| s.id == "discord:10")
+        {
+            Arc::make_mut(server).channels.push("discord:10:vc".into());
+        }
+        ad.sidebar = None;
+        ad.show(&window, Reach::EVERYTHING);
+    }
+    window.set_workspace(true);
+    settle(&window);
+
+    // Hovering over the LIVE badge itself must still hover the parent row and schedule the preview card.
+    use i_slint_core::items::TouchArea as SlintTouchArea;
+    use std::ops::ControlFlow;
+    let streamer_row = find_accessible_item(&window, "Streamer").expect("Streamer row");
+    let live_badge = find_accessible_item(&window, "Live").expect("non-clickable Live badge");
+    // Hovering the participant's name (away from LIVE badge) must hover the row WITHOUT scheduling preview.
+    let row_left = streamer_row.map_to_window(i_slint_core::lengths::LogicalPoint::new(
+        streamer_row.geometry().origin.x + 28.0,
+        streamer_row.geometry().center().y,
+    ));
+    window
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(row_left.x, row_left.y),
+        });
+    settle(&window);
+    assert!(
+        adapter.borrow().stream_preview_pending.is_none() && !window.get_stream_preview_open(),
+        "hovering the participant name outside the LIVE badge must NOT trigger stream preview"
+    );
+
+    // Moving directly over the LIVE badge itself must still hover the parent row and schedule the preview card.
+    let center = live_badge.map_to_window(live_badge.geometry().center());
+    window
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(center.x, center.y),
+        });
+    settle(&window);
+    let row_has_hover = streamer_row
+        .visit_descendants(|child| {
+            if let Some(ta) = child.clone().downcast::<SlintTouchArea>() {
+                ControlFlow::Break(
+                    SlintTouchArea::FIELD_OFFSETS
+                        .has_hover()
+                        .apply_pin(ta.as_pin_ref())
+                        .get(),
+                )
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap_or(false);
+    assert!(
+        row_has_hover,
+        "hovering directly over the LIVE badge must preserve parent row hover (hover-shift + highlight)"
+    );
+    assert!(
+        adapter.borrow().stream_preview_pending.is_some() || window.get_stream_preview_open(),
+        "hovering over the LIVE badge must trigger row hover preview"
+    );
+
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(320));
+    settle(&window);
+    assert!(
+        window.get_stream_preview_open(),
+        "stream preview card opens after hover delay"
+    );
+    assert_eq!(window.get_stream_preview_name(), "Streamer");
+    assert!(
+        find_accessible_item(&window, "Watch stream").is_some(),
+        "Watch stream CTA visible on StreamPreviewCard"
+    );
+
+    // Deliver a DiscordScoped StreamPreview event (exactly as chat.rs wraps every Discord event)
+    // and verify the fast Reach path AND full refresh both display the decoded image.
+    let pic = Arc::new(Picture {
+        width: 2,
+        height: 2,
+        rgba: yapfast_core::chat::Pixels::new(2, 2, vec![200; 2 * 2 * 4]),
+        ..Default::default()
+    });
+    let scoped = Event::DiscordScoped {
+        generation: 1,
+        event: Box::new(Event::StreamPreview {
+            room: "discord:10:vc".into(),
+            user: "42".into(),
+            request: 1,
+            picture: Some(pic),
+            unavailable: false,
+        }),
+    };
+    {
+        let mut ad = adapter.borrow_mut();
+        let reach = ad.apply(scoped);
+        assert!(
+            !reach.everything,
+            "DiscordScoped StreamPreview must take targeted Reach path"
+        );
+        ad.show(&window, reach);
+    }
+    settle(&window);
+    assert!(!window.get_stream_preview_loading());
+    assert!(!window.get_stream_preview_unavailable());
+    assert_eq!(window.get_stream_preview_image().size().width, 2);
+    // Full refresh must also keep the stream preview image intact.
+    adapter.borrow_mut().refresh(&window);
+    assert_eq!(window.get_stream_preview_image().size().width, 2);
+
+    // Clicking Watch stream closes the card and releases preview state.
+    window.invoke_stream_preview_watch();
+    settle(&window);
+    assert!(!window.get_stream_preview_open());
+    assert!(adapter.borrow().stream_preview_active.is_none());
+    assert_eq!(window.get_stream_preview_image().size().width, 0);
+    window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn fullscreen_state_preserves_saved_placement_and_restores_cleanly() {
+    let (window, adapter, _directory) = discord_server_window();
+    {
+        let mut ad = adapter.borrow_mut();
+        placement::moved(&mut ad, &window);
+    }
+    let before = adapter.borrow().layout.window;
+    assert!(before.is_some());
+
+    // Entering fullscreen blocks placement writes and keeps saved desktop bounds intact.
+    {
+        let mut ad = adapter.borrow_mut();
+        fullscreen::set(&mut ad, &window, true);
+        assert!(ad.fullscreen.active);
+        assert!(ad.fullscreen.blocks_placement());
+        window
+            .window()
+            .set_size(slint::PhysicalSize::new(1920, 1080));
+        placement::moved(&mut ad, &window);
+    }
+    assert_eq!(adapter.borrow().layout.window, before);
+
+    // Leaving fullscreen restores inactive state and re-enables placement tracking after settle.
+    {
+        let mut ad = adapter.borrow_mut();
+        fullscreen::set(&mut ad, &window, false);
+        assert!(!ad.fullscreen.active);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    settle(&window);
+    assert!(!adapter.borrow().fullscreen.blocks_placement());
+    assert_eq!(adapter.borrow().layout.window, before);
+    window.hide().unwrap();
+}
+
+#[test]
+fn stage_full_active_requires_valid_call_and_exits_cleanly() {
+    let window = showing(vec![]);
+    window.set_voice_active(true);
+    window.set_call_focus(-1);
+    window.set_single_watched_slot(-1);
+    // Setting stage_full without any valid focused or watched tile must NOT activate fullscreen overlay/chrome-hide.
+    window.set_stage_full(true);
+    assert!(!window.get_stage_full_active());
+
+    // Watching a single stream activates stage_full_active cleanly.
+    window.set_single_watched_slot(0);
+    settle(&window);
+    assert!(window.get_stage_full_active());
+
+    // Leaving voice clears stage_full and stage_full_active automatically.
+    window.set_voice_active(false);
+    settle(&window);
+    assert!(!window.get_stage_full());
+    assert!(!window.get_stage_full_active());
+    window.hide().unwrap();
+}
+
+#[test]
+fn discord_night_styles_folders_with_dark_surface_and_neutral_tint() {
+    let window = showing(vec![]);
+    let night = theme::find("discord-night").expect("discord-night");
+    night.style.apply(&window);
+    night.theme.apply(&window);
+    let style = window.global::<yapfast_ui::ThemeStyle>();
+    assert_ne!(
+        style.get_folder_surface().alpha(),
+        0,
+        "DiscordNight must style folders with an explicit dark surface instead of translucent blurple"
+    );
+    assert_ne!(
+        style.get_default_folder_color(),
+        slint::Color::from_rgb_u8(0x58, 0x65, 0xf2),
+        "DiscordNight must not fall back to default Discord blurple for folder tint"
+    );
+    let tokens = window.global::<yapfast_ui::Theme>();
+    assert_eq!(
+        tokens.get_on_danger(),
+        slint::Color::from_rgb_u8(0xff, 0xff, 0xff)
+    );
+    window.hide().unwrap();
+}
+
+#[test]
+fn role_permissions_same_rows_keeps_model_identity_on_toggle() {
+    let initial = ModelRc::new(VecModel::from(vec![
+        PermissionRow {
+            heading: true,
+            title: "GENERAL".into(),
+            ..Default::default()
+        },
+        PermissionRow {
+            heading: false,
+            title: "Manage Channels".into(),
+            bit: 4,
+            on: false,
+            ..Default::default()
+        },
+    ]));
+    let toggled = ModelRc::new(VecModel::from(vec![
+        PermissionRow {
+            heading: true,
+            title: "GENERAL".into(),
+            ..Default::default()
+        },
+        PermissionRow {
+            heading: false,
+            title: "Manage Channels".into(),
+            bit: 4,
+            on: true,
+            ..Default::default()
+        },
+    ]));
+    let kept = same_rows(&initial, toggled, |row| {
+        (row.heading, row.bit, row.title.clone())
+    });
+    assert!(
+        kept == initial,
+        "toggling a permission must update the existing VecModel in place so ListView keeps its scroll position"
+    );
+    assert!(kept.row_data(1).unwrap().on);
+}
+
+#[test]
+fn wheel_hover_only_suppresses_after_real_viewport_scroll() {
+    let window = showing(vec![]);
+    let wheel = WheelHover::default();
+    wheel
+        .cursor
+        .set(Some(slint::winit_030::winit::dpi::PhysicalPosition::new(
+            40.0, 40.0,
+        )));
+    let tip = window.global::<Tip>();
+    tip.set_text("Личные сообщения".into());
+
+    // Raw mouse wheel over a non-scrolling area must NOT clear tooltips or set wheel_scrolling.
+    wheel.note_wheel();
+    assert!(!tip.get_wheel_scrolling());
+    assert_eq!(tip.get_text(), "Личные сообщения");
+
+    // Once a scrollable viewport actually moves within the wheel window, hover suppression engages.
+    wheel.viewport_scrolled(&window);
+    assert!(tip.get_wheel_scrolling());
+    assert_eq!(tip.get_text(), "");
+    window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn server_muted_and_deafened_toggles_report_bilingual_voice_notice() {
+    let (window, adapter, _directory) = discord_server_window();
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.room = Some("d:1:2".into());
+        ad.app.state.voice.participants = vec![yapfast_core::voice::Participant {
+            id: "me".into(),
+            user: "Me".into(),
+            person: "me".into(),
+            local: true,
+            muted: false,
+            deafened: false,
+            server_muted: true,
+            server_deafened: false,
+            speaking: false,
+            connected: true,
+            problem: None,
+            streaming: false,
+            video: None,
+            avatar: None,
+            color: None,
+        }];
+        ad.show_voice(&window);
+    }
+
+    let prev_lang = yapfast_core::clock::language();
+    // Server muted in RU -> clicking mute reports server-mute notice instead of toggling local mute.
+    yapfast_core::clock::set_language(yapfast_core::clock::Language::Russian);
+    window.invoke_toggle_mute();
+    assert!(
+        window.get_voice_error().contains("отключён сервером"),
+        "expected RU server-muted notice, got {:?}",
+        window.get_voice_error()
+    );
+
+    // Server muted in EN -> English notice.
+    yapfast_core::clock::set_language(yapfast_core::clock::Language::English);
+    window.invoke_toggle_mute();
+    assert!(
+        window.get_voice_error().contains("Server Muted"),
+        "expected EN server-muted notice, got {:?}",
+        window.get_voice_error()
+    );
+
+    // Server deafened -> both mute and deafen clicks report server-deafened notice.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.participants[0].server_deafened = true;
+        ad.app.state.voice.report_error(None);
+        ad.show_voice(&window);
+    }
+    window.invoke_toggle_deafen();
+    assert!(window.get_voice_error().contains("Server Deafened"));
+    yapfast_core::clock::set_language(yapfast_core::clock::Language::Russian);
+    window.invoke_toggle_mute();
+    assert!(window.get_voice_error().contains("Звук отключён сервером"));
+
+    // Live worker Event::Voice updates without a new worker error must preserve the 8s notice.
+    let worker_voice = adapter.borrow().app.state.voice.clone();
+    let worker_tick = yapfast_core::voice::State {
+        error: None,
+        error_id: 0,
+        ..worker_voice
+    };
+    {
+        let mut ad = adapter.borrow_mut();
+        let reach = ad.apply(Event::Voice(worker_tick.clone()));
+        ad.show(&window, reach);
+    }
+    assert!(
+        window.get_voice_error().contains("Звук отключён сервером"),
+        "incoming live voice snapshot must not clear the moderator notice prematurely"
+    );
+
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(7));
+    assert!(window.get_voice_error().contains("Звук отключён сервером"));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+    assert_eq!(window.get_voice_error(), "");
+
+    // Re-trigger and press Dismiss ("Скрыть"): clears everywhere immediately and stays cleared across worker ticks.
+    window.invoke_toggle_deafen();
+    assert!(window.get_voice_error().contains("Звук отключён сервером"));
+    window.invoke_dismiss_voice_error();
+    assert_eq!(window.get_voice_error(), "");
+    {
+        let mut ad = adapter.borrow_mut();
+        let reach = ad.apply(Event::Voice(worker_tick));
+        ad.show(&window, reach);
+    }
+    assert_eq!(window.get_voice_error(), "");
+
+    yapfast_core::clock::set_language(prev_lang);
+    window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn scrolled_server_rail_keeps_dm_hover_and_wheel_up_keeps_tooltip() {
+    use i_slint_core::item_tree::ItemRc;
+    use i_slint_core::items::TouchArea as SlintTouchArea;
+    use i_slint_core::window::WindowInner;
+    use slint::platform::WindowEvent;
+    use std::ops::ControlFlow;
+
+    let (window, _adapter, _directory) = discord_server_window();
+    window.global::<I18n>().set_ru(false);
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    theme::find("system24").unwrap().theme.apply(&window);
+    window.set_workspace(true);
+    let many_servers: Vec<ServerRow> = (0..30)
+        .map(|i| ServerRow {
+            id: format!("discord:srv{i}").into(),
+            name: format!("Server {i}").into(),
+            initial: format!("S{i}").into(),
+            ..Default::default()
+        })
+        .collect();
+    window.set_servers(ModelRc::new(VecModel::from(many_servers)));
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 640.));
+    settle(&window);
+
+    // Find the server rail's ScrollView Flickable and scroll it well down so early server rows move above its top.
+    let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+    let server_flickable = root
+        .visit_descendants(|item| {
+            if let Some(f) = item.clone().downcast::<i_slint_core::items::Flickable>()
+                && item.geometry().width() <= 80.0
+                && i_slint_core::items::Flickable::FIELD_OFFSETS
+                    .content_height()
+                    .apply_pin(f.as_pin_ref())
+                    .get()
+                    .get()
+                    > item.geometry().height()
+            {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("scrollable ServerRail Flickable");
+    let flick_pin = server_flickable
+        .downcast::<i_slint_core::items::Flickable>()
+        .unwrap();
+    i_slint_core::items::Flickable::FIELD_OFFSETS
+        .content_y()
+        .apply_pin(flick_pin.as_pin_ref())
+        .set(i_slint_core::lengths::LogicalLength::new(-220.0));
+    settle(&window);
+
+    let dm_item = find_accessible_item(&window, "Direct messages").expect("DM RailItem");
+    let dm_center = dm_item.map_to_window(i_slint_core::lengths::LogicalPoint::new(
+        dm_item.geometry().width() / 2.0,
+        dm_item.geometry().height() / 2.0,
+    ));
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(dm_center.x, dm_center.y),
+    });
+    settle(&window);
+
+    let dm_has_hover = || {
+        dm_item
+            .visit_descendants(|child| {
+                if let Some(ta) = child.clone().downcast::<SlintTouchArea>() {
+                    ControlFlow::Break(
+                        SlintTouchArea::FIELD_OFFSETS
+                            .has_hover()
+                            .apply_pin(ta.as_pin_ref())
+                            .get(),
+                    )
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap_or(false)
+    };
+    assert!(
+        dm_has_hover(),
+        "DM button must still receive hover even when ServerRail is scrolled down"
+    );
+    assert_eq!(window.global::<Tip>().get_text(), "Direct messages");
+
+    // Scrolling the mouse wheel UP over the pinned DM button must keep both hover and tooltip intact.
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(dm_center.x, dm_center.y),
+            delta_x: 0.0,
+            delta_y: 60.0,
+        });
+    settle(&window);
+    assert!(
+        dm_has_hover(),
+        "scrolling up while hovering DM button must keep DM hover"
+    );
+    assert_eq!(window.global::<Tip>().get_text(), "Direct messages");
+    window.hide().unwrap();
+}
+
+#[test]
+fn voice_dock_ping_tooltip_stays_aligned_inside_dock() {
+    use i_slint_core::item_tree::ItemRc;
+    use i_slint_core::window::WindowInner;
+    use slint::platform::WindowEvent;
+    use std::ops::ControlFlow;
+
+    let window = showing(vec![]);
+    window.global::<I18n>().set_ru(true);
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    theme::find("system24").unwrap().theme.apply(&window);
+    window.set_workspace(true);
+    window.set_voice_visible(true);
+    window.set_voice_active(true);
+    window.set_voice_ready(true);
+    window.set_voice_status("Голос подключён".into());
+    window.set_voice_name("1".into());
+    window.global::<CallLink>().set_measured(true);
+    window.global::<CallLink>().set_ping("107 мс".into());
+    settle(&window);
+
+    // Find the VoiceDock header status text ("Голос подключён") to compute dock left edge and icon position.
+    let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+    let status_item = root
+        .visit_descendants(|item| {
+            if item.is_visible() && item_text_is(item, "Голос подключён") {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("VoiceDock status text");
+    let status_pos = status_item.map_to_window(i_slint_core::lengths::LogicalPoint::default());
+    // Signal icon's LinkTouch sits in the 64px column just left of status_text (`status_pos.x - 64..status_pos.x`).
+    let dock_left_x = status_pos.x - 64.0;
+    let signal_pos = slint::LogicalPosition::new(dock_left_x + 36.0, status_pos.y + 8.0);
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: signal_pos,
+    });
+    settle(&window);
+
+    let tip = window.global::<Tip>();
+    assert_eq!(tip.get_text(), "Пинг: 107 мс");
+    assert!(
+        tip.get_x() >= dock_left_x + 56.0,
+        "Ping tooltip anchor ({}) should sit rightward inside dock (>= {}) instead of overhanging the rail",
+        tip.get_x(),
+        dock_left_x + 56.0
+    );
+    window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn stage_overlays_stay_visible_during_wheel_scroll() {
+    use slint::platform::WindowEvent;
+
+    let (window, adapter, _directory) = discord_server_window();
+    window.global::<I18n>().set_ru(false);
+    window.set_workspace(true);
+    window.set_voice_room(true);
+    window.set_voice_here(true);
+    window.set_voice_active(true);
+    window.set_voice_ready(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.room = Some("discord:10:vc".into());
+        ad.app.state.voice.participants = vec![
+            yapfast_core::voice::Participant {
+                id: "1".into(),
+                user: "Me".into(),
+                person: "1".into(),
+                local: true,
+                muted: false,
+                deafened: false,
+                server_muted: false,
+                server_deafened: false,
+                speaking: false,
+                connected: true,
+                problem: None,
+                streaming: false,
+                video: None,
+                avatar: None,
+                color: None,
+            },
+            yapfast_core::voice::Participant {
+                id: "2".into(),
+                user: "Streamer".into(),
+                person: "2".into(),
+                local: false,
+                muted: false,
+                deafened: false,
+                server_muted: false,
+                server_deafened: false,
+                speaking: false,
+                connected: true,
+                problem: None,
+                streaming: true,
+                video: None,
+                avatar: None,
+                color: None,
+            },
+        ];
+        ad.app
+            .state
+            .voice
+            .watching
+            .push(yapfast_core::voice::Watching {
+                user: "2".into(),
+                name: "Streamer".into(),
+                opening: false,
+                frames: None,
+                viewers: vec![],
+            });
+        ad.show_stage(&window);
+        ad.show_voice(&window);
+    }
+    window.set_voice_room(true);
+    window.set_voice_here(true);
+    window.set_has_active_streams(true);
+    window.set_call_focus(0);
+    window.set_single_watched_slot(0);
+    window.set_watched_stream_count(1);
+    window.set_watch_user("2".into());
+    window.set_stream_tiles(ModelRc::new(VecModel::from(vec![1])));
+    window.set_watch_frame(slint::Image::from_rgba8(
+        slint::SharedPixelBuffer::clone_from_slice(&[255u8; 2 * 2 * 4], 2, 2),
+    ));
+    // Mark Streamer's row stream_ready=true so stream overlays use hover-only mode.
+    if let Some(mut row) = window.get_participants().row_data(1) {
+        row.watched = true;
+        row.watched_index = 0;
+        row.stream_ready = true;
+        window.get_participants().set_row_data(1, row);
+    }
+    settle(&window);
+
+    let stream_tile =
+        find_accessible_item(&window, "Streamer's screen").expect("focused stream tile");
+    let center = stream_tile.map_to_window(i_slint_core::lengths::LogicalPoint::new(
+        stream_tile.geometry().width() / 2.0,
+        stream_tile.geometry().height() / 2.0,
+    ));
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(center.x, center.y),
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    settle(&window);
+
+    let full_btn_visible = || {
+        find_accessible_item(&window, "Full screen").is_some_and(|item| {
+            let mut parent =
+                item.parent_item(i_slint_core::item_tree::ParentItemTraversalMode::StopAtPopups);
+            while let Some(p) = parent {
+                if !p.is_visible() {
+                    return false;
+                }
+                parent =
+                    p.parent_item(i_slint_core::item_tree::ParentItemTraversalMode::StopAtPopups);
+            }
+            true
+        })
+    };
+    assert!(
+        full_btn_visible(),
+        "stream overlay controls must be visible while hovering focused stream"
+    );
+
+    // Scroll mouse wheel UP and DOWN over the focused stream: overlays must NOT disappear or fade out!
+    for dy in [60.0, -60.0] {
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(center.x, center.y),
+                delta_x: 0.0,
+                delta_y: dy,
+            });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(160));
+        settle(&window);
+        assert!(
+            full_btn_visible(),
+            "scrolling wheel (dy={dy}) over stream must keep overlays opaque instead of fading out"
+        );
+    }
+    window.hide().unwrap();
+}
+
+#[test]
+fn dragging_server_onto_server_creates_joins_and_ungroups_local_folder() {
+    use i_slint_core::{
+        accessibility::AccessibleStringProperty, item_tree::ItemRc, items::BasicBorderRectangle,
+    };
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::ops::ControlFlow;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    window.global::<I18n>().set_ru(false);
+    let make = || {
+        Adapter::new(
+            Arc::new(BackgroundRuntime::new().unwrap()),
+            directory.path().into(),
+            &window,
+        )
+        .unwrap()
+    };
+    let discord_folder = yapfast_core::chat::ServerFolder {
+        id: "discord-folder:7".into(),
+        name: Some("Gaming".into()),
+        color: None,
+    };
+    let servers: Vec<_> = ["A", "B", "C", "D", "E"]
+        .into_iter()
+        .map(|id| {
+            Arc::new(yapfast_core::chat::ChatServer {
+                id: id.into(),
+                name: id.into(),
+                folder: matches!(id, "D" | "E").then(|| discord_folder.clone()),
+                ..Default::default()
+            })
+        })
+        .collect();
+    let adapter = make();
+    bind_callbacks(&window, &adapter);
+    adapter.borrow_mut().action(&window, Action::Preview);
+    adapter.borrow_mut().app.state.servers = servers.clone();
+    adapter.borrow_mut().sidebar = None;
+    adapter.borrow_mut().show_sidebar(&window);
+    window.set_workspace(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    settle(&window);
+
+    let accent = window.global::<Theme>().get_accent();
+    let point = |label| {
+        settle(&window);
+        let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+        let component = inner.component();
+        ItemRc::new_root(component.clone())
+            .visit_descendants(|item| {
+                if item.is_visible()
+                    && item
+                        .accessible_string_property(AccessibleStringProperty::Label)
+                        .is_some_and(|text| {
+                            text.as_str() == label || text.split(',').next() == Some(label)
+                        })
+                {
+                    let pt = item.map_to_item_tree(item.geometry().center(), &component);
+                    ControlFlow::Break(slint::LogicalPosition::new(pt.x, pt.y))
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap_or_else(|| panic!("missing server {label}"))
+    };
+
+    // Drag server B directly onto the center of server A -> themed folder-target dot + tooltip.
+    let from = point("B");
+    let to = point("A");
+    let button = PointerEventButton::Left;
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: from });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: from,
+        button,
+    });
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(from.x, from.y - 8.),
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: to });
+    settle(&window);
+
+    assert_eq!(
+        window.global::<Tip>().get_text(),
+        "A",
+        "hovering a dragged server onto target server must show the target server name tooltip"
+    );
+    let inner = i_slint_core::window::WindowInner::from_pub(window.window());
+    let has_accent_dot = ItemRc::new_root(inner.component())
+        .visit_descendants(|item| {
+            if item.is_visible()
+                && let Some(rect) = item.clone().downcast::<BasicBorderRectangle>()
+            {
+                let g = item.geometry();
+                let bg = BasicBorderRectangle::FIELD_OFFSETS
+                    .background()
+                    .apply_pin(rect.as_pin_ref())
+                    .get()
+                    .color();
+                let radius = BasicBorderRectangle::FIELD_OFFSETS
+                    .border_radius()
+                    .apply_pin(rect.as_pin_ref())
+                    .get()
+                    .get();
+                if (g.width() - 12.0).abs() < 0.5
+                    && (g.height() - 12.0).abs() < 0.5
+                    && (radius - 6.0).abs() < 0.5
+                    && bg == accent
+                {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        })
+        .is_some();
+    assert!(
+        has_accent_dot,
+        "hovering directly over another server must render the theme-accent circular folder preview indicator"
+    );
+
+    // Drop B onto A -> creates a collapsed local folder holding [A, B] and persists in layout.json.
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: to,
+            button,
+        });
+    settle(&window);
+    assert_eq!(adapter.borrow().layout.local_folders.len(), 1);
+    let folder_id = adapter.borrow().layout.local_folders[0].id.clone();
+    assert_eq!(
+        adapter.borrow().layout.local_folders[0].servers,
+        vec!["A".to_string(), "B".to_string()]
+    );
+
+    let reloaded = make();
+    let mut reloaded = reloaded.borrow_mut();
+    reloaded.app.state.servers = servers.clone();
+    assert_eq!(reloaded.layout.local_folders.len(), 1);
+    let collapsed = refresh::rail_rows_with_folders(
+        &reloaded.app.state,
+        &HashMap::new(),
+        &reloaded.layout.open_folders,
+        &reloaded.layout.server_rail_order,
+        &reloaded.layout.local_folders,
+    );
+    assert_eq!(
+        collapsed
+            .iter()
+            .map(|row| (row.id.as_str(), row.folder, row.open))
+            .collect::<Vec<_>>(),
+        vec![
+            (folder_id.as_str(), true, false),
+            ("C", false, false),
+            ("discord-folder:7", true, false),
+        ]
+    );
+
+    // Drop C onto the new folder -> joins it; then drop C onto Discord folder -> promotes & moves C.
+    window.invoke_combine_server_folder("C".into(), folder_id.clone().into());
+    assert_eq!(
+        adapter.borrow().layout.local_folders[0].servers,
+        vec!["A".to_string(), "B".to_string(), "C".to_string()]
+    );
+    window.invoke_combine_server_folder("C".into(), "discord-folder:7".into());
+    assert_eq!(
+        adapter.borrow().layout.local_folders[0].servers,
+        vec!["A".to_string(), "B".to_string()]
+    );
+    assert_eq!(
+        adapter
+            .borrow()
+            .layout
+            .local_folders
+            .iter()
+            .find(|f| f.id == "discord-folder:7")
+            .unwrap()
+            .servers,
+        vec!["D".to_string(), "E".to_string(), "C".to_string()]
+    );
+
+    // Dragging B out of the 2-server local folder dissolves it cleanly, leaving A standalone.
+    window.invoke_reorder_server("B".into(), "discord-folder:7".into(), true);
+    assert!(
+        !adapter
+            .borrow()
+            .layout
+            .local_folders
+            .iter()
+            .any(|f| f.id == folder_id),
+        "removing the second-to-last server from a local folder must dissolve it"
+    );
+
+    // Right-click menu on promoted local folder offers Ungroup folder and dissolves it cleanly.
+    let (menu_rows, _) = menus::menu(&adapter.borrow(), "discord-folder:7", false);
+    assert!(
+        menu_rows.iter().any(|row| row.id == "local-folder-ungroup"),
+        "local folder menu must offer Ungroup folder"
+    );
+    menus::choose(
+        &mut adapter.borrow_mut(),
+        &window,
+        "discord-folder:7".into(),
+        false,
+        "local-folder-ungroup",
+    );
+    assert!(adapter.borrow().layout.local_folders.is_empty());
+    let final_rows = refresh::rail_rows_with_folders(
+        &adapter.borrow().app.state,
+        &HashMap::new(),
+        &adapter.borrow().layout.open_folders,
+        &adapter.borrow().layout.server_rail_order,
+        &adapter.borrow().layout.local_folders,
+    );
+    assert!(
+        final_rows.iter().all(|row| !row.folder),
+        "ungrouped folder must leave all its servers standalone: {:?}",
+        final_rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+    );
+    window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn server_header_click_does_not_leave_focus_ring_after_closing_menu() {
+    use i_slint_core::{
+        input::FocusReason,
+        items::{BasicBorderRectangle, FocusScope},
+        window::WindowInner,
+    };
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::ops::ControlFlow;
+
+    let (window, adapter, _directory) = discord_server_window();
+    window.global::<I18n>().set_ru(false);
+    adapter.borrow_mut().action(
+        &window,
+        Action::Navigate(Navigation::Server("discord:10".into())),
+    );
+    window.set_workspace(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    settle(&window);
+
+    let header = find_accessible_item(&window, "Test, server menu").expect("server header");
+    let header_ring_visible = || {
+        settle(&window);
+        let Some(header) = find_accessible_item(&window, "Test, server menu") else {
+            return false;
+        };
+        header
+            .visit_descendants(|child| {
+                if child.is_visible()
+                    && let Some(rect) = child.clone().downcast::<BasicBorderRectangle>()
+                {
+                    let border = BasicBorderRectangle::FIELD_OFFSETS
+                        .border_width()
+                        .apply_pin(rect.as_pin_ref())
+                        .get()
+                        .get();
+                    if border >= 1.5 {
+                        return ControlFlow::Break(());
+                    }
+                }
+                ControlFlow::Continue(())
+            })
+            .is_some()
+    };
+
+    let center = header.map_to_window(i_slint_core::lengths::LogicalPoint::new(
+        header.geometry().width() / 2.0,
+        header.geometry().height() / 2.0,
+    ));
+    let pos = slint::LogicalPosition::new(center.x, center.y);
+    window.global::<FocusRing>().set_keyboard(false);
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: pos });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: pos,
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+    settle(&window);
+
+    // Dismiss the header menu by clicking outside (and even if keyboard flag later toggles via Escape).
+    let outside = slint::LogicalPosition::new(600., 300.);
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: outside,
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: outside,
+            button: PointerEventButton::Left,
+        });
+    settle(&window);
+    assert!(
+        !header_ring_visible(),
+        "clicking ServerHeader and closing its menu must not leave a focus outline"
+    );
+
+    window.global::<FocusRing>().set_keyboard(true);
+    assert!(
+        !header_ring_visible(),
+        "mouse-clicked ServerHeader must not hold FocusScope focus even when keyboard mode turns on"
+    );
+
+    // Keyboard Tab focus still draws the accessibility focus ring on ServerHeader.
+    let header = find_accessible_item(&window, "Test, server menu").expect("server header");
+    let focus = header
+        .visit_descendants(|child| {
+            if child.clone().downcast::<FocusScope>().is_some() {
+                ControlFlow::Break(child.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("server header FocusScope");
+    WindowInner::from_pub(window.window()).set_focus_item(&focus, true, FocusReason::TabNavigation);
+    assert!(
+        header_ring_visible(),
+        "keyboard focus navigation must still show the focus ring on ServerHeader"
+    );
+    window.hide().unwrap();
+}
+
+#[test]
+fn system24_unread_divider_timestamp_and_sidebar_typography() {
+    use i_slint_core::{
+        item_tree::ItemRc,
+        items::{ComplexText, Path as SlintPath, SimpleText, StyledTextItem},
+        window::WindowInner,
+    };
+    use std::ops::ControlFlow;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let window = YapfastWindow::new().unwrap();
+    window.global::<I18n>().set_ru(false);
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    theme::find("system24").unwrap().theme.apply(&window);
+    window.set_workspace(true);
+    window.set_room_selected(true);
+    window.set_room_name("general".into());
+    window.set_members_available(true);
+    window.set_member_list(true);
+    window.set_rooms(ModelRc::new(VecModel::from(vec![RoomRow {
+        id: "vc".into(),
+        name: "Voice Room".into(),
+        heading: "Support".into(),
+        voice: true,
+        people: ModelRc::new(VecModel::from(vec![PersonRow {
+            id: "u1".into(),
+            name: "VoiceUser".into(),
+            initial: "V".into(),
+            connected: true,
+            ..Default::default()
+        }])),
+        ..Default::default()
+    }])));
+    window.set_roster(ModelRc::new(VecModel::from(vec![MemberRow {
+        id: "m1".into(),
+        name: "MemberOne".into(),
+        initial: "M".into(),
+        heading: "janny — 1".into(),
+        presence: "online".into(),
+        ..Default::default()
+    }])));
+    window.set_messages(ModelRc::new(VecModel::from(vec![MessageRow {
+        id: "msg1".into(),
+        item: "msg1".into(),
+        author: "refact0r".into(),
+        initial: "R".into(),
+        body: "for theme reasons".into(),
+        time: "4:21 PM".into(),
+        styled: slint::StyledText::from_plain_text("for theme reasons"),
+        author_styled: slint::StyledText::from_plain_text("refact0r"),
+        time_styled: slint::StyledText::from_plain_text("4:21 PM"),
+        first: true,
+        unread_start: true,
+        ..Default::default()
+    }])));
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    settle(&window);
+
+    let component = WindowInner::from_pub(window.window()).component();
+    let expected_pink = slint::Color::from_rgb_u8(0xe0, 0x82, 0xa1);
+    let mut found_pink_new_path = false;
+    let mut found_time_size = None;
+    let mut found_body_size = None;
+    let mut found_member_size = None;
+    let mut found_member_heading = None;
+    let mut found_category_heading = None;
+    let mut found_voice_person_size = None;
+
+    ItemRc::new_root(component).visit_descendants(|item| {
+        if !item.is_visible() {
+            return ControlFlow::<()>::Continue(());
+        }
+        if let Some(path) = item.clone().downcast::<SlintPath>() {
+            let fill = SlintPath::FIELD_OFFSETS
+                .fill()
+                .apply_pin(path.as_pin_ref())
+                .get()
+                .color();
+            if fill == expected_pink {
+                found_pink_new_path = true;
+            }
+        }
+        if let Some(st) = item.clone().downcast::<StyledTextItem>() {
+            let raw = format!("{:?}", st.as_pin_ref().text());
+            let sz = StyledTextItem::FIELD_OFFSETS
+                .default_font_size()
+                .apply_pin(st.as_pin_ref())
+                .get()
+                .get();
+            if raw.contains("4:21 PM") {
+                found_time_size = Some(sz);
+            } else if raw.contains("for theme reasons") {
+                found_body_size = Some(sz);
+            }
+        }
+        let mut check_text = |text: &str, sz: f32, wt: i32| {
+            if text == "MemberOne" {
+                found_member_size = Some(sz);
+            } else if text == "janny — 1" {
+                found_member_heading = Some((sz, wt));
+            } else if text == "Support" {
+                found_category_heading = Some((sz, wt));
+            } else if text == "VoiceUser" {
+                found_voice_person_size = Some(sz);
+            }
+        };
+        if let Some(t) = item.clone().downcast::<SimpleText>() {
+            let text = SimpleText::FIELD_OFFSETS
+                .text()
+                .apply_pin(t.as_pin_ref())
+                .get();
+            let sz = SimpleText::FIELD_OFFSETS
+                .font_size()
+                .apply_pin(t.as_pin_ref())
+                .get()
+                .get();
+            let wt = SimpleText::FIELD_OFFSETS
+                .font_weight()
+                .apply_pin(t.as_pin_ref())
+                .get();
+            check_text(text.as_str(), sz, wt);
+        } else if let Some(t) = item.clone().downcast::<ComplexText>() {
+            let text = ComplexText::FIELD_OFFSETS
+                .text()
+                .apply_pin(t.as_pin_ref())
+                .get();
+            let sz = ComplexText::FIELD_OFFSETS
+                .font_size()
+                .apply_pin(t.as_pin_ref())
+                .get()
+                .get();
+            let wt = ComplexText::FIELD_OFFSETS
+                .font_weight()
+                .apply_pin(t.as_pin_ref())
+                .get();
+            check_text(text.as_str(), sz, wt);
+        }
+        ControlFlow::Continue(())
+    });
+
+    assert!(
+        found_pink_new_path,
+        "system24 NEW unread divider must use the rose-pink #e082a1 fill"
+    );
+    assert!(
+        found_time_size.is_some_and(|sz| sz >= 12.0),
+        "system24 message timestamp should be >= 12px, got {found_time_size:?}"
+    );
+    assert_eq!(
+        found_body_size,
+        Some(window.get_message_font_size()),
+        "message body text font size must stay unchanged"
+    );
+    assert_eq!(
+        found_member_size,
+        Some(14.0),
+        "system24 member names should be 14px"
+    );
+    assert_eq!(
+        found_member_heading,
+        Some((13.0, 400)),
+        "system24 member group headings should be 13px regular (weight 400)"
+    );
+    assert_eq!(
+        found_category_heading,
+        Some((12.5, 400)),
+        "system24 category headings should be 12.5px regular (weight 400)"
+    );
+    assert_eq!(
+        found_voice_person_size,
+        Some(13.0),
+        "system24 voice participant names should be 13px"
+    );
+    window.hide().unwrap();
+}
+
+#[test]
+fn full_profile_always_uses_split_tabs_and_avatar_opens_fullscreen_viewer() {
+    use i_slint_core::{
+        item_tree::ItemRc,
+        items::{ComplexText, SimpleText},
+        window::WindowInner,
+    };
+    use std::ops::ControlFlow;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = YapfastWindow::new().unwrap();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.global::<I18n>().set_ru(false);
+    window.set_workspace(true);
+
+    let raw_avatar = "https://cdn.discordapp.com/avatars/88/static123.png?size=128";
+    let expected_url = "https://cdn.discordapp.com/avatars/88/static123.png?size=1024";
+    let preview = Arc::new(yapfast_core::chat::Picture {
+        width: 128,
+        height: 128,
+        rgba: yapfast_core::chat::Pixels::new(128, 128, vec![255; 128 * 128 * 4]),
+        animation: None,
+    });
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app
+            .state
+            .pictures
+            .insert(raw_avatar.into(), preview.clone());
+        // Profile with NO board widgets and NO wishlist must still render the two-column
+        // modern profile layout (showing the right-side Activity tab).
+        ad.app.state.profile = Some(yapfast_core::application::ProfileView {
+            profile: yapfast_core::chat::Profile {
+                id: "88".into(),
+                name: "Bless".into(),
+                avatar: Some(raw_avatar.into()),
+                ..Default::default()
+            },
+            large: true,
+            ..Default::default()
+        });
+        ad.refresh(&window);
+    }
+
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    settle(&window);
+
+    let component = WindowInner::from_pub(window.window()).component();
+    let mut found_activity_tab = false;
+    ItemRc::new_root(component).visit_descendants(|item| {
+        if !item.is_visible() {
+            return ControlFlow::<()>::Continue(());
+        }
+        if let Some(t) = item.clone().downcast::<SimpleText>()
+            && SimpleText::FIELD_OFFSETS
+                .text()
+                .apply_pin(t.as_pin_ref())
+                .get()
+                == "Current activity"
+        {
+            found_activity_tab = true;
+        } else if let Some(t) = item.clone().downcast::<ComplexText>()
+            && ComplexText::FIELD_OFFSETS
+                .text()
+                .apply_pin(t.as_pin_ref())
+                .get()
+                == "Current activity"
+        {
+            found_activity_tab = true;
+        }
+        ControlFlow::Continue(())
+    });
+    assert!(
+        found_activity_tab,
+        "full profile without board/wishlist must still render the two-column ProfileTabs pane"
+    );
+
+    // Clicking the profile avatar opens the fullscreen ImageViewer with upgraded 1024px URL.
+    let avatar_btn = find_accessible_item(&window, "View avatar")
+        .expect("full profile avatar must expose clickable View avatar button");
+    let center = avatar_btn.map_to_window(i_slint_core::lengths::LogicalPoint::new(
+        avatar_btn.geometry().width() / 2.0,
+        avatar_btn.geometry().height() / 2.0,
+    ));
+    let pos = slint::LogicalPosition::new(center.x, center.y);
+    window
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: pos,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    window
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: pos,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    settle(&window);
+
+    assert!(window.get_viewer_open());
+    assert_eq!(window.get_viewer_name(), "Bless.png");
+    assert!(window.get_viewer_width() >= 512);
+    assert_eq!(window.get_viewer_height(), window.get_viewer_width());
+    assert_eq!(
+        window.invoke_attachment_link(window.get_viewer_item(), window.get_viewer_index()),
+        expected_url
+    );
+
+    // Closing the image viewer keeps the profile modal open underneath.
+    window.invoke_close_image();
+    settle(&window);
+    assert!(!window.get_viewer_open());
+    assert!(window.get_profile_open());
+    assert!(window.get_profile_large());
+    window.hide().unwrap();
 }

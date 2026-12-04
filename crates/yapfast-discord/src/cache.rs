@@ -162,6 +162,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// Cache and token tests both change the process-wide cache path and account.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Keeps the account in `file` from now on, and the rest beside it.
 pub fn keep_in(file: PathBuf) {
     *lock(&FILE) = Some(file);
@@ -705,10 +709,16 @@ pub(crate) fn load(token: &str, key: Option<Key>) -> Loaded {
 /// are this one's from now on. Only the login's hash at the start of each
 /// is written, in place, since the new one is as long. It writes to disk,
 /// so the async side calls it off its threads.
-pub(crate) fn relogin(token: &str) {
+pub(crate) fn relogin(previous: &str, token: &str) {
     let login = hash(token);
-    let Some(earlier) = lock(&LOGIN).replace(login.clone()) else {
-        return;
+    let earlier = {
+        let mut current = lock(&LOGIN);
+        if current.as_deref() != Some(hash(previous).as_str()) {
+            return;
+        }
+        current
+            .replace(login.clone())
+            .expect("matched the previous login")
     };
     let kept = [messages_directory(), profiles_directory(), previews()]
         .into_iter()
@@ -1330,8 +1340,6 @@ mod tests {
 
     const KEY: Key = [1; 32];
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
     // Serialized because the cache path, login and encryption key are process globals.
     #[test]
     fn keeps_the_account_messages_and_pictures_for_their_login() {
@@ -1358,6 +1366,7 @@ mod tests {
                 has_email: true,
                 nsfw_allowed: false,
                 nsfw_commands_in_dms: false,
+                ..Default::default()
             }),
             servers: vec![MarkedServer::marked(
                 Server {
@@ -1516,7 +1525,7 @@ mod tests {
         });
 
         // Discord refreshed the login: what's kept is the new one's.
-        relogin("refreshed");
+        relogin("token", "refreshed");
         assert_eq!(
             load("refreshed", Some(KEY)).snapshot.servers[0].name,
             "Server"

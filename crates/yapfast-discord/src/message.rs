@@ -197,6 +197,31 @@ pub struct Message {
     /// preserved before `id`/`channel_id` are rewritten to the thread's stub message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starter_target: Option<Box<(String, String)>>,
+    /// A Discord Rich Presence game/activity invite (`activity` + `application`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_invite: Option<Box<GameInvite>>,
+}
+
+/// Kind of Discord message activity invite (`message.activity.type`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ActivityType {
+    #[default]
+    Join,
+    Spectate,
+    Listen,
+    JoinRequest,
+}
+
+/// A Discord game/activity invite carried on a message (`activity` + `application`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GameInvite {
+    pub kind: ActivityType,
+    pub party_id: Option<String>,
+    pub application_id: String,
+    pub name: String,
+    pub icon_url: Option<String>,
+    pub cover_url: Option<String>,
+    pub description: Option<String>,
 }
 
 /// The interaction an app's message answers, from its
@@ -1065,8 +1090,11 @@ pub fn parse(value: &Value) -> Option<Message> {
         embeds: embeds.embeds,
         components: components.cards,
         reactions,
-        // A poll's question and answers stay as they were sent.
-        editable: matches!(kind, DEFAULT | REPLY) && !forwarded && value["poll"].is_null(),
+        // A poll's question and answers stay as they were sent; game invites can't be edited.
+        editable: matches!(kind, DEFAULT | REPLY)
+            && !forwarded
+            && value["poll"].is_null()
+            && value["activity"].is_null(),
         mentions: ids(&value["mentions"], |user| user["id"].as_str()),
         mention_roles: ids(&value["mention_roles"], Value::as_str),
         mention_everyone: value["mention_everyone"].as_bool().unwrap_or(false),
@@ -1107,7 +1135,83 @@ pub fn parse(value: &Value) -> Option<Message> {
         ephemeral: value["flags"].as_u64().unwrap_or_default() & EPHEMERAL != 0,
         loading: value["flags"].as_u64().unwrap_or_default() & LOADING != 0,
         starter_target: None,
+        game_invite: parse_game_invite(shown, value),
     })
+}
+
+fn parse_game_invite(shown: &Value, root: &Value) -> Option<Box<GameInvite>> {
+    let activity = if shown["activity"].is_object() {
+        &shown["activity"]
+    } else if root["activity"].is_object() {
+        &root["activity"]
+    } else {
+        return None;
+    };
+    let kind = match activity["type"].as_u64()? {
+        1 => ActivityType::Join,
+        2 => ActivityType::Spectate,
+        3 => ActivityType::Listen,
+        5 => ActivityType::JoinRequest,
+        _ => return None,
+    };
+    let party_id = activity["party_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let app = if shown["application"].is_object() {
+        &shown["application"]
+    } else if root["application"].is_object() {
+        &root["application"]
+    } else {
+        &Value::Null
+    };
+    let application_id = app["id"]
+        .as_str()
+        .or_else(|| shown["application_id"].as_str())
+        .or_else(|| root["application_id"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let name = app["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Game")
+        .to_owned();
+    let plain =
+        |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    let icon_url = app["icon"]
+        .as_str()
+        .filter(|icon| plain(&application_id) && plain(icon))
+        .map(|icon| {
+            format!(
+                "{}/app-icons/{application_id}/{icon}.png?size=128",
+                ready::cdn()
+            )
+        });
+    let cover_url = app["cover_image"]
+        .as_str()
+        .filter(|cover| plain(&application_id) && plain(cover))
+        .map(|cover| {
+            format!(
+                "{}/app-icons/{application_id}/{cover}.png?size=512",
+                ready::cdn()
+            )
+        });
+    let description = app["description"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(Box::new(GameInvite {
+        kind,
+        party_id,
+        application_id,
+        name,
+        icon_url,
+        cover_url,
+        description,
+    }))
 }
 
 /// The message an app's answer to a message command, a button or a menu
@@ -1342,6 +1446,7 @@ fn has_message_payload(value: &Value) -> bool {
         || value["attachments"]
             .as_array()
             .is_some_and(|a| !a.is_empty())
+        || value["activity"].is_object()
 }
 
 /// Whether a user object is one of Discord's own accounts: the official Discord

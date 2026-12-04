@@ -1,6 +1,6 @@
 import { ClientStyle } from "yapfast/style.slint";
 import { ScrollView, ListView } from "scrollview.slint";
-import { Theme, ThemeStyle, TuiHeaderBar, Middle, Label, Tip, BadgeTip, Popup, Looks, I18n } from "theme.slint";
+import { Theme, ThemeStyle, Middle, Label, Tip, BadgeTip, Popup, Looks, I18n } from "theme.slint";
 import { ActionButton, IconButton, Avatar, Nameplate, StatusText, StyledName, NameStyleRow, EffectLayer, ProfileEffect, PictureStore, Picture, Motion, TextField, ServerTagChip, TipIcon } from "controls.slint";
 import { StatusDot } from "rail.slint";
 import { BotTag } from "messages.slint";
@@ -145,24 +145,20 @@ export component MemberPanel inherits Rectangle {
         triggered => { root.activity-clock(); }
     }
     VerticalLayout {
-        if root.island && !ThemeStyle.full-width-header: Rectangle {
+        padding: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
+        padding-top: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width + 8px : 0px;
+        if root.island && !ThemeStyle.full-width-header && !ThemeStyle.tui-chrome: Rectangle {
             height: ThemeStyle.header-height > 0px ? ThemeStyle.header-height : ClientStyle.header-height;
             background: ThemeStyle.header-style == 1 ? Theme.sunken
                 : ThemeStyle.header-style == 2 ? Theme.raised
                 : ThemeStyle.header-style == 3 ? Theme.sidebar : transparent;
-            if ThemeStyle.tui-chrome: TuiHeaderBar {
-                x: 0px; y: 0px; width: parent.width; z: 2;
-                label: I18n.t("> ROSTER", "> СПИСОК"); meta: "[" + root.rows.length + "]";
-            }
             HorizontalLayout {
-                y: ThemeStyle.tui-chrome ? 18px : 0px;
-                height: ThemeStyle.tui-chrome ? max(0px, parent.height - 18px) : parent.height;
                 padding-left: 16px; padding-right: 16px; spacing: 8px;
                 Text {
                     text: I18n.t("Members", "Участники");
                     color: ThemeStyle.accent-headings ? Theme.accent : Theme.text;
                     font-family: ThemeStyle.font-family;
-                    font-size: ThemeStyle.tui-chrome ? 13px : 15px; font-weight: 700;
+                    font-size: 15px; font-weight: 700;
                     vertical-alignment: center;
                 }
                 Rectangle { horizontal-stretch: 1; }
@@ -189,25 +185,26 @@ export component MemberPanel inherits Rectangle {
                 background: ClientStyle.enabled ? Theme.outline-chat : Theme.edge;
             }
         }
-        if !(root.island && !ThemeStyle.full-width-header) && root.show-member-count && root.member-total > 0: VerticalLayout {
+        if (!(root.island && !ThemeStyle.full-width-header) || ThemeStyle.tui-chrome) && root.show-member-count && root.member-total > 0: VerticalLayout {
             padding-left: 8px; padding-right: 8px; padding-top: 8px; padding-bottom: 2px;
             Rectangle {
                 height: 34px;
-                border-radius: ThemeStyle.activity-radius == 0px ? ThemeStyle.button-radius : ThemeStyle.activity-radius;
-                border-width: max(1px, ThemeStyle.border-width);
+                border-radius: ThemeStyle.tui-chrome ? 0px : ThemeStyle.activity-radius == 0px ? ThemeStyle.button-radius : ThemeStyle.activity-radius;
+                border-width: ThemeStyle.tui-chrome ? 1px : max(1px, ThemeStyle.border-width);
                 border-color: Theme.line;
-                background: ThemeStyle.night-chrome ? Theme.sunken : Theme.raised.with-alpha(0.65);
+                background: ThemeStyle.tui-chrome || ThemeStyle.night-chrome ? Theme.sunken : Theme.raised.with-alpha(0.65);
                 HorizontalLayout {
                     padding-left: 10px; padding-right: 10px; spacing: 8px;
-                    Middle { Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.live; } }
+                    Middle { Rectangle { width: 7px; height: 7px; border-radius: ThemeStyle.tui-chrome ? 0px : 3.5px; background: Theme.live; } }
                     Text {
                         text: root.member-online + I18n.t(" online", " в сети");
-                        color: Theme.text; font-size: 12px; font-weight: 600; vertical-alignment: center;
+                        color: Theme.text; font-family: ThemeStyle.font-family; font-size: 12px; font-weight: ThemeStyle.tui-chrome ? 500 : 600; letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px; vertical-alignment: center;
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Text {
                         text: root.member-total + " " + I18n.plural(root.member-total, "member", "members", "участник", "участника", "участников");
-                        color: Theme.muted; font-size: 12px; font-weight: 600; vertical-alignment: center;
+                        accessible-role: text; accessible-label: self.text;
+                        color: Theme.muted; font-family: ThemeStyle.font-family; font-size: 12px; font-weight: ThemeStyle.tui-chrome ? 500 : 600; letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px; vertical-alignment: center;
                     }
                 }
             }
@@ -361,35 +358,36 @@ export component MemberPanel inherits Rectangle {
                     }
                 }
                 if member.heading != "" && !ThemeStyle.night-chrome: HorizontalLayout {
-                    padding-left: 8px; padding-top: 20px; padding-bottom: 4px; height: 42px; spacing: 8px;
-                    if member.group-icon != "": Middle { RoleIcon { url: member.group-icon; size: 20px; } }
+                    padding-left: 8px; padding-top: ThemeStyle.tui-chrome ? 12px : 20px; padding-bottom: 4px; height: ThemeStyle.tui-chrome ? 34px : 42px; spacing: ThemeStyle.tui-chrome ? 6px : 8px;
+                    if member.group-icon != "": Middle { RoleIcon { url: member.group-icon; size: ThemeStyle.tui-chrome ? 16px : 20px; } }
                     Text {
-                        text: ThemeStyle.tui-chrome ? "> " + member.heading.to-uppercase() : member.heading;
+                        text: member.heading;
                         accessible-label: member.heading;
-                        color: ThemeStyle.accent-headings ? Theme.link : ThemeStyle.tui-chrome ? Theme.accent : Theme.muted;
-                        font-family: ThemeStyle.tui-chrome ? "Consolas" : ThemeStyle.font-family;
-                        font-size: ThemeStyle.tui-chrome ? 11px : 12px;
-                        font-weight: ThemeStyle.tui-chrome ? 700 : 600;
-                        letter-spacing: ThemeStyle.tui-chrome ? 0.5px : 0px;
+                        color: ThemeStyle.accent-headings ? Theme.link : Theme.muted;
+                        font-family: ThemeStyle.font-family;
+                        font-size: ThemeStyle.tui-chrome ? 13px : 12px;
+                        font-weight: ThemeStyle.tui-chrome ? 400 : 600;
+                        letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
                         vertical-alignment: center;
                     }
                 }
                 member-row := Rectangle {
-                  property <length> hover-shift: Popup.hover-shift(member-pointer.has-hover);
-                  animate hover-shift { duration: member-pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out; }
-                  height: 42px; border-radius: ThemeStyle.tui-chrome ? 0px : 8px;
-                  background: member.id == root.selected ? Theme.active : member-pointer.has-hover ? Theme.hover : transparent;
+                  property <bool> hovered: member-pointer.has-hover && !Tip.wheel-scrolling;
+                  property <length> hover-shift: Popup.hover-shift(member-row.hovered);
+                  animate hover-shift { duration: member-row.hovered ? Popup.nudge-enter : Popup.nudge-exit; easing: ease-out; }
+                  height: ThemeStyle.tui-chrome ? 40px : 42px; border-radius: ThemeStyle.tui-chrome ? 0px : 8px;
+                  background: member.id == root.selected ? Theme.active : member-row.hovered ? Theme.hover : transparent;
                   if Popup.hover-accent-sweep(true): Rectangle {
                       x: 0px; y: (parent.height - self.height) / 2; width: 3px;
-                      height: Popup.hover-accent-sweep(member-pointer.has-hover) ? parent.height - 10px : 0px;
+                      height: Popup.hover-accent-sweep(member-row.hovered) ? parent.height - 10px : 0px;
                       border-radius: 1.5px; background: Theme.accent;
-                      animate height { duration: member-pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+                      animate height { duration: member-row.hovered ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
                   }
                   if member.nameplate-url != "": Nameplate {
                       radius: 8px; picture-url: member.nameplate-url; palette: Theme.dark ? member.nameplate-color : member.nameplate-light;
-                      hovered: member-pointer.has-hover; selected: member.id == root.selected;
-                      animate: member-pointer.has-hover;
-                      ground: member.id == root.selected ? Theme.active : member-pointer.has-hover ? Theme.hover : Theme.sidebar;
+                      hovered: member-row.hovered; selected: member.id == root.selected;
+                      animate: member-row.hovered;
+                      ground: member.id == root.selected ? Theme.active : member-row.hovered ? Theme.hover : Theme.sidebar;
                       content-width: min(text-column.preferred-width, text-column.width);
                       opacity: member.presence == "offline" ? 0.5 : 1;
                   }
@@ -406,7 +404,7 @@ export component MemberPanel inherits Rectangle {
                     }
                   }
                   HorizontalLayout {
-                    padding-left: 8px; padding-right: member.nameplate-url != "" ? 12px : 8px; spacing: 12px;
+                    padding-left: 8px; padding-right: member.nameplate-url != "" ? 12px : 8px; spacing: ThemeStyle.tui-chrome ? 10px : 12px;
                     // Offline Discord members are faded, as in Discord.
                     Middle {
                         Rectangle {
@@ -421,11 +419,11 @@ export component MemberPanel inherits Rectangle {
                             padding-left: member-row.hover-shift;
                             alignment: start; spacing: 4px;
                             if member.name-style.length == 0: Text {
-                                text: member.name; color: member.has-color ? member.color : Theme.secondary; font-size: 16px; font-weight: 500; overflow: elide;
+                                text: member.name; color: member.has-color ? member.color : Theme.secondary; font-size: ThemeStyle.tui-chrome ? 14px : 16px; font-weight: 500; letter-spacing: ThemeStyle.tui-chrome ? -0.4px : 0px; overflow: elide;
                                 opacity: member.presence == "offline" ? 0.5 : 1;
                             }
                             if member.name-style.length > 0: StyledName {
-                                text: member.name; styles: member.name-style; ink: member.has-color ? member.color : Theme.secondary; font-size: 16px; font-weight: 500;
+                                text: member.name; styles: member.name-style; ink: member.has-color ? member.color : Theme.secondary; font-size: ThemeStyle.tui-chrome ? 14px : 16px; font-weight: 500; letter-spacing: ThemeStyle.tui-chrome ? -0.4px : 0px;
                                 opacity: member.presence == "offline" ? 0.5 : 1;
                             }
                             if member.role-icon != "": Middle {
@@ -457,7 +455,7 @@ export component MemberPanel inherits Rectangle {
                             }
                         }
                         if member.activity != "" || member.activity-emoji != "": StatusText {
-                            text: member.activity; emoji-url: member.activity-emoji; font-size: 12px;
+                            text: member.activity; emoji-url: member.activity-emoji; font-size: ThemeStyle.tui-chrome ? 11.5px : 12px;
                             icon: member.activity-icon; accent-music-icon: true; bullet: member.activity-bullet;
                             opacity: member.presence == "offline" ? 0.5 : 1;
                         }
@@ -512,9 +510,63 @@ export global ActivityClock {
 export struct ProfileBadgeRow { icon: string, description: string, link: string, kind: string, title: string, progress: string, picture: string }
 
 /// An account on another service on a profile, such as Steam: the service,
-/// its name for the account, where it opens ("" when it doesn't), when the
-/// account was made ("" when unknown), and whether the service verified it.
-export struct ProfileConnectionRow { kind: string, name: string, url: string, since: string, verified: bool }
+/// its mapped icon id and display label, tooltip text, account name, where it
+/// opens ("" when it doesn't), when the account was made ("" when unknown), and
+/// whether the service verified it.
+export struct ProfileConnectionRow {
+    kind: string,
+    service-kind: int,
+    service-label: string,
+    tip: string,
+    name: string,
+    url: string,
+    since: string,
+    verified: bool,
+}
+
+component ConnectionIcon inherits Rectangle {
+    in property <int> kind;
+    property <bool> monochrome: root.kind == 0 || root.kind == 1 || root.kind == 5 || root.kind == 6
+        || root.kind == 14 || root.kind == 19 || root.kind == 20 || root.kind == 24;
+    width: 16px;
+    height: 16px;
+    if root.monochrome: Image {
+        width: 16px;
+        height: 16px;
+        image-fit: contain;
+        source: root.kind == 1 ? @image-url("icons/connections/steam.svg")
+            : root.kind == 5 ? @image-url("icons/connections/github.svg")
+            : root.kind == 6 ? @image-url("icons/connections/x.svg")
+            : root.kind == 14 ? @image-url("icons/connections/epicgames.svg")
+            : root.kind == 19 ? @image-url("icons/connections/roblox.svg")
+            : root.kind == 20 ? @image-url("icons/connections/bungie.svg")
+            : root.kind == 24 ? @image-url("icons/connections/domain.svg")
+            : @image-url("icons/link.svg");
+        colorize: root.kind == 0 || root.kind == 24 ? Theme.secondary : Theme.text;
+    }
+    if !root.monochrome: Image {
+        width: 16px;
+        height: 16px;
+        image-fit: contain;
+        source: root.kind == 2 ? @image-url("icons/connections/spotify.svg")
+            : root.kind == 3 ? @image-url("icons/connections/youtube.svg")
+            : root.kind == 4 ? @image-url("icons/connections/twitch.svg")
+            : root.kind == 7 ? @image-url("icons/connections/reddit.svg")
+            : root.kind == 8 ? @image-url("icons/connections/tiktok.svg")
+            : root.kind == 9 ? @image-url("icons/connections/instagram.svg")
+            : root.kind == 10 ? @image-url("icons/connections/facebook.svg")
+            : root.kind == 11 ? @image-url("icons/connections/xbox.svg")
+            : root.kind == 12 ? @image-url("icons/connections/playstation.svg")
+            : root.kind == 13 ? @image-url("icons/connections/battlenet.svg")
+            : root.kind == 15 ? @image-url("icons/connections/riotgames.svg")
+            : root.kind == 16 ? @image-url("icons/connections/leagueoflegends.svg")
+            : root.kind == 17 ? @image-url("icons/connections/soundcloud.svg")
+            : root.kind == 18 ? @image-url("icons/connections/bluesky.svg")
+            : root.kind == 21 ? @image-url("icons/connections/crunchyroll.svg")
+            : root.kind == 22 ? @image-url("icons/connections/paypal.svg")
+            : @image-url("icons/connections/ebay.svg");
+    }
+}
 
 /// A game on a widget, with the address of its picture.
 export struct ProfileGameRow { name: string, initial: string, icon: string, comment: string }
@@ -678,11 +730,11 @@ export component ProfileTitle inherits Text {
 }
 
 export component ProfileHeading inherits Text {
-    color: ThemeStyle.night-chrome || ThemeStyle.tui-chrome ? Theme.accent : Theme.muted;
-    font-family: ThemeStyle.tui-chrome ? "Consolas" : ThemeStyle.font-family;
+    color: ThemeStyle.night-chrome ? Theme.accent : Theme.muted;
+    font-family: ThemeStyle.font-family;
     font-size: ThemeStyle.tui-chrome ? 11px : 12px;
-    font-weight: ThemeStyle.tui-chrome ? 700 : 600;
-    letter-spacing: ThemeStyle.tui-chrome ? 0.6px : 0px;
+    font-weight: 600;
+    letter-spacing: ThemeStyle.tui-chrome ? 0.3px : 0px;
 }
 
 export global ProfileTheme {
@@ -1239,6 +1291,7 @@ export component ProfileCard inherits Rectangle {
     /// having no room above it.
     in property <bool> show-frame: true;
     callback enlarge;
+    callback view-avatar;
     callback close;
     callback open-link(string);
     callback befriend;
@@ -1368,7 +1421,7 @@ export component ProfileCard inherits Rectangle {
                         Avatar {
                             opacity: root.part(0.12, 2);
                             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                            size: 76px; initial: root.data.initial; tint: root.data.tint; picture: root.data.picture;
+                            size: 76px; corner: self.size / 2; initial: root.data.initial; tint: root.data.tint; picture: root.data.picture;
                             decoration-url: root.data.decoration-url; animate: true;
                         }
                         Rectangle {
@@ -1471,12 +1524,27 @@ export component ProfileCard inherits Rectangle {
                         Rectangle {
                             opacity: root.part(0.12, 2);
                             x: root.pad - 6px; y: root.banner-height - root.avatar-size / 2 - 6px;
-                            width: root.avatar-size + 12px; height: self.width; border-radius: self.width / 2;
+                            width: root.avatar-size + 12px; height: self.width;
+                            border-radius: self.width / 2;
                             background: root.ground;
-                            Avatar { size: root.avatar-size; initial: root.data.initial; tint: root.data.tint; picture: root.data.picture; decoration-url: root.data.decoration-url; animate: true; }
+                            Avatar { size: root.avatar-size; corner: self.size / 2; initial: root.data.initial; tint: root.data.tint; picture: root.data.picture; decoration-url: root.data.decoration-url; animate: true; }
+                            if root.large && !root.preview && root.data.picture.width > 0: Rectangle {
+                                x: 6px; y: 6px; width: root.avatar-size; height: self.width;
+                                border-radius: self.width / 2;
+                                background: avatar-view-touch.has-hover ? #0000004d : transparent;
+                                animate background { duration: Theme.quick; }
+                                avatar-view-touch := TouchArea {
+                                    mouse-cursor: MouseCursor.pointer;
+                                    accessible-role: button;
+                                    accessible-label: I18n.t("View avatar", "Открыть аватар");
+                                    accessible-action-default => { root.view-avatar(); }
+                                    clicked => { root.view-avatar(); }
+                                }
+                            }
                             if root.data.presence != "" && root.data.presence != "offline": StatusDot {
-                                x: parent.width - self.width - (root.large ? 14px : 10px); y: parent.height - self.height - (root.large ? 14px : 10px);
-                                presence: root.data.presence; ring: root.ground;
+                                x: parent.width - self.width - (root.large ? 14px : 10px);
+                                y: parent.height - self.height - (root.large ? 14px : 10px);
+                                presence: root.data.presence; ring: root.ground; round: true;
                             }
                             // The picture opens the full profile.
                             if !root.large && !root.preview: TouchArea {
@@ -1934,21 +2002,63 @@ export component ProfileCard inherits Rectangle {
                                 }
                             }
                         }
-                        if root.full && root.data.connections.length > 0: HorizontalLayout {
-                            spacing: 6px; alignment: start;
-                            for connection in root.data.connections: Rectangle {
-                                height: 24px; border-radius: 12px; background: Theme.overlay.with-alpha(0.06);
-                                width: connection-body.preferred-width;
+                        if root.full && root.data.connections.length > 0: conn-grid := Rectangle {
+                            property <int> cols: self.width < 220px ? 1 : 2;
+                            property <length> gap: 6px;
+                            property <length> cell-h: 32px;
+                            property <length> cell-w: max(0px, (self.width - (self.cols - 1) * self.gap) / self.cols);
+                            property <int> rows: max(1, ceil(root.data.connections.length / self.cols));
+                            height: self.rows * self.cell-h + (self.rows - 1) * self.gap;
+                            for connection[index] in root.data.connections: Rectangle {
+                                x: mod(index, conn-grid.cols) * (conn-grid.cell-w + conn-grid.gap);
+                                y: floor(index / conn-grid.cols) * (conn-grid.cell-h + conn-grid.gap);
+                                width: conn-grid.cell-w;
+                                height: conn-grid.cell-h;
+                                border-radius: ThemeStyle.button-radius;
+                                background: root.themed
+                                    ? Theme.overlay.with-alpha(conn-touch.has-hover ? 0.14 : 0.07)
+                                    : conn-touch.has-hover ? Theme.hover : Theme.overlay.with-alpha(0.05);
+                                border-width: 1px;
+                                border-color: conn-touch.has-hover && connection.url != ""
+                                    ? Theme.accent.with-alpha(0.55)
+                                    : Theme.line;
+                                animate background, border-color { duration: Theme.quick; }
                                 accessible-role: button;
-                                accessible-label: connection.name + I18n.t(" on ", " в ") + connection.kind;
+                                accessible-label: connection.name + I18n.t(" on ", " в ") + (connection.service-label != "" ? connection.service-label : connection.kind);
                                 accessible-action-default => { if connection.url != "" { root.open-link(connection.url); } }
-                                connection-body := HorizontalLayout {
-                                    padding-left: 8px; padding-right: 8px; spacing: 6px; alignment: center;
-                                    Middle { Image { source: @image-url("icons/link.svg"); width: 14px; height: 14px; colorize: Theme.secondary; } }
-                                    Text { text: connection.name; color: Theme.text; font-size: 12px; font-weight: 500; vertical-alignment: center; }
-                                    if connection.verified: Middle { Image { source: @image-url("icons/check.svg"); width: 12px; height: 12px; colorize: Theme.secondary; } }
+                                HorizontalLayout {
+                                    padding-left: 8px; padding-right: 7px; spacing: 6px;
+                                    Middle { ConnectionIcon { kind: connection.service-kind; } }
+                                    Text {
+                                        horizontal-stretch: 1; min-width: 0px;
+                                        text: connection.name; color: Theme.text;
+                                        font-size: 12px; font-weight: 600;
+                                        vertical-alignment: center; overflow: elide;
+                                    }
+                                    if connection.verified: Middle {
+                                        Image { source: @image-url("icons/check.svg"); width: 12px; height: 12px; colorize: Theme.muted; }
+                                    }
+                                    if connection.url != "": Middle {
+                                        Image {
+                                            source: @image-url("icons/external-link.svg"); width: 11px; height: 11px;
+                                            colorize: conn-touch.has-hover ? Theme.text : Theme.faint;
+                                        }
+                                    }
                                 }
-                                if connection.url != "": TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.open-link(connection.url); } }
+                                conn-touch := TouchArea {
+                                    mouse-cursor: connection.url != "" ? MouseCursor.pointer : MouseCursor.default;
+                                    clicked => { if connection.url != "" { root.open-link(connection.url); } }
+                                    changed has-hover => {
+                                        if self.has-hover && connection.tip != "" {
+                                            Tip.text = connection.tip;
+                                            Tip.side = 0;
+                                            Tip.x = self.absolute-position.x + self.width / 2;
+                                            Tip.y = self.absolute-position.y;
+                                        } else if Tip.text == connection.tip {
+                                            Tip.text = "";
+                                        }
+                                    }
+                                }
                             }
                         }
                         if root.full && root.data.servers.length > 0: VerticalLayout {

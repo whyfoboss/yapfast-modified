@@ -55,6 +55,10 @@ struct yapfast_hevc *yapfast_hevc_new(unsigned threads) {
     return NULL;
   }
   decoder->context->thread_count = (int)threads;
+  /* Use slice/WPP threading only (no FF_THREAD_FRAME) so every packet decodes
+   * with single-frame latency like av1.c's max_frame_delay=1, avoiding frame
+   * buffering bursts that cause drain_hevc_frames to discard pictures. */
+  decoder->context->thread_type = FF_THREAD_SLICE;
   decoder->context->max_pixels = (int64_t)MAX_SIDE * MAX_SIDE;
   /* Emit only intact pictures so missing references trigger clean IDR recovery
    * rather than painting error-concealed noise. */

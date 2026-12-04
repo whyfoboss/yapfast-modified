@@ -229,16 +229,41 @@ pub struct Connection {
 /// A connected account's page on its service, where Discord's client links
 /// one.
 fn connection_url(kind: &str, id: &str, name: &str) -> Option<String> {
-    Some(match kind {
-        "steam" => format!("https://steamcommunity.com/profiles/{id}"),
-        "twitch" => format!("https://twitch.tv/{name}"),
-        "github" => format!("https://github.com/{name}"),
-        "youtube" => format!("https://www.youtube.com/channel/{id}"),
-        "twitter" | "x" => format!("https://twitter.com/{name}"),
-        "reddit" => format!("https://reddit.com/u/{name}"),
-        "spotify" => format!("https://open.spotify.com/user/{id}"),
-        "tiktok" => format!("https://tiktok.com/@{name}"),
-        "bluesky" => format!("https://bsky.app/profile/{name}"),
+    let kind = kind.to_ascii_lowercase();
+    let trimmed = name.trim();
+    Some(match kind.as_str() {
+        "steam" if !id.is_empty() => format!("https://steamcommunity.com/profiles/{id}"),
+        "twitch" if !trimmed.is_empty() => format!("https://twitch.tv/{trimmed}"),
+        "github" if !trimmed.is_empty() => format!("https://github.com/{trimmed}"),
+        "youtube" if !id.is_empty() => format!("https://www.youtube.com/channel/{id}"),
+        "twitter" | "x" if !trimmed.is_empty() => {
+            format!("https://twitter.com/{}", trimmed.trim_start_matches('@'))
+        }
+        "reddit" if !trimmed.is_empty() => format!("https://reddit.com/u/{trimmed}"),
+        "spotify" if !id.is_empty() => format!("https://open.spotify.com/user/{id}"),
+        "tiktok" if !trimmed.is_empty() => {
+            format!("https://tiktok.com/@{}", trimmed.trim_start_matches('@'))
+        }
+        "bluesky" if !trimmed.is_empty() => {
+            format!(
+                "https://bsky.app/profile/{}",
+                trimmed.trim_start_matches('@')
+            )
+        }
+        "instagram" if !trimmed.is_empty() => {
+            format!("https://instagram.com/{}", trimmed.trim_start_matches('@'))
+        }
+        "facebook" if !id.is_empty() => format!("https://www.facebook.com/{id}"),
+        "soundcloud" if !trimmed.is_empty() => format!("https://soundcloud.com/{trimmed}"),
+        "roblox" if !id.is_empty() => format!("https://www.roblox.com/users/{id}/profile"),
+        "ebay" if !trimmed.is_empty() => format!("https://www.ebay.com/usr/{trimmed}"),
+        "domain" if !trimmed.is_empty() => {
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                trimmed.to_owned()
+            } else {
+                format!("https://{trimmed}")
+            }
+        }
         _ => return None,
     })
 }
@@ -851,5 +876,34 @@ mod tests {
             parse(&json!({"user": {"id": "1"}}), None).unwrap().theme,
             None
         );
+    }
+
+    #[test]
+    fn builds_connection_urls_for_known_services_and_domains() {
+        assert_eq!(
+            connection_url("steam", "76561198000000000", "ilSaf77").as_deref(),
+            Some("https://steamcommunity.com/profiles/76561198000000000")
+        );
+        assert_eq!(
+            connection_url("domain", "example.com", "example.com").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            connection_url("domain", "", "https://yapfast.dev").as_deref(),
+            Some("https://yapfast.dev")
+        );
+        assert_eq!(
+            connection_url("instagram", "1", "@holy").as_deref(),
+            Some("https://instagram.com/holy")
+        );
+        assert_eq!(
+            connection_url("soundcloud", "1", "refact0r").as_deref(),
+            Some("https://soundcloud.com/refact0r")
+        );
+        assert_eq!(
+            connection_url("roblox", "424242", "builder").as_deref(),
+            Some("https://www.roblox.com/users/424242/profile")
+        );
+        assert_eq!(connection_url("xbox", "123", "player"), None);
     }
 }

@@ -222,6 +222,21 @@ impl Application {
         if self.state.preview {
             return vec![];
         }
+        if let Some(viewer) = self
+            .state
+            .viewer
+            .as_ref()
+            .filter(|viewer| viewer.item == item && viewer.index == index)
+            && let Some(standalone) = &viewer.standalone
+        {
+            return vec![Effect::Backend(Command::Discord(
+                DiscordCommand::SavePicture {
+                    room: viewer.room.clone(),
+                    url: standalone.url.clone(),
+                    path,
+                },
+            ))];
+        }
         let hint = self
             .state
             .viewer
@@ -245,6 +260,20 @@ impl Application {
     pub(super) fn copy_attachment(&mut self, item: String, index: usize) -> Vec<Effect> {
         if self.state.preview {
             return vec![];
+        }
+        if let Some(viewer) = self
+            .state
+            .viewer
+            .as_ref()
+            .filter(|viewer| viewer.item == item && viewer.index == index)
+            && let Some(standalone) = &viewer.standalone
+        {
+            return vec![Effect::Backend(Command::Discord(
+                DiscordCommand::CopyPicture {
+                    room: viewer.room.clone(),
+                    url: standalone.url.clone(),
+                },
+            ))];
         }
         let hint = self
             .state
@@ -317,8 +346,68 @@ impl Application {
             item,
             index,
             pictures: HashMap::new(),
+            standalone: None,
         });
         self.load_image()
+    }
+
+    /// Opens the currently open profile's avatar in the fullscreen image viewer,
+    /// upgrading Discord CDN avatars to 1024px (or animated GIF for `a_*` hashes).
+    pub(super) fn view_profile_avatar(&mut self) -> Vec<Effect> {
+        let Some(view) = &self.state.profile else {
+            return vec![];
+        };
+        let Some(raw_url) = view.profile.avatar.as_deref().filter(|url| !url.is_empty()) else {
+            return vec![];
+        };
+        let url = crate::chat::full_avatar_url(raw_url);
+        let preview = self.state.pictures.get(raw_url).cloned();
+        let ext = {
+            let path = url.split_once('?').map_or(url.as_str(), |(path, _)| path);
+            if path.ends_with(".gif") {
+                "gif"
+            } else if path.ends_with(".webp") {
+                "webp"
+            } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+                "jpg"
+            } else {
+                "png"
+            }
+        };
+        let base_name = if view.profile.name.trim().is_empty() {
+            "avatar"
+        } else {
+            view.profile.name.trim()
+        };
+        let name = format!("{base_name}.{ext}");
+        let room = format!("discord:@me:avatar:{}", view.profile.id);
+        let item = format!("avatar:{}", view.profile.id);
+        let mut pictures = HashMap::new();
+        let is_discord_http = url.starts_with("https://") || url.starts_with("http://");
+        let fetch = !self.state.preview && is_discord_http && (url != raw_url || preview.is_none());
+        if !fetch && let Some(cached) = preview.clone() {
+            pictures.insert(0, Some(Ok(cached)));
+        } else if fetch {
+            pictures.insert(0, None);
+        }
+        self.state.viewer = Some(Viewer {
+            room: room.clone(),
+            item: item.clone(),
+            index: 0,
+            pictures,
+            standalone: Some(StandaloneViewer {
+                url: url.clone(),
+                name,
+                preview,
+            }),
+        });
+        if fetch {
+            vec![Effect::Backend(Command::Discord(
+                DiscordCommand::ViewPicture { room, item, url },
+            ))]
+        } else {
+            vec![]
+        }
     }
 
     pub(super) fn step_image(&mut self, step: isize) -> Vec<Effect> {
@@ -581,6 +670,7 @@ impl Application {
     /// timeline has it, else once the messages around it, which the backend
     /// loads in place of the timeline, come.
     pub(super) fn jump(&mut self, item: String, unread: bool) -> Vec<Effect> {
+        self.cancel_pending_jump();
         self.seeking = Some(Seeking {
             item: item.clone(),
             unread,
@@ -602,6 +692,14 @@ impl Application {
 
     /// Opens a room, unless it's open, and brings its message into view.
     pub(super) fn jump_in_room(&mut self, room: String, item: String) -> Vec<Effect> {
+        // Another search hit in the same unlisted thread supersedes the target.
+        if self.pending_open.as_ref() == Some(&room)
+            && let Some((pending, target)) = &mut self.pending_jump
+            && *pending == room
+        {
+            *target = item;
+            return vec![];
+        }
         let mut effects = vec![];
         // A voice channel's message shows in its chat.
         if self.state.selected.as_ref() != Some(&room) || !self.state.shows_text() {
@@ -609,8 +707,16 @@ impl Application {
         }
         if self.state.selected.as_ref() == Some(&room) {
             effects.extend(self.jump(item, false));
+        } else if self.pending_open.as_ref() == Some(&room) {
+            self.pending_jump = Some((room, item));
         }
         effects
+    }
+
+    pub(super) fn cancel_pending_jump(&mut self) {
+        if let Some((room, _)) = self.pending_jump.take() {
+            self.pending_open.take_if(|pending| *pending == room);
+        }
     }
 
     /// Asks for the messages around an item of the selected room, which show
@@ -769,8 +875,13 @@ impl Application {
                 self.state.jump = Some((seeking.item, count));
             }
         } else if !seeking.unread {
-            self.state.notice =
-                Some("Yapfast couldn't find that message. It may have been deleted.".into());
+            self.state.notice = Some(
+                crate::clock::tr(
+                    "Yapfast couldn't find that message. It may have been deleted.",
+                    "Сообщение не найдено. Возможно, его удалили.",
+                )
+                .into(),
+            );
         }
         vec![]
     }

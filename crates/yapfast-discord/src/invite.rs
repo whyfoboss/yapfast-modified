@@ -143,9 +143,27 @@ impl JoinFrom {
     fn location(self) -> &'static str {
         match self {
             Self::Dialog => "Join Guild",
-            Self::Link => "Desktop Invite Modal",
+            Self::Link => "Accept Invite Page",
         }
     }
+
+    /// Matching `Referer` for Discord's web client when accepting an invite.
+    pub fn referer(self, code: &str) -> String {
+        match self {
+            Self::Dialog => "https://discord.com/channels/@me".to_owned(),
+            Self::Link => format!("https://discord.com/invite/{code}"),
+        }
+    }
+}
+
+/// Outcome of trying to accept an invite via `POST /invites/{code}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JoinOutcome {
+    /// Joined the server (possibly with membership verification still required).
+    Joined(Joined),
+    /// Discord requested a captcha; the user should complete it in the browser
+    /// at `https://discord.com/invite/{code}` instead of replaying a local token.
+    CaptchaRequired,
 }
 
 /// What joining by an invite answered, from `POST /invites/{code}`.
@@ -259,7 +277,15 @@ mod tests {
         );
         assert_eq!(
             preview.context(JoinFrom::Link)["location"],
-            "Desktop Invite Modal"
+            "Accept Invite Page"
+        );
+        assert_eq!(
+            JoinFrom::Dialog.referer("abc"),
+            "https://discord.com/channels/@me"
+        );
+        assert_eq!(
+            JoinFrom::Link.referer("abc"),
+            "https://discord.com/invite/abc"
         );
         let joined = Joined::of(&json!({"show_verification_form": true}), &preview);
         assert_eq!(

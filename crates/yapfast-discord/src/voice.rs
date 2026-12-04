@@ -8,7 +8,6 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc as channel,
     },
     time::Duration,
 };
@@ -20,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     call_connection::{self, Order, Sending},
     call_stats::CallStats,
-    call_video::{self, CameraSender, VideoFrame},
+    call_video::{self, CameraSender, KeyframeRequest, VideoFrame, VideoSink},
     ready::PRIVATE,
     rtp,
     service::VoiceServer,
@@ -121,14 +120,9 @@ pub struct Call {
     sending: Arc<Mutex<Option<Sending>>>,
     /// The server, or the DM, the connection identifies with.
     server_id: String,
-    /// Everyone else's camera frames, until taken.
-    video: Option<channel::Receiver<VideoFrame>>,
+    video: VideoSink,
     stats: Arc<CallStats>,
 }
-
-/// Cameras' frames waiting to be decoded; beyond this many, decoding is
-/// behind and the call waits for a keyframe.
-const VIDEO_BACKLOG: usize = 48;
 
 impl Call {
     /// Connects to the voice server for a channel in `guild_id`, or with
@@ -147,10 +141,15 @@ impl Call {
         };
         let sending = Arc::new(Mutex::new(None));
         let identity = identity(server, server_id, channel_id)?;
-        let (frames, video) = channel::sync_channel(VIDEO_BACKLOG);
+        let video = VideoSink::default();
         let stats = Arc::new(CallStats::default());
-        let (orders, connected) =
-            call_connection::start(identity, listener, sending.clone(), frames, stats.clone())?;
+        let (orders, connected) = call_connection::start(
+            identity,
+            listener,
+            sending.clone(),
+            video.clone(),
+            stats.clone(),
+        )?;
         // Errors say the step that failed; the caller says it was joining.
         connected
             .await
@@ -159,7 +158,7 @@ impl Call {
             orders,
             sending,
             server_id: server_id.to_owned(),
-            video: Some(video),
+            video,
             stats,
         })
     }
@@ -218,12 +217,14 @@ impl Call {
     }
 
     /// Returns a lightweight thread-safe callback that asks the call's voice
-    /// connection to immediately request a keyframe (PLI+FIR) for a camera user.
-    pub fn video_keyframe_requester(&self) -> Arc<dyn Fn(u64) + Send + Sync> {
+    /// connection to request a keyframe on the source the decoder was using.
+    pub fn video_keyframe_requester(
+        &self,
+    ) -> impl Fn(u64, u32, KeyframeRequest) + Send + Sync + use<> {
         let orders = self.orders.clone();
-        Arc::new(move |user| {
-            let _ = orders.send(Order::RequestKeyframe(user));
-        })
+        move |user, ssrc, request| {
+            let _ = orders.send(Order::RequestKeyframe(user, ssrc, request));
+        }
     }
 
     /// How the call's connection is doing, as the call measures it.
@@ -231,9 +232,12 @@ impl Call {
         self.stats.clone()
     }
 
-    /// Everyone else's camera frames, as they come, for one taker.
-    pub fn video_frames(&mut self) -> Option<channel::Receiver<VideoFrame>> {
-        self.video.take()
+    /// Registers the one consumer of completed camera frames. It queues the
+    /// frame without doing decode or conversion on the media thread.
+    pub fn on_video_frame(&self, sink: impl Fn(VideoFrame) + Send + Sync + 'static) {
+        if self.video.set(Box::new(sink)).is_err() {
+            tracing::warn!("a camera frame sink was already registered for this call");
+        }
     }
 
     pub fn leave(&mut self) {

@@ -39,6 +39,28 @@ Bold, Bold Italic and Black from Fontshare
 (https://www.fontshare.com/fonts/satoshi) into this folder, and follow the
 comment at the top of `ui/yapfast.slint`.
 
+## System24 font
+
+System24 embeds DM Mono Light, Regular, Medium and Italic from
+[Google Fonts](https://github.com/google/fonts/tree/main/ofl/dmmono) (upstream
+[DM Mono](https://github.com/googlefonts/dm-mono/tree/57fadabfb200a77de2812540026c249dc3013077)).
+These faces retain the original DM Mono outlines and advances for Latin.
+Their Cyrillic outlines come from the corresponding
+[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono/tree/19371302b95d218af43299bce79ddbddd0bc364d)
+faces, scaled to the 700-unit cap height and centered on the 600-unit advance.
+The lowercase body is aligned to DM Mono's 496-unit x-height while keeping
+ascenders, descenders and accents. Cyrillic outlines were widened by up to 12%
+and slightly emboldened with fontTools and Skia PathOps. The bundled Bold
+(700) uses emboldened Medium outlines for both scripts and the same family name
+and advances. All five faces omit TrueType grid-fitting instructions so
+Skia rasterizes the two scripts consistently at small sizes.
+[DM Mono](LICENSE-OFL-DMMono.txt) and [JetBrains Mono](LICENSE-OFL-JetBrainsMono.txt)
+are both under the SIL Open Font License 1.1.
+
+The system24 panel legends use Yapfast Legend Mono Medium, an ASCII subset of
+the bundled DM Mono Medium with grid-fitting instructions removed. This keeps
+the outlines and advance widths while allowing grayscale antialiasing at 15px.
+
 ## Display name fonts
 
 `DisplayName-*` are the fonts Discord's client draws display name styles

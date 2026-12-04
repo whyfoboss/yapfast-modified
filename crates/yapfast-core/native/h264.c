@@ -14,17 +14,18 @@ struct yapfast_h264 {
   x264_param_t param;
 };
 
-/* Aims for `kbps`, never above it over half a second's buffer. */
+/* Aims for `kbps` average with 25% peak headroom and a 1 s VBV buffer so
+ * high-motion scenes and keyframes do not exhaust VBV and crush P-frame QP. */
 static void set_rate(x264_param_t *param, unsigned kbps) {
   param->rc.i_bitrate = (int)kbps;
-  param->rc.i_vbv_max_bitrate = (int)kbps;
-  param->rc.i_vbv_buffer_size = kbps > 1 ? (int)(kbps / 2) : 1;
+  param->rc.i_vbv_max_bitrate = (int)(kbps + kbps / 4);
+  param->rc.i_vbv_buffer_size = kbps > 1 ? (int)kbps : 1;
 }
 
 /* A realtime encoder, as measured on screen recordings and games (see
  * docs/discord/go-live.md): x264's superfast preset, or faster at `effort`
- * 1, with zero latency: a frame out for each frame in, no B-frames or
- * lookahead, and a slice for each thread. Main profile, which Discord's own client
+ * 1, or ultrafast at 2 for cameras. Zero latency means a frame out for each
+ * frame in, no B-frames or lookahead, and a slice for each thread. Main profile, which Discord's own client
  * sends; adaptive quantization off, which kept text sharper and games no
  * worse; parameter sets before each IDR. */
 struct yapfast_h264 *yapfast_h264_new(unsigned width, unsigned height, unsigned fps,
@@ -32,10 +33,13 @@ struct yapfast_h264 *yapfast_h264_new(unsigned width, unsigned height, unsigned 
   struct yapfast_h264 *h264 = calloc(1, sizeof *h264);
   if (!h264) return NULL;
   x264_param_t *param = &h264->param;
-  if (x264_param_default_preset(param, effort ? "faster" : "superfast", "zerolatency") < 0) {
+  const char *preset = effort == 2 ? "ultrafast" : effort == 1 ? "faster" : "superfast";
+  if (x264_param_default_preset(param, preset, "zerolatency") < 0) {
     free(h264);
     return NULL;
   }
+  /* Ultrafast disables CABAC, which would signal Baseline instead of Main. */
+  param->b_cabac = 1;
   param->i_log_level = X264_LOG_NONE;
   param->i_width = (int)width;
   param->i_height = (int)height;

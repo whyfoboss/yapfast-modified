@@ -562,6 +562,9 @@ pub struct ChatServer {
     pub banner: Option<String>,
     /// Verified or partnered, which its name carries a tick for.
     pub verified: bool,
+    /// Whether this account still has to complete the server's membership
+    /// verification screening before talking.
+    pub pending: bool,
     /// Its scheduled events that haven't ended, soonest first, which its
     /// channel list counts in an "N Events" row.
     pub events: Vec<ServerEvent>,
@@ -867,6 +870,23 @@ pub fn moving_banner(url: &str) -> Option<String> {
         .next()?
         .starts_with("a_")
         .then(|| format!("{path}.gif?{query}"))
+}
+
+/// Upgrades a Discord CDN avatar URL (including guild avatars) to full viewing
+/// resolution (`1024px`, or animated `.gif?size=1024` for `a_*` hashes).
+/// Default embed avatars and non-Discord URLs are returned unchanged.
+pub fn full_avatar_url(url: &str) -> String {
+    if !url.contains("/avatars/") || url.contains("/embed/avatars/") {
+        return url.to_owned();
+    }
+    let path = url.split_once('?').map_or(url, |(path, _)| path);
+    let Some(file) = path.rsplit('/').next() else {
+        return url.to_owned();
+    };
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    let prefix = &path[..path.len() - file.len()];
+    let ext = if stem.starts_with("a_") { "gif" } else { "png" };
+    format!("{prefix}{stem}.{ext}?size=1024")
 }
 
 #[cfg(feature = "discord")]
@@ -2143,6 +2163,30 @@ pub struct ChatMessage {
     /// Original `(channel_id, message_id)` for a `THREAD_STARTER_MESSAGE` (`type == 21`),
     /// so reporting targets the source message in the parent channel rather than the stub.
     pub report_target: Option<Box<(String, String)>>,
+    /// Discord Rich Presence game invite (`activity` + `application`), boxed so
+    /// ordinary messages pay only one pointer with zero heap allocation.
+    pub game_invite: Option<Box<GameInvite>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GameInviteKind {
+    #[default]
+    Join,
+    Spectate,
+    Listen,
+    JoinRequest,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GameInvite {
+    pub kind: GameInviteKind,
+    pub application_id: String,
+    pub name: String,
+    pub party_id: Option<String>,
+    pub icon_url: Option<String>,
+    pub cover_url: Option<String>,
+    pub active: bool,
+    pub party_size: Option<(u64, u64)>,
 }
 
 /// A notice in place of a message, as Discord's client marks it: with an
@@ -2672,6 +2716,129 @@ pub struct JoinedServer {
     pub form: bool,
 }
 
+/// Outcome of [`DiscordCommand::JoinServer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JoinOutcome {
+    Joined(JoinedServer),
+    /// Discord requested a captcha; the user should open the official invite
+    /// page in their browser instead of replaying a local captcha token.
+    CaptchaRequired,
+}
+
+/// Failure of [`DiscordCommand::JoinServer`], with an optional browser fallback
+/// when Discord refuses the API request (e.g. error 10008 or account verification).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinError {
+    pub message: String,
+    pub open_browser: bool,
+}
+
+impl JoinError {
+    pub fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            open_browser: false,
+        }
+    }
+
+    pub fn with_browser(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            open_browser: true,
+        }
+    }
+}
+
+/// A Discord server's membership verification (rules screening) form.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerificationForm {
+    pub version: String,
+    pub description: Option<String>,
+    pub fields: Vec<VerificationField>,
+}
+
+/// One field inside [`VerificationForm`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerificationField {
+    pub kind: VerificationFieldKind,
+    /// Preserved raw JSON object from Discord so submission retains all keys.
+    pub raw_json: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerificationFieldKind {
+    Terms {
+        label: String,
+        values: Vec<String>,
+        required: bool,
+        response: bool,
+    },
+    TextInput {
+        label: String,
+        required: bool,
+        response: String,
+    },
+    Paragraph {
+        label: String,
+        required: bool,
+        response: String,
+    },
+    MultipleChoice {
+        label: String,
+        choices: Vec<String>,
+        required: bool,
+        response: Option<usize>,
+    },
+    Unsupported {
+        field_type: String,
+        label: String,
+    },
+}
+
+/// Result of submitting a [`VerificationForm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerificationStatus {
+    Approved,
+    Submitted,
+}
+
+impl VerificationField {
+    pub fn is_complete(&self) -> bool {
+        match &self.kind {
+            VerificationFieldKind::Terms {
+                required, response, ..
+            } => !required || *response,
+            VerificationFieldKind::TextInput {
+                required, response, ..
+            }
+            | VerificationFieldKind::Paragraph {
+                required, response, ..
+            } => !required || !response.trim().is_empty(),
+            VerificationFieldKind::MultipleChoice {
+                required,
+                choices,
+                response,
+                ..
+            } => !required || response.is_some_and(|idx| idx < choices.len()),
+            VerificationFieldKind::Unsupported { .. } => false,
+        }
+    }
+}
+
+impl VerificationForm {
+    pub fn has_unsupported(&self) -> bool {
+        self.fields
+            .iter()
+            .any(|field| matches!(field.kind, VerificationFieldKind::Unsupported { .. }))
+    }
+
+    pub fn can_submit(&self) -> bool {
+        !self.fields.is_empty()
+            && !self.has_unsupported()
+            && self.fields.iter().all(VerificationField::is_complete)
+    }
+}
+
 /// What a Discord server's scheduled event shows from its link.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventPreview {
@@ -2837,6 +3004,11 @@ pub struct CommandRun {
 /// Commands only the linked Discord account carries out.
 #[derive(Clone)]
 pub enum DiscordCommand {
+    #[cfg(feature = "discord")]
+    EditAccount {
+        id: u64,
+        operation: yapfast_discord::account::AccountOperation,
+    },
     /// Fetches the Activity panel's feed; [`Event::ActivityFeed`] follows,
     /// and [`Event::ActivityFeedDue`] when it's time to ask again.
     ActivityFeed,
@@ -2876,6 +3048,25 @@ pub enum DiscordCommand {
     /// [`Event::AutocompleteChoices`] follows for the newest alone; an
     /// older one, or one the app didn't answer, gets nothing.
     Autocomplete(Box<CommandRun>),
+    /// Download a standalone Discord CDN picture (such as a profile avatar) at
+    /// viewing size; it arrives as [`Event::Image`].
+    ViewPicture {
+        room: String,
+        item: String,
+        url: String,
+    },
+    /// Save a standalone Discord CDN picture to `path`; [`Event::Saved`] follows.
+    SavePicture {
+        room: String,
+        url: String,
+        path: PathBuf,
+    },
+    /// Download a standalone Discord CDN picture for the clipboard;
+    /// [`Event::Copied`] follows.
+    CopyPicture {
+        room: String,
+        url: String,
+    },
     /// Hides the ephemeral message `item` in `room`, as Discord's "Dismiss
     /// message" does: only here, with no request, for good.
     DismissEphemeral {
@@ -3009,6 +3200,15 @@ pub enum DiscordCommand {
         room: String,
         request: u64,
     },
+    /// Fetch the static thumbnail preview of an active Go Live stream.
+    StreamPreview {
+        room: String,
+        user: String,
+        request: u64,
+        version: u64,
+    },
+    /// Cancel any in-flight Go Live stream preview fetch.
+    CancelStreamPreview,
     /// A page of a Discord server channel's threads, by its room id, as its
     /// list of threads shows them: the archived ones from the `offset`th,
     /// or with a `query`, those of any kind whose name it finds.
@@ -3158,12 +3358,23 @@ pub enum DiscordCommand {
     },
     /// Join a Discord server by the invite `preview` shows, from Join a
     /// Server, or from a clicked invite link with `from_link`.
-    /// [`Event::JoinCaptcha`] follows for each captcha Discord asks for
-    /// first, and then [`Event::ServerJoined`].
+    /// [`Event::ServerJoined`] follows.
     JoinServer {
         // Boxed: it's the largest command by far.
         preview: Box<InvitePreview>,
         from_link: bool,
+    },
+    /// Load a server's membership verification (rules screening) form;
+    /// [`Event::VerificationFormLoaded`] follows.
+    LoadVerificationForm {
+        guild: String,
+        invite_code: Option<String>,
+    },
+    /// Submit a completed membership verification form;
+    /// [`Event::VerificationSubmitted`] follows.
+    SubmitVerificationForm {
+        guild: String,
+        form: Box<VerificationForm>,
     },
     /// Look up a Discord server's scheduled event by its server and
     /// event ids, with whether this account is interested in it.
@@ -3318,6 +3529,7 @@ pub enum DiscordCommand {
     RemoveAccount {
         user_id: String,
         generation: u64,
+        server_closed: bool,
     },
     /// Forget the linked Discord account on this device, ending its session
     /// on Discord; [`Event::DiscordUnlinked`] follows.
@@ -4204,6 +4416,20 @@ pub enum ForwardFailure {
 }
 
 pub enum Event {
+    #[cfg(feature = "discord")]
+    AccountEdited {
+        id: u64,
+        result: Result<
+            yapfast_discord::account::AccountOutcome,
+            yapfast_discord::account::AccountError,
+        >,
+    },
+    #[cfg(feature = "discord")]
+    AccountMfaRequired {
+        request: u64,
+        id: u64,
+        methods: Vec<MfaMethod>,
+    },
     /// A bot answered an interaction with a form, as Discord sent it, with
     /// the interaction's `nonce`.
     InteractionModal(serde_json::Value),
@@ -4444,6 +4670,15 @@ pub enum Event {
         room: String,
         request: u64,
         result: Result<Vec<ChatMessage>, String>,
+    },
+    /// Result of [`DiscordCommand::StreamPreview`]: decoded thumbnail picture
+    /// (not stored in the general picture cache) or unavailable flag.
+    StreamPreview {
+        room: String,
+        user: String,
+        request: u64,
+        picture: Option<Arc<Picture>>,
+        unavailable: bool,
     },
     /// [`DiscordCommand::StartThread`]'s thread, by room id, in the channel
     /// `room`, or why it didn't start.
@@ -4732,17 +4967,21 @@ pub enum Event {
         code: String,
         result: Result<InvitePreview, String>,
     },
-    /// The address of the page with a captcha Discord asked for before
-    /// joining by the invite with this code.
-    JoinCaptcha {
-        code: String,
-        page: String,
-    },
-    /// The server [`DiscordCommand::JoinServer`] joined by the invite with
-    /// this code, or why it didn't.
+    /// The outcome of [`DiscordCommand::JoinServer`] for this invite code.
     ServerJoined {
         code: String,
-        result: Result<JoinedServer, String>,
+        result: Result<JoinOutcome, JoinError>,
+    },
+    /// A server's membership verification form from
+    /// [`DiscordCommand::LoadVerificationForm`], or why it couldn't load.
+    VerificationFormLoaded {
+        guild: String,
+        result: Result<VerificationForm, String>,
+    },
+    /// Outcome of [`DiscordCommand::SubmitVerificationForm`].
+    VerificationSubmitted {
+        guild: String,
+        result: Result<VerificationStatus, String>,
     },
     /// What the scheduled event [`DiscordCommand::ResolveEvent`] looked
     /// up by its id shows, or why Discord showed nothing.
@@ -5698,6 +5937,7 @@ pub async fn run(
                     Command::Discord(DiscordCommand::RemoveAccount {
                         user_id,
                         generation,
+                        server_closed,
                     }) => {
                         let (saved, active_now) = yapfast_discord::token::list_accounts();
                         let was_active = active_now.as_deref() == Some(user_id.as_str())
@@ -5722,18 +5962,23 @@ pub async fn run(
                             };
                             let prepared: anyhow::Result<_> = async {
                                 let next = if let Some(account) = replacement {
-                                    Some((
-                                        account.id.as_str(),
-                                        checked_discord_account(&account.id).await?,
-                                    ))
+                                    match checked_discord_account(&account.id).await {
+                                        Ok(credentials) => Some((account.id.as_str(), credentials)),
+                                        Err(_) if server_closed => None,
+                                        Err(error) => return Err(error),
+                                    }
                                 } else {
                                     None
                                 };
-                                let (accounts, active) =
+                                let (accounts, active) = if server_closed {
+                                    // The old session is already invalid even if the backup login fails.
+                                    yapfast_discord::token::remove_account(&user_id)?
+                                } else {
                                     yapfast_discord::token::remove_account_with_replacement(
                                         &user_id,
                                         next.as_ref().map(|(id, _)| *id),
-                                    )?;
+                                    )?
+                                };
                                 Ok((accounts, active, next))
                             }
                             .await;
@@ -5750,7 +5995,7 @@ pub async fn run(
                             let old_service = discord.take().map(|chat| chat.service());
                             // The old chat flushes its cache on drop.
                             yapfast_discord::cache::forget_account(&user_id);
-                            if let Some(service) = old_service {
+                            if let Some(service) = old_service.filter(|_| !server_closed) {
                                 tokio::spawn(async move {
                                     if let Err(error) = service.logout().await {
                                         tracing::warn!(

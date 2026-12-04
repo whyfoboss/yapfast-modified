@@ -320,8 +320,163 @@ pub(crate) fn extract_stream_params(codec: Codec, frame: &[u8]) -> Option<Vec<u8
     }
 }
 
-fn extract_annexb_params(frame: &[u8], keep: impl Fn(u8) -> bool) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+/// Tracks H264 SPS (7) and PPS (8) independently so keyframes that omit or
+/// reorder parameter sets do not falsely flush the decoder, while genuine
+/// parameter-set changes still flush and recreated decoders keep cached sets.
+#[derive(Default)]
+pub(crate) struct H264ParamCache {
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+}
+
+impl H264ParamCache {
+    pub(crate) fn clear(&mut self) {
+        self.sps = None;
+        self.pps = None;
+    }
+
+    /// Scans `frame` for SPS/PPS NALs, updates the cache, and returns whether
+    /// any previously cached parameter set actually changed bytes.
+    pub(crate) fn update(&mut self, frame: &[u8]) -> bool {
+        let mut changed = false;
+        visit_annexb_nals(frame, |nal| {
+            let Some(&header) = nal.first() else {
+                return;
+            };
+            let slot = match header & 0x1f {
+                7 => &mut self.sps,
+                8 => &mut self.pps,
+                _ => return,
+            };
+            if slot.as_deref().is_some_and(|prev| prev != nal) {
+                changed = true;
+            }
+            if slot.as_deref() != Some(nal) {
+                *slot = Some(nal.to_vec());
+            }
+        });
+        changed
+    }
+
+    /// Prepends cached SPS/PPS that are absent from `frame` after a decoder recreation.
+    pub(crate) fn prepend_missing<'a>(
+        &self,
+        frame: &'a [u8],
+        scratch: &'a mut Vec<u8>,
+    ) -> &'a [u8] {
+        let (mut has_sps, mut has_pps) = (false, false);
+        visit_annexb_nals(frame, |nal| {
+            if let Some(&header) = nal.first() {
+                match header & 0x1f {
+                    7 => has_sps = true,
+                    8 => has_pps = true,
+                    _ => {}
+                }
+            }
+        });
+        let need_sps = !has_sps && self.sps.is_some();
+        let need_pps = !has_pps && self.pps.is_some();
+        if !need_sps && !need_pps {
+            return frame;
+        }
+        scratch.clear();
+        if need_sps && let Some(sps) = &self.sps {
+            scratch.extend_from_slice(&[0, 0, 0, 1]);
+            scratch.extend_from_slice(sps);
+        }
+        if need_pps && let Some(pps) = &self.pps {
+            scratch.extend_from_slice(&[0, 0, 0, 1]);
+            scratch.extend_from_slice(pps);
+        }
+        scratch.extend_from_slice(frame);
+        scratch.as_slice()
+    }
+}
+
+/// Tracks H265 VPS (32), SPS (33), and PPS (34) independently so an open-GOP
+/// CRA that omits VPS does not falsely trigger a decoder flush, while genuine
+/// parameter-set changes still flush and decoder recreations keep cached sets.
+#[derive(Default)]
+pub(crate) struct HevcParamCache {
+    vps: Option<Vec<u8>>,
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+}
+
+impl HevcParamCache {
+    pub(crate) fn clear(&mut self) {
+        self.vps = None;
+        self.sps = None;
+        self.pps = None;
+    }
+
+    /// Scans `frame` for VPS/SPS/PPS NALs, updates the cache, and returns
+    /// whether any previously cached parameter set actually changed bytes.
+    pub(crate) fn update(&mut self, frame: &[u8]) -> bool {
+        let mut changed = false;
+        visit_annexb_nals(frame, |nal| {
+            let Some(&header) = nal.first() else {
+                return;
+            };
+            let slot = match (header >> 1) & 0x3f {
+                32 => &mut self.vps,
+                33 => &mut self.sps,
+                34 => &mut self.pps,
+                _ => return,
+            };
+            if slot.as_deref().is_some_and(|prev| prev != nal) {
+                changed = true;
+            }
+            if slot.as_deref() != Some(nal) {
+                *slot = Some(nal.to_vec());
+            }
+        });
+        changed
+    }
+
+    /// Prepends cached VPS/SPS/PPS that are absent from `frame` (for example
+    /// when a fresh decoder starts on a CRA that relies on earlier parameter sets).
+    pub(crate) fn prepend_missing<'a>(
+        &self,
+        frame: &'a [u8],
+        scratch: &'a mut Vec<u8>,
+    ) -> &'a [u8] {
+        let (mut has_vps, mut has_sps, mut has_pps) = (false, false, false);
+        visit_annexb_nals(frame, |nal| {
+            if let Some(&header) = nal.first() {
+                match (header >> 1) & 0x3f {
+                    32 => has_vps = true,
+                    33 => has_sps = true,
+                    34 => has_pps = true,
+                    _ => {}
+                }
+            }
+        });
+        let need_vps = !has_vps && self.vps.is_some();
+        let need_sps = !has_sps && self.sps.is_some();
+        let need_pps = !has_pps && self.pps.is_some();
+        if !need_vps && !need_sps && !need_pps {
+            return frame;
+        }
+        scratch.clear();
+        if need_vps && let Some(vps) = &self.vps {
+            scratch.extend_from_slice(&[0, 0, 0, 1]);
+            scratch.extend_from_slice(vps);
+        }
+        if need_sps && let Some(sps) = &self.sps {
+            scratch.extend_from_slice(&[0, 0, 0, 1]);
+            scratch.extend_from_slice(sps);
+        }
+        if need_pps && let Some(pps) = &self.pps {
+            scratch.extend_from_slice(&[0, 0, 0, 1]);
+            scratch.extend_from_slice(pps);
+        }
+        scratch.extend_from_slice(frame);
+        scratch.as_slice()
+    }
+}
+
+fn visit_annexb_nals(frame: &[u8], mut on_nal: impl FnMut(&[u8])) {
     let mut i = 0;
     let mut nal_start: Option<usize> = None;
     let len = frame.len();
@@ -335,13 +490,7 @@ fn extract_annexb_params(frame: &[u8], keep: impl Fn(u8) -> bool) -> Option<Vec<
         };
         if let Some(sc_len) = sc {
             if let Some(start) = nal_start {
-                let nal = &frame[start..i];
-                if let Some(&header) = nal.first()
-                    && keep(header)
-                {
-                    out.extend_from_slice(&(nal.len() as u32).to_le_bytes());
-                    out.extend_from_slice(nal);
-                }
+                on_nal(&frame[start..i]);
             }
             i += sc_len;
             nal_start = Some(i);
@@ -350,14 +499,20 @@ fn extract_annexb_params(frame: &[u8], keep: impl Fn(u8) -> bool) -> Option<Vec<
         }
     }
     if let Some(start) = nal_start {
-        let nal = &frame[start..len];
+        on_nal(&frame[start..len]);
+    }
+}
+
+fn extract_annexb_params(frame: &[u8], keep: impl Fn(u8) -> bool) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    visit_annexb_nals(frame, |nal| {
         if let Some(&header) = nal.first()
             && keep(header)
         {
             out.extend_from_slice(&(nal.len() as u32).to_le_bytes());
             out.extend_from_slice(nal);
         }
-    }
+    });
     (!out.is_empty()).then_some(out)
 }
 
@@ -571,5 +726,204 @@ mod tests {
             extract_stream_params(Codec::H265, &h265_a),
             extract_stream_params(Codec::H265, &h265_b)
         );
+    }
+
+    #[test]
+    fn hevc_param_cache_ignores_omitted_vps_and_prepends_cached_sets() {
+        let mut cache = HevcParamCache::default();
+        let full = [
+            0,
+            0,
+            0,
+            1,
+            32 << 1,
+            1,
+            10,
+            0,
+            0,
+            0,
+            1,
+            33 << 1,
+            1,
+            20,
+            0,
+            0,
+            0,
+            1,
+            34 << 1,
+            1,
+            30,
+            0,
+            0,
+            0,
+            1,
+            19 << 1,
+            1,
+            99,
+        ];
+        assert!(!cache.update(&full));
+
+        // Subsequent CRA carrying only SPS + PPS (no VPS) must NOT trigger a flush.
+        let cra_no_vps = [
+            0,
+            0,
+            0,
+            1,
+            33 << 1,
+            1,
+            20,
+            0,
+            0,
+            0,
+            1,
+            34 << 1,
+            1,
+            30,
+            0,
+            0,
+            0,
+            1,
+            21 << 1,
+            1,
+            88,
+        ];
+        assert!(!cache.update(&cra_no_vps));
+
+        // Prepending missing sets to a bare CRA restores VPS + SPS + PPS.
+        let bare_cra = [0, 0, 0, 1, 21 << 1, 1, 77];
+        let mut scratch = Vec::new();
+        let restored = cache.prepend_missing(&bare_cra, &mut scratch);
+        assert_eq!(
+            restored,
+            &[
+                0,
+                0,
+                0,
+                1,
+                32 << 1,
+                1,
+                10,
+                0,
+                0,
+                0,
+                1,
+                33 << 1,
+                1,
+                20,
+                0,
+                0,
+                0,
+                1,
+                34 << 1,
+                1,
+                30,
+                0,
+                0,
+                0,
+                1,
+                21 << 1,
+                1,
+                77,
+            ]
+        );
+
+        // Actual SPS change still signals flush.
+        let sps_changed = [0, 0, 0, 1, 33 << 1, 1, 21, 0, 0, 0, 1, 19 << 1, 1, 99];
+        assert!(cache.update(&sps_changed));
+    }
+
+    #[test]
+    fn h264_param_cache_tracks_sps_and_pps_and_prepends_missing_sets() {
+        let mut cache = H264ParamCache::default();
+        // SPS (nal_type = 7) + PPS (nal_type = 8) + IDR (nal_type = 5)
+        let idr_full = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, // SPS
+            0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, // PPS
+            0, 0, 0, 1, 0x65, 0x88, 0x84, // IDR
+        ];
+        assert!(!cache.update(&idr_full), "initial learn does not flush");
+        let mut scratch = Vec::new();
+        assert_eq!(cache.prepend_missing(&idr_full, &mut scratch), &idr_full);
+
+        // Subsequent IDR missing SPS/PPS must not trigger flush and must prepend cached sets.
+        let bare_idr = [0, 0, 0, 1, 0x65, 0x88, 0x99];
+        assert!(!cache.update(&bare_idr));
+        let restored = cache.prepend_missing(&bare_idr, &mut scratch);
+        assert!(restored.starts_with(&[
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80
+        ]));
+        assert!(restored.ends_with(&bare_idr));
+
+        // Same SPS + PPS again -> no flush.
+        assert!(!cache.update(&idr_full));
+
+        // Changed SPS bytes -> signals decoder reset.
+        let changed_sps = [
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, // High profile level 4.2
+            0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ];
+        assert!(cache.update(&changed_sps));
+    }
+
+    #[test]
+    fn h264_decoder_emits_zero_delay_pictures_on_camera_threads() {
+        let recording = fixture("stream-h264.h264");
+        let mut starts = recording
+            .windows(5)
+            .enumerate()
+            .filter_map(|(index, bytes)| (bytes == [0, 0, 0, 1, 9]).then_some(index));
+        let first = starts.next().unwrap();
+        for threads in [2, 4] {
+            let mut decoder = Decoder::with_threads(Codec::H264, threads).unwrap();
+            let mut start = first;
+            let mut pictures = 0;
+            let ends = recording
+                .windows(5)
+                .enumerate()
+                .skip(first + 1)
+                .filter_map(|(index, bytes)| (bytes == [0, 0, 0, 1, 9]).then_some(index));
+            for end in ends.take(10) {
+                let picture = decoder
+                    .decode(&recording[start..end])
+                    .unwrap()
+                    .expect("immediate picture");
+                assert_eq!((picture.width, picture.height), (320, 180));
+                pictures += 1;
+                start = end;
+            }
+            assert_eq!(pictures, 10);
+        }
+    }
+
+    #[cfg(hevcdec)]
+    #[test]
+    fn hevc_decoder_emits_zero_delay_pictures_on_four_threads() {
+        let raw = fixture("stream-h265.h265");
+        let mut delimiters = vec![0usize];
+        for at in 1..raw.len().saturating_sub(5) {
+            if raw[at..at + 5] == [0, 0, 0, 1, 35 << 1] {
+                delimiters.push(at);
+            }
+        }
+        delimiters.push(raw.len());
+        let units: Vec<&[u8]> = delimiters
+            .windows(2)
+            .map(|pair| &raw[pair[0]..pair[1]])
+            .collect();
+        assert!(units.len() >= 10);
+
+        let mut decoder = Decoder::with_threads(Codec::H265, 4).unwrap();
+        let mut decoded = 0usize;
+        for (idx, unit) in units.iter().take(10).enumerate() {
+            let pic = decoder
+                .decode(unit)
+                .unwrap_or_else(|e| panic!("frame {idx} failed: {e:#}"))
+                .unwrap_or_else(|| {
+                    panic!("frame {idx} was delayed/buffered instead of zero-delay")
+                });
+            assert_eq!((pic.width, pic.height), (320, 180));
+            decoded += 1;
+        }
+        assert_eq!(decoded, 10);
     }
 }

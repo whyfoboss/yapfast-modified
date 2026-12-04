@@ -58,14 +58,19 @@ Use installed tools intentionally instead of guessing APIs or brute-forcing:
 
 ## Windows Host & Fork Workflows
 
-- **Native Windows Cargo builds (`--profile fast`, `--profile measure`, `--release`):**
-  `skia-safe = "=0.157.0"` is pinned with `no-compile`. Always export the local
-  prepared Skia archive first (use **two** slashes `file://C:/...`, never
-  `file:///C:/...` which fails with Windows `os error 123`):
-  ```powershell
-  $env:SKIA_BINARIES_URL = "file://C:/Dev/yapfast/.local/windows/skia-static-production/prepared/skia-binaries-30669978c3f39a73e8a7-x86_64-pc-windows-msvc-d3d-ganesh-gl-jpegd-jpege-pdf-static.tar.gz"
-  ```
-- **WSL & Git:**
+- **Native Windows Cargo ONLY (default for ALL Yapfast tasks):**
+  - Build, check, clippy, and test **natively on Windows** — **NEVER** run Linux/WSL
+    Cargo builds (`nix develop`, `scripts/check`, `scripts/test-fake-discord`, Linux
+    `cargo build`/`cargo test`/`cargo clippy`) or WSL `Xvfb` unless the user
+    explicitly asks for Linux/WSL verification. Compiling under WSL over `/mnt/c/`
+    rebuilds `webrtc-sys`/`slint`/`yapfast-ui` from scratch and wastes 10–25+ minutes.
+  - `skia-safe = "=0.157.0"` is pinned with `no-compile`. Always export the local
+    prepared Skia archive first in PowerShell (use **two** slashes `file://C:/...`,
+    never `file:///C:/...` which fails with Windows `os error 123`):
+    ```powershell
+    $env:SKIA_BINARIES_URL = "file://C:/Dev/yapfast/.local/windows/skia-static-production/prepared/skia-binaries-30669978c3f39a73e8a7-x86_64-pc-windows-msvc-d3d-ganesh-gl-jpegd-jpege-pdf-static.tar.gz"
+    ```
+- **WSL is for `git` only:**
   - `git` is not in Windows `PATH`; run git inside WSL (`/usr/bin/git`, or
     `~/.local/bin/rtk git ...` for compact status/diff/log).
   - `.git/objects/info/alternates` points to `C:/Dev/yapfast/.git/objects`, so
@@ -76,12 +81,13 @@ Use installed tools intentionally instead of guessing APIs or brute-forcing:
     temp script rather than piping PowerShell here-strings directly.
 - **Fast-path Verification & Build Discipline (Default for ALL Windows/Discord tasks):**
   - **Batch all `.slint` edits into ONE pass** before building `yapfast-ui`; never iterate with multiple UI rebuild cycles (`yapfast-ui` takes 3–4 min each time).
-  - **During iteration:** check with `cargo check -p <crate>` and single-module tests (`cargo test --profile fast -p <crate> <short_filter>`). Zero full-workspace checks mid-task.
+  - **During iteration (Windows native):** check with `cargo check -p <crate>` and single-module tests (`cargo test --profile fast -p <crate> <short_filter>`). Zero full-workspace checks mid-task.
+  - **Skip Linux/WSL builds and `Xvfb` completely by default:** Never build Linux targets or spin up WSL `Xvfb` for UI checks unless explicitly requested. Verify natively via `--smoke-test` + targeted Windows unit tests, and let the user inspect the live Windows `yapfast.exe` (never pop up GUI windows over the user's desktop without asking).
   - **Skip Matrix completely by default:** Never run `--matrix`, `clippy-matrix`, `test-matrix`, `clippy-matrix-only`, `clippy-headless`, or `smoke-headless` unless `crates/yapfast-matrix/` was modified or the user explicitly requests Matrix checks.
-  - **Never throttle the whole workspace:** Do NOT set global `CARGO_BUILD_JOBS=1` or `CARGO_INCREMENTAL=0`; restrict single-job/non-incremental overrides to `yapfast-ui` only if WSL hits OOM.
-  - **Scope `scripts/test-fake-discord` strictly:** Skip completely for UI, theme, icon, sound-pack, settings, volume-UI, or SMTC-only changes. If `crates/yapfast-discord`, `discord_text`, or `testing/fake_discord.ts` changed, run **only** the matching filter (`scripts/test-fake-discord <area>`), not the full 100+ test `ffmpeg` suite unless transport/protocol changed broadly or requested.
-  - **Scope Go Live / `ffmpeg` regressions (`stream_resilience`, `hevc`, `h264`, `av1`):** Run only when video/Go Live streaming, decoders, or memory/cache-trim paths were touched.
-  - **Single-OS full check + single Windows release build:** Do NOT run duplicate full workspace test suites on both WSL and Windows. For small/UI fixes, end with `cargo fmt --all -- --check` + targeted `clippy` + targeted tests (reserve full `scripts/check --fast` without `--matrix` for multi-crate core changes). When producing a Windows `yapfast.exe`, build **only** `cargo build --locked --profile release --bin yapfast` + `--smoke-test` (do NOT also compile `--profile measure` or `--profile fast` app binaries unless benchmarks were requested).
+  - **Never throttle the whole workspace:** Do NOT set global `CARGO_BUILD_JOBS=1` or `CARGO_INCREMENTAL=0`.
+  - **Scope `scripts/test-fake-discord` strictly:** Only run it if the user explicitly requests fake-Discord integration tests (it runs inside WSL/Linux). Otherwise test `yapfast-discord` changes natively on Windows via `cargo test --profile fast -p yapfast-discord <filter>`.
+  - **Scope Go Live / `ffmpeg` regressions (`stream_resilience`, `hevc`, `h264`, `av1`):** Run natively on Windows only when video/Go Live streaming, decoders, or memory/cache-trim paths were touched.
+  - **Single native Windows release build:** End with Windows `cargo fmt --all -- --check` + targeted `clippy`/tests, and when producing `yapfast.exe`, build **only** `cargo build --locked --profile release --bin yapfast` + `.\target\release\yapfast.exe --smoke-test` (do NOT also compile Linux binaries, `--profile measure`, or `--profile fast` app binaries unless benchmarks were requested).
 - **Start Menu & Packaging (only when explicitly requested):**
   - Copy `yapfast.exe` to a dedicated `target\*-candidate\` directory before
     pointing `C:\Users\whyfo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Yapfast.lnk`
@@ -91,8 +97,8 @@ Use installed tools intentionally instead of guessing APIs or brute-forcing:
 
 ## Execution Discipline & Performance Guardrails
 
-- **One Rust compile at a time:** This host has 11 GiB RAM and `yapfast-ui`
-  takes 6–8 GiB to compile. Never overlap `cargo build` / `cargo test` jobs.
+- **One Rust compile at a time:** `yapfast-ui` and final linking are heavy;
+  never overlap `cargo build` / `cargo test` jobs.
 - **Keep layers strict:** UI (`.slint` / `src/ui/`) never performs HTTP;
   services return data; `yapfast-core` owns state, permissions, and effects;
   `src/ui/refresh.rs` maps existing state to widgets without heavy allocations.

@@ -100,11 +100,11 @@ pub const PREVIEW_HEIGHT: u32 = 720;
 /// scaled down to it. Up to 1440p (2560x1440) fits directly without scaling.
 pub const WATCH_WIDTH: u32 = 2560;
 pub const WATCH_HEIGHT: u32 = 1440;
-/// The largest preview Discord shows of a stream, and how often its client
-/// sends a new one.
+/// The largest preview Discord shows of a stream, and how often Yapfast
+/// refreshes it while streaming (with adaptive 429 backoff in `discord_voice`).
 const THUMBNAIL_WIDTH: u32 = 512;
 const THUMBNAIL_HEIGHT: u32 = 288;
-const THUMBNAIL_EVERY: Duration = Duration::from_secs(5 * 60);
+const THUMBNAIL_EVERY: Duration = Duration::from_secs(10);
 /// How long a shared stream whose connection ended waits for a server
 /// Discord moved it to.
 const MOVE_GRACE: Duration = Duration::from_secs(5);
@@ -134,6 +134,9 @@ pub enum Job {
         /// Publish the local preview at up to the shared stream's resolution.
         #[serde(default)]
         enhanced_preview: bool,
+        /// Suppress generating and uploading static Go Live preview thumbnails.
+        #[serde(default)]
+        hide_preview: bool,
     },
     /// Receives and decodes the stream at `server`, writing pictures that
     /// fit `width` by `height` to the frames file at `frames`.
@@ -342,6 +345,8 @@ pub enum Control {
     Switch(Source),
     /// Updates which sibling `Worker::play` process's audio joins the stream.
     IncludeAudioPid(Option<u32>),
+    /// Suppress or resume generating static preview thumbnails while sharing.
+    HidePreview(bool),
     /// Play a watched stream's sound, or not, as being deafened changes.
     Hear(bool),
     /// Play a watched stream's or a video's sound this loud.
@@ -492,6 +497,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
             hardware,
             include_audio_pid,
             enhanced_preview,
+            hide_preview,
         } => {
             let _high_res_timer = crate::timer::HighResTimerGuard::acquire();
             let fps = fps.clamp(1, 60);
@@ -513,6 +519,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
                 preview_bounds,
                 started: Instant::now(),
                 streaming: false,
+                hide_preview,
                 preview_due: None,
                 last_local_preview: None,
                 thumbnail: None,
@@ -611,6 +618,8 @@ struct Sink {
     preview_bounds: (u32, u32),
     started: Instant,
     streaming: bool,
+    /// Privacy setting: do not generate or report stream preview thumbnails.
+    hide_preview: bool,
     /// When the stream's next preview is due: from when it starts.
     preview_due: Option<Instant>,
     last_local_preview: Option<Instant>,
@@ -729,6 +738,11 @@ impl Sink {
     }
 
     fn write_thumbnail(&mut self, picture: &I420Buffer) {
+        if self.hide_preview {
+            self.preview_due = None;
+            self.thumbnail = None;
+            return;
+        }
         if self.preview_due.is_some_and(|due| due <= Instant::now()) && !is_black(picture) {
             match thumbnail(picture, &mut self.rgba_scratch) {
                 Ok(thumbnail) => self.thumbnail = Some(thumbnail),
@@ -964,13 +978,22 @@ impl Sink {
                         sound.set_include_pid(pid);
                     }
                 }
+                Control::HidePreview(hide) => {
+                    self.hide_preview = hide;
+                    if hide {
+                        self.preview_due = None;
+                        self.thumbnail = None;
+                    } else if self.streaming {
+                        self.preview_due = Some(Instant::now());
+                    }
+                }
                 _ => {}
             }
         }
         match self.video.as_ref().map(|video| video.sender.link()) {
             Some(Link::Connected) if !self.streaming => {
                 self.streaming = true;
-                self.preview_due = Some(Instant::now());
+                self.preview_due = (!self.hide_preview).then(Instant::now);
                 report(Report::Streaming);
             }
             Some(Link::Connecting) if self.streaming => {
@@ -990,7 +1013,9 @@ impl Sink {
             }
             _ => self.lost = None,
         }
-        if let Some(thumbnail) = self.thumbnail.take() {
+        if let Some(thumbnail) = self.thumbnail.take()
+            && !self.hide_preview
+        {
             report(Report::Preview { thumbnail });
         }
         if let Some(video) = self.video.as_mut()
@@ -1179,8 +1204,14 @@ fn watch(
     });
     let mut decoder: Option<Decoder> = None;
     let mut decoder_has_picture = false;
+    let mut decoder_needs_h264_params = false;
+    let mut decoder_needs_hevc_params = false;
     let mut needs_flush = false;
     let mut last_params: Option<Vec<u8>> = None;
+    let mut h264_params = crate::decode::H264ParamCache::default();
+    let mut h264_param_buf: Vec<u8> = Vec::new();
+    let mut hevc_params = crate::decode::HevcParamCache::default();
+    let mut hevc_param_buf: Vec<u8> = Vec::new();
     let mut waiting = true;
     // A frame that doesn't fit scales through this, a picture of the size
     // shown; one that does goes straight into the shared frame.
@@ -1189,6 +1220,13 @@ fn watch(
     let mut reconnecting_reported = false;
     let mut failures = 0u64;
     let mut consecutive_failures = 0u32;
+    let mut eagain_count = 0u64;
+    let mut corrupt_count = 0u64;
+    let mut rasl_skipped = 0u64;
+    let mut flush_count = 0u64;
+    let mut soft_pli_count = 0u64;
+    let mut hard_pli_count = 0u64;
+    let mut decode_us_samples: Vec<u32> = Vec::with_capacity(300);
     let started = Instant::now();
     let mut measured = started;
     let mut last_picture = Instant::now();
@@ -1237,15 +1275,19 @@ fn watch(
                 // otherwise recreate it cleanly.
                 if frames_fed_since_picture > 0 {
                     decoder = None;
+                    decoder_needs_h264_params = true;
+                    decoder_needs_hevc_params = true;
                     last_params = None;
                     needs_flush = false;
                 } else if let Some(dec) = decoder.as_mut() {
                     dec.flush();
+                    flush_count += 1;
                     needs_flush = false;
                 }
                 decoder_has_picture = false;
                 waiting = true;
                 frames_fed_since_picture = 0;
+                hard_pli_count += 1;
                 receiver.reset_video_pipeline();
             }
             Some(StallAction::ReconnectWatch) => {
@@ -1264,6 +1306,17 @@ fn watch(
             None => {}
         }
         if measured.elapsed() >= Duration::from_secs(5) {
+            let (avg_decode_ms, p95_decode_ms) = if decode_us_samples.is_empty() {
+                (0.0f32, 0.0f32)
+            } else {
+                let sum: u64 = decode_us_samples.iter().map(|&us| u64::from(us)).sum();
+                let avg = (sum as f32 / decode_us_samples.len() as f32) / 1000.0;
+                decode_us_samples.sort_unstable();
+                let p95_idx = ((decode_us_samples.len() - 1) * 95) / 100;
+                let p95 = decode_us_samples[p95_idx] as f32 / 1000.0;
+                decode_us_samples.clear();
+                (avg, p95)
+            };
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 input,
@@ -1271,6 +1324,14 @@ fn watch(
                 taken = writer.taken_frames(),
                 overwritten = writer.overwritten_frames(),
                 failures,
+                eagain = eagain_count,
+                corrupt = corrupt_count,
+                rasl_skipped,
+                flushes = flush_count,
+                soft_plis = soft_pli_count,
+                hard_plis = hard_pli_count,
+                avg_decode_ms = format_args!("{avg_decode_ms:.2}"),
+                p95_decode_ms = format_args!("{p95_decode_ms:.2}"),
                 waiting,
                 codec = ?decoder.as_ref().map(|decoder| decoder.codec()),
                 "stream decoder status"
@@ -1305,13 +1366,31 @@ fn watch(
             continue;
         }
         if codec_changed {
+            let switched_kind = decoder.as_ref().is_some_and(|d| d.codec() != frame.codec);
             decoder = Some(Decoder::new(frame.codec)?);
             decoder_has_picture = false;
             needs_flush = false;
             last_params = None;
+            if switched_kind || frame.codec != Codec::H264 {
+                h264_params.clear();
+                decoder_needs_h264_params = false;
+            }
+            if switched_kind || frame.codec != Codec::H265 {
+                hevc_params.clear();
+                decoder_needs_hevc_params = false;
+            }
         }
         if frame.keyframe {
-            if let Some(params) = crate::decode::extract_stream_params(frame.codec, &frame.data)
+            if frame.codec == Codec::H264 {
+                if h264_params.update(&frame.data) {
+                    needs_flush = true;
+                }
+            } else if frame.codec == Codec::H265 {
+                if hevc_params.update(&frame.data) {
+                    needs_flush = true;
+                }
+            } else if let Some(params) =
+                crate::decode::extract_stream_params(frame.codec, &frame.data)
                 && last_params.as_deref() != Some(params.as_slice())
             {
                 if last_params.is_some() {
@@ -1322,6 +1401,7 @@ fn watch(
             if needs_flush {
                 if let Some(dec) = decoder.as_mut() {
                     dec.flush();
+                    flush_count += 1;
                 }
                 needs_flush = false;
             }
@@ -1329,16 +1409,69 @@ fn watch(
         waiting = false;
         input += 1;
         frames_fed_since_picture = frames_fed_since_picture.saturating_add(1);
-        let picture = match decoder.as_mut().unwrap().decode(&frame.data) {
+        let decode_input =
+            if frame.codec == Codec::H264 && frame.keyframe && decoder_needs_h264_params {
+                h264_params.prepend_missing(&frame.data, &mut h264_param_buf)
+            } else if frame.codec == Codec::H265 && frame.keyframe && decoder_needs_hevc_params {
+                hevc_params.prepend_missing(&frame.data, &mut hevc_param_buf)
+            } else {
+                frame.data.as_slice()
+            };
+        let decode_started = Instant::now();
+        let decode_result = decoder.as_mut().unwrap().decode(decode_input);
+        let decode_us = decode_started
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u32::MAX)) as u32;
+        if decode_us_samples.len() < 300 {
+            decode_us_samples.push(decode_us);
+        }
+        let picture = match decode_result {
             Ok(Some(picture)) => {
                 decoder_has_picture = true;
+                decoder_needs_h264_params = false;
+                decoder_needs_hevc_params = false;
                 consecutive_failures = 0;
                 frames_fed_since_picture = 0;
                 receiver.note_decoded();
                 picture
             }
-            Ok(None) => continue,
+            Ok(None) => {
+                eagain_count += 1;
+                continue;
+            }
             Err(error) => {
+                let is_corrupt = crate::decode::is_corrupt_frame(&error);
+                if is_corrupt {
+                    corrupt_count += 1;
+                }
+                if crate::decode::is_unsupported_format(&error) {
+                    failures += 1;
+                    decoder = None;
+                    decoder_has_picture = false;
+                    decoder_needs_h264_params = false;
+                    decoder_needs_hevc_params = false;
+                    last_params = None;
+                    h264_params.clear();
+                    hevc_params.clear();
+                    needs_flush = false;
+                    waiting = true;
+                    receiver.reject_codec();
+                    continue;
+                }
+                // Non-reference H264 temporal slices (nal_ref_idc == 0) and
+                // open-GOP H265 RASL/non-ref slices cannot damage future
+                // reference pictures; skip cleanly without flushing or stalling.
+                if decoder_has_picture
+                    && !frame.keyframe
+                    && ((frame.codec == Codec::H264
+                        && yapfast_discord::rtp::h264_non_ref_slice(&frame.data))
+                        || (frame.codec == Codec::H265
+                            && yapfast_discord::rtp::h265_non_ref_or_rasl(&frame.data)))
+                {
+                    rasl_skipped += 1;
+                    continue;
+                }
                 failures += 1;
                 consecutive_failures += 1;
                 // The first of a run, and then now and again.
@@ -1346,19 +1479,20 @@ fn watch(
                     tracing::warn!(
                         error = format!("{error:#}"),
                         failures,
-                        corrupt = crate::decode::is_corrupt_frame(&error),
+                        corrupt = is_corrupt,
                         keyframe = frame.keyframe,
                         size = frame.data.len(),
                         "a stream frame didn't decode"
                     );
                 }
-                if crate::decode::is_unsupported_format(&error) {
-                    decoder = None;
-                    decoder_has_picture = false;
-                    last_params = None;
-                    needs_flush = false;
-                    waiting = true;
-                    receiver.reject_codec();
+                // On an isolated H264/H265 glitch during live playback, request a soft PLI
+                // without flushing or freezing playback so intact follow-up frames continue.
+                if matches!(frame.codec, Codec::H264 | Codec::H265)
+                    && decoder_has_picture
+                    && consecutive_failures == 1
+                {
+                    soft_pli_count += 1;
+                    receiver.request_soft_keyframe();
                     continue;
                 }
                 // Hold the last clean picture on screen and flush stale references
@@ -1369,11 +1503,15 @@ fn watch(
                 {
                     decoder = None;
                     decoder_has_picture = false;
+                    decoder_needs_h264_params = frame.codec == Codec::H264;
+                    decoder_needs_hevc_params = frame.codec == Codec::H265;
                     last_params = None;
                     needs_flush = false;
                 } else if let Some(dec) = decoder.as_mut() {
                     dec.flush();
+                    flush_count += 1;
                 }
+                hard_pli_count += 1;
                 receiver.request_keyframe();
                 continue;
             }
@@ -1707,7 +1845,7 @@ fn capture_screen_cpu(
                 capture = switching.take().expect("switching");
                 // Discord shows what's shared now.
                 let mut sink = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if sink.streaming {
+                if sink.streaming && !sink.hide_preview {
                     sink.preview_due = Some(Instant::now());
                 }
             }
@@ -2072,6 +2210,9 @@ static HARDWARE: AtomicBool = AtomicBool::new(true);
 /// Whether streams started from now on publish local previews at full stream resolution.
 static ENHANCED_PREVIEW: AtomicBool = AtomicBool::new(false);
 
+/// Whether outgoing Go Live stream preview thumbnails are suppressed for privacy.
+static HIDE_STREAM_PREVIEW: AtomicBool = AtomicBool::new(false);
+
 /// Encodes streams started from now on with the GPU's encoder, or not.
 pub fn set_hardware_encoding(on: bool) {
     HARDWARE.store(on, Ordering::Relaxed);
@@ -2085,6 +2226,16 @@ pub fn set_enhanced_live_preview(on: bool) {
 /// Whether enhanced local Go Live preview quality is enabled for the next stream.
 pub fn enhanced_live_preview() -> bool {
     ENHANCED_PREVIEW.load(Ordering::Relaxed)
+}
+
+/// Suppresses or resumes generating/uploading outgoing Go Live stream previews.
+pub fn set_hide_stream_preview(hide: bool) {
+    HIDE_STREAM_PREVIEW.store(hide, Ordering::Relaxed);
+}
+
+/// Whether outgoing Go Live stream preview thumbnails are hidden.
+pub fn hide_stream_preview() -> bool {
+    HIDE_STREAM_PREVIEW.load(Ordering::Relaxed)
 }
 
 /// Yapfast's handle on a running worker. Dropping it stops the worker.
@@ -2197,6 +2348,7 @@ impl Worker {
             hardware: HARDWARE.load(Ordering::Relaxed),
             include_audio_pid,
             enhanced_preview,
+            hide_preview: HIDE_STREAM_PREVIEW.load(Ordering::Relaxed),
         };
         let (worker, reports) = Self::start(&job)?;
         Ok((worker, frames, reports))
@@ -2302,6 +2454,11 @@ impl Worker {
     /// Updates the sibling playback worker PID captured into shared sound.
     pub fn include_audio_pid(&mut self, pid: Option<u32>) -> Result<()> {
         self.control(&Control::IncludeAudioPid(pid))
+    }
+
+    /// Suppresses or resumes generating preview thumbnails while sharing.
+    pub fn hide_preview(&mut self, hide: bool) -> Result<()> {
+        self.control(&Control::HidePreview(hide))
     }
 
     fn control(&mut self, control: &Control) -> Result<()> {
@@ -2699,6 +2856,7 @@ mod tests {
             preview_bounds: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
             started: Instant::now(),
             streaming: false,
+            hide_preview: false,
             preview_due: None,
             last_local_preview: None,
             thumbnail: None,
@@ -2738,6 +2896,7 @@ mod tests {
             started: Instant::now(),
             streaming: true,
             preview_due: Some(Instant::now()),
+            hide_preview: false,
             last_local_preview: None,
             thumbnail: None,
             lost: None,
@@ -2779,6 +2938,7 @@ mod tests {
             preview_bounds: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
             started: Instant::now(),
             streaming: false,
+            hide_preview: false,
             preview_due: None,
             last_local_preview: None,
             thumbnail: None,
@@ -2831,6 +2991,7 @@ mod tests {
             preview_bounds: (SHARE_WIDTH, SHARE_HEIGHT),
             started: Instant::now(),
             streaming: false,
+            hide_preview: false,
             preview_due: None,
             last_local_preview: None,
             thumbnail: None,
@@ -2865,6 +3026,7 @@ mod tests {
             preview_bounds: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
             started: Instant::now(),
             streaming: false,
+            hide_preview: false,
             preview_due: None,
             last_local_preview: None,
             thumbnail: None,
@@ -2901,6 +3063,7 @@ mod tests {
             preview_bounds: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
             started: Instant::now(),
             streaming: false,
+            hide_preview: false,
             preview_due: None,
             last_local_preview: None,
             thumbnail: None,
@@ -2935,6 +3098,7 @@ mod tests {
             started: Instant::now(),
             streaming: false,
             preview_due: Some(Instant::now()),
+            hide_preview: false,
             last_local_preview: None,
             thumbnail: None,
             lost: None,
@@ -2964,7 +3128,29 @@ mod tests {
         let shown = image::load_from_memory(&jpeg).unwrap();
         assert_eq!((shown.width(), shown.height()), (512, 288));
         sink.frame(&mut picture).unwrap();
-        assert_eq!(sink.thumbnail, None, "the next one comes minutes later");
+        assert_eq!(sink.thumbnail, None, "the next one comes seconds later");
+
+        // Privacy toggle stops outgoing preview capture immediately and clears pending thumbnails.
+        let (controls, received) = channel::channel();
+        sink.controls = received;
+        sink.preview_due = Some(Instant::now());
+        sink.thumbnail = Some("data:image/jpeg;base64,abc".into());
+        let mut reports = Vec::new();
+        controls.send(Control::HidePreview(true)).unwrap();
+        sink.check(&mut |report| reports.push(report)).unwrap();
+        assert!(sink.hide_preview);
+        assert!(sink.preview_due.is_none());
+        assert!(sink.thumbnail.is_none());
+        assert!(reports.is_empty());
+        sink.frame(&mut picture).unwrap();
+        assert!(sink.thumbnail.is_none(), "no preview while hidden");
+
+        // Re-enabling preview resumes scheduling when streaming.
+        sink.streaming = true;
+        controls.send(Control::HidePreview(false)).unwrap();
+        sink.check(&mut |report| reports.push(report)).unwrap();
+        assert!(!sink.hide_preview);
+        assert!(sink.preview_due.is_some());
     }
 
     #[test]
@@ -2980,6 +3166,7 @@ mod tests {
             hardware: false,
             include_audio_pid: None,
             enhanced_preview: false,
+            hide_preview: false,
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -3031,6 +3218,7 @@ mod tests {
             hardware: false,
             include_audio_pid: None,
             enhanced_preview: false,
+            hide_preview: false,
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -3168,6 +3356,7 @@ mod tests {
                 hardware: false,
                 include_audio_pid: None,
                 enhanced_preview: false,
+                hide_preview: false,
             };
             let (input, mut feed) = std::io::pipe().unwrap();
             writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -3223,6 +3412,7 @@ mod tests {
             hardware: false,
             include_audio_pid: None,
             enhanced_preview: false,
+            hide_preview: false,
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -3260,6 +3450,7 @@ mod tests {
             hardware: false,
             include_audio_pid: None,
             enhanced_preview: false,
+            hide_preview: false,
         };
         let mut reports = Vec::new();
         let input = format!("{}\n", serde_json::to_string(&gone).unwrap());

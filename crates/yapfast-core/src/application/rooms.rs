@@ -456,6 +456,7 @@ impl Application {
         {
             return vec![];
         }
+        self.cancel_pending_jump();
         self.state.navigation = navigation;
         self.state.dm_screen = None;
         self.state.browse = None;
@@ -465,6 +466,7 @@ impl Application {
     /// Goes to wherever a conversation is listed and shows it; with `chat`,
     /// a voice channel's chat rather than its call.
     pub(super) fn open(&mut self, id: String, chat: bool) -> Vec<Effect> {
+        self.cancel_pending_jump();
         let Some(room) = self.state.rooms.iter().find(|room| room.id == id) else {
             return self.open_thread(id, false);
         };
@@ -557,6 +559,7 @@ impl Application {
         if beside {
             self.pending_aside = Some(id.clone());
         } else {
+            self.cancel_pending_jump();
             self.pending_open = Some(id.clone());
         }
         vec![Effect::Backend(Command::Discord(
@@ -568,6 +571,7 @@ impl Application {
     pub(super) fn thread_opened(&mut self, room: String, result: Result<(), String>) {
         if let Err(error) = result {
             let opening = self.pending_open.take_if(|pending| *pending == room);
+            self.pending_jump.take_if(|(target, _)| *target == room);
             let beside = self.pending_aside.take_if(|pending| *pending == room);
             if opening.is_some() || beside.is_some() {
                 self.state.notice = Some(error);
@@ -583,6 +587,7 @@ impl Application {
     /// as Discord's does, and one that can't be joined shows. Restoring a
     /// selection, for example on navigation, never joins.
     pub(super) fn select_room(&mut self, id: String) -> Vec<Effect> {
+        self.cancel_pending_jump();
         let voice = &self.state.voice;
         let in_call = voice.active() && voice.room.as_ref() == Some(&id);
         let joins = self

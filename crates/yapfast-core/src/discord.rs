@@ -1053,6 +1053,7 @@ fn server_rooms(
         pinned,
         banner: server.banner.clone(),
         verified: server.verified,
+        pending: server.marks.pending,
         events: server
             .events
             .iter()

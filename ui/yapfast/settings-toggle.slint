@@ -5,24 +5,27 @@ import { Theme, ThemeStyle } from "../theme.slint";
 // controlled callbacks, including updates arriving from its adapter.
 export component SettingsToggle inherits Rectangle {
     in property <bool> checked;
-    in property <bool> enabled;
+    in property <bool> enabled: true;
     in property <bool> hovered;
     in property <bool> focused;
     property <bool> terminal: ThemeStyle.toggle-style == 1;
     property <bool> fluent: ThemeStyle.toggle-style == 3;
+    property <bool> terminal-hover: self.terminal && root.enabled && root.hovered;
     width: ThemeStyle.toggle-style == 2 ? 52px : self.terminal || self.fluent ? 40px : ClientStyle.enabled ? 48px : 40px;
     height: ThemeStyle.toggle-style == 2 ? 26px : self.terminal || self.fluent ? 22px : ClientStyle.enabled ? 24px : 22px;
     border-radius: self.terminal ? 0px : self.height / 2;
-    background: self.terminal ? Theme.sunken : !root.enabled ? Theme.field : root.checked ? (root.hovered ? Theme.accent-hover : Theme.accent) : (root.hovered ? Theme.active : Theme.field);
+    background: self.terminal ? (self.terminal-hover ? (root.checked ? Theme.accent.with-alpha(0.18) : Theme.hover) : Theme.sunken) : !root.enabled ? Theme.field : root.checked ? (root.hovered ? Theme.accent-hover : Theme.accent) : (root.hovered ? Theme.active : Theme.field);
     border-width: root.focused ? 2px : 1px;
-    border-color: root.focused ? Theme.text : self.terminal || self.fluent ? (root.checked && root.enabled ? Theme.accent : Theme.muted) : root.checked && root.enabled ? transparent : Theme.line;
-    animate background { duration: Theme.quick; }
+    border-color: root.focused ? Theme.text : self.terminal-hover ? (root.checked ? Theme.accent-hover : Theme.text) : self.terminal || self.fluent ? (root.checked && root.enabled ? Theme.accent : Theme.muted) : root.checked && root.enabled ? transparent : Theme.line;
+    animate background, border-color { duration: Theme.quick; }
     Rectangle {
         x: root.checked ? parent.width - self.width - (root.fluent && root.hovered ? 2px : 3px) : (root.fluent && root.hovered ? 2px : 3px);
         width: root.fluent ? (root.hovered ? 14px : 12px) : root.terminal ? 14px : root.height - 6px;
         height: self.width;
         border-radius: root.terminal ? 0px : self.width / 2;
-        background: !root.enabled ? Theme.faint : root.checked ? (root.terminal ? Theme.accent : Theme.on-accent) : Theme.secondary;
+        background: !root.enabled ? Theme.faint
+            : root.terminal-hover ? (root.checked ? Theme.accent-hover : Theme.text)
+            : root.checked ? (root.terminal ? Theme.accent : Theme.on-accent) : Theme.secondary;
         animate x, width, background { duration: Theme.quick; easing: ease-out; }
     }
 }

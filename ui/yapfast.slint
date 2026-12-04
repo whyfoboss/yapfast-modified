@@ -1,12 +1,20 @@
 import { AccountPopover } from "yapfast/account-popover.slint";
+import { AccountEditStep, AccountSettingsDetails, AccountEditorView, AccountEditorDialog, RecoveryCode } from "yapfast/account-editor.slint";
 import { ClientStyle } from "yapfast/style.slint";
 import { WindowBar } from "yapfast/window-bar.slint";
+import { CompactMediaPlayer } from "yapfast/media-player.slint";
 import { Palette } from "std-widgets.slint";
 import { ListView, Autoscroll, AutoscrollMarker } from "scrollview.slint";
 // Primary UI typeface (Inter Variable, full Latin + Cyrillic) and legacy classic
 // comparison face (Atkinson Hyperlegible Next; ExtraBold serves weight 900).
 import "fonts/InterVariable.ttf";
 import "fonts/InterVariable-Italic.ttf";
+import "fonts/DMMono-Regular.ttf";
+import "fonts/DMMono-Medium.ttf";
+import "fonts/DMMono-Bold.ttf";
+import "fonts/DMMono-Italic.ttf";
+import "fonts/DMMono-Light.ttf";
+import "fonts/YapfastLegendMono-Medium.ttf";
 import "fonts/AtkinsonHyperlegibleNext-Regular.ttf";
 import "fonts/AtkinsonHyperlegibleNext-Italic.ttf";
 import "fonts/AtkinsonHyperlegibleNext-Medium.ttf";
@@ -29,22 +37,22 @@ import "fonts/AtkinsonHyperlegibleNext-ExtraBold.ttf";
 // Yapfast's window. Its parts live beside it, by area: theme.slint, controls.slint,
 // discord.slint, voice.slint, rail.slint, composer.slint, messages.slint,
 // settings.slint, people.slint, friends.slint, dialogs.slint and sign-in.slint.
-import { Theme, ThemeStyle, TuiHeaderBar, AnimConfig, Tip, BadgeTip, ReactionHover, Middle, Popup, PopupMotion, Twemoji, Looks, MediaPlayer, I18n } from "theme.slint";
+import { Theme, ThemeStyle, TuiLegend, AnimConfig, Tip, BadgeTip, ReactionHover, Middle, Popup, PopupMotion, Twemoji, Looks, MediaPlayer, I18n } from "theme.slint";
 import { TitleBar, ResizeEdges } from "title_bar.slint";
 import { InboxRow, InboxPopout } from "yapfast/inbox.slint";
 import { AccountSwitcherFlyout } from "yapfast/account-popover.slint";
 import { GifPicker, GifTile, PickerTab } from "gifs.slint";
 import { StickerPicker, StickerGridTile } from "stickers.slint";
 import { ActionButton, IconButton, PingToggle, DeviceToggle, Avatar, TextField, MessagesSkeleton, ContextMenu, MenuItem, MenuRow, QuickDeviceMenu, HeaderToggle, Banner, StatusText, Nameplate, AccountLook, PictureStore, Motion, VolumeSlider } from "controls.slint";
-import { PersonRow, CallLink, CallLinkCard, LinkTouch, SignalIcon, VoiceDock, StreamPip, CallInvite, JoinVoice, ParticipantGrid, CallControls, IncomingCall, SwitchDialog, InputLevel, ShareMenu, ShareScreen, VolumeMenu, Soundboard, SoundRow } from "voice.slint";
+import { PersonRow, CallLink, CallLinkCard, LinkTouch, SignalIcon, VoiceDock, StreamPip, CallInvite, JoinVoice, ParticipantGrid, CallControls, IncomingCall, SwitchDialog, InputLevel, ShareMenu, ShareScreen, StreamPreviewCard, VolumeMenu, Soundboard, SoundRow } from "voice.slint";
 import { ServerRow, RoomRow, StatusDot, ServerRail, ServerHeader, RoomList } from "rail.slint";
 import { StagedFile, StagedTile, Composer, MentionRow, MentionList, EmojiSuggestions, RequestBar } from "composer.slint";
 import { EmojiCell, EmojiRow, EmojiTile, EmojiSection, RailSection, EmojiCard, EmojiCardView, MessageStickerCard, MessageStickerCardView, MessageRow, ReactionToggle, EmojiButton, EmojiPicker, MessageHover, MessageMenu, MessageGallery, MessageStickers, FileCard, MessageContent, EmbedView, BotTag, NoConversation, ConversationStart, HistoryEdge, UnreadBar, PresentBar, ImageViewer, VideoViewer, VideoPlayer, Polls } from "messages.slint";
-import { Choices, SettingsRow, SettingsScreen, AccountSettings, AppearanceSettings, AccessibilitySettings, UiThemeCard, ThemeCard, ThemeColour, CustomSoundRow, VoiceSettings, KeybindSettings, KeybindRow, MessageSettings, NotificationSettings, SoundSettings, AdvancedSettings, DiscordLinkSettings, DiscordSettings, BlockedRow, GameActivitySettings, DetectedAppRow, PluginsSettings, AboutSettings } from "settings.slint";
+import { Choices, SettingsRow, SettingsSearchHit, SettingsScreen, AccountSettings, AppearanceSettings, AccessibilitySettings, UiThemeCard, ThemeCard, ThemeColour, CustomSoundRow, VoiceSettings, KeybindSettings, KeybindRow, MessageSettings, NotificationSettings, SoundSettings, AdvancedSettings, DiscordLinkSettings, DiscordSettings, BlockedRow, GameActivitySettings, DetectedAppRow, PluginsSettings, AboutSettings } from "settings.slint";
 import { MemberRow, MemberActivityRow, ProfileData, BadgeTipCard, ProfileServerRow, MemberPanel, ProfileCard, ServerCard, RoleCard, ActivityRow } from "people.slint";
 import { RequestRow, FriendRow, FriendsScreen, HeaderTab, RequestsScreen, AddFriendDialog } from "friends.slint";
 import { ContactRow, PlaceRow, ReactionPill, ReactorRow, StatusDialog, NewDmDialog, ForwardDialog, QuickSwitcher, ReactionsDialog, StatusMenu, PersonPrompt, PersonDialog, LeavingDialog, PollAnswerDraft, PollDialog, ReportOptionRow, ReportCheckRow, ReportDialog, SavedAccountRow, ManageAccountsDialog, ShortcutsDialog } from "dialogs.slint";
-import { InvitePrompt, InviteDialog, JoinPrompt, JoinDialog, EventPrompt, EventDialog, GiftPrompt, GiftDialog, OAuthPrompt, OAuthDialog, ChannelPrompt, ChannelDialog, ProfileEditorPrompt, ProfileEditorDialog, ProfileTabs } from "server.slint";
+import { InvitePrompt, InviteDialog, JoinPrompt, JoinDialog, VerificationFieldRow, VerificationPrompt, VerificationDialog, EventPrompt, EventDialog, GiftPrompt, GiftDialog, OAuthPrompt, OAuthDialog, ChannelPrompt, ChannelDialog, ProfileEditorPrompt, ProfileEditorDialog, ProfileTabs } from "server.slint";
 import { SignInScreen, VerifyBanner } from "sign-in.slint";
 import { BoostPicture, BoostPrompt, EngagementPrompt, ServerProfilePrompt, ServerSettingsPrompt, ServerSettingsScreen } from "server_settings.slint";
 import { PermissionRow, RoleMemberRow, RoleRow, RoleSwatch, RolesPrompt } from "roles.slint";
@@ -72,25 +80,26 @@ export struct PeekMessageRow {
 }
 export { ClientStyle } from "yapfast/style.slint";
 export { InboxRow } from "yapfast/inbox.slint";
-export { Theme, I18n, ThemeStyle, AnimConfig, FocusRing, Badges, Popup, Twemoji, Looks, MediaPlayer } from "theme.slint";
+export { Theme, I18n, ThemeStyle, AnimConfig, FocusRing, Badges, Popup, Tip, Twemoji, Looks, MediaPlayer } from "theme.slint";
 export { Autoscroll } from "scrollview.slint";
 export { PersonRow, CallLink, ShareScreen } from "voice.slint";
 export { ServerRow, RoomRow, FolderServer } from "rail.slint";
 export { PictureStore, EmojiAnimations, Motion, AccountLook, NameStyleRow, NameLetter, EffectLayer, NameStyles } from "controls.slint";
-export { ServerTagRow } from "server.slint";
+export { ServerTagRow, VerificationFieldRow } from "server.slint";
 export { StagedFile, MentionRow } from "composer.slint";
-export { EmojiCell, EmojiRow, EmojiTile, EmojiSection, RailSection, EmojiCard, MessageStickerCard, EmojiFavorites, ReactionChip, ImageCell, FileCell, EmbedField, EmbedFieldRow, EmbedCard, CardButtonStyle, CardButton, TextBlock, CardRowKind, CardRow, ComponentCard, MessageRow, VideoPlayer, PollAction, PollAnswerRow, PollCard, Polls } from "messages.slint";
+export { EmojiCell, EmojiRow, EmojiTile, EmojiSection, RailSection, EmojiCard, MessageStickerCard, EmojiFavorites, ReactionChip, ImageCell, FileCell, EmbedField, EmbedFieldRow, EmbedCard, CardButtonStyle, CardButton, TextBlock, CardRowKind, CardRow, ComponentCard, GameInviteCard, MessageRow, VideoPlayer, PollAction, PollAnswerRow, PollCard, Polls } from "messages.slint";
 export { MemberRow, MemberActivityRow, ProfileRole, ProfileRoleRow, ProfileServerRow, ProfileFriendRow, ProfileBadgeRow, ProfileData, ActivityRow, ActivityClock, ProfileGameRow, ProfileWidgetRow, ProfileWishlistRow, ProfileRecentRow } from "people.slint";
 export { RequestRow, FriendRow } from "friends.slint";
 export { ContactRow, PlaceRow, ReactionPill, ReactorRow, PollAnswerDraft, SavedAccountRow } from "dialogs.slint";
 export { FoundRow, PickRow } from "header.slint";
 export { EditHistoryRow } from "history.slint";
 export { GifTile, GifFavorites } from "gifs.slint";
-export { UiThemeCard, DetectedAppRow } from "settings.slint";
+export { UiThemeCard, DetectedAppRow, SettingsSearchHit } from "settings.slint";
 export { SelectChoice, ModalField } from "interactions.slint";
 export { CommandChoice, CommandOptionPill } from "app_commands.slint";
 
 enum SidebarDismissal { none, members, profile, thread, new-thread, discard-thread }
+enum JumpHoldPhase { idle, probe, verify, wait-for-layout, center }
 
 component SlidingPanel inherits Rectangle {
     in property <bool> closing;
@@ -168,13 +177,14 @@ export component YapfastWindow inherits Window {
     in property <bool> own-title-bar;
     in property <bool> window-maximized;
     no-frame: root.own-title-bar;
-    /// How far the title bar moves the window's content down: nothing while
-    /// the desktop draws it, or in full screen.
-    property <length> title-height: root.own-title-bar && !root.full-screen ? 32px : 0px;
+    /// Space for the custom window bar unless the desktop draws it or the window is full-screen.
+    property <length> title-height: root.own-title-bar && !root.full-screen && !root.stage-full-active ? (ThemeStyle.tui-chrome ? 26px : 32px) : 0px;
+    property <bool> themed-window-bar: ClientStyle.enabled || ThemeStyle.tui-chrome;
     callback move-window();
     callback resize-window(int);
     callback minimize-window();
     callback maximize-window();
+    callback set-window-fullscreen(bool);
     callback close-window();
     background: ThemeStyle.window-pad > 0px || ThemeStyle.panel-gap > 0px ? Theme.edge : Theme.chat;
     default-font-family: ThemeStyle.font-family != "" ? ThemeStyle.font-family : ClientStyle.font-family;
@@ -381,8 +391,19 @@ export component YapfastWindow inherits Window {
     callback find-invite(string);
     callback join-server;
     callback open-join-captcha;
-    callback open-join-form;
     callback close-join;
+    // In-app guild membership verification (rules screening / application); see VerificationDialog.
+    in property <bool> verification-open;
+    in property <VerificationPrompt> verification-prompt;
+    in property <[VerificationFieldRow]> verification-fields;
+    callback open-verification;
+    callback reload-verification;
+    callback set-verification-terms(int, bool);
+    callback set-verification-text(int, string);
+    callback set-verification-choice(int, int);
+    callback submit-verification;
+    callback open-verification-in-browser;
+    callback close-verification;
     // An application a clicked authorization link opened; see OAuthDialog.
     in property <bool> oauth-open;
     in property <OAuthPrompt> oauth-prompt;
@@ -535,6 +556,28 @@ export component YapfastWindow inherits Window {
     in property <string> account-name;
     /// The account's username, which the account card shows while the pointer is on its name.
     in property <string> account-username;
+    in property <bool> account-discord-online;
+    in property <AccountSettingsDetails> account-settings-details;
+    in property <AccountEditorView> account-editor-view;
+    in property <image> account-editor-qr;
+    in property <string> account-editor-secret;
+    in property <[RecoveryCode]> account-editor-recovery;
+    out property <bool> account-section-active: root.settings-open && root.settings-section == 0 && root.discord-linked && !root.switching-account && !root.preview;
+    out property <bool> account-editor-open: root.account-section-active && root.account-editor-view.step != AccountEditStep.closed;
+    changed account-section-active => { root.account-settings-visibility(self.account-section-active); }
+    changed account-discord-online => {
+        if self.account-discord-online && self.account-section-active { root.account-settings-refresh(); }
+    }
+    callback account-settings-visibility(bool);
+    callback account-settings-refresh;
+    callback account-settings-open-editor(AccountEditStep);
+    callback account-settings-email;
+    callback account-settings-phone;
+    callback account-settings-submit(string, string, string);
+    callback account-settings-other;
+    callback account-settings-close-editor;
+    callback account-settings-copy-codes;
+    callback account-settings-browser;
     in property <string> account-user-id;
     in property <string> account-initial;
     /// The Discord-only build's own status for the account's dot, as
@@ -861,6 +904,8 @@ export component YapfastWindow inherits Window {
     /// disabled bar with `composer-locked-text` in it.
     in property <bool> composer-locked;
     in property <string> composer-locked-text;
+    /// Current server requires completing membership verification before talking.
+    in property <bool> server-pending;
     /// The composer's hint for the open conversation: "Message @sam", "Message #general".
     in property <string> composer-placeholder;
     // Who else is typing in the open conversation; it takes the hint's place.
@@ -1042,6 +1087,23 @@ export component YapfastWindow inherits Window {
     /// The reactions this device uses most: three on the hover bar, four in the menu.
     in property <[EmojiCell]> bar-reactions;
     in property <[EmojiCell]> menu-reactions;
+    property <bool> thread-bar-reactions-shown;
+    pure function shows-bar-reactions(item: string) -> bool {
+        return item != "" && item != root.confirm-delete
+            && (!root.shift-held || item == root.react-item || item == root.menu-item);
+    }
+    out property <bool> bar-reactions-shown:
+        (root.aside-docked && !root.new-thread-open && root.thread-bar-reactions-shown)
+        || (root.room-selected && !root.room-forum && !root.voice-panel && !root.friends-open && !root.requests-open
+            && root.new-reactions-enabled
+            && (root.shows-bar-reactions(root.active-item)
+                || root.shows-bar-reactions(root.menu-item) || root.shows-bar-reactions(root.react-item)));
+    out property <bool> menu-reactions-shown: root.menu-open && root.menu-can-react && !root.menu-message.deleted;
+    callback emoji-surfaces-changed;
+    changed bar-reactions-shown => { root.emoji-surfaces-changed(); }
+    changed menu-reactions-shown => { root.emoji-surfaces-changed(); }
+    changed soundboard-open => { root.emoji-surfaces-changed(); }
+    changed emoji-card-open => { root.emoji-surfaces-changed(); }
     /// The emoji picker's grid for `emoji-query`, refreshed through emoji-search.
     in property <[EmojiRow]> emoji-rows;
     /// What the grid draws of those rows: the emoji and headings of the rows
@@ -1235,6 +1297,8 @@ export component YapfastWindow inherits Window {
     in property <bool> can-join;
     in property <bool> muted;
     in property <bool> deafened;
+    in property <bool> server-muted;
+    in property <bool> server-deafened;
     in property <bool> show-fake-deafen;
     in property <bool> fake-deafened;
     in property <string> voice-status;
@@ -1259,6 +1323,7 @@ export component YapfastWindow inherits Window {
     /// played now, when that's so.
     in property <bool> can-soundboard;
     in property <[SoundRow]> soundboard-rows;
+    out property <bool> soundboard-open: soundboard-menu.is-open;
     in property <string> soundboard-note;
     /// The soundboard opened, so its emoji's pictures are wanted.
     callback soundboard-opened;
@@ -1282,7 +1347,7 @@ export component YapfastWindow inherits Window {
     callback choose-entrance-sound(string);
     /// The call's grid of tiles is on screen, in its conversation or over
     /// the whole window.
-    out property <bool> grid-shown: root.stage-full || (root.voice-here && (root.voice-panel || root.call-shown));
+    out property <bool> grid-shown: root.stage-full-active || (root.voice-here && (root.voice-panel || root.call-shown));
     /// The streams of those who film too, in tiles of their own, as indexes of
     /// `participants`; see ParticipantGrid.
     in property <[int]> stream-tiles;
@@ -1297,8 +1362,11 @@ export component YapfastWindow inherits Window {
     changed has-active-streams => { if !root.has-active-streams { root.compact-call = false; } }
     /// The large tile fills the screen, over the whole window.
     in-out property <bool> stage-full: false;
-    changed call-focus => { if root.call-focus < 0 { root.stage-full = false; } }
-    changed stage-full => { root.full-screen = root.stage-full; }
+    out property <bool> stage-full-active: root.stage-full && root.voice-active && (root.call-focus >= 0 || root.single-watched-slot >= 0);
+    changed voice-active => { if !root.voice-active { root.stage-full = false; } }
+    changed call-focus => { if root.call-focus < 0 && root.single-watched-slot < 0 { root.stage-full = false; } }
+    changed single-watched-slot => { if root.call-focus < 0 && root.single-watched-slot < 0 { root.stage-full = false; } }
+    changed stage-full-active => { root.set-window-fullscreen(root.stage-full-active); }
     /// Whose stream is watched: their participant id.
     in property <string> watch-user;
     /// What the corner shows while the call is off screen: nothing (0), the
@@ -1308,7 +1376,7 @@ export component YapfastWindow inherits Window {
     in property <int> pip-kind;
     in property <int> pip-person: -1;
     in property <int> pip-slot: -1;
-    out property <bool> pip-shown: root.workspace && root.voice-active && root.pip-kind != 0 && !root.call-on-screen && !root.stage-full;
+    out property <bool> pip-shown: root.workspace && root.voice-active && root.pip-kind != 0 && !root.call-on-screen && !root.stage-full-active;
     /// Sharing a screen is offered in Discord calls.
     in property <bool> can-share;
     in property <bool> sharing;
@@ -1660,6 +1728,28 @@ export component YapfastWindow inherits Window {
     callback middle-mark-read(string);
     callback peek-channel(string, length, length);
     callback peek-leave(string);
+    /// Hover preview popover for a live Go Live stream in the voice channel sidebar.
+    in property <bool> stream-preview-open: false;
+    in property <string> stream-preview-room;
+    in property <string> stream-preview-user;
+    in property <string> stream-preview-name;
+    in property <string> stream-preview-initial;
+    in property <color> stream-preview-tint;
+    in property <image> stream-preview-avatar;
+    in property <image> stream-preview-image;
+    in property <bool> stream-preview-loading: false;
+    in property <bool> stream-preview-unavailable: false;
+    in property <bool> stream-preview-watching: false;
+    in property <bool> stream-preview-local: false;
+    in property <length> stream-preview-x;
+    in property <length> stream-preview-y;
+    callback stream-preview-hover(string, PersonRow, length, length, length, length);
+    callback stream-preview-leave(string, string);
+    callback stream-preview-card-hover(bool);
+    callback stream-preview-watch();
+    /// Privacy: suppress capturing and uploading outgoing Go Live stream previews.
+    in-out property <bool> hide-stream-preview: false;
+    callback hide-stream-preview-changed(bool);
     in-out property <bool> link-previews: true;
     in-out property <bool> boost-gems: true;
     in-out property <bool> reply-ping-default: true;
@@ -1802,6 +1892,8 @@ export component YapfastWindow inherits Window {
     in property <float> update-progress;
     in property <string> update-progress-text;
     in property <string> update-badge-version;
+    in property <[SettingsSearchHit]> settings-search-hits;
+    callback search-settings(string);
     in property <bool> update-can-open-release;
     callback auto-update-toggled(bool);
     callback check-for-updates;
@@ -1977,6 +2069,8 @@ export component YapfastWindow inherits Window {
     callback navigate-dms;
     callback navigate-server(string);
     callback reorder-server(string, string, bool);
+    /// A server was dropped directly onto another server or folder to create/join a folder.
+    callback combine-server-folder(string, string);
     /// A folder on the rail was clicked: open or close it.
     callback toggle-folder(string);
     callback select-room(string);
@@ -2175,6 +2269,7 @@ export component YapfastWindow inherits Window {
     /// in the window, or empty when there was none.
     pure callback link-at(length, length) -> string;
     callback view-image(string, int);
+    callback view-profile-avatar;
     callback step-image(int);
     callback close-image();
     callback cancel-compose;
@@ -2199,6 +2294,7 @@ export component YapfastWindow inherits Window {
     out property <length> header-members-right: 0px;
     out property <length> spotify-profile-left: 0px;
     property <bool> device-menu-below: false;
+    private property <length> tui-legend-inset: ThemeStyle.tui-chrome ? 8px : 0px;
     property <bool> island-panels: ThemeStyle.panel-gap > 0px || ThemeStyle.panel-radius > 0px;
     property <length> spotify-footer: ThemeStyle.spotify-dock
         ? max(
@@ -2247,10 +2343,10 @@ export component YapfastWindow inherits Window {
     // the image viewer or the call in full screen. Those with a field of their
     // own take the text first.
     property <bool> composer-covered: root.settings-open || root.server-settings-open
-        || root.channel-settings-open || root.profile-editor-open || root.profile-open
+        || root.channel-settings-open || root.account-editor-open || root.profile-editor-open || root.profile-open
         || root.role-open || root.server-card-open || root.emoji-card-open || root.topic-open
         || root.pins-open || root.threads-open || root.add-people-open || root.viewer-open
-        || (VideoPlayer.expanded && VideoPlayer.item != "") || root.stage-full
+        || (VideoPlayer.expanded && VideoPlayer.item != "") || root.stage-full-active
         || root.switcher-open || root.mfa-open || root.add-friend-open || root.invite-open
         || root.join-open || root.event-open || root.gift-open || root.oauth-open
         || root.channel-open || root.move-sync-open || root.leave-open || root.person-open
@@ -2283,7 +2379,10 @@ export component YapfastWindow inherits Window {
     // Typing goes to the composer used last, as in Discord: the panel's from
     // when it opens, until the channel's takes the keyboard.
     property <bool> aside-composer-last;
-    changed aside-docked => { root.aside-composer-last = root.aside-docked; }
+    changed aside-docked => {
+        root.aside-composer-last = root.aside-docked;
+        if !root.aside-docked { root.thread-bar-reactions-shown = false; }
+    }
     property <int> aside-typing-tick;
     /// A key was typed with nothing focused: focuses the composer it goes to,
     /// with its caret at the end; whether there is one.
@@ -2341,14 +2440,26 @@ export component YapfastWindow inherits Window {
     // that jumps back to it is gone.
     in property <bool> caught-up;
     // The newest message is in view, with the window in front and no jump settling,
-    // which reads the conversation. A jump that placed its row with the list at its
-    // end, as to the "New" divider of a short unread stretch, reads it at once
-    // rather than once the jump lets go.
+    // which reads the conversation. Partial visibility of the latest message body
+    // (>= 12px overlap, excluding tail padding) also counts once settled so tall
+    // messages or slight scroll-up inside the bottom padding mark read cleanly,
+    // while jumping up to a long unread stretch never marks read prematurely.
+    property <bool> latest-row-visible: false;
+    property <string> latest-row-item;
+    property <bool> latest-in-view: root.messages.length > 0
+        && !root.detached
+        && root.bottom-index == root.messages.length - 1
+        && root.latest-row-visible
+        && root.latest-row-item == root.messages[root.messages.length - 1].item;
     property <bool> reading-latest: root.room-selected && !root.requests-open && !root.friends-open
         && root.window-focused
-        && ((root.follow-latest && root.jump-item == "")
-            || (root.jump-item != "" && root.jump-placed && !root.detached
-                && root.timeline-position <= min(0px, root.timeline-viewport - root.timeline-content) + 0.5px));
+        && !root.detached
+        && (
+            (root.jump-target == "" && (root.follow-latest || root.latest-in-view))
+            || (root.jump-target != "" && root.jump-placed && !root.jump-settling && root.latest-in-view)
+            || (root.jump-target != "" && root.jump-placed
+                && root.timeline-position <= min(0px, root.timeline-viewport - root.timeline-content) + 0.5px)
+        );
     changed reading-latest => { root.reading-changed(self.reading-latest); }
     public function reading() -> bool { return root.reading-latest; }
     // How far the newest message is below the view; zero at the end.
@@ -2359,26 +2470,33 @@ export component YapfastWindow inherits Window {
     public function anchor-link(x: length, y: length, width: length, height: length) {
         root.anchor(x, y, width, height, false);
     }
-    // The message a reply's click jumped to, highlighted while it's set, or
-    // the first unread message, brought to the top without the highlight.
-    in-out property <string> jump-item;
+    // Hold the row after its highlight expires, until the reader scrolls away.
+    out property <string> jump-item;
+    property <string> jump-target;
+    property <int> jump-index: -1;
+    property <JumpHoldPhase> jump-hold: JumpHoldPhase.idle;
     property <bool> jump-lit;
-    property <int> jump-tick;
+    property <int> jump-probe;
+    property <int> jump-reported: -1;
+    property <int> jump-layout-revision;
+    property <bool> jump-seeked;
     out property <int> jump-request;
     out property <bool> jump-settling;
-    out property <length> jump-view-start;
+    out property <bool> jump-placed;
+    property <length> jump-row-start;
     out property <length> jump-view-height;
+    out property <length> jump-view-start: root.jump-row-start + timeline.content-y;
     out property <length> jump-view-extent: timeline.height;
     out property <bool> jump-is-animating: root.jump-animating;
     out property <length> timeline-scroll-y: timeline.content-y;
-    property <bool> jump-animating: false;
-    property <length> jump-anim-from: 0px;
-    property <length> jump-anim-to: 0px;
-    property <float> jump-anim-start-ms: 0.0;
-    property <float> jump-anim-duration-ms: 210.0;
-    property <length> jump-target-start: 0px;
-    changed jump-item => { if self.jump-item == "" { root.jump-settling = false; root.jump-animating = false; } }
+    property <bool> jump-animating;
+    property <length> jump-anim-offset;
+    property <float> jump-anim-start-ms;
+    property <length> jump-target-y: root.clamp-jump(
+        (!root.jump-lit ? 0px : root.jump-view-height + 24px > timeline.height
+            ? 12px : (timeline.height - root.jump-view-height) / 2) - root.jump-row-start);
     callback jump-to(string);
+    callback find-jump-row(string) -> int;
     // Uncovers a spoiler picture: the message's item and the attachment's index.
     callback reveal-attachment(string, int);
     /// Long messages fold to a few lines, with Show more; and Show more or
@@ -2386,110 +2504,141 @@ export component YapfastWindow inherits Window {
     /// whole now.
     in-out property <bool> collapse-long;
     callback fold-message(string, bool);
-    /// Smoothly glides the timeline toward `target`, skipping micro-rewrites within 2px
-    /// and snapping immediately when Better Animations or motion are disabled.
-    function start-jump-glide(target: length, row-start: length, row-height: length) {
-        let clamped = root.clamp-jump(target);
-        root.jump-target-start = row-start;
+    function clamp-jump(position: length) -> length {
+        return clamp(position, min(0px, timeline.height - timeline.content-height), 0px);
+    }
+    function place-jump() {
+        timeline.content-y = root.jump-target-y;
+        root.jump-animating = false;
+        if !root.jump-placed {
+            root.jump-placed = true;
+            root.reading-changed(root.reading-latest);
+        }
+    }
+    // Only real delegates matching the target can report a position.
+    function track-jump-row(index: int, start: length, row-height: length) {
+        root.jump-index = index;
+        root.jump-reported = root.jump-probe;
+        root.jump-row-start = start;
         root.jump-view-height = row-height;
-        root.jump-view-start = row-start + clamped;
-        let current-dest = root.jump-animating ? root.jump-anim-to : timeline.content-y;
-        if abs(clamped - current-dest) <= 2px {
-            if !root.jump-animating {
-                root.jump-view-start = row-start + timeline.content-y;
-            }
+        if root.jump-animating || root.jump-hold != JumpHoldPhase.idle { return; }
+        let distance = timeline.content-y - root.jump-target-y;
+        if root.jump-placed {
+            if abs(distance) > 1px { root.place-jump(); }
             return;
         }
-        if !Looks.better-animations || !Looks.moving || abs(clamped - timeline.content-y) <= 2px {
-            root.jump-animating = false;
-            timeline.content-y = clamped;
-            root.jump-view-start = row-start + timeline.content-y;
+        if !root.jump-lit || !Looks.better-animations || !Looks.moving || abs(distance) <= 2px {
+            root.place-jump();
             return;
         }
-        let now-ms = animation-tick() / 1ms;
-        if root.jump-animating {
-            let remaining = max(48.0, root.jump-anim-duration-ms - max(0.0, now-ms - root.jump-anim-start-ms));
-            root.jump-anim-from = timeline.content-y;
-            root.jump-anim-to = clamped;
-            root.jump-anim-start-ms = now-ms;
-            root.jump-anim-duration-ms = remaining;
-        } else {
-            root.jump-anim-from = timeline.content-y;
-            root.jump-anim-to = clamped;
-            root.jump-anim-start-ms = now-ms;
-            root.jump-anim-duration-ms = root.jump-placed ? 80.0 : 210.0;
-            root.jump-animating = true;
-        }
+        // The repeater brings a distant row into view. Finish from the same side
+        // of the destination, so both endpoints keep the row materialized.
+        let limit = min(80px, timeline.height * 0.14);
+        root.jump-anim-offset = root.jump-seeked ? clamp(distance, -limit, limit) : distance;
+        root.jump-anim-start-ms = animation-tick() / 1ms;
+        root.jump-animating = true;
+        timeline.content-y = root.clamp-jump(root.jump-target-y + root.jump-anim-offset);
     }
     Timer {
         interval: 16ms;
         running: root.jump-animating;
         triggered => {
-            let elapsed = max(0.0, animation-tick() / 1ms - root.jump-anim-start-ms);
-            let raw = root.jump-anim-duration-ms <= 0.0 ? 1.0 : min(1.0, elapsed / root.jump-anim-duration-ms);
-            let inv = 1.0 - raw;
-            let eased = 1.0 - inv * inv * inv;
-            timeline.content-y = root.clamp-jump(root.jump-anim-from + (root.jump-anim-to - root.jump-anim-from) * eased);
-            if raw >= 1.0 {
-                root.jump-animating = false;
-                timeline.content-y = root.clamp-jump(root.jump-anim-to);
-                root.jump-view-start = root.jump-target-start + timeline.content-y;
-                root.reading-changed(root.reading-latest);
+            let left = max(0.0, 1.0 - (animation-tick() / 1ms - root.jump-anim-start-ms) / 210.0);
+            if left == 0.0 {
+                root.place-jump();
+            } else {
+                timeline.content-y = root.clamp-jump(root.jump-target-y + root.jump-anim-offset * left * left * left);
             }
         }
     }
-    /// Brings the message at `index` into view: avoids coarse teleports when the target
-    /// row is already within the rendered viewport, gliding smoothly to the exact center
-    /// (or top for tall messages / the unread divider).
-    public function show-message(index: int, item: string, lit: bool) -> int {
-        root.follow-latest = false;
-        root.jump-animating = false;
-        root.jump-request += 1;
-        root.jump-item = item;
-        root.jump-lit = lit;
-        root.jump-placed = false;
-        root.jump-view-start = 0px;
-        root.jump-view-height = 0px;
-        root.jump-settling = true;
-        let in-view = root.top-index >= 0 && root.bottom-index >= root.top-index
-            && index >= root.top-index && index <= root.bottom-index;
-        if !in-view {
-            root.estimate-jump(index);
+    function jump-target-index() -> int {
+        let index = root.jump-index;
+        if index >= 0 && index < root.messages.length && root.messages[index].item == root.jump-target {
+            return index;
         }
-        root.jump-tick += 1;
-        return root.jump-request;
+        root.jump-index = root.find-jump-row(root.jump-target);
+        return root.jump-index;
     }
-    /// Places the jump's row again, at `index` now. Keeps the target row materialized
-    /// if height re-estimation shifts it outside the viewport, while never interrupting
-    /// an active smooth glide.
-    public function settle-jump(index: int) {
-        if !root.jump-settling { return; }
-        if index >= 0 && !root.jump-animating {
-            if root.top-index < 0 || root.bottom-index < root.top-index {
-                root.estimate-jump(index);
-            } else if index < root.top-index || index > root.bottom-index {
-                let distance = index < root.top-index ? root.top-index - index : index - root.bottom-index;
-                let mean-height = timeline.height / max(1, 1 + root.bottom-index - root.top-index);
-                let step = max(timeline.height / 2, distance * mean-height);
-                timeline.content-y = root.clamp-jump(timeline.content-y + (index < root.top-index ? step : -step));
+    // A large change above the anchor can evict its delegate. Wait for the
+    // repeater's layout after seeking, then use the row's new coordinates.
+    function check-held-jump() {
+        if root.jump-placed && !root.jump-settling && root.jump-hold == JumpHoldPhase.idle {
+            root.jump-hold = JumpHoldPhase.probe;
+        }
+    }
+    Timer {
+        interval: 16ms;
+        running: root.jump-hold != JumpHoldPhase.idle;
+        triggered => {
+            if root.jump-hold == JumpHoldPhase.idle { return; }
+            if root.jump-hold == JumpHoldPhase.probe || root.jump-hold == JumpHoldPhase.wait-for-layout {
+                root.jump-probe += 1;
+                root.jump-hold = root.jump-hold == JumpHoldPhase.probe ? JumpHoldPhase.verify : JumpHoldPhase.center;
+            } else if root.jump-reported == root.jump-probe {
+                root.jump-hold = JumpHoldPhase.idle;
+                if abs(timeline.content-y - root.jump-target-y) > 1px { root.place-jump(); }
+            } else if root.jump-hold == JumpHoldPhase.verify {
+                let index = root.jump-target-index();
+                if index >= 0 {
+                    root.jump-hold = JumpHoldPhase.wait-for-layout;
+                    timeline.ensure-row-visible(index, ScrollBehavior.instant);
+                } else {
+                    root.cancel-jump();
+                }
+            } else {
+                root.jump-hold = JumpHoldPhase.idle;
             }
         }
-        root.jump-tick += 1;
     }
-    public function finish-jump(request: int) {
-        if root.jump-request == request { root.jump-settling = false; }
-    }
-    property <bool> jump-placed;
-    function clamp-jump(position: length) -> length {
-        return clamp(position, min(0px, timeline.height - timeline.content-height), 0px);
-    }
-    function estimate-jump(index: int) {
-        timeline.content-y = root.clamp-jump((root.jump-lit ? timeline.height / 2 : 0px)
-            - timeline.content-height * index / max(1, root.messages.length));
-    }
-    public function scroll-to-latest() {
+    public function cancel-jump() {
+        root.jump-hold = JumpHoldPhase.idle;
         root.jump-settling = false;
         root.jump-animating = false;
+        root.jump-placed = false;
+        root.jump-target = "";
+        root.jump-item = "";
+    }
+    public function show-message(index: int, item: string, lit: bool) -> int {
+        root.cancel-jump();
+        root.follow-latest = false;
+        root.jump-request += 1;
+        root.jump-target = item;
+        root.jump-index = index;
+        root.jump-item = item;
+        root.jump-lit = lit;
+        root.jump-probe = 0;
+        root.jump-reported = -1;
+        root.jump-seeked = false;
+        root.jump-view-height = 0px;
+        root.jump-settling = true;
+        return root.jump-request;
+    }
+    public function settle-jump() {
+        if !root.jump-settling { return; }
+        // Give the newly laid-out list a chance to report the real row first.
+        // After a miss, Slint can seek by index with its repeater's height cache.
+        if root.jump-probe > 0 && root.jump-reported != root.jump-probe {
+            let index = root.jump-target-index();
+            if index >= 0 {
+                root.jump-placed = false;
+                root.jump-animating = false;
+                root.jump-seeked = true;
+                timeline.ensure-row-visible(index, ScrollBehavior.instant);
+            }
+        }
+        root.jump-probe += 1;
+    }
+    public function finish-jump(request: int) {
+        if root.jump-request == request && root.jump-placed {
+            root.jump-settling = false;
+            root.reading-changed(root.reading-latest);
+        }
+    }
+    public function clear-jump-highlight(request: int) {
+        if root.jump-request == request { root.jump-item = ""; }
+    }
+    public function scroll-to-latest() {
+        root.cancel-jump();
         root.follow-latest = true;
         timeline.content-y = min(0px, timeline.height - timeline.content-height);
         root.last-timeline-position = timeline.content-y;
@@ -2512,7 +2661,14 @@ export component YapfastWindow inherits Window {
     // because the list's height decides which rows it measures.
     property <length> lead;
     function settle-lead() { root.lead = max(0px, timeline.height - (timeline.content-height - root.lead)); }
-    changed timeline-viewport => { root.settle-lead(); if root.follow-latest { root.scroll-to-latest(); } }
+    changed timeline-viewport => {
+        root.settle-lead();
+        if root.follow-latest { root.scroll-to-latest(); }
+        else if root.jump-target != "" {
+            root.jump-layout-revision += 1;
+            root.check-held-jump();
+        }
+    }
     // The end of a window of older messages isn't the newest, so it isn't followed.
     changed timeline-position => {
         timeline-hover.clear();
@@ -2521,15 +2677,18 @@ export component YapfastWindow inherits Window {
         }
         root.last-timeline-position = timeline.content-y;
     }
-    // At the end of the newest messages, the list follows them. A jump that settles
-    // there, in a conversation too short to scroll, doesn't move the list.
-    public function follow-at-end() {
-        if !root.jump-settling && !root.detached && timeline.content-y <= min(0px, timeline.height - timeline.content-height) + 0.5px { root.follow-latest = true; }
+    // Keep following when the reader scrolls back to the latest messages.
+    function follow-at-end() {
+        if root.jump-target == "" && !root.detached && timeline.content-y <= min(0px, timeline.height - timeline.content-height) + 0.5px { root.follow-latest = true; }
     }
     changed detached => { if self.detached { root.follow-latest = false; } }
     changed timeline-content => {
         root.settle-lead();
         if root.follow-latest { root.scroll-to-latest(); }
+        else if root.jump-target != "" {
+            root.jump-layout-revision += 1;
+            root.check-held-jump();
+        }
     }
     // The rows at the top and bottom of the view, by index, and the top one's
     // item and bottom edge in the view; each row reports itself without
@@ -2538,11 +2697,29 @@ export component YapfastWindow inherits Window {
     out property <string> top-item;
     out property <length> top-edge;
     out property <int> bottom-index: -1;
+    property <int> timeline-view-revision;
+    public function reset-timeline-view() {
+        root.top-index = -1;
+        root.bottom-index = -1;
+        root.top-item = "";
+        root.top-edge = 0px;
+        root.latest-row-visible = false;
+        root.latest-row-item = "";
+        root.timeline-view-revision += 1;
+        root.check-held-jump();
+    }
+    changed messages => { root.reset-timeline-view(); }
     callback media-viewport;
-    changed top-index => { root.media-viewport(); }
-    changed bottom-index => { root.media-viewport(); }
+    changed top-index => { root.media-viewport(); root.check-held-jump(); }
+    changed bottom-index => { root.media-viewport(); root.check-held-jump(); }
     property <int> media-count: root.messages.length;
-    changed media-count => { root.media-viewport(); }
+    changed media-count => {
+        if root.messages.length == 0 {
+            root.latest-row-visible = false;
+            root.latest-row-item = "";
+        }
+        root.media-viewport();
+    }
     // Where the "New" divider's row starts in the view, while it's built. Its
     // line is 20px down the row, so it's out of view once the row is that far up.
     property <length> unread-y;
@@ -2553,7 +2730,8 @@ export component YapfastWindow inherits Window {
     // until the first message. After a failure they wait for Retry.
     property <bool> wants-earlier: root.room-ready && !root.preview && !root.busy && !root.voice-panel
         && root.messages.length > 0 && !root.loading-history && !root.history-start && !root.history-failed
-        && (root.jump-item == "" || root.jump-placed) && -timeline.content-y < timeline.height;
+        && !root.jump-settling && !root.jump-animating && root.jump-hold == JumpHoldPhase.idle
+        && -timeline.content-y < timeline.height;
     // Only once that holds for a moment, and not while a jump's row is still
     // to be placed: a room opens with its list at the top until it moves to
     // the newest message or the "New" divider.
@@ -2561,7 +2739,7 @@ export component YapfastWindow inherits Window {
     // And newer ones as a window of older messages nears its end.
     property <bool> wants-later: root.detached && root.room-ready && !root.preview && !root.busy
         && root.messages.length > 0 && !root.loading-later && !root.later-failed
-        && (root.jump-item == "" || root.jump-placed)
+        && !root.jump-settling && !root.jump-animating && root.jump-hold == JumpHoldPhase.idle
         && timeline.content-y - min(0px, timeline.height - timeline.content-height) < timeline.height;
     // As for earlier ones: a window shows its list at the top until its jump
     // places it, near its end when it's short.
@@ -2679,13 +2857,18 @@ export component YapfastWindow inherits Window {
     // microphone on, once connected.
     changed voice-ready => {
         if !root.voice-ready { return; }
-        if root.deafen-on-join { if !root.deafened { root.join-deafened(); } }
-        else if root.unmute-on-join && root.muted { root.join-unmuted(); }
+        if root.deafen-on-join {
+            if !root.deafened && !root.server-deafened { root.join-deafened(); }
+        } else if root.unmute-on-join && root.muted && !root.server-muted && !root.server-deafened {
+            root.join-unmuted();
+        }
     }
     // Out of a call, the account panel's toggles show and change how the next
     // call starts. Deafening mutes too, as it does in a call.
     property <bool> shown-deafened: root.voice-active ? root.deafened : root.deafen-on-join;
     property <bool> shown-muted: root.voice-active ? root.muted : !root.unmute-on-join || root.deafen-on-join;
+    property <bool> shown-server-muted: root.voice-active && root.server-muted;
+    property <bool> shown-server-deafened: root.voice-active && root.server-deafened;
 
     // The device menus open above the toggle whose caret was clicked.
     out property <length> menu-x;
@@ -2703,12 +2886,12 @@ export component YapfastWindow inherits Window {
     changed pip-shown => { root.stream-tick(); }
     changed pip-kind => { root.stream-tick(); }
     changed sharing => { root.stream-tick(); }
+    changed watching => { root.stream-tick(); }
+    changed call-video => { root.stream-tick(); }
+    changed pip-person => { root.stream-tick(); }
+    changed compact-call => { root.stream-tick(); }
+    changed voice-grid-mode => { root.stream-tick(); }
     in property <bool> stream-surface-hidden;
-    in property <bool> limit-background-share-preview;
-    private property <bool> stream-fast-timer: root.video-active || root.camera-filming
-        || (root.grid-shown && (root.watching || root.call-video))
-        || (root.pip-shown && (root.call-video || (root.watching && root.pip-kind == 1)));
-    private property <bool> share-preview-timer: root.sharing && (root.grid-shown || (root.pip-shown && root.pip-kind == 2));
     changed window-focused => { root.stream-tick(); }
     changed stream-surface-hidden => { root.stream-tick(); }
     // The camera films for the preview only while the voice settings show it.
@@ -2728,14 +2911,14 @@ export component YapfastWindow inherits Window {
     changed gate-metered => { root.gate-level = -100; root.gate-sending = false; root.gate-meter-note = ""; root.gate-metering(self.gate-metered); }
     Timer { interval: 50ms; running: root.gate-metered; triggered => { root.gate-meter-tick(); } }
     Timer {
-        interval: root.limit-background-share-preview && !root.window-focused && !root.stream-fast-timer ? 150ms : 8ms;
-        running: !Motion.surface-paused && !root.stream-surface-hidden
-            && (root.stream-fast-timer || root.share-preview-timer);
+        // File video follows its audio clock. Go Live and cameras publish on new frames.
+        interval: 8ms;
+        running: !Motion.surface-paused && !root.stream-surface-hidden && root.video-active;
         triggered => { root.stream-tick(); }
     }
     media-player-timer := Timer {
-        interval: 500ms;
-        running: root.workspace && !Motion.surface-paused && ThemeStyle.spotify-dock && MediaPlayer.has-track && MediaPlayer.playing && MediaPlayer.position-ms < MediaPlayer.duration-ms;
+        interval: 1s;
+        running: root.workspace && !Motion.surface-paused && (ThemeStyle.spotify-dock || ThemeStyle.tui-chrome || ThemeStyle.midnight-player) && MediaPlayer.has-track && MediaPlayer.playing && MediaPlayer.position-ms < MediaPlayer.duration-ms;
         triggered => { MediaPlayer.tick(); }
     }
     pure function device-popup-y(h: length) -> length {
@@ -2872,6 +3055,8 @@ export component YapfastWindow inherits Window {
             dialog: !root.share-lists; switching: root.pick-switch;
             pick-source <=> root.pick-source; pick-resolution <=> root.pick-resolution; pick-fps <=> root.pick-fps;
             pick-high-quality <=> root.pick-high-quality;
+            hide-stream-preview <=> root.hide-stream-preview;
+            hide-stream-preview-changed(hide) => { root.hide-stream-preview-changed(hide); }
             go-live(source, resolution, fps, high-quality) => {
                 if root.pick-switch {
                     root.switch-live(source);
@@ -3047,7 +3232,10 @@ export component YapfastWindow inherits Window {
             self.flyout-card-hovered = false;
         }
     }
-    property <bool> flyout-open-right: root.menu-x + 556px <= root.width - 8px;
+    property <length> account-popover-width: 324px;
+    property <length> account-flyout-width: 256px;
+    property <length> account-menu-width: root.account-popover-width + root.account-flyout-width;
+    property <bool> flyout-open-right: root.menu-x + root.account-menu-width <= root.width - 8px;
     public function open-status-menu() {
         root.account-status-expanded = false;
         root.switcher-flyout-open = false;
@@ -3105,14 +3293,14 @@ export component YapfastWindow inherits Window {
     }
     status-menu := PopupWindow {
         property <length> client-height: min(max(120px, root.status-menu-below ? root.height - root.menu-y - 12px : root.menu-y - 12px), 560px);
-        width: ClientStyle.enabled ? 556px : 248px;
+        width: ClientStyle.enabled ? root.account-menu-width : 248px;
         height: ClientStyle.enabled
             ? self.client-height
             : min(max(120px, root.status-menu-below ? root.height - root.menu-y - 12px : root.menu-y - 12px), status-menu-content.preferred-height);
         x: ClientStyle.enabled
             ? (root.flyout-open-right
                 ? max(8px, root.menu-x)
-                : max(8px, min(root.width - 556px - 8px, root.menu-x + 300px - 556px)))
+                : max(8px, min(root.width - root.account-menu-width - 8px, root.menu-x + root.account-popover-width - root.account-menu-width)))
             : max(8px, min(root.width - self.width - 8px, root.menu-x));
         y: root.status-menu-below
             ? min(root.height - self.height - 8px, root.menu-y + 4px)
@@ -3121,28 +3309,28 @@ export component YapfastWindow inherits Window {
         status-menu-content := VerticalLayout {
             alignment: root.status-menu-below ? start : end;
             if ClientStyle.enabled: Rectangle {
-                width: 556px; height: status-menu.client-height;
+                width: root.account-menu-width; height: status-menu.client-height;
                 if !root.account-status-expanded: TouchArea {
-                    x: root.flyout-open-right ? 300px : 0px;
-                    width: 256px; height: parent.height;
+                    x: root.flyout-open-right ? root.account-popover-width : 0px;
+                    width: root.account-flyout-width; height: parent.height;
                     clicked => { root.switcher-flyout-open = false; status-menu.close(); }
                 }
                 if !root.account-status-expanded: TouchArea {
-                    x: root.flyout-open-right ? 0px : 256px;
+                    x: root.flyout-open-right ? 0px : root.account-flyout-width;
                     y: root.status-menu-below ? popover.height : 0px;
-                    width: 300px;
+                    width: root.account-popover-width;
                     height: max(0px, parent.height - popover.height);
                     clicked => { root.switcher-flyout-open = false; status-menu.close(); }
                 }
                 popover := AccountPopover {
-                    x: root.flyout-open-right ? 0px : 256px;
+                    x: root.flyout-open-right ? 0px : root.account-flyout-width;
                     y: root.status-menu-below ? 0px : parent.height - self.height;
-                    width: 300px;
+                    width: root.account-popover-width;
                     opens-above: !root.status-menu-below;
                     available-height: root.status-menu-below
                         ? min(max(120px, root.height - root.menu-y - 16px), 560px)
                         : min(max(120px, root.menu-y - 12px), 560px);
-                    name: root.account-name; initial: root.account-initial; tint: root.account-tint; picture: root.account-picture;
+                    name: root.account-name; username: root.account-username; initial: root.account-initial; tint: root.account-tint; picture: root.account-picture;
                     user-id: root.account-user-id; profile: root.account-profile;
                     has-discord-accounts: root.discord-linked;
                     switcher-flyout-open <=> root.switcher-flyout-open;
@@ -3161,8 +3349,8 @@ export component YapfastWindow inherits Window {
                     settings => { root.settings-section = 0; root.settings-open = true; status-menu.close(); }
                 }
                 if root.switcher-flyout-open: Rectangle {
-                    x: root.flyout-open-right ? 300px : 0px;
-                    width: 256px; height: parent.height;
+                    x: root.flyout-open-right ? root.account-popover-width : 0px;
+                    width: root.account-flyout-width; height: parent.height;
                     bridge-touch := TouchArea {
                         x: root.flyout-open-right ? 0px : 250px;
                         y: flyout.y; width: 6px; height: flyout.height;
@@ -3617,8 +3805,8 @@ export component YapfastWindow inherits Window {
             }
             // Server rail.
             server-rail := ServerRail {
-                x: 0px; y: 0px; width: 72px;
-                height: ThemeStyle.rail-full-height ? parent.height : max(0px, parent.height - left-nav.dock-h - ThemeStyle.panel-gap);
+                x: 0px; y: root.tui-legend-inset; width: 72px;
+                height: ThemeStyle.rail-full-height ? max(0px, parent.height - self.y) : max(0px, parent.height - self.y - left-nav.dock-h - ThemeStyle.panel-gap);
                 dms-selected: root.dms-selected; dms-unread: root.dms-unread; dms-badge: root.dms-badge; servers: root.servers;
                 window-focused: root.window-focused;
                 matrix-build: root.matrix-build;
@@ -3630,15 +3818,16 @@ export component YapfastWindow inherits Window {
                 open-dm(id) => { root.open-conversation(id); }
                 open-server-menu(id, x, y) => { root.open-context-menu(id, false, x, y); }
                 reorder-server(source, target, before) => { root.reorder-server(source, target, before); }
+                combine-server-folder(source, target) => { root.combine-server-folder(source, target); }
                 can-join: root.can-join-server;
                 join-server => { root.open-join-server(); }
             }
             // Channel sidebar: a lighter sheet held by the rail and the dock.
             sidebar-box := Rectangle {
                 x: 72px + (root.sidebar-shown > 0px ? ThemeStyle.panel-gap : 0px);
-                y: 0px;
+                y: root.tui-legend-inset;
                 width: root.sidebar-shown;
-                height: max(0px, parent.height - left-nav.dock-h - ThemeStyle.panel-gap);
+                height: max(0px, parent.height - self.y - left-nav.dock-h - ThemeStyle.panel-gap);
                 background: Theme.sidebar;
                 property <bool> custom-panel: ThemeStyle.panel-radius > 0px || ThemeStyle.compact-density || ThemeStyle.flat-surfaces || ThemeStyle.panel-border-width > 0px;
                 border-top-left-radius: self.custom-panel ? ThemeStyle.panel-radius : (ClientStyle.enabled ? 12px : 10px);
@@ -3655,21 +3844,22 @@ export component YapfastWindow inherits Window {
                         property <bool> nav-active-h: Looks.better-animations && root.nav-preset != 0 && root.nav-motion-direction == 1 && (root.nav-motion-phase != 0 || root.nav-progress < 0.999);
                         sidebar-clip := Rectangle {
                             property <float> p: clamp(root.nav-progress, 0.0, 1.0);
-                            x: sidebar-box.nav-active-h && root.nav-preset == 2 ? (sidebar-box.width - self.width) / 2 : 0px;
-                            y: sidebar-box.nav-active-h && root.nav-preset == 2 ? (sidebar-box.height - self.height) / 2 : 0px;
+                            property <length> border-inset: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
+                            x: sidebar-box.nav-active-h && root.nav-preset == 2 ? (sidebar-box.width - self.width) / 2 : self.border-inset;
+                            y: sidebar-box.nav-active-h && root.nav-preset == 2 ? (sidebar-box.height - self.height) / 2 : self.border-inset + root.tui-legend-inset;
                             width: sidebar-box.nav-active-h && root.nav-preset == 2
                                 ? max(1px, sidebar-box.width * (0.35 + 0.65 * self.p))
-                                : sidebar-box.width;
+                                : max(0px, sidebar-box.width - 2 * self.border-inset);
                             height: sidebar-box.nav-active-h && root.nav-preset == 2
                                 ? max(1px, sidebar-box.height * (0.35 + 0.65 * self.p))
-                                : sidebar-box.height;
+                                : max(0px, sidebar-box.height - 2 * self.border-inset - root.tui-legend-inset);
                             border-radius: sidebar-box.nav-active-h && root.nav-preset == 2 ? (1.0 - self.p) * 28px : 0px;
-                            clip: sidebar-box.nav-active-h;
+                            clip: sidebar-box.nav-active-h || ThemeStyle.tui-chrome;
                         Rectangle {
-                            x: (root.nav-motion-direction == 1 ? root.nav-transition-x : 0px) - sidebar-clip.x;
-                            y: -sidebar-clip.y;
-                            width: sidebar-box.width;
-                            height: sidebar-box.height;
+                            x: (root.nav-motion-direction == 1 ? root.nav-transition-x : 0px) - (sidebar-box.nav-active-h && root.nav-preset == 2 ? sidebar-clip.x : 0px);
+                            y: -(sidebar-box.nav-active-h && root.nav-preset == 2 ? sidebar-clip.y : 0px);
+                            width: max(0px, sidebar-box.width - 2 * sidebar-clip.border-inset);
+                            height: max(0px, sidebar-box.height - 2 * sidebar-clip.border-inset - root.tui-legend-inset);
                             opacity: Popup.fade && root.nav-motion-direction == 1 ? root.nav-transition-opacity : 1.0;
                             transform-scale-x: root.nav-motion-direction == 1 ? root.nav-transition-scale-x : 1.0;
                             transform-scale-y: root.nav-motion-direction == 1 ? root.nav-transition-scale-y : 1.0;
@@ -3687,7 +3877,7 @@ export component YapfastWindow inherits Window {
                                 height: parent.height;
                                 spacing: 0px;
                             header-box := Rectangle {
-                                property <length> tui-top: ThemeStyle.tui-chrome ? 18px : 0px;
+                                property <length> tui-top: 0px;
                                 property <bool> banner: ClientStyle.enabled && root.header-server != "" && root.header-banner != "";
                                 property <string> banner-url: self.banner ? root.header-banner : "";
                                 property <image> banner-pic: self.banner-url != "" ? PictureStore.picture(self.banner-url, PictureStore.revision) : @image-url("");
@@ -3723,11 +3913,6 @@ export component YapfastWindow inherits Window {
                                 if header-box.banner: Rectangle {
                                     x: 0px; y: 0px; width: parent.width; height: root.effective-header-height;
                                     background: @linear-gradient(180deg, #00000099 0%, #00000000 100%);
-                                }
-                                if ThemeStyle.tui-chrome: TuiHeaderBar {
-                                    x: 0px; y: 0px; width: parent.width; z: 5;
-                                    label: root.dms-selected ? I18n.t("> DIRECT", "> ЛИЧНЫЕ") : I18n.t("> CHANNELS", "> КАНАЛЫ");
-                                    meta: root.header-events > 0 ? "[" + root.header-events + I18n.t(" EVT]", " СОБ.]") : "";
                                 }
                                 if root.header-server == "" && !(ClientStyle.enabled && root.dms-selected): Text {
                                     x: 16px; y: header-box.tui-top; height: max(0px, root.effective-header-height - header-box.tui-top);
@@ -3868,6 +4053,10 @@ export component YapfastWindow inherits Window {
                                 }
                                 open-voice-menu(room, person, x, y) => { root.open-voice-menu(room, person, x, y); }
                                 show-voice-person(room, id) => { root.show-voice-person(room, id); }
+                                stream-preview-hover(room, person, x, y, width, height) => {
+                                    root.stream-preview-hover(room, person, x, y, width, height);
+                                }
+                                stream-preview-leave(room, id) => { root.stream-preview-leave(room, id); }
                                 open-voice-profile(person, x, y, width, height) => {
                                     if person.person != "" {
                                         root.anchor-profile(x, y, width, height);
@@ -3932,6 +4121,8 @@ export component YapfastWindow inherits Window {
                     border-color: Theme.outline;
                     clip: ThemeStyle.panel-radius > 0px || ThemeStyle.spotify-dock || root.floating-footer;
                     VerticalLayout {
+                        padding: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
+                        padding-top: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width + root.tui-legend-inset : 0px;
                         spacing: 0px;
                         if root.voice-visible || root.voice-dock-reveal > 0: Rectangle {
                             height: voice-content.preferred-height * clamp(root.voice-dock-reveal, 0.0, 1.0);
@@ -4149,10 +4340,14 @@ export component YapfastWindow inherits Window {
                                 }
                             }
                         }
+                        if (ThemeStyle.tui-chrome || ThemeStyle.midnight-player) && MediaPlayer.has-track: CompactMediaPlayer {}
+                        if (ThemeStyle.tui-chrome || ThemeStyle.midnight-player) && MediaPlayer.has-track: Rectangle {
+                            height: 1px; background: Theme.line;
+                        }
                         if !ThemeStyle.spotify-dock: account-panel := Rectangle {
                             // Anywhere on the panel brightens its name; each part lights only itself.
                             property <bool> hot: account-touch.has-hover || avatar-touch.has-hover || mic.hovered || ear.hovered || cog.hovered;
-                            height: ThemeStyle.footer-height > 0px ? ThemeStyle.footer-height : 56px;
+                            height: (ThemeStyle.footer-height > 0px ? ThemeStyle.footer-height : 56px) - (ThemeStyle.tui-chrome ? 2 * ThemeStyle.panel-border-width : 0px);
                             background: transparent;
                             if ThemeStyle.fluent-elevation: Rectangle {
                                 y: 0px; width: parent.width; height: 1px; z: 5;
@@ -4168,10 +4363,10 @@ export component YapfastWindow inherits Window {
                                         ring: Theme.panel;
                                     }
                                     if root.account-presence == "": Rectangle {
-                                        x: ThemeStyle.rail-full-height ? 32px : 41px; y: parent.height / 2 + 4px; width: 14px; height: 14px; border-radius: 7px;
+                                        x: ThemeStyle.rail-full-height ? 32px : 41px; y: parent.height / 2 + 4px; width: 14px; height: 14px; border-radius: ThemeStyle.tui-chrome ? 0px : 7px;
                                         background: Theme.panel;
                                         Rectangle {
-                                            width: 8px; height: 8px; border-radius: 4px;
+                                            width: 8px; height: 8px; border-radius: ThemeStyle.tui-chrome ? 0px : 4px;
                                             background: root.preview ? Theme.accent : root.online ? Theme.live : Theme.faint;
                                         }
                                     }
@@ -4182,7 +4377,7 @@ export component YapfastWindow inherits Window {
                                 }
                                 // With Discord linked, the avatar and name open the status menu.
                                 Rectangle {
-                                    horizontal-stretch: 1; min-width: 52px; y: 6px; height: parent.height - 12px; border-radius: 6px;
+                                    horizontal-stretch: 1; min-width: 24px; y: 6px; height: parent.height - 12px; border-radius: 6px;
                                     background: account-touch.has-hover || avatar-touch.has-hover ? Theme.overlay.with-alpha(account-touch.pressed || avatar-touch.pressed ? 0.12 : 0.08) : transparent;
                                     animate background { duration: Theme.quick; }
                                     accessible-role: button;
@@ -4191,12 +4386,12 @@ export component YapfastWindow inherits Window {
                                     accessible-action-default => { if root.discord-linked { root.open-status-menu(); } }
                                     VerticalLayout {
                                         alignment: center; padding-left: 6px; padding-right: 6px;
-                                        Text { text: root.account-name; color: Theme.text; font-size: 15px; font-weight: 700; overflow: elide; }
+                                        Text { text: root.account-name; color: Theme.text; font-size: ThemeStyle.tui-chrome ? 13.5px : 15px; font-weight: ThemeStyle.tui-chrome ? 500 : 700; letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px; overflow: elide; }
                                         // Under the pointer the status gives way to the username, as Discord's does.
                                         if (account-touch.has-hover || avatar-touch.has-hover) && root.account-username != "": Text {
-                                            text: root.account-username; color: Theme.muted; font-size: 13px; overflow: elide;
+                                            text: root.account-username; color: Theme.muted; font-size: ThemeStyle.tui-chrome ? 11.5px : 13px; letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px; overflow: elide;
                                         }
-                                        if !((account-touch.has-hover || avatar-touch.has-hover) && root.account-username != ""): StatusText { text: root.account-status; emoji-url: root.account-status-emoji; icon: root.account-activity-icon; accent-music-icon: true; bullet: root.account-activity-bullet; }
+                                        if !((account-touch.has-hover || avatar-touch.has-hover) && root.account-username != ""): StatusText { text: root.account-status; emoji-url: root.account-status-emoji; icon: root.account-activity-icon; accent-music-icon: true; bullet: root.account-activity-bullet; font-size: ThemeStyle.tui-chrome ? 11.5px : 13px; }
                                     }
                                     account-touch := TouchArea {
                                         enabled: root.discord-linked; mouse-cursor: MouseCursor.pointer;
@@ -4204,11 +4399,13 @@ export component YapfastWindow inherits Window {
                                     }
                                 }
                                 mic := DeviceToggle {
-                                    icon: root.shown-muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
-                                    label: root.voice-active ? (root.muted ? I18n.t("Unmute", "Включить микрофон") : I18n.t("Mute", "Выключить микрофон")) : root.shown-muted ? I18n.t("Join calls unmuted", "Входить со включённым микрофоном") : I18n.t("Join calls muted", "Входить с выключенным микрофоном");
-                                    alert: root.shown-muted;
+                                    icon: root.shown-server-muted ? @image-url("icons/mic-server-off.svg") : root.shown-muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
+                                    label: (root.shown-server-muted ? I18n.t("Server muted", "Микрофон заглушён сервером") : root.voice-active ? (root.muted ? I18n.t("Unmute", "Включить микрофон") : I18n.t("Mute", "Выключить микрофон")) : root.shown-muted ? I18n.t("Join calls unmuted", "Входить со включённым микрофоном") : I18n.t("Join calls muted", "Входить с выключенным микрофоном"))
+                                        + I18n.t(" (Right-click for devices)", " (ПКМ — устройства)");
+                                    menu-label: I18n.t("Input devices", "Устройства ввода");
+                                    alert: root.shown-muted || root.shown-server-muted;
                                     tint: ThemeStyle.accent-headings ? Theme.accent : Theme.secondary;
-                                    menu-label: I18n.t("Input options", "Настройки ввода"); open: root.input-open;
+                                    open: root.input-open;
                                     enabled: root.voice-ready || !root.voice-active;
                                     clicked => { root.toggle-mute(); }
                                     menu => {
@@ -4216,11 +4413,13 @@ export component YapfastWindow inherits Window {
                                     }
                                 }
                                 ear := DeviceToggle {
-                                    icon: root.shown-deafened ? @image-url("icons/headphone-off.svg") : @image-url("icons/headphones.svg");
-                                    label: root.voice-active ? (root.deafened ? I18n.t("Undeafen", "Включить звук") : I18n.t("Deafen", "Выключить звук")) : root.deafen-on-join ? I18n.t("Join calls undeafened", "Входить со звуком") : I18n.t("Join calls deafened", "Входить без звука");
-                                    alert: root.shown-deafened;
+                                    icon: root.shown-server-deafened ? @image-url("icons/headphone-server-off.svg") : root.shown-deafened ? @image-url("icons/headphone-off.svg") : @image-url("icons/headphones.svg");
+                                    label: (root.shown-server-deafened ? I18n.t("Server deafened", "Звук отключён сервером") : root.voice-active ? (root.deafened ? I18n.t("Undeafen", "Включить звук") : I18n.t("Deafen", "Выключить звук")) : root.deafen-on-join ? I18n.t("Join calls undeafened", "Входить со звуком") : I18n.t("Join calls deafened", "Входить без звука"))
+                                        + I18n.t(" (Right-click for devices)", " (ПКМ — устройства)");
+                                    menu-label: I18n.t("Output devices", "Устройства вывода");
+                                    alert: root.shown-deafened || root.shown-server-deafened;
                                     tint: ThemeStyle.accent-headings ? Theme.accent : Theme.secondary;
-                                    menu-label: I18n.t("Output options", "Настройки вывода"); open: root.output-open;
+                                    open: root.output-open;
                                     enabled: root.voice-ready || !root.voice-active;
                                     clicked => { root.toggle-deafen(); }
                                     menu => {
@@ -4241,6 +4440,18 @@ export component YapfastWindow inherits Window {
                         }
                     }
                 }
+            }
+            if ThemeStyle.tui-chrome: TuiLegend {
+                x: server-rail.x + 10px; y: 0px;
+                label: "nav";
+            }
+            if ThemeStyle.tui-chrome && root.sidebar-shown > 0px: TuiLegend {
+                x: sidebar-box.x + 10px; y: 0px;
+                label: root.dms-selected ? "dms" : "channels";
+            }
+            if ThemeStyle.tui-chrome && root.sidebar-shown > 0px: TuiLegend {
+                x: left-dock.x + 10px; y: max(0px, left-dock.y - root.tui-legend-inset);
+                label: "user";
             }
         }
         // Conversation & right dock.
@@ -4297,12 +4508,12 @@ export component YapfastWindow inherits Window {
                 chat-header-bar := Rectangle {
                     property <length> inset-x: ThemeStyle.panel-border-width > 0px && root.island-panels && !ThemeStyle.separate-chat-header && !ThemeStyle.full-width-header ? ThemeStyle.panel-border-width : 0px;
                     x: self.inset-x;
-                    y: self.inset-x;
-                    z: 2;
+                    y: self.inset-x + root.tui-legend-inset;
+                    z: ThemeStyle.tui-chrome ? 0 : 2;
                     width: ThemeStyle.full-width-header || !root.island-panels ? parent.width : max(0px, chat-column.width - 2 * self.inset-x);
-                    height: root.effective-header-height - self.inset-x;
+                    height: root.effective-header-height - self.y;
                     background: ThemeStyle.full-width-header ? Theme.raised
-                        : ThemeStyle.night-chrome ? Theme.chat
+                        : ThemeStyle.night-chrome || ThemeStyle.tui-chrome ? Theme.chat
                         : ThemeStyle.separate-chat-header ? Theme.panel
                         : ThemeStyle.header-style == 1 ? Theme.sunken
                         : ThemeStyle.header-style == 2 ? Theme.raised
@@ -4314,19 +4525,11 @@ export component YapfastWindow inherits Window {
                     border-width: (ThemeStyle.separate-chat-header || ThemeStyle.full-width-header) ? ThemeStyle.panel-border-width : 0px;
                     border-color: Theme.outline;
                     clip: ThemeStyle.full-width-header || ThemeStyle.separate-chat-header || root.island-panels;
-                    if ThemeStyle.tui-chrome: TuiHeaderBar {
-                        x: 0px; y: 0px; width: parent.width; z: 5;
-                        label: root.room-selected && !root.room-direct ? "> #" + root.room-name
-                            : root.room-direct ? "> @" + root.room-name : I18n.t("> SESSION", "> СЕССИЯ");
-                        meta: root.preview ? I18n.t("[PREVIEW]", "[ПРЕВЬЮ]") : root.online ? I18n.t("[LIVE]", "[ОНЛАЙН]") : I18n.t("[OFFLINE]", "[ОФЛАЙН]");
-                    }
                     if ThemeStyle.flat-monolith && !ThemeStyle.night-chrome: Rectangle {
                         y: parent.height - 2px; width: parent.width; height: 2px; z: 4;
                         background: Theme.accent;
                     }
                     HorizontalLayout {
-                        y: ThemeStyle.tui-chrome ? 18px : 0px;
-                        height: ThemeStyle.tui-chrome ? max(0px, parent.height - 18px) : parent.height;
                         padding-left: 16px; padding-right: 16px; spacing: 10px;
                         if root.room-direct: Middle {
                             Rectangle {
@@ -4367,7 +4570,7 @@ export component YapfastWindow inherits Window {
                             color: ThemeStyle.accent-headings ? Theme.accent
                                 : root.room-selected || root.requests-open || root.friends-open || root.browse-open ? Theme.text : Theme.secondary;
                             font-family: ThemeStyle.font-family;
-                            font-size: ThemeStyle.tui-chrome ? 14px : 16px; font-weight: 700; overflow: elide; vertical-alignment: center;
+                            font-size: ThemeStyle.tui-chrome ? 14px : 16px; font-weight: ThemeStyle.tui-chrome ? 500 : 700; letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px; overflow: elide; vertical-alignment: center;
                             opacity: Popup.fade ? root.chat-transition-opacity : 1.0;
                             // The name gives way to what follows it, and fills the bar when nothing does.
                             horizontal-stretch: (root.room-has-activity && root.room-direct) || root.friends-open || root.has-topic ? 0 : 1;
@@ -4386,7 +4589,7 @@ export component YapfastWindow inherits Window {
                             StyledText {
                                 width: parent.width; height: parent.height;
                                 text: root.room-topic; default-color: topic-touch.has-hover ? Theme.secondary : Theme.muted;
-                                link-color: Theme.link; default-font-size: 14px; max-lines: 1; vertical-alignment: center;
+                                link-color: Theme.link; default-font-size: ThemeStyle.tui-chrome ? 13px : 14px; max-lines: 1; vertical-alignment: center;
                             }
                             // Over the line, whose text would take the press to select: its
                             // links open from the full topic.
@@ -4527,6 +4730,7 @@ export component YapfastWindow inherits Window {
                                 SignalIcon { width: 20px; height: 20px; quality: CallLink.quality; }
                                 LinkTouch {
                                     tip-side: 2;
+                                    show-ping-tip: true;
                                     open(x, y, width, height) => { root.open-call-link(x, y, width, height); }
                                 }
                             }
@@ -4623,26 +4827,36 @@ export component YapfastWindow inherits Window {
                                 animate background { duration: Theme.quick; }
                                 sp-controls := HorizontalLayout {
                                     padding-left: 6px; padding-right: 7px; spacing: 2px;
-                                    IconButton {
-                                        icon: root.shown-muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
-                                        label: root.voice-active ? (root.muted ? I18n.t("Unmute", "Включить микрофон") : I18n.t("Mute", "Выключить микрофон")) : root.shown-muted ? I18n.t("Join calls unmuted", "Входить со включённым микрофоном") : I18n.t("Join calls muted", "Входить с выключенным микрофоном");
-                                        alert: false; size: 30px; glyph: 20px; tip-side: 2; radius: 15px;
-                                        tint: root.shown-muted ? Theme.accent : Theme.secondary;
-                                        enabled: root.voice-ready || !root.voice-active;
-                                        clicked => { root.toggle-mute(); }
-                                        right-clicked(rx, ry) => {
-                                            root.open-device-menu(true, true, rx, ry);
+                                    Middle {
+                                        DeviceToggle {
+                                            icon: root.shown-server-muted ? @image-url("icons/mic-server-off.svg") : root.shown-muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
+                                            label: (root.shown-server-muted ? I18n.t("Server muted", "Микрофон заглушён сервером") : root.voice-active ? (root.muted ? I18n.t("Unmute", "Включить микрофон") : I18n.t("Mute", "Выключить микрофон")) : root.shown-muted ? I18n.t("Join calls unmuted", "Входить со включённым микрофоном") : I18n.t("Join calls muted", "Входить с выключенным микрофоном"))
+                                                + I18n.t(" (Right-click for devices)", " (ПКМ — устройства)");
+                                            menu-label: I18n.t("Input devices", "Устройства ввода");
+                                            alert: root.shown-muted || root.shown-server-muted;
+                                            open: root.input-open;
+                                            size: 30px; glyph: 19px; tip-side: 2; pill: true;
+                                            enabled: root.voice-ready || !root.voice-active;
+                                            clicked => { root.toggle-mute(); }
+                                            menu => {
+                                                root.open-device-menu(true, true, self.absolute-position.x, self.absolute-position.y + self.height + 6px);
+                                            }
                                         }
                                     }
-                                    IconButton {
-                                        icon: root.shown-deafened ? @image-url("icons/headphone-off.svg") : @image-url("icons/headphones.svg");
-                                        label: root.voice-active ? (root.deafened ? I18n.t("Undeafen", "Включить звук") : I18n.t("Deafen", "Выключить звук")) : root.deafen-on-join ? I18n.t("Join calls undeafened", "Входить со звуком") : I18n.t("Join calls deafened", "Входить без звука");
-                                        alert: false; size: 30px; glyph: 20px; tip-side: 2; radius: 15px;
-                                        tint: root.shown-deafened ? Theme.accent : Theme.secondary;
-                                        enabled: root.voice-ready || !root.voice-active;
-                                        clicked => { root.toggle-deafen(); }
-                                        right-clicked(rx, ry) => {
-                                            root.open-device-menu(false, true, rx, ry);
+                                    Middle {
+                                        DeviceToggle {
+                                            icon: root.shown-server-deafened ? @image-url("icons/headphone-server-off.svg") : root.shown-deafened ? @image-url("icons/headphone-off.svg") : @image-url("icons/headphones.svg");
+                                            label: (root.shown-server-deafened ? I18n.t("Server deafened", "Звук отключён сервером") : root.voice-active ? (root.deafened ? I18n.t("Undeafen", "Включить звук") : I18n.t("Deafen", "Выключить звук")) : root.deafen-on-join ? I18n.t("Join calls undeafened", "Входить со звуком") : I18n.t("Join calls deafened", "Входить без звука"))
+                                                + I18n.t(" (Right-click for devices)", " (ПКМ — устройства)");
+                                            menu-label: I18n.t("Output devices", "Устройства вывода");
+                                            alert: root.shown-deafened || root.shown-server-deafened;
+                                            open: root.output-open;
+                                            size: 30px; glyph: 19px; tip-side: 2; pill: true;
+                                            enabled: root.voice-ready || !root.voice-active;
+                                            clicked => { root.toggle-deafen(); }
+                                            menu => {
+                                                root.open-device-menu(false, true, self.absolute-position.x, self.absolute-position.y + self.height + 6px);
+                                            }
                                         }
                                     }
                                     if !root.preview && !root.online: IconButton {
@@ -4757,6 +4971,8 @@ export component YapfastWindow inherits Window {
                         background: Theme.overlay.with-alpha(0.08);
                     }
                     VerticalLayout {
+                        padding: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
+                        padding-top: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width + root.tui-legend-inset : 0px;
                         spacing: 0px;
                 if !ThemeStyle.full-width-header && !ThemeStyle.separate-chat-header: Rectangle {
                     height: root.effective-header-height;
@@ -4877,9 +5093,10 @@ export component YapfastWindow inherits Window {
                             }
                             if root.voice-here: VerticalLayout {
                                 spacing: 0px;
-                                if !root.stage-full: stage-hover := TouchArea {
+                                if !root.stage-full-active: stage-hover := TouchArea {
                                   vertical-stretch: 1;
-                                  ParticipantGrid {
+                                  scroll-event(event) => { !stage-grid.interactive ? accept : reject }
+                                  stage-grid := ParticipantGrid {
                                     width: parent.width; height: parent.height;
                                     stage-hovered: stage-hover.has-hover;
                                     participants: root.participants; frames: root.participant-frames;
@@ -4898,7 +5115,18 @@ export component YapfastWindow inherits Window {
                                     grid-mode: root.voice-grid-mode;
                                     compact <=> root.compact-call;
                                     focus-tile(slot) => { root.focus-tile(slot); }
-                                    full-screen(on) => { root.stage-full = on; }
+                                    full-screen(on) => {
+                                        if on {
+                                            if root.call-focus < 0 && root.single-watched-slot >= 0 {
+                                                root.focus-tile(root.single-watched-slot);
+                                            }
+                                            if root.voice-active && (root.call-focus >= 0 || root.single-watched-slot >= 0) {
+                                                root.stage-full = true;
+                                            }
+                                        } else {
+                                            root.stage-full = false;
+                                        }
+                                    }
                                     watch-stream(id) => { root.watch-stream(id); }
                                     add-stream(id) => { root.add-stream(id); }
                                     show-voice-person(room, id) => { root.show-voice-person(room, id); }
@@ -4913,8 +5141,40 @@ export component YapfastWindow inherits Window {
                                     }
                                   }
                                 }
+                                if root.voice-error != "" && !root.stage-full-active: HorizontalLayout {
+                                    alignment: center; padding-left: 16px; padding-right: 16px; padding-top: 6px;
+                                    Rectangle {
+                                        border-radius: 8px;
+                                        background: Theme.raised;
+                                        border-width: 1px;
+                                        border-color: Theme.danger.with-alpha(0.55);
+                                        HorizontalLayout {
+                                            padding-left: 12px; padding-right: 8px; padding-top: 6px; padding-bottom: 6px; spacing: 8px;
+                                            Middle {
+                                                Image {
+                                                    source: @image-url("icons/triangle-alert.svg");
+                                                    width: 15px; height: 15px; image-fit: contain;
+                                                    colorize: Theme.alert-red;
+                                                }
+                                            }
+                                            Text {
+                                                text: root.voice-error; color: Theme.text; font-size: 13px; font-weight: 500;
+                                                vertical-alignment: center; wrap: word-wrap;
+                                            }
+                                            Middle {
+                                                IconButton {
+                                                    size: 24px; glyph: 13px; radius: 6px;
+                                                    icon: @image-url("icons/x.svg");
+                                                    label: I18n.t("Dismiss", "Скрыть");
+                                                    clicked => { root.dismiss-voice-error(); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 CallControls {
                                     muted: root.muted; deafened: root.deafened;
+                                    server-muted: root.server-muted; server-deafened: root.server-deafened;
                                     show-fake-deafen: root.show-fake-deafen; fake-deafened: root.fake-deafened;
                                     voice-ready: root.voice-ready; voice-leaving: root.voice-leaving;
                                     can-share: root.can-share; sharing: root.sharing;
@@ -5030,7 +5290,7 @@ export component YapfastWindow inherits Window {
                                         width: parent.width; height: parent.height;
                                         stabilize-thumb: true;
                                         item-count: root.messages.length;
-                                        scrolled => { timeline-hover.clear(); root.jump-settling = false; root.jump-animating = false; root.follow-latest = false; }
+                                        scrolled => { timeline-hover.clear(); root.cancel-jump(); root.follow-latest = false; }
                                         for message[index] in root.messages: message-row := Rectangle {
                                             property <bool> keyboard-selected: root.browsing && root.keyed-message.item == message.item;
                                             property <bool> lit: self.keyboard-selected || timeline-hover.item == message.item;
@@ -5058,27 +5318,33 @@ export component YapfastWindow inherits Window {
                                                 if row-pointer.has-hover && row-pointer.on-body {
                                                     row-pointer.update-hover();
                                                 }
+                                                self.report-view();
+                                                self.report-jump();
                                             }
                                             function hover-row(toolbar: bool) {
+                                                if Tip.wheel-scrolling { return; }
                                                 self.hovered-item = message.item;
                                                 timeline-hover.enter(message.item, toolbar);
                                             }
+                                            property <bool> current-row: index < root.messages.length && root.messages[index].item == message.item;
                                             property <bool> jumped: root.jump-item != "" && root.jump-item == message.item;
-                                            property <int> jump-tick: root.jump-tick;
-                                            changed jump-tick => {
-                                                if self.jumped && root.jump-settling {
-                                                    let body-height = max(0px, self.height - self.body - self.tail);
-                                                    let offset = !root.jump-lit ? 0px : body-height + 24px > timeline.height
-                                                        ? 12px : (timeline.height - body-height) / 2;
-                                                    let start = self.y + (root.jump-lit ? self.body : self.top);
-                                                    root.start-jump-glide(offset - start, start, body-height);
-                                                    root.jump-placed = true;
-                                                    // The list may have been at its end before the jump and be there after,
-                                                    // so `reading-latest` needn't change, but the application stopped counting
-                                                    // on it when it asked for the jump.
-                                                    root.reading-changed(root.reading-latest);
+                                            property <int> jump-probe: root.jump-probe;
+                                            property <int> jump-layout-revision: root.jump-layout-revision;
+                                            property <int> view-revision: root.timeline-view-revision;
+                                            property <length> jump-view-y: self.view-y + (root.jump-lit ? self.body : self.top);
+                                            property <length> jump-height: max(0px, self.height - self.body - self.tail);
+                                            function report-jump() {
+                                                if self.current-row && root.jump-probe > 0 && root.jump-target != "" && root.jump-target == message.item
+                                                    && self.jump-height > 0px
+                                                    && (root.jump-placed || root.jump-animating
+                                                        || (self.view-y < timeline.height && self.view-y + self.height > 0px)) {
+                                                    root.track-jump-row(index, self.jump-view-y - timeline.content-y, self.jump-height);
                                                 }
                                             }
+                                            changed jump-probe => { self.report-jump(); }
+                                            changed jump-layout-revision => { self.report-jump(); }
+                                            changed jump-view-y => { self.report-jump(); }
+                                            changed jump-height => { self.report-jump(); }
                                             // The keyboard's message stays in view, with room for the next one,
                                             // so stepping on finds it built.
                                             changed keyboard-selected => {
@@ -5103,6 +5369,7 @@ export component YapfastWindow inherits Window {
                                             property <length> view-y: self.y + timeline.content-y;
                                             property <int> row-index: index;
                                             function report-view() {
+                                                if !self.current-row { return; }
                                                 if self.view-y <= 0px && self.view-y + self.height > 0px {
                                                     if root.top-index != index { root.top-index = index; }
                                                     if root.top-item != message.item { root.top-item = message.item; }
@@ -5111,9 +5378,20 @@ export component YapfastWindow inherits Window {
                                                 if self.view-y < timeline.height && (self.view-y + self.height >= timeline.height || index == root.messages.length - 1) {
                                                     if root.bottom-index != index { root.bottom-index = index; }
                                                 }
+                                                if index == root.messages.length - 1 {
+                                                    let body-top = self.view-y + self.body;
+                                                    let body-bottom = self.view-y + self.height - self.tail;
+                                                    let body-h = max(0px, body-bottom - body-top);
+                                                    let visible-overlap = min(timeline.height, body-bottom) - max(0px, body-top);
+                                                    let threshold = min(12px, body-h);
+                                                    if root.latest-row-item != message.item { root.latest-row-item = message.item; }
+                                                    let vis = body-h > 0px && visible-overlap >= threshold;
+                                                    if root.latest-row-visible != vis { root.latest-row-visible = vis; }
+                                                }
                                                 if message.unread-start { root.unread-y = self.view-y + self.top; }
                                             }
-                                            init => { self.report-view(); }
+                                            init => { self.report-view(); self.report-jump(); }
+                                            changed view-revision => { self.report-view(); }
                                             changed view-y => { self.report-view(); }
                                             changed height => { self.report-view(); }
                                             changed row-index => { self.report-view(); }
@@ -5131,7 +5409,9 @@ export component YapfastWindow inherits Window {
                                             // Where the message itself starts: its tint, hover bar and edge
                                             // leave out the history notice and the dividers above it.
                                             property <length> head: (index == 0 && root.room-ready ? (ClientStyle.enabled && root.history-start && root.intro-kind != "" ? (root.intro-kind == "server" ? ClientStyle.intro-server-height : ClientStyle.intro-channel-height) : 42px) : 0px)
-                                                + (message.day != "" || message.unread-start ? 26px : 0px)
+                                                + (ThemeStyle.tui-chrome
+                                                    ? ((message.day != "" ? 22px : 0px) + (message.unread-start ? 22px : 0px))
+                                                    : (message.day != "" || message.unread-start ? 26px : 0px))
                                                 + (ThemeStyle.message-dividers && message.first && index > 0 && message.day == "" && !message.unread-start ? 9px : 0px);
                                             property <length> card-gap-top: ThemeStyle.message-cards && self.group-start && self.head == 0px ? (index == 0 ? 10px : ThemeStyle.message-group-gap) : 0px;
                                             property <length> body: self.top + (self.head > 0px ? col.padding-top + self.head : self.card-gap-top);
@@ -5171,8 +5451,10 @@ export component YapfastWindow inherits Window {
                                                 border-bottom-left-radius: ThemeStyle.message-cards && parent.group-end ? ThemeStyle.card-radius : 0px;
                                                 border-bottom-right-radius: self.border-bottom-left-radius;
                                                 clip: ThemeStyle.message-cards;
-                                                background: row-pointer.has-hover ? Theme.mentioned-hover : Theme.mentioned;
-                                                Rectangle { x: 0px; width: 2px; background: Theme.accent; }
+                                                background: ThemeStyle.tui-chrome
+                                                    ? @linear-gradient(90deg, (row-pointer.has-hover && !Tip.wheel-scrolling ? Theme.mentioned-hover : Theme.mentioned) 0%, transparent 100%)
+                                                    : (row-pointer.has-hover && !Tip.wheel-scrolling ? Theme.mentioned-hover : Theme.mentioned);
+                                                Rectangle { x: 0px; width: ThemeStyle.tui-chrome ? 3px : 2px; background: Theme.accent; }
                                             }
                                             // The keyboard's message has a marigold edge.
                                             if self.keyboard-selected: Rectangle { x: ThemeStyle.message-cards ? ThemeStyle.message-inset : 0px; y: parent.body; width: 3px; height: parent.height - parent.body; background: Theme.accent; }
@@ -5188,9 +5470,9 @@ export component YapfastWindow inherits Window {
                                                 }
                                                 changed has-hover => { self.update-hover(); }
                                                 changed on-body => { self.update-hover(); }
-                                                moved => { self.update-hover(); }
                                                 // A right click opens the same menu as the hover bar's More button.
                                                 pointer-event(event) => {
+                                                    if event.kind == PointerEventKind.move { self.update-hover(); }
                                                     if event.button == PointerEventButton.right && event.kind == PointerEventKind.down
                                                         && (message.delivery == "" || (self.on-body && message.can-cancel)) {
                                                         root.anchor(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, 0px, 0px, true);
@@ -5218,10 +5500,37 @@ export component YapfastWindow inherits Window {
                                                             background: Theme.line;
                                                         }
                                                     }
+                                                    // System24 draws date and unread dividers on separate clean rows so the
+                                                    // thick coral NEW bar runs edge-to-edge seamlessly into its tag.
+                                                    if ThemeStyle.tui-chrome && message.day != "": HorizontalLayout {
+                                                        padding-left: 16px; padding-right: 16px; padding-bottom: 4px; spacing: 10px; height: 22px;
+                                                        Rectangle { horizontal-stretch: 1; Rectangle { y: (parent.height - self.height) / 2; height: 1px; background: Theme.line; } }
+                                                        Text { text: message.day; color: Theme.muted; font-family: ThemeStyle.font-family; font-size: 12px; font-weight: 400; letter-spacing: -0.3px; vertical-alignment: center; }
+                                                        Rectangle { horizontal-stretch: 1; Rectangle { y: (parent.height - self.height) / 2; height: 1px; background: Theme.line; } }
+                                                    }
+                                                    if ThemeStyle.tui-chrome && message.unread-start: Rectangle {
+                                                        property <color> divider-color: Theme.dark ? #e082a1 : #c95d82;
+                                                        height: 26px;
+                                                        Path {
+                                                            x: 16px; y: 4px; width: parent.width - 32px; height: 18px;
+                                                            viewbox-width: self.width / 1px; viewbox-height: 18;
+                                                            property <float> right: self.viewbox-width;
+                                                            property <float> tag: max(0, self.right - tui-new-text.preferred-width / 1px - 20);
+                                                            fill: parent.divider-color;
+                                                            commands: "M 0 7 H \{self.tag + 1} L \{self.tag + 8} 0 H \{self.right - 2} Q \{self.right} 0 \{self.right} 2 V 16 Q \{self.right} 18 \{self.right - 2} 18 H \{self.tag + 8} L \{self.tag + 1} 11 H 0 Z";
+                                                        }
+                                                        tui-new-text := Text {
+                                                            x: parent.width - 21px - self.width; y: 0px; height: parent.height;
+                                                            accessible-role: text; accessible-label: I18n.t("New messages start here", "Здесь начинаются новые сообщения");
+                                                            text: I18n.t("NEW", "НОВЫЕ"); color: Theme.dark ? #141416 : #ffffff;
+                                                            font-family: ThemeStyle.font-family; font-size: 11px; font-weight: 700; letter-spacing: 0.2px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
                                                     // A new day's date, and the "New" divider in marigold above
                                                     // the first unread message, in the middle of one line, the
                                                     // date and "New" together when both are here.
-                                                    if message.day != "" || message.unread-start: HorizontalLayout {
+                                                    if !ThemeStyle.tui-chrome && (message.day != "" || message.unread-start): HorizontalLayout {
                                                         padding-left: 16px; padding-right: 16px; padding-bottom: 6px; spacing: 10px; height: 26px;
                                                         Rectangle { horizontal-stretch: 1; Rectangle { height: 1px; background: message.unread-start ? Theme.accent : Theme.line; } }
                                                         if message.day != "": Text { text: message.day; color: Theme.muted; font-size: ClientStyle.enabled ? 12px : 13px; font-weight: ClientStyle.enabled ? 600 : 700; vertical-alignment: center; }
@@ -5247,6 +5556,7 @@ export component YapfastWindow inherits Window {
                                                         vertical-stretch: 0;
                                                         clip: self.reveal < 0.999;
                                                         content := MessageContent {
+                                                            animation-viewport: { limited: true, top: timeline.absolute-position.y, bottom: timeline.absolute-position.y + timeline.visible-height };
                                                             width: ThemeStyle.message-cards ? message-row.card-extent + 2 * ThemeStyle.message-inset : parent.width;
                                                             height: self.preferred-height;
                                                             start-padding: 16px + ThemeStyle.message-inset;
@@ -5416,7 +5726,9 @@ export component YapfastWindow inherits Window {
                             // read, a bar at the top jumps to it.
                             if root.room-selected && !root.requests-open && !root.friends-open && !root.caught-up
                                 && (root.unread-above || root.unread-below): UnreadBar {
-                                x: (parent.width - self.width) / 2; y: 12px;
+                                x: ThemeStyle.tui-chrome ? 10px : (parent.width - self.width) / 2;
+                                y: ThemeStyle.tui-chrome ? 8px : 12px;
+                                width: ThemeStyle.tui-chrome ? max(0px, parent.width - 20px) : self.preferred-width;
                                 label: root.unread-label; above: root.unread-above;
                                 jump => { root.jump-to-unread(); }
                             }
@@ -5643,8 +5955,11 @@ export component YapfastWindow inherits Window {
                             }
                         }
                         if root.compose-label != "": Rectangle {
-                            height: 36px; background: Theme.sidebar;
-                            border-top-left-radius: 10px; border-top-right-radius: 10px;
+                            height: 36px; background: ThemeStyle.tui-chrome ? Theme.chat : Theme.sidebar;
+                            border-top-left-radius: ThemeStyle.tui-chrome ? 0px : 10px;
+                            border-top-right-radius: self.border-top-left-radius;
+                            border-width: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
+                            border-color: Theme.outline;
                             HorizontalLayout {
                                 padding-left: 14px; padding-right: 4px; spacing: 8px;
                                 Image { source: root.is-editing ? @image-url("icons/pencil.svg") : @image-url("icons/reply.svg"); width: 16px; image-fit: contain; colorize: Theme.muted; }
@@ -5653,11 +5968,36 @@ export component YapfastWindow inherits Window {
                                 IconButton { icon: @image-url("icons/x.svg"); label: root.is-editing ? I18n.t("Cancel editing", "Отменить редактирование") : I18n.t("Cancel reply", "Отменить ответ"); size: 28px; glyph: 16px; clicked => { root.cancel-compose(); } }
                             }
                         }
-                        if root.composer-locked && !root.room-request: Rectangle {
+                        if root.server-pending && !root.room-request: Rectangle {
+                            min-height: ThemeStyle.spotify-dock ? 50px : ThemeStyle.footer-height > 0px ? ThemeStyle.footer-height : ClientStyle.composer-height;
+                            background: ThemeStyle.tui-chrome ? Theme.chat : Theme.field;
+                            border-width: ThemeStyle.spotify-dock || ThemeStyle.focus-only-input-borders ? 0px : ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : max(1px, ThemeStyle.border-width);
+                            border-color: ThemeStyle.tui-chrome ? Theme.outline : Theme.accent.with-alpha(0.45);
+                            border-radius: ThemeStyle.spotify-dock ? 25px : ThemeStyle.panel-radius > 0px ? ThemeStyle.panel-radius : ThemeStyle.input-radius;
+                            accessible-role: groupbox;
+                            accessible-label: I18n.t("You must complete membership verification before you can talk in this server.", "Чтобы писать на этом сервере, нужно заполнить анкету участника.");
+                            HorizontalLayout {
+                                padding-left: 16px; padding-right: 10px; padding-top: 6px; padding-bottom: 6px; spacing: 12px;
+                                Text {
+                                    text: I18n.t("You must complete membership verification before you can talk in this server.", "Чтобы писать на этом сервере, нужно заполнить анкету участника.");
+                                    color: Theme.secondary; font-size: 14px;
+                                    vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    ActionButton {
+                                        text: I18n.t("Complete", "Заполнить");
+                                        primary: true;
+                                        clicked => { root.open-verification(); }
+                                    }
+                                }
+                            }
+                        }
+                        if root.composer-locked && !root.server-pending && !root.room-request: Rectangle {
                             height: ThemeStyle.spotify-dock ? 50px : ThemeStyle.footer-height > 0px ? ThemeStyle.footer-height : ClientStyle.composer-height;
-                            background: Theme.field;
-                            border-width: ThemeStyle.spotify-dock || ThemeStyle.focus-only-input-borders ? 0px : ThemeStyle.border-width;
-                            border-color: Theme.outline-field;
+                            background: ThemeStyle.tui-chrome ? Theme.chat : Theme.field;
+                            border-width: ThemeStyle.spotify-dock || ThemeStyle.focus-only-input-borders ? 0px : ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : ThemeStyle.border-width;
+                            border-color: ThemeStyle.tui-chrome ? Theme.outline : Theme.outline-field;
                             border-radius: ThemeStyle.spotify-dock ? 25px : ThemeStyle.panel-radius > 0px ? ThemeStyle.panel-radius : ThemeStyle.input-radius;
                             accessible-role: text; accessible-label: root.composer-locked-text;
                             Text {
@@ -5667,17 +6007,18 @@ export component YapfastWindow inherits Window {
                             }
                         }
                         composer-box := Rectangle {
-                            visible: !root.room-request && !root.composer-locked;
+                            visible: !root.room-request && !root.composer-locked && !root.server-pending;
                             property <length> target-h: ThemeStyle.spotify-dock ? 50px
-                                : ThemeStyle.footer-height > 0px ? ThemeStyle.footer-height : ClientStyle.composer-height;
+                                : ThemeStyle.footer-height > 0px ? ThemeStyle.footer-height - (ThemeStyle.tui-chrome ? 2 * ThemeStyle.panel-border-width : 0px) : ClientStyle.composer-height;
                             property <length> btn-inset: ThemeStyle.footer-height > 0px ? max(4px, (self.target-h - 32px) / 2) : ClientStyle.composer-button-inset;
-                            min-height: root.room-request || root.composer-locked ? 0px : self.target-h;
-                            max-height: root.room-request || root.composer-locked ? 0px : 100000px;
+                            min-height: root.room-request || root.composer-locked || root.server-pending ? 0px : self.target-h;
+                            max-height: root.room-request || root.composer-locked || root.server-pending ? 0px : 100000px;
                             property <length> radius: ThemeStyle.spotify-dock ? 25px
                                 : ThemeStyle.composer-style == 2 ? min(24px, self.target-h / 2)
                                 : ThemeStyle.composer-style == 3 ? 0px
                                 : ThemeStyle.panel-radius > 0px ? ThemeStyle.panel-radius : ThemeStyle.input-radius;
-                            background: ThemeStyle.night-chrome || ThemeStyle.tui-chrome ? Theme.field
+                            background: ThemeStyle.tui-chrome ? Theme.chat
+                                : ThemeStyle.night-chrome ? Theme.field
                                 : ThemeStyle.composer-style == 3 ? Theme.sidebar
                                 : ThemeStyle.spotify-dock ? Theme.field
                                 : ClientStyle.enabled ? Theme.composer : Theme.field;
@@ -5686,7 +6027,7 @@ export component YapfastWindow inherits Window {
                                 : ThemeStyle.spotify-dock ? 1px
                                 : ThemeStyle.panel-border-width > 0px ? ThemeStyle.panel-border-width
                                 : 1px;
-                            border-color: ThemeStyle.focus-only-input-borders
+                            property <color> border-ink: ThemeStyle.focus-only-input-borders
                                 ? (Theme.dark ? self.background.brighter(0.22) : self.background.darker(0.18))
                                 : ThemeStyle.subtle-control-borders
                                     ? (composer.focused ? Theme.outline-field.brighter(0.3) : Theme.outline-field)
@@ -5695,6 +6036,7 @@ export component YapfastWindow inherits Window {
                                             : ThemeStyle.composer-style == 4 ? Theme.accent : Theme.muted.with-alpha(0.55))
                                         : ThemeStyle.panel-border-width > 0px ? Theme.outline
                                         : ClientStyle.enabled || ThemeStyle.spotify-dock ? Theme.outline-field : Theme.line;
+                            border-color: self.border-ink;
                             animate border-color { duration: Theme.quick; }
                             border-radius: self.radius;
                             border-top-left-radius: root.compose-label != "" ? 0px : self.radius;
@@ -5708,7 +6050,10 @@ export component YapfastWindow inherits Window {
                                 background: composer.focused ? Theme.accent : Theme.outline-field;
                             }
                             VerticalLayout {
-                                padding-top: ThemeStyle.footer-height > 0px ? 0px : 1px;
+                                padding-left: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
+                                padding-right: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
+                                padding-top: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : ThemeStyle.footer-height > 0px ? 0px : 1px;
+                                padding-bottom: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
                                 spacing: 0px;
                                 // Files waiting to go with the message, in a row that scrolls sideways.
                                 if root.staged.length > 0: Flickable {
@@ -5725,24 +6070,15 @@ export component YapfastWindow inherits Window {
                                 }
                                 HorizontalLayout {
                                     padding-left: ThemeStyle.spotify-dock ? 12px : 10px; padding-right: ThemeStyle.spotify-dock ? 12px : 8px; spacing: 6px;
-                                    if ThemeStyle.tui-chrome: VerticalLayout {
-                                        alignment: end; padding-bottom: composer-box.btn-inset;
-                                        Text {
-                                            text: ">_"; color: composer.focused ? Theme.accent : Theme.muted;
-                                            font-family: "Consolas"; font-size: 13px; font-weight: 700;
-                                            height: 32px; vertical-alignment: center;
-                                        }
-                                    }
                                     // The buttons stay on the last line as the composer grows.
                                     VerticalLayout {
                                         alignment: end; padding-bottom: composer-box.btn-inset;
                                         // Where threads can start, it opens Discord's menu
                                         // of uploading a file or starting a thread.
                                         IconButton {
-                                            // Discord's is a plain 18px plus, not a circled one.
-                                            icon: ClientStyle.enabled ? @image-url("icons/plus.svg") : @image-url("icons/circle-plus.svg");
+                                            icon: ClientStyle.enabled && !ThemeStyle.tui-chrome ? @image-url("icons/plus.svg") : @image-url("icons/circle-plus.svg");
                                             label: root.can-start-threads || root.can-create-polls ? I18n.t("More options", "Другие действия") : I18n.t("Attach files", "Прикрепить файлы");
-                                            glyph: ClientStyle.enabled ? 27px : 22px;
+                                            glyph: ClientStyle.enabled && !ThemeStyle.tui-chrome ? 27px : 22px;
                                             tint: ThemeStyle.accent-headings ? Theme.accent : Theme.secondary;
                                             enabled: root.can-attach || root.can-start-threads || root.can-create-polls;
                                             clicked => {
@@ -5882,13 +6218,21 @@ export component YapfastWindow inherits Window {
                                             }
                                         }
                                     }
-                                    if !ClientStyle.enabled && !ThemeStyle.spotify-dock: VerticalLayout {
+                                    if (ThemeStyle.tui-chrome || !ClientStyle.enabled) && !ThemeStyle.spotify-dock: VerticalLayout {
                                         alignment: end; padding-bottom: composer-box.btn-inset;
-                                        IconButton {
-                                            icon: @image-url("icons/send-horizontal.svg");
-                                            label: root.sending ? I18n.t("Sending...", "Отправка...") : root.is-editing ? I18n.t("Save", "Сохранить") : I18n.t("Send", "Отправить");
-                                            enabled: root.can-send; emphasis: root.can-send;
-                                            clicked => { root.send(); }
+                                        HorizontalLayout {
+                                            spacing: ThemeStyle.tui-chrome ? 4px : 0px;
+                                            if ThemeStyle.tui-chrome: Rectangle {
+                                                width: 1px; height: 20px; y: (parent.height - self.height) / 2;
+                                                background: Theme.outline;
+                                            }
+                                            IconButton {
+                                                icon: ThemeStyle.tui-chrome ? @image-url("icons/send-right.svg") : @image-url("icons/send-horizontal.svg");
+                                                label: root.sending ? I18n.t("Sending...", "Отправка...") : root.is-editing ? I18n.t("Save", "Сохранить") : I18n.t("Send", "Отправить");
+                                                enabled: root.can-send; emphasis: root.can-send && !ThemeStyle.tui-chrome;
+                                                tint: ThemeStyle.tui-chrome ? Theme.accent : Theme.secondary;
+                                                clicked => { root.send(); }
+                                            }
                                         }
                                     }
                                 }
@@ -5914,8 +6258,10 @@ export component YapfastWindow inherits Window {
                 }
                 }
                 right-dock := Rectangle {
+                    property <length> tui-inset: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
+                    property <length> top-inset: self.tui-inset + root.tui-legend-inset;
                     x: parent.width - self.width;
-                    y: ThemeStyle.full-width-header ? root.effective-header-height : root.island-panels ? 0px : root.effective-header-height;
+                    y: root.tui-legend-inset + (ThemeStyle.full-width-header || !root.island-panels ? root.effective-header-height : 0px);
                     width: right-dock-row.preferred-width;
                     border-bottom-right-radius: ThemeStyle.full-width-header ? ThemeStyle.panel-radius : 0px;
                     clip: ThemeStyle.full-width-header;
@@ -5929,7 +6275,8 @@ export component YapfastWindow inherits Window {
                         border-color: Theme.outline;
                         clip: root.island-panels;
                         SearchPanel {
-                        width: parent.width; height: parent.height;
+                        x: right-dock.tui-inset; y: right-dock.top-inset;
+                        width: max(0px, parent.width - 2 * right-dock.tui-inset); height: max(0px, parent.height - right-dock.top-inset - right-dock.tui-inset);
                         results: root.search-results; heading: root.search-heading; note: root.search-note;
                         total: root.search-total; page: root.search-page;
                         total-pages: root.search-total-pages; page-revision: root.search-page-revision;
@@ -5963,7 +6310,8 @@ export component YapfastWindow inherits Window {
                         border-color: Theme.outline;
                         clip: root.island-panels;
                         EditHistoryPanel {
-                        width: parent.width; height: parent.height;
+                        x: right-dock.tui-inset; y: right-dock.top-inset;
+                        width: max(0px, parent.width - 2 * right-dock.tui-inset); height: max(0px, parent.height - right-dock.top-inset - right-dock.tui-inset);
                         entries: root.history-entries;
                         heading: root.history-heading;
                         open-link(link) => { root.open-link(link); }
@@ -5980,7 +6328,8 @@ export component YapfastWindow inherits Window {
                             border-color: Theme.outline;
                             clip: root.island-panels;
                             NewThreadPanel {
-                                width: parent.width; height: parent.height;
+                                x: right-dock.tui-inset; y: right-dock.top-inset;
+                                width: max(0px, parent.width - 2 * right-dock.tui-inset); height: max(0px, parent.height - right-dock.top-inset - right-dock.tui-inset);
                                 from-message: root.new-thread-from-message; starter: root.new-thread-starter;
                                 name <=> root.new-thread-name; name-placeholder: root.new-thread-placeholder;
                                 body <=> root.new-thread-body;
@@ -6013,7 +6362,8 @@ export component YapfastWindow inherits Window {
                             border-color: Theme.outline;
                             clip: root.island-panels;
                             ThreadPanel {
-                            width: parent.width; height: parent.height;
+                            x: right-dock.tui-inset; y: right-dock.top-inset;
+                            width: max(0px, parent.width - 2 * right-dock.tui-inset); height: max(0px, parent.height - right-dock.top-inset - right-dock.tui-inset);
                             name: root.aside-name; messages: root.aside-messages; ready: root.aside-ready;
                             loading: root.aside-loading; start: root.aside-start; failed: root.aside-failed;
                             focus-tick: root.aside-focus-tick;
@@ -6031,6 +6381,7 @@ export component YapfastWindow inherits Window {
                             toggle-spoiler(index) => { root.aside-toggle-spoiler(index); }
                             paste => { root.aside-paste(); }
                             emoji-font: root.emoji-font; message-font-size: root.message-font-size; bar-reactions: root.bar-reactions;
+                            bar-reactions-changed(shown) => { root.thread-bar-reactions-shown = shown; }
                             room-id: root.aside-room; react-item: root.react-item; menu-item: root.menu-item; confirm-delete: root.confirm-delete;
                             shift-held: root.shift-held;
                             forward-allowed: root.forward-allowed;
@@ -6127,7 +6478,9 @@ export component YapfastWindow inherits Window {
                             border-color: Theme.outline;
                             clip: root.island-panels;
                             ProfileCard {
-                                docked: true; width: parent.width; height: parent.height;
+                                docked: true;
+                                x: right-dock.tui-inset; y: right-dock.top-inset;
+                                width: max(0px, parent.width - 2 * right-dock.tui-inset); height: max(0px, parent.height - right-dock.top-inset - right-dock.tui-inset);
                                 data: root.panel-profile;
                                 enlarge => { root.enlarge-panel-profile(); }
                                 befriend => { root.befriend(root.panel-profile.id); }
@@ -6145,6 +6498,24 @@ export component YapfastWindow inherits Window {
                         }
                     }
                 }
+                }
+                if ThemeStyle.tui-chrome: TuiLegend {
+                    x: chat-header-bar.x + 10px; y: 0px;
+                    label: root.room-direct ? "dm" : "channel";
+                }
+                if ThemeStyle.tui-chrome: TuiLegend {
+                    x: chat-column.x + 10px; y: max(0px, chat-column.y - root.tui-legend-inset);
+                    label: "chat";
+                }
+                if ThemeStyle.tui-chrome && composer-wrap.visible && root.composer-reveal >= 1.0: TuiLegend {
+                    x: chat-column.x + 10px;
+                    y: max(0px, chat-column.y + composer-wrap.y + (composer-box.visible ? max(0px, composer-box.y - (root.compose-label != "" ? 36px : 0px)) : 0px) - root.tui-legend-inset);
+                    ink: composer-box.border-ink.mix(Theme.muted, 0.42);
+                    label: "input";
+                }
+                if ThemeStyle.tui-chrome && right-dock.width > 0px: TuiLegend {
+                    x: right-dock.x + 10px; y: max(0px, right-dock.y - root.tui-legend-inset);
+                    label: root.history-open ? "history" : root.search-open ? "search" : root.aside-docked ? "thread" : root.profile-docked ? "profile" : "members";
                 }
                 }
                 }
@@ -6166,9 +6537,11 @@ export component YapfastWindow inherits Window {
         x: server-rail.preview-x;
         y: server-rail.preview-y;
         width: ClientStyle.rail-tile; height: self.width;
-        opacity: 0.65;
+        opacity: server-rail.target-combine ? 0.92 : 0.72;
         clip: true;
-        border-radius: 12px;
+        border-radius: ThemeStyle.tui-chrome ? 0px : 12px;
+        border-width: server-rail.target-combine ? 1.5px : 0px;
+        border-color: Theme.accent;
         background: Theme.raised;
         if server-rail.preview-picture.width > 0: Image {
             width: parent.width; height: parent.height;
@@ -6258,15 +6631,18 @@ export component YapfastWindow inherits Window {
     }
 
     // The call's large tile over the whole window, in full screen, until
-    // Escape, its button or a double click.
-    if root.stage-full && root.voice-active && root.call-focus >= 0: Rectangle {
+    // Escape, F11, its button or a double click.
+    if root.stage-full-active: fs-overlay := Rectangle {
         background: #000000;
         TouchArea { }
         FocusScope {
             width: parent.width; height: parent.height;
             init => { self.focus(); }
             key-pressed(event) => {
-                if event.text == Key.Escape { root.stage-full = false; return accept; }
+                if event.text == Key.Escape || event.text == Key.F11 {
+                    root.stage-full = false;
+                    return accept;
+                }
                 return reject;
             }
             ParticipantGrid {
@@ -6300,6 +6676,26 @@ export component YapfastWindow inherits Window {
                 tiles(columns, width, height, gap, top, scrolled, shown, focused, focus-width, focus-height) => {
                     root.call-tiles(columns, width, height, gap, top, scrolled, shown, focused, focus-width, focus-height);
                 }
+            }
+        }
+        // Fallback exit pill in top-right corner so leaving full screen is always reachable.
+        fs-exit-pill := Rectangle {
+            x: parent.width - self.width - 14px;
+            y: 14px;
+            width: fs-exit-row.preferred-width + 20px;
+            height: 32px;
+            border-radius: 16px;
+            background: fs-exit-touch.has-hover ? #000000cc : #00000080;
+            opacity: fs-exit-touch.has-hover ? 1.0 : 0.45;
+            animate opacity { duration: 150ms; easing: ease-out; }
+            fs-exit-row := HorizontalLayout {
+                padding-left: 10px; padding-right: 10px; spacing: 6px; alignment: center;
+                Image { source: @image-url("icons/minimize.svg"); width: 15px; height: 15px; image-fit: contain; colorize: #ffffff; }
+                Text { text: I18n.t("Exit full screen (Esc)", "Выйти (Esc)"); color: #ffffff; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+            }
+            fs-exit-touch := TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                clicked => { root.stage-full = false; }
             }
         }
     }
@@ -6358,8 +6754,10 @@ export component YapfastWindow inherits Window {
         account-name: root.account-name; account-initial: root.account-initial;
         account-tint: root.account-tint; account-picture: root.account-picture;
         update-badge-version: root.update-badge-version;
-        may-edit-profile: root.discord-linked;
+        search-hits: root.settings-search-hits;
+        may-edit-profile: root.discord-linked && !root.preview;
         edit-profile => { root.settings-open = false; root.edit-profile(); }
+        search(q) => { root.search-settings(q); }
         settings-section <=> root.settings-section;
         discord-build: root.discord-build; preview: root.preview;
         shortcuts-open: root.shortcuts-open;
@@ -6369,8 +6767,14 @@ export component YapfastWindow inherits Window {
         if root.settings-section == 0: AccountSettings {
             account-name: root.account-name; account-status: root.account-status; account-status-emoji: root.account-status-emoji;
             account-initial: root.account-initial; account-tint: root.account-tint; account-picture: root.account-picture;
+            username: root.account-username; presence: root.discord-status; profile: root.account-profile;
+            details: root.account-settings-details; discord-online: root.account-discord-online;
             storage: root.storage; preview: root.preview; online: root.online; busy: root.busy; sending: root.sending;
             discord-linked: root.discord-linked; has-custom-status: root.has-custom-status;
+            edit(step) => { root.account-settings-open-editor(step); }
+            reveal-email => { root.account-settings-email(); }
+            reveal-phone => { root.account-settings-phone(); }
+            open-browser => { root.account-settings-browser(); }
             retry-sync => { root.retry-sync(); }
             set-custom-status => { root.settings-open = false; root.open-status(); }
             edit-profile => { root.settings-open = false; root.edit-profile(); }
@@ -6472,6 +6876,7 @@ export component YapfastWindow inherits Window {
             camera-testing <=> root.camera-testing; camera-preview: root.camera-preview; camera-note: root.camera-note;
             mic-testing <=> root.mic-testing; mic-test-level: root.mic-test-level; mic-test-sending: root.mic-test-sending; mic-test-note: root.mic-test-note;
             unmute-on-join <=> root.unmute-on-join; level-voice <=> root.level-voice;
+            hide-stream-preview <=> root.hide-stream-preview;
             noise-suppression <=> root.noise-suppression; noise-strength <=> root.noise-strength; dereverb <=> root.dereverb; discord: root.discord-linked;
             sensitivity <=> root.sensitivity; gate-level: root.gate-level; gate-sending: root.gate-sending; gate-meter-note: root.gate-meter-note;
             input-mode <=> root.input-mode; talk-key: root.talk-key; talk-recording <=> root.talk-recording; recorded-keys: root.recorded-keys;
@@ -6667,6 +7072,18 @@ export component YapfastWindow inherits Window {
             open-advanced => { root.settings-section = 6; }
             preferences-changed => { root.preferences-changed(); }
         }
+    }
+    account-editor-motion := PopupMotion { open: root.account-editor-open; }
+    if account-editor-motion.shown: AccountEditorDialog {
+        open: root.account-editor-open; motion: account-editor-motion.amount;
+        editor: root.account-editor-view; qr: root.account-editor-qr; secret: root.account-editor-secret;
+        codes: root.account-editor-recovery; mfa-open: root.mfa-open;
+        close => { root.account-settings-close-editor(); }
+        submit(first, second, third) => { root.account-settings-submit(first, second, third); }
+        other => { root.account-settings-other(); }
+        copy(text) => { root.copy-text(text); }
+        copy-codes => { root.account-settings-copy-codes(); }
+        open-browser => { root.account-settings-browser(); }
     }
     // A Discord server's settings, and a channel's, on the same card.
     server-settings-motion := PopupMotion { open: root.server-settings-open; }
@@ -6969,14 +7386,18 @@ export component YapfastWindow inherits Window {
         background: rgba(0, 0, 0, 0.7 * large-profile-motion.amount);
         TouchArea { clicked => { root.close-profile(); } }
         FocusScope {
+            property <bool> viewer-was-open: root.viewer-open;
             init => { self.focus(); }
+            changed viewer-was-open => {
+                if !self.viewer-was-open { self.focus(); }
+            }
             key-pressed(event) => {
                 if event.text == Key.Escape { root.close-profile(); return accept; }
                 return reject;
             }
         }
         full-profile := Rectangle {
-            property <bool> split: root.width >= 800px && root.profile.frame.length == 0 && (root.profile.board-tab || root.profile.wishlist-tab);
+            property <bool> split: root.width >= 800px;
             width: self.split ? min(max(root.width * 0.7, 720px), root.width - 32px) : min(600px, root.width - 64px);
             height: self.split ? min(max(root.height * 0.75, 520px), root.height - 32px) : profile-details.natural-height;
             x: (parent.width - self.width) / 2;
@@ -7002,6 +7423,7 @@ export component YapfastWindow inherits Window {
                 // shows no frame.
                 show-frame: !full-profile.split && root.height > 785px;
                 tab-opened(page) => { root.profile-tab-opened(page); }
+                view-avatar => { root.view-profile-avatar(); }
                 close => { root.close-profile(); }
                 befriend => { root.befriend(root.profile.id); }
                 message-person(user) => { root.close-profile(); root.message-person(user); }
@@ -7178,8 +7600,20 @@ export component YapfastWindow inherits Window {
         find(link) => { root.find-invite(link); }
         join => { root.join-server(); }
         open-captcha => { root.open-join-captcha(); }
-        open-form => { root.open-join-form(); }
         close => { root.close-join(); }
+    }
+    verification-motion := PopupMotion { open: root.verification-open; }
+    if verification-motion.shown: VerificationDialog {
+        motion: verification-motion.amount;
+        prompt: root.verification-prompt;
+        fields: root.verification-fields;
+        reload => { root.reload-verification(); }
+        set-terms(index, agreed) => { root.set-verification-terms(index, agreed); }
+        set-text(index, text) => { root.set-verification-text(index, text); }
+        set-choice(index, choice) => { root.set-verification-choice(index, choice); }
+        submit => { root.submit-verification(); }
+        open-in-browser => { root.open-verification-in-browser(); }
+        close => { root.close-verification(); }
     }
     event-motion := PopupMotion { open: root.event-open; }
     if event-motion.shown: EventDialog {
@@ -7523,7 +7957,9 @@ export component YapfastWindow inherits Window {
         close => { root.shortcuts-open = false; }
     }
     // Over everything, as the request it confirms may come from anywhere.
-    if root.bot-modal-open: BotModalDialog {
+    bot-modal-motion := PopupMotion { open: root.bot-modal-open; }
+    if bot-modal-motion.shown: BotModalDialog {
+        open: root.bot-modal-open; motion: bot-modal-motion.amount;
         heading: root.bot-modal-heading; fields: root.bot-modal-fields; supported: root.bot-modal-supported;
         saving: root.bot-modal-saving; error: root.bot-modal-error;
         field-edited(index, value) => { root.bot-modal-field-edited(index, value); }
@@ -7555,7 +7991,7 @@ export component YapfastWindow inherits Window {
     }
     // The title bar and the edges that resize the window, above all but the
     // tooltips, while Yapfast draws them.
-    if root.title-height > 0 && !ClientStyle.enabled: TitleBar {
+    if root.title-height > 0 && !root.themed-window-bar: TitleBar {
         x: 0px; y: 0px; width: root.width;
         place: root.workspace ? root.sidebar-title : "Yapfast";
         focused: root.window-focused; maximized: root.window-maximized;
@@ -7564,11 +8000,11 @@ export component YapfastWindow inherits Window {
         maximize-window => { root.maximize-window(); }
         close-window => { root.close-window(); }
     }
-    if root.title-height > 0 && ClientStyle.enabled && root.workspace && root.inbox-open: TouchArea {
+    if root.title-height > 0 && root.themed-window-bar && root.workspace && root.inbox-open: TouchArea {
         x: 0px; y: root.title-height; width: root.width; height: root.height - root.title-height;
         clicked => { root.inbox-open = false; }
     }
-    if root.title-height > 0 && ClientStyle.enabled && root.workspace && root.inbox-open: InboxPopout {
+    if root.title-height > 0 && root.themed-window-bar && root.workspace && root.inbox-open: InboxPopout {
         x: root.width - self.width - 8px; y: root.title-height + 4px + self.slide;
         height: min(560px, root.height - root.title-height - 16px);
         rows: root.inbox-rows;
@@ -7580,8 +8016,8 @@ export component YapfastWindow inherits Window {
         }
         close => { root.inbox-open = false; }
     }
-    if root.title-height > 0 && ClientStyle.enabled: WindowBar {
-        x: 0px; y: 0px; width: root.width;
+    if root.title-height > 0 && root.themed-window-bar: WindowBar {
+        x: 0px; y: 0px; width: root.width; height: root.title-height;
         place: root.workspace ? (root.dms-selected ? I18n.t("Direct Messages", "Личные сообщения") : root.sidebar-title) : "Yapfast";
         app-icon-image: root.app-icon-preview;
         workspace: root.workspace;
@@ -7601,7 +8037,7 @@ export component YapfastWindow inherits Window {
         maximize-window => { root.maximize-window(); }
         close-window => { root.close-window(); }
     }
-    if root.title-height > 0 && !root.window-maximized: ResizeEdges {
+    if root.own-title-bar && !root.full-screen && !root.stage-full-active && !root.window-maximized: ResizeEdges {
         resize-window(direction) => { root.resize-window(direction); }
     }
     if root.theme-trial-active: Rectangle {
@@ -7641,7 +8077,7 @@ export component YapfastWindow inherits Window {
             }
         }
     }
-    if Tip.text != "": tip-card := Rectangle {
+    if Tip.text != "" && !Tip.wheel-scrolling: tip-card := Rectangle {
         property <length> w: self.server-tip ? min(tip-text.preferred-width + 20px, max(21px, root.width - Tip.x - 18px)) : tip-text.preferred-width + 20px;
         property <length> h: 32px;
         property <int> preset: Looks.better-animations ? AnimConfig.tooltip-style : 0;
@@ -7666,7 +8102,8 @@ export component YapfastWindow inherits Window {
         }
         animate enter {
             duration: self.restarting ? 0ms : Popup.tooltip-enter;
-            easing: self.preset == 2 || self.preset == 3 || AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0)
+            easing: self.preset == 3 ? cubic-bezier(0.22, 1.0, 0.36, 1.0)
+                : self.preset == 2 || AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0)
                 : AnimConfig.easing-choice == 1 ? ease-out-quart
                 : AnimConfig.easing-choice == 3 ? ease-out
                 : ease-out-expo;
@@ -7675,8 +8112,8 @@ export component YapfastWindow inherits Window {
         property <length> base-y: self.right ? Tip.y - self.h / 2 : self.above ? max(4px, Tip.y - self.h - 6px) : Tip.y + 6px;
         property <float> remaining: self.preset == 0 ? 0 : 1.0 - self.enter;
         property <bool> unrolling: self.preset == 1 && self.remaining > 0.001;
-        x: self.base-x - (self.right ? self.remaining * (self.preset == 4 ? 10px : self.preset == 2 ? 6px : 0px) : 0px);
-        y: self.base-y + self.remaining * (self.preset == 3 ? 4px : self.preset == 4 && !self.right ? (self.above ? 10px : -10px) : self.preset == 2 && !self.right ? (self.above ? 6px : -6px) : 0px);
+        x: self.base-x - (self.right ? self.remaining * (self.preset == 4 ? 10px : self.preset == 3 ? 6px : self.preset == 2 ? 6px : 0px) : 0px);
+        y: self.base-y + self.remaining * (self.preset == 3 ? (self.right ? -4px : self.above ? 4px : -4px) : self.preset == 4 && !self.right ? (self.above ? 10px : -10px) : self.preset == 2 && !self.right ? (self.above ? 6px : -6px) : 0px);
         width: self.preset == 1 ? max(8px, self.w * self.enter) : self.w;
         height: self.h;
         clip: self.unrolling;
@@ -7684,9 +8121,9 @@ export component YapfastWindow inherits Window {
             : self.preset == 1 ? min(1.0, self.enter * 1.35)
             : self.preset == 2 ? clamp(self.enter * 1.25, 0.0, 1.0)
             : clamp(1.0 - self.remaining, 0.0, 1.0);
-        transform-rotation: self.preset == 3 ? self.remaining * (self.right ? -14deg : 14deg) : 0deg;
+        transform-rotation: self.preset == 3 ? self.remaining * (self.right ? 14deg : self.above ? -10deg : 10deg) : 0deg;
         transform-scale: self.preset == 2 ? (0.45 + 0.55 * self.enter)
-            : 1.0 - self.remaining * (self.preset == 3 ? 0.08 : self.preset == 4 ? 0.04 : 0.0);
+            : 1.0 - self.remaining * (self.preset == 3 ? 0.10 : self.preset == 4 ? 0.04 : 0.0);
         transform-origin: {
             x: self.right ? 0px : self.w / 2,
             y: self.right ? self.h / 2 : self.above ? self.h : 0px
@@ -7751,6 +8188,25 @@ export component YapfastWindow inherits Window {
                 }
             }
         }
+    }
+    stream-preview-motion := PopupMotion { anchored: true; open: root.stream-preview-open; }
+    if stream-preview-motion.shown: StreamPreviewCard {
+        property <bool> fits-right: root.stream-preview-x + 308px + 8px <= root.width;
+        bridge-left: self.fits-right;
+        x: self.fits-right ? max(8px, root.stream-preview-x) : max(8px, root.width - self.width - 8px);
+        y: max(root.title-height + 8px, min(root.height - self.height - 8px, root.stream-preview-y - 12px));
+        motion: stream-preview-motion.amount;
+        name: root.stream-preview-name;
+        initial: root.stream-preview-initial;
+        tint: root.stream-preview-tint;
+        avatar: root.stream-preview-avatar;
+        thumbnail: root.stream-preview-image;
+        loading: root.stream-preview-loading;
+        unavailable: root.stream-preview-unavailable;
+        watching: root.stream-preview-watching;
+        local: root.stream-preview-local;
+        hovered-changed(on) => { root.stream-preview-card-hover(on); }
+        watch-clicked => { root.stream-preview-watch(); }
     }
     if BadgeTip.title != "": BadgeTipCard {
         x: max(8px, min(root.width - self.width - 8px, BadgeTip.x - self.width / 2));

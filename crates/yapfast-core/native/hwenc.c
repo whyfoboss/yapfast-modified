@@ -63,8 +63,8 @@ static void keep_error(void *context, int level, const char *format, va_list arg
 
 static void set_rate(AVCodecContext *codec, unsigned kbps) {
   codec->bit_rate = (int64_t)kbps * 1000;
-  codec->rc_max_rate = (int64_t)kbps * 1000;
-  codec->rc_buffer_size = (int)(kbps * 500);
+  codec->rc_max_rate = (int64_t)kbps * 1250;
+  codec->rc_buffer_size = (int)((int64_t)kbps * 1000);
 }
 
 static void close_encoder(struct yapfast_hwenc *h) {

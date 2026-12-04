@@ -43,6 +43,8 @@ pub(super) struct Reach {
     search_preview: bool,
     /// An Alt-hover channel Peek history response arrived.
     peek: bool,
+    /// A hover stream preview thumbnail response arrived.
+    stream_preview: bool,
     pub(super) everything: bool,
 }
 
@@ -57,11 +59,14 @@ impl Reach {
         video: true,
         search_preview: true,
         peek: true,
+        stream_preview: true,
         everything: true,
     };
 
     pub(super) fn of(event: &Event) -> Self {
         match event {
+            #[cfg(feature = "discord")]
+            Event::DiscordScoped { event, .. } => Self::of(event),
             // Who's typing shows above the composer (and in DM sidebar rows while DM list is open).
             Event::Typing { .. } => Self {
                 composer: true,
@@ -103,6 +108,10 @@ impl Reach {
                 peek: true,
                 ..Self::default()
             },
+            Event::StreamPreview { .. } => Self {
+                stream_preview: true,
+                ..Self::default()
+            },
             _ => Self::EVERYTHING,
         }
     }
@@ -118,6 +127,7 @@ impl Reach {
             video: self.video || other.video,
             search_preview: self.search_preview || other.search_preview,
             peek: self.peek || other.peek,
+            stream_preview: self.stream_preview || other.stream_preview,
             everything: self.everything || other.everything,
         }
     }
@@ -568,6 +578,49 @@ impl Adapter {
         if reach.peek {
             self.show_peek(window);
         }
+        if reach.stream_preview {
+            self.show_stream_preview(window);
+        }
+    }
+
+    pub(super) fn show_stream_preview(&self, window: &YapfastWindow) {
+        let Some(target) = self.stream_preview_active.as_ref() else {
+            window.set_stream_preview_image(slint::Image::default());
+            return;
+        };
+        let state = &self.app.state;
+        window.set_stream_preview_watching(
+            state.voice.watching.iter().any(|w| w.user == target.user),
+        );
+        if target.local {
+            window.set_stream_preview_loading(false);
+            window.set_stream_preview_unavailable(self.layout.hide_stream_preview);
+            window.set_stream_preview_image(if self.layout.hide_stream_preview {
+                slint::Image::default()
+            } else {
+                window.get_share_frame()
+            });
+            return;
+        }
+        match state
+            .stream_preview
+            .as_ref()
+            .filter(|preview| preview.room == target.room && preview.user == target.user)
+        {
+            Some(preview) => {
+                window.set_stream_preview_loading(preview.loading);
+                window.set_stream_preview_unavailable(preview.unavailable);
+                let image = preview
+                    .picture
+                    .as_deref()
+                    .map(pictures::picture)
+                    .unwrap_or_default();
+                window.set_stream_preview_image(image);
+            }
+            None => {
+                window.set_stream_preview_image(slint::Image::default());
+            }
+        }
     }
 
     pub(super) fn show_peek(&self, window: &YapfastWindow) {
@@ -682,6 +735,32 @@ impl Adapter {
         {
             self.show_sidebar(window);
         }
+        if window.get_search_dropdown_open() {
+            let count = self.models.search_filter_suggestions.row_count();
+            for index in 0..count {
+                if let Some(mut row) = self.models.search_filter_suggestions.row_data(index)
+                    && row.kind == 1
+                    && !row.picture_url.is_empty()
+                    && self
+                        .app
+                        .state
+                        .pictures
+                        .contains_key(row.picture_url.as_str())
+                {
+                    let img = cached_picture(
+                        &mut self.pictures,
+                        &self.app.state,
+                        Some(row.picture_url.as_str()),
+                    );
+                    if row.avatar != img {
+                        row.avatar = img;
+                        self.models
+                            .search_filter_suggestions
+                            .set_row_data(index, row);
+                    }
+                }
+            }
+        }
         // Inline custom emoji glyphs: only restyle messages when a new glyph actually arrives.
         let state = &self.app.state;
         let added_glyph = custom_emoji::add(
@@ -726,7 +805,11 @@ impl Adapter {
             self.show_messages(window, &changes);
             self.show_aside(window);
         }
-        if self.app.visible_message_emoji().any(|emoji| emoji.animated) || self.emoji_card.is_some()
+        if self.app.visible_message_emoji().any(|emoji| emoji.animated)
+            || window.get_emoji_card_open()
+            || window.get_bar_reactions_shown()
+            || window.get_menu_reactions_shown()
+            || window.get_soundboard_open()
         {
             self.show_emoji_animations(window);
         }
@@ -820,6 +903,7 @@ impl Adapter {
         }
         self.show_invite(window);
         self.show_join(window);
+        self.show_verification(window);
         self.show_oauth(window);
         self.show_gift(window);
         self.show_event(window);
@@ -829,6 +913,8 @@ impl Adapter {
         self.show_profile_editor(window);
         self.show_server_settings(window);
         self.show_channel_settings(window);
+        #[cfg(feature = "discord")]
+        super::account_settings::show(window, &self.app.state);
         self.show_mfa(window);
         self.show_bot_interactions(window);
         self.show_dialogs(window);
@@ -846,6 +932,7 @@ impl Adapter {
         self.show_voice(window);
         self.show_video(window);
         self.show_peek(window);
+        self.show_stream_preview(window);
         let state = &self.app.state;
         if !exiting {
             if changes.selection {
@@ -955,7 +1042,11 @@ impl Adapter {
             .collect();
         // The card shows one emoji, which may be from a message no longer on
         // screen, and a call's soundboard shows its sounds' own.
-        let card = self.emoji_card.as_ref().and_then(|target| target.custom());
+        let card = self
+            .emoji_card
+            .as_ref()
+            .filter(|_| window.get_emoji_card_open())
+            .and_then(|target| target.custom());
         let on_card = card.and_then(|id| {
             state
                 .messages
@@ -972,14 +1063,17 @@ impl Adapter {
         }
         // The bars and menus over messages show their emoji as cells too, and
         // what each decodes is the picture the account may use here.
-        let mut cells: Vec<String> = Vec::new();
-        for model in [&self.models.bar_reactions, &self.models.menu_reactions] {
-            for index in 0..model.row_count() {
-                if let Some(cell) = model.row_data(index) {
-                    cells.push(cell.key.to_string());
-                }
-            }
-        }
+        let cells: HashSet<String> = [
+            (window.get_bar_reactions_shown(), &self.models.bar_reactions),
+            (
+                window.get_menu_reactions_shown(),
+                &self.models.menu_reactions,
+            ),
+        ]
+        .into_iter()
+        .filter(|(shown, _)| *shown)
+        .flat_map(|(_, model)| model.iter().map(|cell| cell.key.to_string()))
+        .collect();
         // Made for those few by their ids, rather than every server's emoji at
         // each refresh.
         let ids: HashSet<&str> = cells
@@ -992,15 +1086,22 @@ impl Adapter {
                 shown.push((key, custom_emoji::glyph(&emoji.id), emoji.picture));
             }
         }
-        for sound in state
-            .voice
-            .soundboard
-            .iter()
-            .flat_map(|groups| groups.iter())
-            .flat_map(|group| &group.sounds)
-        {
-            if let Some(picture) = &sound.picture {
-                shown.push((format!("sound:{picture}"), None, picture.clone()));
+        if window.get_soundboard_open() {
+            for sound in state
+                .voice
+                .soundboard
+                .iter()
+                .flat_map(|groups| groups.iter())
+                .flat_map(|group| &group.sounds)
+            {
+                if let Some(picture) = &sound.picture
+                    && state
+                        .pictures
+                        .get(picture)
+                        .is_some_and(|picture| picture.animation.is_some())
+                {
+                    shown.push((format!("sound:{picture}"), None, picture.clone()));
+                }
             }
         }
         self.animations.show(shown, &state.pictures);
@@ -1447,6 +1548,7 @@ impl Adapter {
             &rooms_by_id,
             &self.layout.open_folders,
             &self.layout.server_rail_order,
+            &self.layout.local_folders,
         );
         update_model_by_id(&self.models.servers, rail, |row| row.id.clone());
         let mut listed_text = false;
@@ -2103,6 +2205,10 @@ impl Adapter {
         let _ = sent_activity;
         window.set_account_activity_icon(activity_icon);
         window.set_account_activity_bullet(playing_name.is_some() && custom_status.is_some());
+        let discord_status = state.discord_presence.as_deref().unwrap_or("online");
+        let connecting_label =
+            super::i18n::tr("Connecting to Discord...", "Подключение к Discord...");
+        let online_label = super::i18n::tr("Online", "В сети");
         window.set_account_status(
             if state.preview {
                 super::i18n::tr("Local only", "Локальный режим")
@@ -2110,12 +2216,21 @@ impl Adapter {
                 status
             } else if let Some(name) = playing_name {
                 name
-            } else if let Some(status) = &state.account_status {
-                status
-            } else if state.online {
-                super::i18n::tr("Online", "В сети")
             } else {
-                super::i18n::tr("Offline, sync paused", "Не в сети, синхронизация на паузе")
+                match state.account_status.as_deref() {
+                    Some("Online") => match discord_status {
+                        "idle" => super::i18n::tr("Idle", "Не активен"),
+                        "dnd" => super::i18n::tr("Do Not Disturb", "Не беспокоить"),
+                        "invisible" => super::i18n::tr("Invisible", "Невидимка"),
+                        _ => online_label,
+                    },
+                    Some("Connecting to Discord...") => connecting_label,
+                    Some(status) => status,
+                    None if state.online => online_label,
+                    None => {
+                        super::i18n::tr("Offline, sync paused", "Не в сети, синхронизация на паузе")
+                    }
+                }
             }
             .into(),
         );
@@ -2131,11 +2246,20 @@ impl Adapter {
                 .unwrap_or("")
                 .into(),
         );
-        window.set_discord_status(state.discord_presence.as_deref().unwrap_or("online").into());
-        window.set_storage(state.storage.unwrap_or_default().into());
+        window.set_discord_status(discord_status.into());
+        let storage = match state.storage.unwrap_or_default() {
+            "The Discord token is stored in the OS credential store." => super::i18n::tr(
+                "The Discord token is stored in the OS credential store.",
+                "Токен Discord хранится в системном хранилище учётных данных.",
+            ),
+            "Credentials are stored in the OS credential store." => super::i18n::tr(
+                "Credentials are stored in the OS credential store.",
+                "Учётные данные хранятся в системном хранилище.",
+            ),
+            other => other,
+        };
+        window.set_storage(storage.into());
         let notice = state.notice.as_deref().unwrap_or_default();
-        let connecting_label =
-            super::i18n::tr("Connecting to Discord...", "Подключение к Discord...");
         let connecting = notice == connecting_label || notice == "Connecting to Discord...";
         if connecting
             != (window.get_notice() == connecting_label
@@ -3264,7 +3388,7 @@ impl Adapter {
             _ if preview.voice => preview.channel.clone(),
             _ => format!("#{}", preview.channel),
         });
-        let confirm = if join.form.is_some() {
+        let confirm = if join.captcha.is_some() {
             super::i18n::tr("Open in browser", "Открыть в браузере")
         } else if join.member {
             super::i18n::tr("Open Server", "Открыть сервер")
@@ -3275,15 +3399,10 @@ impl Adapter {
         } else {
             super::i18n::tr("Find Invite", "Найти приглашение")
         };
-        let status = if join.form.is_some() {
+        let status = if join.captcha.is_some() {
             super::i18n::tr(
-                "You joined. This server asks new members to fill in a form before they can talk, which Yapfast can't show yet. Finish it in Discord's web app.",
-                "Вы вошли на сервер. Чтобы писать здесь, нужно заполнить анкету участника (пока не поддерживается в Yapfast). Завершите её в веб-версии Discord.",
-            )
-        } else if join.captcha.is_some() {
-            super::i18n::tr(
-                "Discord asks for a captcha first. Solve it in your browser.",
-                "Discord запрашивает капчу. Пройдите её в браузере.",
+                "Discord asked for a verification/captcha check before joining. Open the official invite in your browser to finish joining — the server will open in Yapfast automatically once you join.",
+                "Discord запросил проверку/капчу перед входом. Откройте официальное приглашение в браузере, чтобы завершить вход — после этого сервер автоматически откроется в Yapfast.",
             )
         } else if join.joining {
             super::i18n::tr("Joining...", "Вход...")
@@ -3322,9 +3441,153 @@ impl Adapter {
             busy: join.resolving || join.joining,
             status: status.into(),
             captcha: join.captcha.is_some(),
-            form: join.form.is_some(),
+            browser_fallback: join.browser_fallback.is_some(),
             error: join.error.as_deref().unwrap_or_default().into(),
         });
+    }
+
+    /// In-app guild membership verification (rules screening / application form).
+    pub(super) fn show_verification(&self, window: &YapfastWindow) {
+        let dialog = self.app.state.verification.as_ref();
+        window.set_verification_open(dialog.is_some());
+        let Some(dialog) = dialog else {
+            if window.get_verification_fields().row_count() > 0 {
+                window.set_verification_fields(ModelRc::default());
+            }
+            return;
+        };
+        let description = dialog
+            .form
+            .as_ref()
+            .and_then(|form| form.description.as_deref())
+            .unwrap_or_default();
+        window.set_verification_prompt(VerificationPrompt {
+            name: dialog.name.as_str().into(),
+            picture_url: dialog.icon.as_deref().unwrap_or_default().into(),
+            initial: initial(&dialog.name),
+            description: description.into(),
+            loading: dialog.loading,
+            submitting: dialog.submitting,
+            submitted: dialog.submitted,
+            unsupported: dialog.unsupported,
+            can_submit: dialog.can_submit(),
+            has_form: dialog.form.is_some(),
+            error: dialog.error.as_deref().unwrap_or_default().into(),
+        });
+        let rows: Vec<VerificationFieldRow> = dialog
+            .form
+            .as_ref()
+            .map(|form| {
+                form.fields
+                    .iter()
+                    .map(|field| match &field.kind {
+                        yapfast_core::chat::VerificationFieldKind::Terms {
+                            label,
+                            values,
+                            required,
+                            response,
+                        } => VerificationFieldRow {
+                            kind: 0,
+                            label: label.as_str().into(),
+                            required: *required,
+                            rules: ModelRc::new(VecModel::from(
+                                values
+                                    .iter()
+                                    .map(|rule| SharedString::from(rule.as_str()))
+                                    .collect::<Vec<_>>(),
+                            )),
+                            choices: ModelRc::default(),
+                            checked: *response,
+                            text: SharedString::default(),
+                            selected: -1,
+                        },
+                        yapfast_core::chat::VerificationFieldKind::TextInput {
+                            label,
+                            required,
+                            response,
+                        } => VerificationFieldRow {
+                            kind: 1,
+                            label: label.as_str().into(),
+                            required: *required,
+                            rules: ModelRc::default(),
+                            choices: ModelRc::default(),
+                            checked: false,
+                            text: response.as_str().into(),
+                            selected: -1,
+                        },
+                        yapfast_core::chat::VerificationFieldKind::Paragraph {
+                            label,
+                            required,
+                            response,
+                        } => VerificationFieldRow {
+                            kind: 2,
+                            label: label.as_str().into(),
+                            required: *required,
+                            rules: ModelRc::default(),
+                            choices: ModelRc::default(),
+                            checked: false,
+                            text: response.as_str().into(),
+                            selected: -1,
+                        },
+                        yapfast_core::chat::VerificationFieldKind::MultipleChoice {
+                            label,
+                            choices,
+                            required,
+                            response,
+                        } => VerificationFieldRow {
+                            kind: 3,
+                            label: label.as_str().into(),
+                            required: *required,
+                            rules: ModelRc::default(),
+                            choices: ModelRc::new(VecModel::from(
+                                choices
+                                    .iter()
+                                    .map(|choice| SharedString::from(choice.as_str()))
+                                    .collect::<Vec<_>>(),
+                            )),
+                            checked: false,
+                            text: SharedString::default(),
+                            selected: response.map_or(-1, |idx| i32::try_from(idx).unwrap_or(-1)),
+                        },
+                        yapfast_core::chat::VerificationFieldKind::Unsupported {
+                            field_type,
+                            label,
+                        } => VerificationFieldRow {
+                            kind: 4,
+                            label: if label.is_empty() {
+                                field_type.as_str().into()
+                            } else {
+                                label.as_str().into()
+                            },
+                            required: false,
+                            rules: ModelRc::default(),
+                            choices: ModelRc::default(),
+                            checked: false,
+                            text: SharedString::default(),
+                            selected: -1,
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let current = window.get_verification_fields();
+        let shown = current
+            .as_any()
+            .downcast_ref::<VecModel<VerificationFieldRow>>();
+        if let Some(model) = shown
+            && model.row_count() == rows.len()
+        {
+            for (index, row) in rows.into_iter().enumerate() {
+                if model
+                    .row_data(index)
+                    .is_none_or(|prev| !same_verification_field(&prev, &row))
+                {
+                    model.set_row_data(index, row);
+                }
+            }
+        } else {
+            window.set_verification_fields(ModelRc::new(VecModel::from(rows)));
+        }
     }
 
     /// The scheduled event a clicked event link opened.
@@ -5006,7 +5269,22 @@ impl Adapter {
             });
         // Discord swaps the composer for one disabled bar saying so, with no
         // buttons and no caption.
+        let server_pending = !state.preview
+            && discord_room
+            && room.is_some_and(|room| !room.request)
+            && state
+                .selected
+                .as_deref()
+                .and_then(|id| {
+                    state
+                        .servers
+                        .iter()
+                        .find(|server| server.channels.iter().any(|channel| channel == id))
+                })
+                .is_some_and(|server| server.pending);
+        window.set_server_pending(server_pending);
         let no_permission = window.global::<ClientStyle>().get_enabled()
+            && !server_pending
             && timed_out.is_none()
             && !state.preview
             && discord_room
@@ -5045,7 +5323,7 @@ impl Adapter {
                 }
             } else if let Some(timed_out) = &timed_out {
                 timed_out
-            } else if no_permission {
+            } else if server_pending || no_permission {
                 ""
             } else if discord_room && room.is_some_and(|room| room.read_only || room.locked) {
                 super::i18n::tr(
@@ -5191,7 +5469,15 @@ impl Adapter {
             if selection_changed || reset {
                 window.set_react_item(SharedString::default());
                 window.invoke_clear_message_hover();
-                window.set_jump_item(SharedString::default());
+                window.invoke_cancel_jump();
+            }
+            if selection_changed
+                || reset
+                || (messages_changed
+                    && self.messages.first().map(|message| &message.item)
+                        != state.messages.first().map(|message| &message.item))
+            {
+                window.invoke_reset_timeline_view();
             }
             let marks = Marks {
                 first_new: yapfast_core::chat::first_new(&state.messages, state.seen.as_deref()),
@@ -5325,13 +5611,14 @@ impl Adapter {
             if !watching_users.contains(user) && self.watched_streams.contains(user) {
                 self.call_focus = watching_users.first().map(|u| Focus::Stream(u.clone()));
             }
-        } else if let Some(Focus::Person(user)) = &self.call_focus
-            && !voice
-                .participants
-                .iter()
-                .any(|person| person.id == *user && person.video.is_some())
-        {
-            self.call_focus = watching_users.first().map(|u| Focus::Stream(u.clone()));
+        } else if let Some(Focus::Person(user)) = &self.call_focus {
+            if let Some(person) = voice.participants.iter().find(|person| person.id == *user) {
+                if person.video.is_none() && window.get_stage_full() {
+                    window.set_stage_full(false);
+                }
+            } else {
+                self.call_focus = watching_users.first().map(|u| Focus::Stream(u.clone()));
+            }
         } else if self.call_focus.is_none() && !watching_users.is_empty() && self.watched.is_none()
         {
             // First time watching a stream: start focused on it
@@ -5417,6 +5704,17 @@ impl Adapter {
             _ => -1,
         });
         window.set_pip_slot(slot(stage.pip_slot(pip, primary_watching)));
+        // A feed may arrive after its placeholder, without changing Slint visibility.
+        if let Some(wake) = &self.stream_wake
+            && (voice.sharing.is_some()
+                || !voice.watching.is_empty()
+                || voice
+                    .participants
+                    .iter()
+                    .any(|person| person.video.is_some()))
+        {
+            wake();
+        }
     }
 
     /// The call: the voice dock, sharing and watching a screen, a DM's call,
@@ -5441,6 +5739,7 @@ impl Adapter {
                 &rooms_by_id,
                 &self.layout.open_folders,
                 &self.layout.server_rail_order,
+                &self.layout.local_folders,
             );
             update_model_by_id(&self.models.servers, rail, |row| row.id.clone());
         }
@@ -5594,6 +5893,17 @@ impl Adapter {
         );
         let link = window.global::<CallLink>();
         link.set_measured(voice.active() && voice.link.is_some());
+        if voice.active()
+            && let Some(measured) = voice.link.as_ref()
+        {
+            let stats = measured.read();
+            if let Some(&last_ping) = stats.pings.last() {
+                let ms_unit = super::i18n::tr("ms", "мс");
+                link.set_ping(format!("{last_ping} {ms_unit}").into());
+            }
+        } else if !voice.active() {
+            link.set_ping(SharedString::default());
+        }
         link.set_quality(match voice.link_quality {
             voice::Quality::Unknown => 0,
             voice::Quality::Fine => 1,
@@ -5604,6 +5914,13 @@ impl Adapter {
         window.set_can_join(room.is_some_and(|room| state.can_join_voice(&room.id)));
         window.set_muted(voice.muted);
         window.set_deafened(voice.deafened);
+        let local_person = voice.participants.iter().find(|person| person.local);
+        window.set_server_muted(
+            voice.active() && local_person.is_some_and(|person| person.server_muted),
+        );
+        window.set_server_deafened(
+            voice.active() && local_person.is_some_and(|person| person.server_deafened),
+        );
         let discord_connected = !state.preview
             && voice.phase == Phase::Connected
             && voice
@@ -5780,7 +6097,7 @@ impl Adapter {
             self.voice_notice = notice;
             self.voice_notice_timer.stop();
             if let Some(message) = voice.error.as_ref().filter(|_| notice.is_some()) {
-                let seconds = if message.chars().count() > 96 { 10 } else { 8 };
+                let seconds = if message.chars().count() > 140 { 10 } else { 8 };
                 let window = window.as_weak();
                 self.voice_notice_timer.start(
                     slint::TimerMode::SingleShot,
@@ -6029,12 +6346,14 @@ impl Adapter {
         window.set_can_film(voice.can_film);
         window.set_camera_on(voice.camera_phase != voice::CameraPhase::Off);
         window.set_camera_starting(voice.camera_phase == voice::CameraPhase::Starting);
-        window.set_call_video(
-            voice
-                .participants
-                .iter()
-                .any(|person| person.video.is_some()),
-        );
+        let has_call_video = voice
+            .participants
+            .iter()
+            .any(|person| person.video.is_some());
+        window.set_call_video(has_call_video);
+        if has_call_video && let Some(wake) = &self.stream_wake {
+            wake();
+        }
         let prompt = state.switch_voice.as_ref().map(|id| {
             let room = state.rooms.iter().find(|room| &room.id == id);
             let target = room.map_or(
@@ -6108,6 +6427,21 @@ impl Adapter {
         let (rows, index) = device_rows(&voice.cameras, voice.camera.as_deref(), names);
         update_model(&self.models.cameras, rows);
         window.set_camera_index(index);
+        if let Some((room, user, local)) = self
+            .stream_preview_active
+            .as_ref()
+            .map(|target| (target.room.clone(), target.user.clone(), target.local))
+        {
+            if !self.is_streamer_live(&room, &user) {
+                self.close_stream_preview(window);
+            } else if local {
+                self.show_stream_preview(window);
+            } else {
+                window.set_stream_preview_watching(
+                    self.app.state.voice.watching.iter().any(|w| w.user == user),
+                );
+            }
+        }
     }
 
     /// The call's soundboard, its rows made again only when its sounds
@@ -6379,6 +6713,67 @@ impl Adapter {
 
     fn show_viewer(&mut self, window: &YapfastWindow) {
         let state = &self.app.state;
+        if let Some(viewer) = state.viewer.as_ref()
+            && let Some(standalone) = viewer.standalone.as_ref()
+        {
+            window.set_viewer_open(true);
+            let loaded = viewer.pictures.get(&viewer.index);
+            let full = match loaded {
+                Some(Some(Ok(picture))) => Some(picture),
+                _ => None,
+            };
+            window.set_viewer_note(
+                match loaded {
+                    Some(Some(Err(error))) => error,
+                    Some(None) => super::i18n::tr(
+                        "Loading the full image...",
+                        "Загрузка изображения в полном качестве...",
+                    ),
+                    _ => "",
+                }
+                .into(),
+            );
+            let shown = full.or(standalone.preview.as_ref());
+            let (width, height) = match (full, shown) {
+                (Some(full), _) => (full.width.max(1), full.height.max(1)),
+                (None, Some(preview)) => {
+                    // Display the cached avatar at a generous square viewing size
+                    // until the full 1024px image finishes downloading.
+                    let max_side = preview.width.max(preview.height).max(1);
+                    if max_side < 512 {
+                        let scale = 512.0 / f64::from(max_side);
+                        (
+                            (f64::from(preview.width) * scale).round().max(1.0) as u32,
+                            (f64::from(preview.height) * scale).round().max(1.0) as u32,
+                        )
+                    } else {
+                        (preview.width.max(1), preview.height.max(1))
+                    }
+                }
+                (None, None) => (512, 512),
+            };
+            self.viewer_size = Some((viewer.item.clone(), viewer.index, width, height));
+            window.set_viewer_width(width as i32);
+            window.set_viewer_height(height as i32);
+            let image = match (shown, &self.viewer_image) {
+                (Some(shown), Some((cached, image))) if Arc::ptr_eq(shown, cached) => image.clone(),
+                (Some(shown), _) => {
+                    let image = picture(shown);
+                    self.viewer_image = Some((shown.clone(), image.clone()));
+                    image
+                }
+                (None, _) => slint::Image::default(),
+            };
+            window.set_viewer_image(image);
+            let (frames, delays) = shown.map(animation).unwrap_or_default();
+            window.set_viewer_frames(frames);
+            window.set_viewer_delays(delays);
+            window.set_viewer_name(standalone.name.clone().into());
+            window.set_viewer_item(viewer.item.clone().into());
+            window.set_viewer_index(viewer.index as i32);
+            window.set_viewer_position(SharedString::default());
+            return;
+        }
         let viewing = state.viewer.as_ref().and_then(|viewer| {
             let (_, message) = state.attachment_message(Some(&viewer.room), &viewer.item)?;
             Some((viewer, message, message.attachments.get(viewer.index)?))
@@ -6642,40 +7037,88 @@ fn rail(
     rooms_by_id: &HashMap<&str, &yapfast_core::chat::ChatRoom>,
     open_folders: &std::collections::BTreeSet<String>,
     order: &[String],
+    local_folders: &[super::LocalFolder],
 ) -> Vec<ServerRow> {
     let mut rail = unread_dm_rows(state);
     rail.push(ServerRow {
         divider: true,
         ..Default::default()
     });
-    rail.extend(rail_rows(state, rooms_by_id, open_folders, order));
+    rail.extend(rail_rows_with_folders(
+        state,
+        rooms_by_id,
+        open_folders,
+        order,
+        local_folders,
+    ));
     rail
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectiveFolder<'a> {
+    Discord(&'a yapfast_core::chat::ServerFolder),
+    Local(&'a super::LocalFolder),
+}
+
+impl<'a> EffectiveFolder<'a> {
+    fn id(self) -> &'a str {
+        match self {
+            Self::Discord(folder) => folder.id.as_str(),
+            Self::Local(folder) => folder.id.as_str(),
+        }
+    }
+
+    fn name(self) -> Option<&'a str> {
+        match self {
+            Self::Discord(folder) => folder.name.as_deref(),
+            Self::Local(folder) => folder.name.as_deref(),
+        }
+    }
+
+    fn color(self) -> Option<u32> {
+        match self {
+            Self::Discord(folder) => folder.color,
+            Self::Local(folder) => folder.color,
+        }
+    }
 }
 
 fn rail_folder<'a>(
     server: &'a yapfast_core::chat::ChatServer,
     order: &[String],
-) -> Option<&'a yapfast_core::chat::ServerFolder> {
+    local_folders: &'a [super::LocalFolder],
+) -> Option<EffectiveFolder<'a>> {
+    if let Some(folder) = local_folders
+        .iter()
+        .find(|folder| folder.servers.iter().any(|id| id == &server.id))
+    {
+        return Some(EffectiveFolder::Local(folder));
+    }
     if order
         .iter()
         .any(|entry| entry.strip_prefix("detached:") == Some(server.id.as_str()))
     {
         None
     } else {
-        server.folder.as_ref()
+        server.folder.as_ref().map(EffectiveFolder::Discord)
     }
 }
 
-fn rail_group<'a>(server: &'a yapfast_core::chat::ChatServer, order: &[String]) -> &'a str {
-    rail_folder(server, order).map_or(server.id.as_str(), |folder| folder.id.as_str())
+fn rail_group<'a>(
+    server: &'a yapfast_core::chat::ChatServer,
+    order: &[String],
+    local_folders: &'a [super::LocalFolder],
+) -> &'a str {
+    rail_folder(server, order, local_folders).map_or(server.id.as_str(), EffectiveFolder::id)
 }
 
 fn ordered_servers<'a>(
     state: &'a AppState,
     order: &[String],
+    local_folders: &[super::LocalFolder],
 ) -> Vec<&'a yapfast_core::chat::ChatServer> {
     let mut servers: Vec<_> = state.servers.iter().map(Arc::as_ref).collect();
-    if !order.is_empty() {
+    if !order.is_empty() || !local_folders.is_empty() {
         let ranks: HashMap<_, _> = order
             .iter()
             .enumerate()
@@ -6683,120 +7126,424 @@ fn ordered_servers<'a>(
             .collect();
         let mut groups = HashMap::new();
         for (index, server) in servers.iter().enumerate() {
-            groups.entry(rail_group(server, order)).or_insert(index);
+            groups
+                .entry(rail_group(server, order, local_folders))
+                .or_insert(index);
         }
         servers.sort_by_cached_key(|server| {
-            let group = rail_group(server, order);
+            let folder = rail_folder(server, order, local_folders);
+            let group = folder.map_or(server.id.as_str(), EffectiveFolder::id);
+            let group_rank = ranks.get(group).copied();
+            let server_rank = ranks
+                .get(server.id.as_str())
+                .copied()
+                .or_else(|| match folder {
+                    Some(EffectiveFolder::Local(lf)) => {
+                        lf.servers.iter().position(|id| id == &server.id)
+                    }
+                    _ => None,
+                });
             (
-                ranks.get(group).copied().unwrap_or(usize::MAX),
+                group_rank.is_some(),
+                group_rank.unwrap_or(0),
                 groups[group],
-                ranks.get(server.id.as_str()).copied().unwrap_or(usize::MAX),
+                server_rank.is_some(),
+                server_rank.unwrap_or(0),
             )
         });
     }
     servers
 }
 
-pub(super) fn move_rail_server(
-    state: &AppState,
+fn push_detached(detached: &mut Vec<String>, server_id: &str) {
+    let marker = format!("detached:{server_id}");
+    if !detached.iter().any(|entry| entry == &marker) {
+        detached.push(marker);
+    }
+}
+
+fn canonical_rail_ids(
+    servers: &[&yapfast_core::chat::ChatServer],
     saved: &[String],
-    source: &str,
-    target: &str,
-    before: bool,
-) -> Option<Vec<String>> {
-    let servers = ordered_servers(state, saved);
-    let source_server = servers.iter().find(|server| server.id == source).copied();
-    let source_folder = servers
-        .iter()
-        .any(|server| rail_folder(server, saved).is_some_and(|folder| folder.id == source));
-    if source_server.is_none() && !source_folder {
-        return None;
-    }
-    let destination = servers.iter().find(|server| server.id == target).copied();
-    let anchor = destination
-        .map(|server| {
-            if source_server.is_some_and(|moved| {
-                rail_folder(moved, saved).is_some()
-                    && rail_folder(moved, saved) == rail_folder(server, saved)
-            }) {
-                server.id.as_str()
-            } else {
-                rail_group(server, saved)
-            }
-        })
-        .or_else(|| {
-            servers.iter().find_map(|server| {
-                rail_folder(server, saved)
-                    .filter(|folder| folder.id == target)
-                    .map(|folder| folder.id.as_str())
-            })
-        })?;
-    if source == target || (source_folder && source == anchor) {
-        return None;
-    }
+    local_folders: &[super::LocalFolder],
+) -> (Vec<String>, Vec<String>) {
     let mut ids = Vec::new();
     let mut previous = None;
-    for server in &servers {
-        let group = rail_group(server, saved);
+    for server in servers {
+        let group = rail_group(server, saved, local_folders);
         if previous != Some(group) {
             ids.push(group.to_owned());
             previous = Some(group);
         }
-        if rail_folder(server, saved).is_some() {
+        if rail_folder(server, saved, local_folders).is_some() {
             ids.push(server.id.clone());
         }
     }
-    let mut detached: Vec<String> = saved
+    let detached = saved
         .iter()
         .filter(|entry| entry.starts_with("detached:"))
         .cloned()
         .collect();
-    if let Some(server) = source_server
-        && rail_folder(server, saved).is_some()
-        && destination.is_none_or(|target| rail_folder(target, saved) != rail_folder(server, saved))
-        && rail_group(server, saved) != anchor
-    {
-        detached.push(format!("detached:{}", server.id));
+    (ids, detached)
+}
+
+fn next_local_folder_id(
+    local_folders: &[super::LocalFolder],
+    open_folders: &std::collections::BTreeSet<String>,
+    saved: &[String],
+) -> String {
+    let max_id = local_folders
+        .iter()
+        .map(|folder| folder.id.as_str())
+        .chain(open_folders.iter().map(String::as_str))
+        .chain(saved.iter().map(String::as_str))
+        .filter_map(|id| id.strip_prefix("local-folder:"))
+        .filter_map(|num| num.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("local-folder:{}", max_id + 1)
+}
+
+/// Removes `server_id` from any local folder; dissolves the folder if 0 or 1 server remains.
+fn detach_from_local_folder(
+    state: &AppState,
+    ids: &mut Vec<String>,
+    detached: &mut Vec<String>,
+    local_folders: &mut Vec<super::LocalFolder>,
+    open_folders: &mut std::collections::BTreeSet<String>,
+    server_id: &str,
+) {
+    let Some(pos) = local_folders
+        .iter()
+        .position(|folder| folder.servers.iter().any(|id| id == server_id))
+    else {
+        return;
+    };
+    local_folders[pos].servers.retain(|id| id != server_id);
+    if local_folders[pos].servers.len() <= 1 {
+        let dissolved = local_folders.remove(pos);
+        open_folders.remove(&dissolved.id);
+        ids.retain(|entry| entry != &dissolved.id);
+        for rem in &dissolved.servers {
+            if state.servers.iter().any(|server| {
+                server.id == *rem
+                    && server
+                        .folder
+                        .as_ref()
+                        .is_some_and(|folder| folder.id == dissolved.id)
+            }) {
+                push_detached(detached, rem);
+            }
+        }
     }
-    let from = ids.iter().position(|id| id == source)?;
+}
+
+pub(super) fn move_rail_server(
+    state: &AppState,
+    saved: &mut Vec<String>,
+    local_folders: &mut Vec<super::LocalFolder>,
+    open_folders: &mut std::collections::BTreeSet<String>,
+    source: &str,
+    target: &str,
+    before: bool,
+) -> bool {
+    let servers = ordered_servers(state, saved, local_folders);
+    let source_server = servers.iter().find(|server| server.id == source).copied();
+    let source_folder = servers.iter().any(|server| {
+        rail_folder(server, saved, local_folders).is_some_and(|folder| folder.id() == source)
+    });
+    if source_server.is_none() && !source_folder {
+        return false;
+    }
+    let destination = servers.iter().find(|server| server.id == target).copied();
+    let source_folder_id = source_server
+        .and_then(|server| rail_folder(server, saved, local_folders))
+        .map(|folder| folder.id().to_owned());
+    let dest_folder_id = destination
+        .and_then(|server| rail_folder(server, saved, local_folders))
+        .map(|folder| folder.id().to_owned());
+    let same_folder = source_folder_id.is_some() && source_folder_id == dest_folder_id;
+    let Some(anchor) = destination
+        .map(|server| {
+            if same_folder {
+                server.id.as_str()
+            } else {
+                rail_group(server, saved, local_folders)
+            }
+        })
+        .or_else(|| {
+            servers.iter().find_map(|server| {
+                rail_folder(server, saved, local_folders)
+                    .filter(|folder| folder.id() == target)
+                    .map(EffectiveFolder::id)
+            })
+        })
+        .map(str::to_owned)
+    else {
+        return false;
+    };
+    if source == target || (source_folder && source == anchor) {
+        return false;
+    }
+    let (mut ids, mut detached) = canonical_rail_ids(&servers, saved, local_folders);
+    let group_of: HashMap<String, String> = servers
+        .iter()
+        .map(|server| {
+            (
+                server.id.clone(),
+                rail_group(server, saved, local_folders).to_owned(),
+            )
+        })
+        .collect();
+    let Some(from) = ids.iter().position(|id| id == source) else {
+        return false;
+    };
     let count = if source_folder {
         1 + ids[from + 1..]
             .iter()
-            .take_while(|id| {
-                servers.iter().any(|server| {
-                    server.id.as_str() == id.as_str() && rail_group(server, saved) == source
-                })
-            })
+            .take_while(|id| group_of.get(id.as_str()).map(String::as_str) == Some(source))
             .count()
     } else {
         1
     };
     let moved: Vec<_> = ids.drain(from..from + count).collect();
-    let anchor_pos = ids.iter().position(|id| id == anchor)?;
+    if let Some(server) = source_server {
+        if same_folder {
+            if let Some(folder_id) = source_folder_id.as_deref()
+                && let Some(lf) = local_folders.iter_mut().find(|f| f.id == folder_id)
+                && let Some(old_pos) = lf.servers.iter().position(|id| id == source)
+            {
+                let item = lf.servers.remove(old_pos);
+                if let Some(target_pos) = lf.servers.iter().position(|id| id == target) {
+                    let insert = if before { target_pos } else { target_pos + 1 };
+                    lf.servers.insert(insert, item);
+                } else {
+                    lf.servers.push(item);
+                }
+            }
+        } else if source_folder_id.as_deref() != Some(anchor.as_str()) {
+            detach_from_local_folder(
+                state,
+                &mut ids,
+                &mut detached,
+                local_folders,
+                open_folders,
+                &server.id,
+            );
+            if server.folder.is_some() {
+                push_detached(&mut detached, &server.id);
+            }
+        }
+    }
+    let Some(anchor_pos) = ids.iter().position(|id| id == &anchor) else {
+        return false;
+    };
     let after_group = if before {
         0
     } else {
         1 + ids[anchor_pos + 1..]
             .iter()
-            .take_while(|id| {
-                servers.iter().any(|server| {
-                    server.id.as_str() == id.as_str() && rail_group(server, saved) == anchor
-                })
-            })
+            .take_while(|id| group_of.get(id.as_str()).map(String::as_str) == Some(anchor.as_str()))
             .count()
     };
     ids.splice(anchor_pos + after_group..anchor_pos + after_group, moved);
     ids.extend(detached);
-    Some(ids)
+    *saved = ids;
+    true
+}
+
+/// Drops server `source` directly onto `target` (another server or folder) to create
+/// a new local folder or append `source` into the existing folder.
+pub(super) fn combine_rail_folder(
+    state: &AppState,
+    saved: &mut Vec<String>,
+    local_folders: &mut Vec<super::LocalFolder>,
+    open_folders: &mut std::collections::BTreeSet<String>,
+    source: &str,
+    target: &str,
+) -> bool {
+    if source == target {
+        return false;
+    }
+    let servers = ordered_servers(state, saved, local_folders);
+    let Some(source_server) = servers.iter().find(|server| server.id == source).copied() else {
+        return false;
+    };
+    let target_server = servers.iter().find(|server| server.id == target).copied();
+    let target_folder = target_server
+        .and_then(|server| rail_folder(server, saved, local_folders))
+        .or_else(|| {
+            servers.iter().find_map(|server| {
+                rail_folder(server, saved, local_folders).filter(|folder| folder.id() == target)
+            })
+        });
+    if target_server.is_none() && target_folder.is_none() {
+        return false;
+    }
+    let source_has_discord_folder = source_server.folder.is_some();
+    let target_server_id = target_server.map(|server| server.id.clone());
+    let target_folder_info = target_folder.map(|tf| {
+        let tf_id = tf.id().to_owned();
+        let tf_name = tf.name().map(str::to_owned);
+        let tf_color = tf.color();
+        let tf_members: Vec<String> = servers
+            .iter()
+            .filter(|server| {
+                rail_folder(server, saved, local_folders).is_some_and(|folder| folder.id() == tf_id)
+            })
+            .map(|server| server.id.clone())
+            .collect();
+        (tf_id, tf_name, tf_color, tf_members)
+    });
+    let source_folder_id =
+        rail_folder(source_server, saved, local_folders).map(|f| f.id().to_owned());
+    let (mut ids, mut detached) = canonical_rail_ids(&servers, saved, local_folders);
+    let group_of: HashMap<String, String> = servers
+        .iter()
+        .map(|server| {
+            (
+                server.id.clone(),
+                rail_group(server, saved, local_folders).to_owned(),
+            )
+        })
+        .collect();
+    if let Some((tf_id, tf_name, tf_color, tf_members)) = target_folder_info {
+        if source_folder_id.as_deref() == Some(tf_id.as_str()) {
+            return false;
+        }
+        ids.retain(|id| id != source);
+        detach_from_local_folder(
+            state,
+            &mut ids,
+            &mut detached,
+            local_folders,
+            open_folders,
+            source,
+        );
+        if source_has_discord_folder {
+            push_detached(&mut detached, source);
+        }
+        if let Some(existing) = local_folders.iter_mut().find(|folder| folder.id == tf_id) {
+            if !existing.servers.iter().any(|id| id == source) {
+                existing.servers.push(source.to_owned());
+            }
+        } else {
+            let mut members = tf_members;
+            if !members.iter().any(|id| id == source) {
+                members.push(source.to_owned());
+            }
+            local_folders.push(super::LocalFolder {
+                id: tf_id.clone(),
+                name: tf_name,
+                color: tf_color,
+                servers: members,
+            });
+        }
+        if let Some(folder_pos) = ids.iter().position(|id| id == &tf_id) {
+            let end = folder_pos
+                + 1
+                + ids[folder_pos + 1..]
+                    .iter()
+                    .take_while(|id| {
+                        group_of.get(id.as_str()).map(String::as_str) == Some(tf_id.as_str())
+                    })
+                    .count();
+            ids.insert(end, source.to_owned());
+        } else {
+            ids.push(tf_id);
+            ids.push(source.to_owned());
+        }
+        ids.extend(detached);
+        *saved = ids;
+        true
+    } else {
+        // Standalone target server -> create a new collapsed local folder holding [target, source].
+        let target_id = target_server_id.unwrap();
+        let new_id = next_local_folder_id(local_folders, open_folders, saved);
+        ids.retain(|id| id != source);
+        detach_from_local_folder(
+            state,
+            &mut ids,
+            &mut detached,
+            local_folders,
+            open_folders,
+            source,
+        );
+        if source_has_discord_folder {
+            push_detached(&mut detached, source);
+        }
+        local_folders.push(super::LocalFolder {
+            id: new_id.clone(),
+            name: None,
+            color: None,
+            servers: vec![target_id.clone(), source.to_owned()],
+        });
+        if let Some(pos) = ids.iter().position(|id| id == &target_id) {
+            ids.splice(pos..pos + 1, [new_id, target_id, source.to_owned()]);
+        } else {
+            ids.push(new_id);
+            ids.push(target_id);
+            ids.push(source.to_owned());
+        }
+        ids.extend(detached);
+        *saved = ids;
+        true
+    }
+}
+
+/// Dissolves a local folder, leaving its servers standalone in place.
+pub(super) fn ungroup_local_folder(
+    state: &AppState,
+    saved: &mut Vec<String>,
+    local_folders: &mut Vec<super::LocalFolder>,
+    open_folders: &mut std::collections::BTreeSet<String>,
+    folder_id: &str,
+) -> bool {
+    let Some(pos) = local_folders
+        .iter()
+        .position(|folder| folder.id == folder_id)
+    else {
+        return false;
+    };
+    let servers = ordered_servers(state, saved, local_folders);
+    let (mut ids, mut detached) = canonical_rail_ids(&servers, saved, local_folders);
+    let dissolved = local_folders.remove(pos);
+    open_folders.remove(&dissolved.id);
+    ids.retain(|id| id != &dissolved.id);
+    for member in &dissolved.servers {
+        if state.servers.iter().any(|server| {
+            server.id == *member
+                && server
+                    .folder
+                    .as_ref()
+                    .is_some_and(|folder| folder.id == dissolved.id)
+        }) {
+            push_detached(&mut detached, member);
+        }
+    }
+    ids.extend(detached);
+    *saved = ids;
+    true
 }
 
 /// The rail's rows: each server, and each folder with its servers after it
 /// while it's open.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn rail_rows(
     state: &AppState,
     rooms_by_id: &HashMap<&str, &yapfast_core::chat::ChatRoom>,
     open_folders: &std::collections::BTreeSet<String>,
     order: &[String],
+) -> Vec<ServerRow> {
+    rail_rows_with_folders(state, rooms_by_id, open_folders, order, &[])
+}
+
+pub(super) fn rail_rows_with_folders(
+    state: &AppState,
+    rooms_by_id: &HashMap<&str, &yapfast_core::chat::ChatRoom>,
+    open_folders: &std::collections::BTreeSet<String>,
+    order: &[String],
+    local_folders: &[super::LocalFolder],
 ) -> Vec<ServerRow> {
     // A server's channels: whether any is unread, and its mentions. One its
     // channel list leaves out marks it only by mentions, as in Discord.
@@ -6827,9 +7574,11 @@ pub(super) fn rail_rows(
         call.is_some_and(|room| server.channels.iter().any(|channel| channel == room))
     };
     let mut rows = Vec::with_capacity(state.servers.len());
-    let mut servers = ordered_servers(state, order).into_iter().peekable();
+    let mut servers = ordered_servers(state, order, local_folders)
+        .into_iter()
+        .peekable();
     while let Some(server) = servers.next() {
-        let Some(folder) = rail_folder(server, order) else {
+        let Some(folder) = rail_folder(server, order, local_folders) else {
             let (unread, mentions) = marks(server);
             rows.push(ServerRow {
                 call: in_call(server),
@@ -6838,11 +7587,13 @@ pub(super) fn rail_rows(
             continue;
         };
         let mut inside = vec![server];
-        while let Some(next) = servers.next_if(|next| rail_folder(next, order) == Some(folder)) {
+        while let Some(next) =
+            servers.next_if(|next| rail_folder(next, order, local_folders) == Some(folder))
+        {
             inside.push(next);
         }
-        let open = open_folders.contains(&folder.id);
-        let tint = folder.color.map_or(FOLDER_COLOR, |rgb| {
+        let open = open_folders.contains(folder.id());
+        let tint = folder.color().map_or(FOLDER_COLOR, |rgb| {
             let [_, red, green, blue] = rgb.to_be_bytes();
             slint::Color::from_rgb_u8(red, green, blue)
         });
@@ -6852,7 +7603,7 @@ pub(super) fn rail_rows(
             .fold((false, 0), |(unread, mentions), (one, more)| {
                 (unread || one, mentions + more)
             });
-        let name = folder.name.clone().unwrap_or_else(|| {
+        let name = folder.name().map(str::to_owned).unwrap_or_else(|| {
             let mut names: Vec<_> = inside
                 .iter()
                 .take(3)
@@ -6864,17 +7615,17 @@ pub(super) fn rail_rows(
             names.join(", ")
         });
         rows.push(ServerRow {
-            id: folder.id.as_str().into(),
+            id: folder.id().into(),
             name: name.into(),
             selected: inside.iter().any(|server| selected(server)),
             unread,
             badge: count_badge(mentions),
             call: inside.iter().any(|server| in_call(server)),
-            discord: true,
+            discord: inside.iter().any(|server| server.discord),
             folder: true,
             open,
             tint,
-            folder_default_color: folder.color.is_none(),
+            folder_default_color: folder.color().is_none(),
             preview: ModelRc::new(VecModel::from(
                 inside
                     .iter()
@@ -6895,7 +7646,7 @@ pub(super) fn rail_rows(
                     nested: true,
                     last: index == last,
                     tint,
-                    folder_default_color: folder.color.is_none(),
+                    folder_default_color: folder.color().is_none(),
                     call: in_call(server),
                     ..server_row(server, selected(server), unread, mentions)
                 });
@@ -7213,6 +7964,8 @@ impl Adapter {
                     &mut self.pictures,
                     self.layout.role_colors_everywhere,
                 );
+                let missing_avatars =
+                    super::search::missing_suggestion_avatars(&self.app.state, &suggestions);
                 let count = suggestions.len() as i32;
                 self.models.search_filter_suggestions.set_vec(suggestions);
                 let current = window.get_search_suggestion_index();
@@ -7222,6 +7975,10 @@ impl Adapter {
                     window.set_search_suggestion_index(0);
                 } else if current >= count {
                     window.set_search_suggestion_index(count - 1);
+                }
+                if !missing_avatars.is_empty() {
+                    let effects = self.app.dispatch(Action::LoadPictures(missing_avatars));
+                    self.execute(effects);
                 }
             }
         }
@@ -7808,6 +8565,17 @@ fn thread_row(thread: &yapfast_core::chat::ListedThread, now: u64, role_colors: 
 /// A forum's tag, or an emoji, as a card or the form for a post shows it.
 /// Whether a form's field shows the same: its text laid out is the same
 /// model when its text is, and its lists hold the same.
+fn same_verification_field(shown: &VerificationFieldRow, field: &VerificationFieldRow) -> bool {
+    shown.kind == field.kind
+        && shown.label == field.label
+        && shown.required == field.required
+        && shown.checked == field.checked
+        && shown.text == field.text
+        && shown.selected == field.selected
+        && shown.rules.iter().eq(field.rules.iter())
+        && shown.choices.iter().eq(field.choices.iter())
+}
+
 fn same_field(shown: &ModalField, field: &ModalField) -> bool {
     shown.label == field.label
         && shown.description == field.description

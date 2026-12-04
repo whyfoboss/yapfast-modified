@@ -1,5 +1,5 @@
 import { Avatar, IconButton } from "controls.slint";
-import { Theme, Middle, Label, I18n } from "theme.slint";
+import { Theme, ThemeStyle, Middle, Label, I18n } from "theme.slint";
 import { ScrollView } from "scrollview.slint";
 import { TextBlock, TextBlocks } from "messages.slint";
 
@@ -132,7 +132,7 @@ export component EditHistoryPanel inherits Rectangle {
     accessible-role: list;
     accessible-label: I18n.t("Edit history", "История правок");
 
-    Rectangle { x: 0; width: 1px; background: Theme.edge; }
+    if ThemeStyle.panel-border-width == 0px: Rectangle { x: 0; width: 1px; background: Theme.edge; }
 
     VerticalLayout {
         Rectangle {

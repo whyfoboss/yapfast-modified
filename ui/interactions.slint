@@ -1,4 +1,4 @@
-import { Theme, MenuSurface, I18n } from "theme.slint";
+import { Theme, MenuSurface, I18n, Popup } from "theme.slint";
 import { ScrollView, ListView } from "scrollview.slint";
 import { ActionButton, IconButton, TextField } from "controls.slint";
 import { TextBlock, TextBlocks } from "messages.slint";
@@ -149,6 +149,9 @@ export component BotModalDialog inherits Rectangle {
     in property <bool> supported;
     in property <bool> saving;
     in property <string> error;
+    in property <bool> open: true;
+    in property <float> motion: 1;
+    private property <bool> locked: !root.open || root.saving;
     /// Text input edits, radio picks and checkbox toggles, by the field's
     /// place and the text or option value.
     callback field-edited(int, string);
@@ -158,22 +161,35 @@ export component BotModalDialog inherits Rectangle {
     callback open-link(string);
     callback submit;
     callback close;
-    background: #00000099;
-    TouchArea { enabled: !root.saving; clicked => { root.close(); } }
+    background: rgba(0, 0, 0, 0.6 * root.motion);
+    TouchArea { clicked => { if !root.locked { root.close(); } } }
     Rectangle {
+        y: (parent.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
         width: min(520px, root.width - 40px); height: min(modal-layout.preferred-height, root.height - 48px);
         background: Theme.raised; border-radius: 12px; border-width: 1px; border-color: Theme.edge;
-        drop-shadow-blur: 28px; drop-shadow-color: #00000077;
+        drop-shadow-blur: Popup.shadow-blur(28px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000077, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
         accessible-role: groupbox; accessible-label: root.heading;
         TouchArea { }
         FocusScope {
             init => { self.focus(); }
-            key-pressed(event) => { if event.text == Key.Escape { root.close(); return accept; } return reject; }
+            capture-key-pressed(event) => {
+                if event.text == Key.Escape {
+                    if !root.locked { root.close(); }
+                    return accept;
+                }
+                return reject;
+            }
             modal-layout := VerticalLayout {
                 padding: 20px; spacing: 20px;
                 HorizontalLayout {
                     Text { text: root.heading; color: Theme.text; font-size: 18px; font-weight: 700; horizontal-stretch: 1; wrap: word-wrap; vertical-alignment: center; }
-                    IconButton { icon: @image-url("icons/x.svg"); enabled: !root.saving; label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close(); } }
+                    IconButton { icon: @image-url("icons/x.svg"); enabled: !root.locked; label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; clicked => { root.close(); } }
                 }
                 ScrollView {
                     min-height: 0px; preferred-height: fields-layout.preferred-height;
@@ -190,17 +206,17 @@ export component BotModalDialog inherits Rectangle {
                             }
                             if field.kind == 10: TextBlocks {
                                 blocks: field.blocks; font-size: 15px;
-                                open-link(link) => { root.open-link(link); }
+                                open-link(link) => { if root.open { root.open-link(link); } }
                             }
                             if field.kind == 0: Text { text: I18n.t("Yapfast can't fill this part yet.", "Yapfast пока не поддерживает это поле."); color: Theme.secondary; font-size: 14px; wrap: word-wrap; }
                             if field.kind == 3 || (field.kind >= 5 && field.kind <= 8): BotSelectBox {
-                                enabled: !root.saving;
+                                enabled: !root.locked;
                                 text: field.summary != "" ? field.summary : field.placeholder != "" ? field.placeholder : I18n.t("Make a selection", "Выберите значение");
                                 picked: field.summary != "";
                                 clicked => { root.open-select(index); }
                             }
                             if field.kind == 4 && !field.paragraph: TextField {
-                                enabled: !root.saving;
+                                enabled: !root.locked;
                                 text: field.value; placeholder: field.placeholder; label: field.label;
                                 edited(value) => { root.field-edited(index, value); }
                             }
@@ -208,7 +224,7 @@ export component BotModalDialog inherits Rectangle {
                                 height: 100px; background: Theme.sunken; border-radius: 6px;
                                 TextInput {
                                     x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px;
-                                    read-only: root.saving;
+                                    read-only: root.locked;
                                     text: field.value; color: Theme.text; font-size: 15px; wrap: word-wrap;
                                     accessible-label: field.label;
                                     edited => { root.field-edited(index, self.text); }
@@ -220,21 +236,21 @@ export component BotModalDialog inherits Rectangle {
                                 if field.kind == 21: VerticalLayout {
                                     spacing: 2px;
                                     for choice in field.choices: RadioRow {
-                                        label: choice.label; description: choice.description; on: choice.selected; enabled: !root.saving;
+                                        label: choice.label; description: choice.description; on: choice.selected; enabled: !root.locked;
                                         clicked => { root.field-edited(index, choice.value); }
                                     }
                                 }
                                 if field.kind == 22: VerticalLayout {
                                     spacing: 2px;
                                     for choice in field.choices: CheckRow {
-                                        label: choice.label; description: choice.description; on: choice.selected; enabled: !root.saving;
+                                        label: choice.label; description: choice.description; on: choice.selected; enabled: !root.locked;
                                         clicked => { root.field-edited(index, choice.value); }
                                     }
                                 }
                             }
                             if field.kind == 23: CheckRow {
                                 label: field.label + (field.required ? " *" : ""); description: field.description; on: field.checked;
-                                enabled: !root.saving;
+                                enabled: !root.locked;
                                 clicked => { root.field-edited(index, ""); }
                             }
                             if field.kind == 19: VerticalLayout {
@@ -247,17 +263,17 @@ export component BotModalDialog inherits Rectangle {
                                         Image { source: @image-url("icons/file.svg"); width: 18px; image-fit: contain; colorize: Theme.secondary; }
                                         Text { text: file; color: Theme.text; font-size: 14px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
                                         IconButton {
-                                            icon: @image-url("icons/x.svg"); label: I18n.t("Remove ", "Убрать ") + file; size: 28px; glyph: 16px; enabled: !root.saving;
+                                            icon: @image-url("icons/x.svg"); label: I18n.t("Remove ", "Убрать ") + file; size: 28px; glyph: 16px; enabled: !root.locked;
                                             clicked => { root.remove-file(index, file-index); }
                                         }
                                     }
                                 }
                                 if field.files.length < field.max-files: Rectangle {
                                     height: 56px; border-radius: 8px; border-width: 1px;
-                                    border-color: upload-touch.has-hover && !root.saving ? Theme.accent : Theme.edge;
+                                    border-color: upload-touch.has-hover && !root.locked ? Theme.accent : Theme.edge;
                                     background: Theme.sunken;
                                     accessible-role: button; accessible-label: I18n.t("Choose files for ", "Выбрать файлы для ") + field.label;
-                                    accessible-action-default => { if !root.saving { root.choose-files(index); } }
+                                    accessible-action-default => { if !root.locked { root.choose-files(index); } }
                                     HorizontalLayout {
                                         alignment: center; spacing: 8px;
                                         Image { source: @image-url("icons/circle-plus.svg"); width: 20px; image-fit: contain; colorize: Theme.secondary; }
@@ -265,7 +281,7 @@ export component BotModalDialog inherits Rectangle {
                                         Text { text: I18n.t("Up to ", "До ") + field.max-files; color: Theme.secondary; font-size: 13px; vertical-alignment: center; }
                                     }
                                     upload-touch := TouchArea {
-                                        enabled: !root.saving; mouse-cursor: MouseCursor.pointer;
+                                        enabled: !root.locked; mouse-cursor: MouseCursor.pointer;
                                         clicked => { root.choose-files(index); }
                                     }
                                 }
@@ -281,8 +297,8 @@ export component BotModalDialog inherits Rectangle {
                 HorizontalLayout {
                     spacing: 8px;
                     Rectangle { horizontal-stretch: 1; }
-                    ActionButton { text: I18n.t("Cancel", "Отмена"); enabled: !root.saving; ghost: true; clicked => { root.close(); } }
-                    ActionButton { text: root.saving ? I18n.t("Submitting…", "Отправка…") : I18n.t("Submit", "Отправить"); primary: true; enabled: root.supported && !root.saving; clicked => { root.submit(); } }
+                    ActionButton { text: I18n.t("Cancel", "Отмена"); enabled: !root.locked; ghost: true; clicked => { root.close(); } }
+                    ActionButton { text: root.saving ? I18n.t("Submitting…", "Отправка…") : I18n.t("Submit", "Отправить"); primary: true; enabled: root.supported && !root.locked; clicked => { root.submit(); } }
                 }
             }
         }

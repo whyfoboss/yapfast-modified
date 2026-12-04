@@ -398,9 +398,31 @@ const BOB_TOKEN = "yapfast-test-token-bob";
 // changes through the next READY.
 let apiToken = TOKEN;
 let refreshingTo: string | null = null;
+// Fictional credentials for account settings tests. Each test starts a new fake.
+const fakeAccount = {
+  email: undefined as string | undefined,
+  verified: true,
+  phone: null as string | null,
+  sms: false,
+  password: "account-password",
+  closed: false,
+  emailCodeSent: false,
+  emailToken: false,
+  pendingPhone: null as string | null,
+  phoneToken: false,
+  generations: 0,
+  codeSets: 0,
+};
+const fakeAccountPosts = new Set([
+  "/users/@me/email", "/users/@me/email/verify-code", "/auth/verify/resend",
+  "/users/@me/phone", "/phone-verifications/resend", "/phone-verifications/verify",
+  "/users/@me/mfa/totp/enable", "/users/@me/mfa/totp/disable",
+  "/users/@me/mfa/codes-verification", "/users/@me/mfa/sms/enable", "/users/@me/mfa/sms/disable",
+  "/users/@me/disable", "/users/@me/delete",
+]);
 
 function tokenOwner(auth: string | null | undefined): "alice" | "bob" | null {
-  if (auth === apiToken) return "alice";
+  if (auth === apiToken && !fakeAccount.closed) return "alice";
   if (auth === BOB_TOKEN) return "bob";
   return null;
 }
@@ -1369,6 +1391,12 @@ type Message = {
    *  the interaction, the command's name, type and application, and what a
    *  context-menu command ran on, sent as `interaction_metadata`. */
   interaction?: { id: string; name: string; application: string; type?: number; targetUser?: string; targetMessage?: string };
+  /** A Discord Rich Presence game/activity invite (`activity` + `application`). */
+  gameInvite?: {
+    activityType: number;
+    partyId?: string;
+    application: { id: string; name: string; icon?: string; cover_image?: string; description?: string };
+  };
 };
 const messages = new Map<string, Message[]>([
   [GENERAL, []],
@@ -1445,6 +1473,14 @@ function wireMessage(message: Message, origin: string, nested = false): Record<s
     components: message.components?.(origin) ?? [],
   };
   if (message.nonce) wire.nonce = message.nonce;
+  if (message.gameInvite) {
+    wire.application_id = message.gameInvite.application.id;
+    wire.activity = {
+      type: message.gameInvite.activityType,
+      ...(message.gameInvite.partyId ? { party_id: message.gameInvite.partyId } : {}),
+    };
+    wire.application = { ...message.gameInvite.application };
+  }
   if (message.interaction) {
     wire.application_id = message.interaction.application;
     wire.webhook_id = message.interaction.application;
@@ -2387,14 +2423,18 @@ const groupLeaves: { channel: string; silent: string | null }[] = [];
 
 // Whether Alice left "Server"; see DELETE /users/@me/guilds/{id}.
 let leftServer = false;
+// Whether Alice is pending membership verification in "Server".
+let memberPending = false;
+const VERIFICATION_VERSION = "2025-05-01T00:00:00.000000+00:00";
 
 /** Brings Alice back into "Server", with its GUILD_CREATE. */
-function rejoin() {
+function rejoin(pending = false) {
   leftServer = false;
+  memberPending = pending;
   dispatch("GUILD_CREATE", {
     ...guild(),
     joined_at: new Date().toISOString(),
-    members: [member(users.alice)],
+    members: [{ ...member(users.alice), pending }],
     voice_states: [],
     presences: [],
     threads: [],
@@ -2577,6 +2617,8 @@ function needsMfa(method: string, path: string): boolean {
   // Discord always asks the owner to confirm this, as she has 2FA on.
   if (method === "POST" && /^\/guilds\/\d+\/mfa$/.test(path)) return serverSettings.alice_mfa;
   if (!mfa.on) return false;
+  if ((method === "PATCH" || method === "DELETE") && /^\/users\/@me(?:\/phone)?$/.test(path)) return true;
+  if (method === "POST" && /^\/users\/@me\/(mfa\/|disable$|delete$)/.test(path)) return true;
   if (method === "PATCH" && /^\/guilds\/\d+(\/profile)?$/.test(path)) return true;
   if (method !== "GET" && /^\/guilds\/\d+\/roles/.test(path)) return true;
   if ((method === "POST" || method === "PATCH") && /^\/guilds\/\d+\/channels$/.test(path)) return true;
@@ -2832,6 +2874,125 @@ if (args.folders && !env) {
   settings = Buffer.concat([Buffer.from(settings, "base64"), protoBytes(14, folders)]).toString("base64");
 }
 
+function wireAccount() {
+  return {
+    ...wireUser(users.alice),
+    email: fakeAccount.email ?? world?.email ?? "alice@example.org",
+    verified: fakeAccount.verified,
+    phone: fakeAccount.phone,
+    mfa_enabled: serverSettings.alice_mfa,
+    sms_mfa_enabled: fakeAccount.sms,
+    premium_type: nitro ? 2 : 0,
+    flags: aliceFlags,
+    bot: false,
+    locale: "en-US",
+    nsfw_allowed: true,
+  };
+}
+
+function accountChanged(rotate = false, extra: Record<string, unknown> = {}) {
+  const user = wireAccount();
+  dispatch("USER_UPDATE", user);
+  if (rotate) apiToken = "fixture-account-session-" + ++fakeAccount.generations;
+  return json({ ...user, ...(rotate ? { token: apiToken } : {}), ...extra });
+}
+
+function accountFormError(field: string, message: string) {
+  return json({
+    message: "Invalid Form Body", code: 50035,
+    errors: { [field]: { _errors: [{ code: "INVALID", message }] } },
+  }, 400);
+}
+
+function fixtureBackupCodes() {
+  const set = fakeAccount.codeSets;
+  return [
+    { code: String(10000001 + set * 100), consumed: false },
+    { code: String(10000002 + set * 100), consumed: true },
+  ];
+}
+
+async function accountSettingsRequest(req: Request, path: string, owner: "alice" | "bob") {
+  if (owner !== "alice") return json({ message: "Missing Permissions", code: 50013 }, 403);
+  const body: any = await req.json().catch(() => ({}));
+  const noContent = () => new Response(null, { status: 204 });
+  const wrongPassword = () => accountFormError("password", "Password does not match.");
+  const phoneError = () => accountFormError("phone", "Verify the phone number first.");
+  switch (path) {
+    case "/users/@me/email":
+      fakeAccount.emailCodeSent = true;
+      return noContent();
+    case "/users/@me/email/verify-code":
+      if (!fakeAccount.emailCodeSent || body.code !== "874201") {
+        return accountFormError("code", "The email code is invalid.");
+      }
+      fakeAccount.emailToken = true;
+      return json({ email_token: "fixture-email-verified" });
+    case "/auth/verify/resend":
+      return noContent();
+    case "/users/@me/phone":
+      if (body.change_phone_reason !== "user_settings_update") {
+        return accountFormError("change_phone_reason", "Missing reason.");
+      }
+      if (req.method === "POST" && typeof body.phone === "string") {
+        if (body.phone === "+15550000000") return json(TICKET_CAPTCHA, 400);
+        if (!/^\+[1-9]\d{7,14}$/.test(body.phone)) return phoneError();
+        fakeAccount.pendingPhone = body.phone;
+        fakeAccount.phoneToken = false;
+        return noContent();
+      }
+      if (body.password !== fakeAccount.password) return wrongPassword();
+      if (req.method === "DELETE") {
+        fakeAccount.phone = null;
+        fakeAccount.sms = false;
+        return accountChanged();
+      }
+      if (!fakeAccount.phoneToken || body.phone_token !== "fixture-phone-verified") return phoneError();
+      fakeAccount.phone = fakeAccount.pendingPhone;
+      fakeAccount.pendingPhone = null;
+      fakeAccount.phoneToken = false;
+      return accountChanged();
+    case "/phone-verifications/resend":
+    case "/phone-verifications/verify":
+      if (!fakeAccount.pendingPhone || body.phone !== fakeAccount.pendingPhone) return phoneError();
+      if (path.endsWith("/resend")) return noContent();
+      if (body.code !== "521394") return accountFormError("code", "The SMS code is invalid.");
+      fakeAccount.phoneToken = true;
+      return json({ phone_token: "fixture-phone-verified" });
+    case "/users/@me/mfa/totp/disable":
+      if (!serverSettings.alice_mfa || body.code !== mfa.code) {
+        return accountFormError("code", "Invalid two-factor code.");
+      }
+      serverSettings.alice_mfa = false;
+      fakeAccount.sms = false;
+      return accountChanged(true);
+  }
+  if (body.password !== fakeAccount.password) return wrongPassword();
+  switch (path) {
+    case "/users/@me/mfa/totp/enable":
+      if (!/^[A-Z2-7]{32}$/.test(body.secret) || body.code !== mfa.code) {
+        return accountFormError("code", "Invalid two-factor code.");
+      }
+      serverSettings.alice_mfa = true;
+      return accountChanged(true, { backup_codes: fixtureBackupCodes() });
+    case "/users/@me/mfa/codes-verification":
+      if (!serverSettings.alice_mfa) return accountFormError("mfa_enabled", "Enable two-factor authentication.");
+      if (body.regenerate) fakeAccount.codeSets += 1;
+      return json({ backup_codes: fixtureBackupCodes() });
+    case "/users/@me/mfa/sms/enable":
+    case "/users/@me/mfa/sms/disable":
+      if (!serverSettings.alice_mfa || !fakeAccount.phone) return phoneError();
+      fakeAccount.sms = path.endsWith("/enable");
+      return accountChanged();
+    case "/users/@me/disable":
+    case "/users/@me/delete":
+      fakeAccount.closed = true;
+      return noContent();
+    default:
+      return json({ message: "Unknown account operation", code: 404 }, 404);
+  }
+}
+
 function ready(ws: Socket, initialPresence?: any) {
   const { user: _, ...alice } = member(users.alice);
   const own = (guild: string) => {
@@ -2840,18 +3001,7 @@ function ready(ws: Socket, initialPresence?: any) {
   };
   return {
     v: 9,
-    user: {
-      ...wireUser(users.alice),
-      email: world?.email ?? "alice@example.org",
-      verified: true,
-      mfa_enabled: serverSettings.alice_mfa,
-      premium_type: nitro ? 2 : 0,
-      flags: aliceFlags,
-      bot: false,
-      phone: null,
-      locale: "en-US",
-      nsfw_allowed: true,
-    },
+    user: wireAccount(),
     users: (world ? [...userById.values()] : [...Object.values(users), ...Object.values(strangers), ...fillerPeople])
       .filter((user) => user.id !== ALICE)
       .map(wireUser),
@@ -3853,6 +4003,8 @@ const receivedAudio = new Map<number, Received>();
 const receivedRtx = new Map<number, Received>();
 /** Previews streamers uploaded: their size, and whether they were JPEGs. */
 const previews: { stream: string; bytes: number; jpeg: boolean }[] = [];
+/** Latest uploaded JPEG preview per stream key, served by GET /streams/:key/preview. */
+const previewImages = new Map<string, { bytes: Buffer; version: number }>();
 
 // --- Watching: Bob's recorded stream --------------------------------------------
 
@@ -5831,6 +5983,9 @@ async function api(req: Request, path: string, origin: string): Promise<Response
     const held = heldForMfa(req);
     if (held) return held;
   }
+  if ((method === "POST" && fakeAccountPosts.has(path)) || (method === "DELETE" && path === "/users/@me/phone")) {
+    return accountSettingsRequest(req, path, owner);
+  }
   if (method === "POST" && path === "/mfa/finish") {
     const body: any = await req.json().catch(() => ({}));
     const [type, data] = [String(body.mfa_type), String(body.data ?? "")];
@@ -6381,8 +6536,20 @@ async function api(req: Request, path: string, origin: string): Promise<Response
     const prefix = "data:image/jpeg;base64,";
     const thumbnail = String(body.thumbnail ?? "");
     const jpeg = thumbnail.startsWith(prefix) ? Buffer.from(thumbnail.slice(prefix.length), "base64") : Buffer.alloc(0);
-    previews.push({ stream, bytes: jpeg.length, jpeg: jpeg[0] === 0xff && jpeg[1] === 0xd8 });
+    const valid = jpeg[0] === 0xff && jpeg[1] === 0xd8;
+    previews.push({ stream, bytes: jpeg.length, jpeg: valid });
+    if (valid) {
+      previewImages.set(stream, { bytes: jpeg, version: Date.now() });
+    }
     return new Response(null, { status: 204 });
+  }
+
+  // Fetching a live stream's preview thumbnail URL.
+  if (method === "GET" && (m = path.match(/^\/streams\/([^/]+)\/preview$/))) {
+    const stream = decodeURIComponent(m[1]!);
+    const stored = previewImages.get(stream);
+    if (!stored) return notFound("Unknown Stream Preview", 10003);
+    return json({ url: `${origin}/stream-previews/${encodeURIComponent(stream)}?v=${stored.version}` });
   }
 
   if (method === "GET" && path === "/soundboard-default-sounds") return json(DEFAULT_SOUNDS);
@@ -6525,9 +6692,9 @@ async function api(req: Request, path: string, origin: string): Promise<Response
 
   if (method === "GET" && path === "/users/@me") {
     if (owner === "bob") {
-      return json({ ...wireUser(users.bob), email: "bob@example.org", verified: true, flags: 0 });
+      return json({ ...wireUser(users.bob), email: "bob@example.org", verified: true, phone: null, mfa_enabled: false, sms_mfa_enabled: false, flags: 0 });
     }
-    return json({ ...wireUser(users.alice), email: world?.email ?? "alice@example.org", verified: true, flags: aliceFlags });
+    return json(wireAccount());
   }
 
   if (method === "GET" && path === "/safety-hub/@me") {
@@ -7522,7 +7689,24 @@ async function api(req: Request, path: string, origin: string): Promise<Response
   // pronouns, banner and banner colour; see "Server members" above.
   if (method === "PATCH" && path === "/users/@me") {
     const body: any = await req.json().catch(() => ({}));
-    const alice: any = users.alice;
+    if (owner !== "alice") return json({ message: "Missing Permissions", code: 50013 }, 403);
+    const alice = users.alice;
+    const rotate = "username" in body || "email" in body || "new_password" in body;
+    if (rotate && body.password !== fakeAccount.password) {
+      return accountFormError("password", "Password does not match.");
+    }
+    if ("username" in body && (!/^[a-z0-9_.]{2,32}$/.test(body.username) || body.username.includes(".."))) {
+      return accountFormError("username", "The username format is invalid.");
+    }
+    if ("email" in body && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(body.email)) {
+      return accountFormError("email", "The email address is invalid.");
+    }
+    if ("email" in body && fakeAccount.verified && (!fakeAccount.emailToken || body.email_token !== "fixture-email-verified")) {
+      return accountFormError("email_token", "Verify the old email address first.");
+    }
+    if ("new_password" in body && (typeof body.new_password !== "string" || body.new_password.length < 8)) {
+      return accountFormError("new_password", "Use at least eight characters.");
+    }
     if (typeof body.global_name === "string" && body.global_name.length > 32) return tooLong("global_name", 32);
     if ("avatar" in body && body.avatar !== null) {
       if (String(body.avatar).startsWith("data:image/gif") && !nitro) return premiumRequired("avatar");
@@ -7533,9 +7717,15 @@ async function api(req: Request, path: string, origin: string): Promise<Response
       alice.avatar = null;
     }
     if ("global_name" in body) alice.global_name = body.global_name || null;
-    const wire = { ...wireUser(users.alice), premium_type: nitro ? 2 : 0 };
-    dispatch("USER_UPDATE", wire);
-    return json(wire);
+    if ("username" in body) alice.username = body.username;
+    if ("email" in body) {
+      fakeAccount.email = body.email;
+      fakeAccount.verified = false;
+      fakeAccount.emailCodeSent = false;
+      fakeAccount.emailToken = false;
+    }
+    if ("new_password" in body) fakeAccount.password = body.new_password;
+    return accountChanged(rotate);
   }
   if (method === "PUT" && path === "/users/@me/clan") {
     const body: any = await req.json().catch(() => ({}));
@@ -7898,11 +8088,8 @@ async function api(req: Request, path: string, origin: string): Promise<Response
     const live = [...sockets].some((ws) => ws.data.identified && ws.data.session === body.session_id);
     if (!live) return json({ message: "Invalid Form Body", code: 50035 }, 400);
     if (inviteCaptcha) {
-      const solved = req.headers.get("x-captcha-key") === "solved"
-        && req.headers.get("x-captcha-rqtoken") === TICKET_CAPTCHA.captcha_rqtoken
-        && req.headers.get("x-captcha-session-id") === TICKET_CAPTCHA.captcha_session_id;
-      if (!solved) return json(TICKET_CAPTCHA, 400);
       inviteCaptcha = false;
+      return json(TICKET_CAPTCHA, 400);
     }
     let context: unknown;
     try {
@@ -7911,11 +8098,107 @@ async function api(req: Request, path: string, origin: string): Promise<Response
       context = null;
     }
     inviteJoins.push({ code: invite.code, session_id: body.session_id, context });
-    const newMember = invite.guild.id === GUILD && leftServer;
-    if (newMember) rejoin();
     const form = inviteForm;
     inviteForm = false;
+    const newMember = invite.guild.id === GUILD && leftServer;
+    if (newMember) rejoin(form);
+    else if (form) memberPending = true;
     return json({ ...invite, new_member: newMember, show_verification_form: form });
+  }
+
+  // Guild membership verification (rules screening / application form).
+  if (method === "GET" && (m = path.match(/^\/guilds\/(\d+)\/member-verification$/))) {
+    if (m[1] !== GUILD) return notFound("Unknown Guild", 10004);
+    return json({
+      version: VERIFICATION_VERSION,
+      description: "Welcome to Server! Complete the rules screening to chat.",
+      form_fields: [
+        {
+          field_type: "TERMS",
+          label: "Read and agree to the server rules",
+          values: ["Be respectful to everyone", "No spam or self-promotion"],
+          required: true,
+        },
+        {
+          field_type: "TEXT_INPUT",
+          label: "What should we call you?",
+          required: true,
+        },
+        {
+          field_type: "MULTIPLE_CHOICE",
+          label: "How did you find this server?",
+          choices: ["Friend invite", "Community link"],
+          required: true,
+        },
+      ],
+    });
+  }
+  if (method === "PUT" && (m = path.match(/^\/guilds\/(\d+)\/requests\/@me$/))) {
+    if (m[1] !== GUILD) return notFound("Unknown Guild", 10004);
+    const body: any = await req.json().catch(() => ({}));
+    const fields = Array.isArray(body.form_fields) ? body.form_fields : null;
+    if (body.version !== VERIFICATION_VERSION || !fields) {
+      return json(
+        {
+          message: "Invalid Form Body",
+          code: 50035,
+          errors: { version: { _errors: [{ code: "BASE_TYPE_INVALID", message: "Invalid verification form version" }] } },
+        },
+        400,
+      );
+    }
+    for (const field of fields) {
+      if (field.field_type === "TERMS" && field.required !== false && field.response !== true) {
+        return json(
+          {
+            message: "Invalid Form Body",
+            code: 50035,
+            errors: { form_fields: { _errors: [{ code: "TERMS_REQUIRED", message: "You must accept the server rules" }] } },
+          },
+          400,
+        );
+      }
+      if (
+        (field.field_type === "TEXT_INPUT" || field.field_type === "PARAGRAPH")
+        && field.required === true
+        && (typeof field.response !== "string" || field.response.trim().length === 0)
+      ) {
+        return json(
+          {
+            message: "Invalid Form Body",
+            code: 50035,
+            errors: { form_fields: { _errors: [{ code: "BASE_TYPE_REQUIRED", message: "This field is required" }] } },
+          },
+          400,
+        );
+      }
+      if (
+        field.field_type === "MULTIPLE_CHOICE"
+        && field.required === true
+        && (!Number.isInteger(field.response) || field.response < 0 || !Array.isArray(field.choices) || field.response >= field.choices.length)
+      ) {
+        return json(
+          {
+            message: "Invalid Form Body",
+            code: 50035,
+            errors: { form_fields: { _errors: [{ code: "BASE_TYPE_REQUIRED", message: "Select one option" }] } },
+          },
+          400,
+        );
+      }
+    }
+    memberPending = false;
+    dispatch("GUILD_MEMBER_UPDATE", {
+      guild_id: GUILD,
+      user: wireUser(users.alice),
+      roles: member(users.alice).roles,
+      pending: false,
+    });
+    return json({
+      guild_id: GUILD,
+      application_status: "APPROVED",
+      form_responses: fields,
+    });
   }
 
   // The scheduled event in "Server"'s Lounge, from its link, and Alice's
@@ -9123,6 +9406,12 @@ const server = Bun.serve<SocketData>({
     if (req.method === "GET" && path.startsWith("/attachments/")) {
       return serveFile(path.slice("/attachments/".length), url, req.headers.get("range"));
     }
+    if (req.method === "GET" && path.startsWith("/stream-previews/")) {
+      const stream = decodeURIComponent(path.slice("/stream-previews/".length));
+      const stored = previewImages.get(stream);
+      if (!stored) return new Response("not found", { status: 404 });
+      return new Response(stored.bytes, { headers: { "content-type": "image/jpeg" } });
+    }
     // The games Discord detects, from its CDN as the desktop client asks:
     // with the version it has, the answer is that it's unchanged.
     if (req.method === "GET" && path === "/detectables/games-v1.json") {
@@ -9952,6 +10241,26 @@ const server = Bun.serve<SocketData>({
         ...(add ? { member: member(users.carol), message_author_id: message.author.id } : {}),
       });
       return new Response(add ? "Carol reacted\n" : "Carol took her reaction back\n");
+    }
+    if (req.method === "POST" && path === "/_control/game-invite") {
+      const channel = url.searchParams.get("channel") ?? GENERAL;
+      if (!messages.has(channel)) return new Response("Unknown channel\n", { status: 400 });
+      const now = Date.now();
+      const message = post(channel, users.bob, "", now, {
+        gameInvite: {
+          activityType: Number(url.searchParams.get("type") ?? 1),
+          partyId: url.searchParams.get("party") ?? "party-fortnite-1",
+          application: {
+            id: "432980957394370572",
+            name: url.searchParams.get("name") ?? "Fortnite",
+            icon: "fortniteicon123",
+            cover_image: "fortnitecover456",
+            description: "Drop in with friends.",
+          },
+        },
+      });
+      dispatch("MESSAGE_CREATE", dispatched(message, origin));
+      return new Response(`${message.id}\n`);
     }
     if (req.method === "POST" && path === "/_control/poll") {
       const now = Date.now();

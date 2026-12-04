@@ -439,23 +439,55 @@ impl Application {
             voice::Command::Mute(muted) => {
                 if !muted {
                     self.state.voice.deafened = false;
+                    self.state.voice.muted_before_deafen = false;
+                } else if self.state.voice.deafened {
+                    self.state.voice.muted_before_deafen = true;
                 }
                 self.state.voice.muted = muted;
             }
             voice::Command::Deafen(deafened) => {
-                self.state.voice.deafened = deafened;
                 if deafened {
+                    if !self.state.voice.deafened {
+                        self.state.voice.muted_before_deafen = self.state.voice.muted;
+                    }
+                    self.state.voice.fake_deafen = false;
+                    self.state.voice.deafened = true;
                     self.state.voice.muted = true;
+                } else {
+                    let should_unmute =
+                        self.state.voice.deafened && !self.state.voice.muted_before_deafen;
+                    self.state.voice.deafened = false;
+                    self.state.voice.muted_before_deafen = false;
+                    if should_unmute {
+                        self.state.voice.muted = false;
+                    }
                 }
+            }
+            voice::Command::DeafenOnJoin { muted_before } => {
+                self.state.voice.muted_before_deafen = muted_before;
+                self.state.voice.fake_deafen = false;
+                self.state.voice.deafened = true;
+                self.state.voice.muted = true;
             }
             voice::Command::FakeDeafen(enabled) => {
                 self.state.voice.fake_deafen = enabled;
+                if enabled && self.state.voice.deafened {
+                    self.state.voice.deafened = false;
+                    self.state.voice.muted_before_deafen = false;
+                }
                 self.fake_deafen_desired = None;
+            }
+            voice::Command::HideStreamPreview(hide) => {
+                #[cfg(feature = "discord")]
+                crate::stream_worker::set_hide_stream_preview(hide);
+                #[cfg(not(feature = "discord"))]
+                let _ = hide;
             }
             _ => {}
         }
         for participant in &mut self.state.voice.participants {
             participant.muted = self.state.voice.muted;
+            participant.deafened = self.state.voice.deafened;
         }
         call_sounds(&before, &self.state.voice)
     }

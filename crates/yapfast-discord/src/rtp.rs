@@ -632,6 +632,9 @@ pub struct Assembler {
     /// or the frame ends, and whether it carries on in the next packet.
     obu: Vec<u8>,
     obu_open: bool,
+    /// H264/H265: whether an RFC 6184 FU-A (type 28) or RFC 7798 FU (type 49)
+    /// started with S=1 and has not yet seen E=1.
+    fu_open: bool,
 }
 
 /// What a packet completed.
@@ -656,6 +659,7 @@ impl Assembler {
             waiting: true,
             obu: vec![],
             obu_open: false,
+            fu_open: false,
         }
     }
 
@@ -684,6 +688,7 @@ impl Assembler {
         self.waiting = true;
         self.obu.clear();
         self.obu_open = false;
+        self.fu_open = false;
     }
 
     pub fn push(&mut self, packet: &Packet) -> Pushed {
@@ -728,6 +733,7 @@ impl Assembler {
             self.frame.clear();
             self.obu.clear();
             self.obu_open = false;
+            self.fu_open = false;
             self.timestamp = Some(packet.timestamp);
             // A preceding gap only damaged older frames when this packet
             // cleanly starts a recovery/keyframe boundary for its codec.
@@ -770,6 +776,9 @@ impl Assembler {
             // An element still carrying on when the frame ended.
             self.damaged |= std::mem::take(&mut self.obu_open);
             self.write_obu(false);
+        } else if matches!(self.codec, Codec::H264 | Codec::H265) {
+            // An FU still open when the access unit ended means its end fragment was lost.
+            self.damaged |= std::mem::take(&mut self.fu_open);
         }
         let data = std::mem::take(&mut self.frame);
         self.timestamp = None;
@@ -929,8 +938,16 @@ impl Assembler {
             frame.extend_from_slice(nal);
         };
         match (first >> 1) & 0x3f {
-            0..=47 => unit(&mut self.frame, &mut self.keyframe, payload),
+            0..=47 => {
+                if std::mem::take(&mut self.fu_open) {
+                    self.damaged = true;
+                }
+                unit(&mut self.frame, &mut self.keyframe, payload);
+            }
             48 => {
+                if std::mem::take(&mut self.fu_open) {
+                    self.damaged = true;
+                }
                 let mut rest = &payload[2..];
                 while rest.len() >= 2 {
                     let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
@@ -945,17 +962,32 @@ impl Assembler {
             49 => {
                 let Some(&fragment) = payload.get(2) else {
                     self.damaged = true;
+                    self.fu_open = false;
                     return;
                 };
-                if fragment & 0x80 != 0 {
+                let start = fragment & 0x80 != 0;
+                let end = fragment & 0x40 != 0;
+                if start {
+                    if self.fu_open {
+                        // Previous FU never ended with E=1.
+                        self.damaged = true;
+                    }
                     let kind = fragment & 0x3f;
                     self.keyframe |= random_access(kind);
                     let header = (first & 0x81) | (kind << 1);
                     self.frame.extend_from_slice(&[0, 0, 0, 1, header, second]);
-                } else if self.frame.is_empty() {
+                    self.frame.extend_from_slice(&payload[3..]);
+                    self.fu_open = !end;
+                } else if !self.fu_open {
+                    // Continuation fragment without an active FU start (even if
+                    // prefix AUD/VPS/SPS/PPS NALs already populated `self.frame`).
                     self.damaged = true;
+                } else {
+                    self.frame.extend_from_slice(&payload[3..]);
+                    if end {
+                        self.fu_open = false;
+                    }
                 }
-                self.frame.extend_from_slice(&payload[3..]);
             }
             _ => {}
         }
@@ -972,9 +1004,17 @@ impl Assembler {
             frame.extend_from_slice(nal);
         };
         match indicator & 0x1f {
-            1..=23 => unit(&mut self.frame, &mut self.keyframe, payload),
+            1..=23 => {
+                if std::mem::take(&mut self.fu_open) {
+                    self.damaged = true;
+                }
+                unit(&mut self.frame, &mut self.keyframe, payload);
+            }
             // STAP-A: sizes and units after the indicator.
             24 => {
+                if std::mem::take(&mut self.fu_open) {
+                    self.damaged = true;
+                }
                 let mut rest = &payload[1..];
                 while rest.len() >= 2 {
                     let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
@@ -991,22 +1031,86 @@ impl Assembler {
             28 => {
                 let Some(&header) = payload.get(1) else {
                     self.damaged = true;
+                    self.fu_open = false;
                     return;
                 };
+                let start = header & 0x80 != 0;
+                let end = header & 0x40 != 0;
                 let data = &payload[2..];
-                if header & 0x80 != 0 {
+                if start {
+                    if self.fu_open {
+                        // Previous FU-A never ended with E=1.
+                        self.damaged = true;
+                    }
                     let nal_header = (indicator & 0xe0) | (header & 0x1f);
                     self.keyframe |= header & 0x1f == 5;
                     self.frame.extend_from_slice(&[0, 0, 0, 1, nal_header]);
-                } else if self.frame.is_empty() {
-                    // A continuation without its start.
+                    self.frame.extend_from_slice(data);
+                    self.fu_open = !end;
+                } else if !self.fu_open {
+                    // Continuation fragment without an active FU-A start (even if
+                    // prefix AUD/SPS/PPS NALs already populated `self.frame`).
                     self.damaged = true;
+                } else {
+                    self.frame.extend_from_slice(data);
+                    if end {
+                        self.fu_open = false;
+                    }
                 }
-                self.frame.extend_from_slice(data);
             }
             _ => {}
         }
     }
+}
+
+/// Whether an Annex B H264 access unit contains only non-reference coded slices
+/// (`nal_ref_idc == 0`, NAL type 1) alongside any non-VCL metadata (AUD/SEI).
+/// Dropping or failing to decode such a temporal-layer frame leaves the
+/// reference picture buffer intact and must not flush or stall playback.
+pub fn h264_non_ref_slice(frame: &[u8]) -> bool {
+    let mut i = 0;
+    let len = frame.len();
+    let mut saw_vcl = false;
+    let mut nal_start: Option<usize> = None;
+    let check_nal = |nal: &[u8], saw_vcl: &mut bool| -> bool {
+        let Some(&header) = nal.first() else {
+            return true;
+        };
+        let nal_type = header & 0x1f;
+        if (1..=5).contains(&nal_type) {
+            *saw_vcl = true;
+            // Only non-IDR coded slices with nal_ref_idc == 0 are droppable.
+            nal_type == 1 && (header & 0x60) == 0
+        } else {
+            true
+        }
+    };
+    while i < len {
+        let sc = if i + 4 <= len && frame[i..i + 4] == [0, 0, 0, 1] {
+            Some(4)
+        } else if i + 3 <= len && frame[i..i + 3] == [0, 0, 1] {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(sc_len) = sc {
+            if let Some(start) = nal_start
+                && !check_nal(&frame[start..i], &mut saw_vcl)
+            {
+                return false;
+            }
+            i += sc_len;
+            nal_start = Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(start) = nal_start
+        && !check_nal(&frame[start..len], &mut saw_vcl)
+    {
+        return false;
+    }
+    saw_vcl
 }
 
 fn h264_is_key_nal(nal_type: u8) -> bool {
@@ -1023,6 +1127,56 @@ fn h265_is_key_nal(nal_type: u8) -> bool {
 
 fn h265_is_prefix_nal(nal_type: u8) -> bool {
     matches!(nal_type, 35 | 39 | 40)
+}
+
+/// Whether an Annex B H265 access unit contains only RASL leading pictures
+/// (types 8/9), non-reference slices (types 0/2/4/6), or non-VCL metadata.
+/// Dropping or failing to decode such a unit leaves the reference chain intact
+/// and must not flush the decoder or freeze playback waiting for an IDR.
+pub fn h265_non_ref_or_rasl(frame: &[u8]) -> bool {
+    let mut i = 0;
+    let len = frame.len();
+    let mut saw_vcl = false;
+    let mut nal_start: Option<usize> = None;
+    let check_nal = |nal: &[u8], saw_vcl: &mut bool| -> bool {
+        let Some(&header) = nal.first() else {
+            return true;
+        };
+        let nal_type = (header >> 1) & 0x3f;
+        if nal_type <= 31 {
+            *saw_vcl = true;
+            // TRAIL_N (0), TSA_N (2), STSA_N (4), RADL_N (6), RASL_N (8), RASL_R (9).
+            matches!(nal_type, 0 | 2 | 4 | 6 | 8 | 9)
+        } else {
+            true
+        }
+    };
+    while i < len {
+        let sc = if i + 4 <= len && frame[i..i + 4] == [0, 0, 0, 1] {
+            Some(4)
+        } else if i + 3 <= len && frame[i..i + 3] == [0, 0, 1] {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(sc_len) = sc {
+            if let Some(start) = nal_start
+                && !check_nal(&frame[start..i], &mut saw_vcl)
+            {
+                return false;
+            }
+            i += sc_len;
+            nal_start = Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(start) = nal_start
+        && !check_nal(&frame[start..len], &mut saw_vcl)
+    {
+        return false;
+    }
+    saw_vcl || nal_start.is_some()
 }
 
 /// Whether `payload` carries only non-VCL prefix NAL units (AUD / SEI) that
@@ -1486,11 +1640,12 @@ pub fn remb_packet(sender: u32, ssrcs: &[u32], bitrate: u64) -> Vec<u8> {
 }
 
 /// Maximum packet statuses emitted in a single RTCP TWCC feedback message.
-const TWCC_MAX_REPORT_PACKETS: usize = 256;
+/// Large enough to cover high-bitrate 60 fps keyframe bursts without dropping sequence numbers.
+const TWCC_MAX_REPORT_PACKETS: usize = 512;
 /// Drop stored TWCC arrival timestamps older than this window.
 const TWCC_MAX_HISTORY: std::time::Duration = std::time::Duration::from_secs(1);
 /// Hard cap on stored TWCC arrival entries to keep memory strictly bounded.
-const TWCC_MAX_STORED: usize = 512;
+const TWCC_MAX_STORED: usize = 1024;
 /// Unwrap discontinuity threshold (e.g. SFU transport sequence reset).
 const TWCC_RESET_JUMP: i64 = 4096;
 
@@ -1830,9 +1985,9 @@ impl Held {
 /// and how many times, before the frames after it go to the assembler
 /// without it. Discord's servers are a few tens of milliseconds away.
 const GIVE_UP: std::time::Duration = std::time::Duration::from_millis(200);
-/// Tight repair window during live playback: enough for three NACKs (0 / 30 / 60 ms)
-/// without freezing video for hundreds of milliseconds if a packet is unrecoverable.
-const LIVE_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(90);
+/// Repair window during live playback: leaves room for NACK + RTX on 50–120 ms
+/// RTT links without freezing indefinitely when a packet is unrecoverable.
+const LIVE_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(150);
 const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(30);
 const ASKS: u32 = 4;
 /// Packets held at most while one is missing, about a second at 9 Mbit/s.
@@ -1967,14 +2122,14 @@ impl Reorder {
 
     /// The packets ready in sequence, and how many were given up on.
     pub fn ready(&mut self, now: std::time::Instant) -> (Vec<Held>, u64) {
-        self.ready_before(now, GIVE_UP)
+        self.ready_for_playback_with(now, GIVE_UP)
     }
 
     pub(crate) fn ready_for_playback(&mut self, now: std::time::Instant) -> (Vec<Held>, u64) {
-        self.ready_before(now, LIVE_GIVE_UP)
+        self.ready_for_playback_with(now, LIVE_GIVE_UP)
     }
 
-    fn ready_before(
+    pub(crate) fn ready_for_playback_with(
         &mut self,
         now: std::time::Instant,
         repair_window: std::time::Duration,
@@ -3619,5 +3774,177 @@ mod tests {
             Arrival::New
         );
         assert_eq!(reorder.resyncs(), 1);
+    }
+
+    #[test]
+    fn h265_fu_tracks_start_and_end_across_prefix_nals_and_classifies_rasl() {
+        let packet = |sequence: u16, timestamp: u32, marker: bool, payload: &[u8]| {
+            let mut raw = vec![
+                0x80,
+                H265 | if marker { 0x80 } else { 0 },
+                (sequence >> 8) as u8,
+                sequence as u8,
+                (timestamp >> 24) as u8,
+                (timestamp >> 16) as u8,
+                (timestamp >> 8) as u8,
+                timestamp as u8,
+                0,
+                0,
+                0,
+                9,
+            ];
+            raw.extend_from_slice(payload);
+            raw
+        };
+
+        let mut asm = Assembler::new(Codec::H265);
+        // Prime assembler out of waiting state with a clean IDR.
+        let idr = [19u8 << 1, 1, 0xaa];
+        let first = asm.push(&parse(&packet(1, 100, true, &idr)).unwrap());
+        assert!(first.frame.is_some_and(|f| f.keyframe));
+
+        // 1. Prefix VPS (32) followed by an FU continuation (S=0, E=1) without S=1:
+        //    `self.frame` is already non-empty, yet this MUST be marked damaged.
+        let vps = [32u8 << 1, 1, 0x11];
+        let fu_cont_only = [49u8 << 1, 1, 0x40 | 1, 0xde, 0xad];
+        assert!(
+            asm.push(&parse(&packet(2, 200, false, &vps)).unwrap())
+                .frame
+                .is_none()
+        );
+        let damaged = asm.push(&parse(&packet(3, 200, true, &fu_cont_only)).unwrap());
+        assert!(damaged.frame.is_none() && damaged.lost);
+
+        // 2. Clean recovery: VPS + valid 3-part FU (S=1, mid, E=1) for CRA (21).
+        let fu_s = [49u8 << 1, 1, 0x80 | 21, 0x01, 0x02];
+        let fu_m = [49u8 << 1, 1, 21, 0x03, 0x04];
+        let fu_e = [49u8 << 1, 1, 0x40 | 21, 0x05, 0x06];
+        assert!(
+            asm.push(&parse(&packet(4, 300, false, &vps)).unwrap())
+                .frame
+                .is_none()
+        );
+        assert!(
+            asm.push(&parse(&packet(5, 300, false, &fu_s)).unwrap())
+                .frame
+                .is_none()
+        );
+        assert!(
+            asm.push(&parse(&packet(6, 300, false, &fu_m)).unwrap())
+                .frame
+                .is_none()
+        );
+        let ok = asm.push(&parse(&packet(7, 300, true, &fu_e)).unwrap());
+        let assembled = ok.frame.expect("complete prefix + FU CRA should assemble");
+        assert!(assembled.keyframe);
+        assert!(!ok.lost);
+
+        // 3. FU started with S=1 whose RTP marker arrives without E=1 must be rejected.
+        let fu_unclosed = [49u8 << 1, 1, 0x80 | 1, 0xaa, 0xbb];
+        let unclosed = asm.push(&parse(&packet(8, 400, true, &fu_unclosed)).unwrap());
+        assert!(unclosed.frame.is_none() && unclosed.lost);
+
+        // 4. Open-GOP RASL / non-reference classification.
+        let rasl_r = [0, 0, 0, 1, 9 << 1, 1, 0x10];
+        let rasl_n = [0, 0, 0, 1, 35 << 1, 1, 0x50, 0, 0, 0, 1, 8 << 1, 1, 0x20];
+        let trail_n = [0, 0, 0, 1, 0 << 1, 1, 0x30];
+        let trail_r = [0, 0, 0, 1, 1 << 1, 1, 0x40];
+        let cra = [0, 0, 0, 1, 21 << 1, 1, 0x50];
+        assert!(h265_non_ref_or_rasl(&rasl_r));
+        assert!(h265_non_ref_or_rasl(&rasl_n));
+        assert!(h265_non_ref_or_rasl(&trail_n));
+        assert!(!h265_non_ref_or_rasl(&trail_r));
+        assert!(!h265_non_ref_or_rasl(&cra));
+    }
+
+    #[test]
+    fn h264_fu_a_tracks_start_and_end_across_prefix_nals_and_classifies_non_ref() {
+        let mut asm = Assembler::new(Codec::H264);
+        let packet = |seq: u16, ts: u32, marker: bool, payload: &[u8]| {
+            let mut raw = vec![0x80, H264 | if marker { 0x80 } else { 0 }];
+            raw.extend_from_slice(&seq.to_be_bytes());
+            raw.extend_from_slice(&ts.to_be_bytes());
+            raw.extend_from_slice(&7u32.to_be_bytes());
+            raw.extend_from_slice(payload);
+            raw
+        };
+        // Seed with a clean IDR keyframe.
+        assert!(
+            asm.push(&parse(&packet(1, 100, true, &[0x65, 1])).unwrap())
+                .frame
+                .is_some()
+        );
+        // 1. STAP-A (SPS+PPS) followed by FU-A continuation WITHOUT S=1 must be rejected as damaged.
+        let stap_sps_pps = [24, 0, 2, 0x67, 1, 0, 2, 0x68, 2];
+        let fu_cont_only = [0x7c, 0x45, 0xaa, 0xbb]; // indicator=28, E=1, S=0
+        assert!(
+            asm.push(&parse(&packet(2, 200, false, &stap_sps_pps)).unwrap())
+                .frame
+                .is_none()
+        );
+        let damaged = asm.push(&parse(&packet(3, 200, true, &fu_cont_only)).unwrap());
+        assert!(damaged.frame.is_none() && damaged.lost);
+
+        // 2. Clean recovery: STAP-A + valid 3-part FU-A (S=1, mid, E=1) for IDR (5).
+        let fu_s = [0x7c, 0x85, 0x01, 0x02];
+        let fu_m = [0x7c, 0x05, 0x03, 0x04];
+        let fu_e = [0x7c, 0x45, 0x05, 0x06];
+        assert!(
+            asm.push(&parse(&packet(4, 300, false, &stap_sps_pps)).unwrap())
+                .frame
+                .is_none()
+        );
+        assert!(
+            asm.push(&parse(&packet(5, 300, false, &fu_s)).unwrap())
+                .frame
+                .is_none()
+        );
+        assert!(
+            asm.push(&parse(&packet(6, 300, false, &fu_m)).unwrap())
+                .frame
+                .is_none()
+        );
+        let ok = asm.push(&parse(&packet(7, 300, true, &fu_e)).unwrap());
+        let assembled = ok
+            .frame
+            .expect("complete prefix + FU-A IDR should assemble");
+        assert!(assembled.keyframe);
+        assert!(!ok.lost);
+
+        // 3. FU-A started with S=1 whose RTP marker arrives without E=1 must be rejected.
+        let fu_unclosed = [0x5c, 0x81, 0xaa, 0xbb];
+        let unclosed = asm.push(&parse(&packet(8, 400, true, &fu_unclosed)).unwrap());
+        assert!(unclosed.frame.is_none() && unclosed.lost);
+
+        // 4. Non-reference temporal-layer H264 slice classification (nal_ref_idc == 0).
+        let non_ref = [0, 0, 0, 1, 0x01, 0x9a, 0x10];
+        let aud_plus_non_ref = [0, 0, 0, 1, 0x09, 0x10, 0, 0, 0, 1, 0x01, 0x9a, 0x20];
+        let ref_p = [0, 0, 0, 1, 0x41, 0x9a, 0x30];
+        let idr = [0, 0, 0, 1, 0x65, 0x88, 0x40];
+        let aud_only = [0, 0, 0, 1, 0x09, 0x10];
+        assert!(h264_non_ref_slice(&non_ref));
+        assert!(h264_non_ref_slice(&aud_plus_non_ref));
+        assert!(!h264_non_ref_slice(&ref_p));
+        assert!(!h264_non_ref_slice(&idr));
+        assert!(!h264_non_ref_slice(&aud_only));
+    }
+
+    #[test]
+    fn twcc_feedback_covers_large_60fps_keyframe_burst_without_truncating() {
+        let epoch = std::time::Instant::now();
+        let mut twcc = TwccFeedback::new(epoch);
+        for seq in 0u16..380 {
+            twcc.record(
+                seq,
+                epoch + std::time::Duration::from_micros(u64::from(seq) * 100),
+            );
+        }
+        let fb = twcc
+            .build_feedback(11, 22, epoch + std::time::Duration::from_millis(50))
+            .expect("twcc feedback");
+        let decoded = decode_twcc(&fb);
+        assert_eq!(decoded.base_seq, 0);
+        assert_eq!(decoded.statuses.len(), 380);
+        assert!(decoded.statuses.iter().all(|s| s.1.is_some()));
     }
 }

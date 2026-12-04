@@ -255,6 +255,9 @@ pub struct State {
     pub name: String,
     pub muted: bool,
     pub deafened: bool,
+    /// Whether the microphone was already muted before entering deafen, so
+    /// undeafening restores the mic only when it was live beforehand.
+    pub muted_before_deafen: bool,
     /// Reports deafened+muted to Discord Gateway while leaving local audio open.
     pub fake_deafen: bool,
     pub participants: Vec<Participant>,
@@ -335,6 +338,7 @@ impl Default for State {
             name: String::new(),
             muted: true,
             deafened: false,
+            muted_before_deafen: false,
             fake_deafen: false,
             participants: vec![],
             microphones: vec![],
@@ -362,7 +366,7 @@ impl Default for State {
 }
 
 impl State {
-    pub(crate) fn report_error(&mut self, error: Option<String>) {
+    pub fn report_error(&mut self, error: Option<String>) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.error_id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -384,6 +388,7 @@ impl State {
         self.participants.clear();
         self.muted = true;
         self.deafened = false;
+        self.muted_before_deafen = false;
         self.fake_deafen = false;
         self.warning = None;
         self.sharing = None;
@@ -405,7 +410,14 @@ pub enum Command {
     Leave,
     Mute(bool),
     Deafen(bool),
+    /// Deafen immediately on join while remembering whether the mic should stay
+    /// muted (`muted_before = true`) or unmute (`false`) once the user undeafens.
+    DeafenOnJoin {
+        muted_before: bool,
+    },
     FakeDeafen(bool),
+    /// Stop or resume uploading static Go Live stream preview thumbnails.
+    HideStreamPreview(bool),
     Devices,
     Microphone(String),
     Speaker(String),

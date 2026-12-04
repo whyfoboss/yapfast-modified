@@ -1,0 +1,208 @@
+import { Theme, ThemeStyle, FocusRing, MediaPlayer, I18n } from "../theme.slint";
+
+component MediaButton inherits Rectangle {
+    in property <string> label;
+    in property <string> shape;
+    in property <image> icon;
+    callback activated();
+
+    width: ThemeStyle.tui-chrome ? 34px : 32px;
+    border-radius: ThemeStyle.tui-chrome ? 0px : 5px;
+    background: pointer.has-hover || (focus.has-focus && FocusRing.keyboard) ? Theme.hover : transparent;
+    animate background { duration: Theme.quick; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.activated(); }
+    forward-focus: focus;
+
+    property <color> ink: pointer.has-hover ? Theme.text : Theme.secondary;
+    if root.shape != "": Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 18px; height: 18px; viewbox-width: 12; viewbox-height: 12;
+        fill: root.ink;
+        commands: root.shape;
+    }
+    if root.shape == "": Image {
+        width: 18px; height: 18px;
+        source: root.icon; colorize: root.ink;
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if !FocusRing.suppress-activate && (event.text == "\n" || event.text == " ") {
+                root.activated(); return accept;
+            }
+            return reject;
+        }
+        pointer := TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.activated(); }
+        }
+    }
+}
+
+component MediaTimes inherits HorizontalLayout {
+    in property <string> elapsed;
+    in property <string> duration;
+    in property <color> ink: Theme.muted;
+
+    Text { text: root.elapsed; color: root.ink; font-size: 12px; vertical-alignment: center; }
+    Rectangle { horizontal-stretch: 1; }
+    Text { text: root.duration; color: root.ink; font-size: 12px; vertical-alignment: center; }
+}
+
+export component CompactMediaPlayer inherits VerticalLayout {
+    private property <bool> terminal: ThemeStyle.tui-chrome;
+    private property <string> album-or-source: MediaPlayer.album != "" ? MediaPlayer.album : MediaPlayer.source;
+    private property <string> elapsed: seek.dragging ? MediaPlayer.format-position(seek.shown-ms) : MediaPlayer.elapsed-text;
+
+    padding-left: 12px; padding-right: 12px;
+    padding-top: root.terminal ? 12px : 10px;
+    padding-bottom: root.terminal ? 10px : 12px;
+    spacing: root.terminal ? 8px : 4px;
+
+    pure function padded-time(ms: int, text: string) -> string {
+        return ms < 600000 ? "0" + text : text;
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        Rectangle {
+            width: root.terminal ? 52px : 48px; height: self.width;
+            border-radius: root.terminal ? 0px : 6px;
+            background: Theme.sunken; clip: true;
+            if MediaPlayer.cover.width > 0: Image {
+                width: parent.width; height: parent.height;
+                source: MediaPlayer.cover; image-fit: cover;
+            }
+            if MediaPlayer.cover.width == 0: Image {
+                width: 18px; height: 18px; source: @image-url("../icons/music.svg");
+                colorize: Theme.muted;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 1px;
+            Text { text: MediaPlayer.title; color: Theme.text; font-size: 14px; font-weight: 700; overflow: elide; }
+            if MediaPlayer.artist != "": Text {
+                text: (root.terminal ? I18n.t("by ", "от ") : "") + MediaPlayer.artist;
+                color: Theme.secondary; font-size: 12px; overflow: elide;
+            }
+            if root.album-or-source != "": Text {
+                text: (root.terminal ? I18n.t("on ", "из ") : "") + root.album-or-source;
+                color: Theme.muted; font-size: 12px; overflow: elide;
+            }
+        }
+    }
+    VerticalLayout {
+        spacing: 0px;
+        seek := Rectangle {
+            height: root.terminal ? 20px : 14px;
+            property <length> inset: root.terminal ? 0px : 5.5px;
+            property <length> track-width: max(0px, self.width - 2 * self.inset);
+            property <int> drag-generation: -1;
+            property <float> drag-progress;
+            property <bool> dragging: pointer.pressed && self.drag-generation == MediaPlayer.track-generation;
+            property <float> shown-progress: self.dragging ? self.drag-progress : clamp(MediaPlayer.progress, 0.0, 1.0);
+            property <int> shown-ms: self.dragging ? round(self.shown-progress * MediaPlayer.duration-ms) : MediaPlayer.position-ms;
+            property <bool> seekable: MediaPlayer.duration-ms > 0;
+            function step(ms: int) {
+                if self.seekable {
+                    MediaPlayer.seek(clamp((MediaPlayer.position-ms + ms) / MediaPlayer.duration-ms, 0.0, 1.0));
+                }
+            }
+
+            accessible-role: slider;
+            accessible-label: I18n.t("Playback position", "Позиция воспроизведения");
+            accessible-enabled: self.seekable;
+            accessible-value: root.elapsed;
+            accessible-value-minimum: 0;
+            accessible-value-maximum: MediaPlayer.duration-ms;
+            accessible-value-step: 5000;
+            accessible-action-increment => { self.step(5000); }
+            accessible-action-decrement => { self.step(-5000); }
+            forward-focus: focus;
+
+            Rectangle {
+                x: seek.inset; y: (parent.height - self.height) / 2;
+                width: seek.track-width; height: root.terminal ? parent.height : 4px;
+                border-radius: root.terminal ? 0px : 2px;
+                background: Theme.active; clip: true;
+                Rectangle {
+                    x: 0px; width: seek.track-width * seek.shown-progress; height: parent.height;
+                    background: Theme.accent;
+                }
+                if root.terminal: MediaTimes {
+                    padding-left: 5px; padding-right: 5px;
+                    elapsed: root.padded-time(seek.shown-ms, root.elapsed);
+                    duration: root.padded-time(MediaPlayer.duration-ms, MediaPlayer.duration-text);
+                }
+                if root.terminal && seek.shown-progress > 0: Rectangle {
+                    x: 0px; width: seek.track-width * seek.shown-progress; height: parent.height;
+                    clip: true;
+                    MediaTimes {
+                        x: 0px; width: seek.track-width; height: parent.height;
+                        padding-left: 5px; padding-right: 5px;
+                        elapsed: root.padded-time(seek.shown-ms, root.elapsed);
+                        duration: root.padded-time(MediaPlayer.duration-ms, MediaPlayer.duration-text);
+                        ink: Theme.on-accent;
+                    }
+                }
+            }
+            if !root.terminal && seek.seekable: Rectangle {
+                x: seek.inset + seek.track-width * seek.shown-progress - self.width / 2;
+                width: 11px; height: 11px; border-radius: self.width / 2;
+                background: Theme.accent;
+            }
+            focus := FocusScope {
+                enabled: seek.seekable;
+                key-pressed(event) => {
+                    if event.text == Key.LeftArrow { seek.step(-5000); return accept; }
+                    if event.text == Key.RightArrow { seek.step(5000); return accept; }
+                    return reject;
+                }
+                pointer := TouchArea {
+                    enabled: seek.seekable;
+                    mouse-cursor: MouseCursor.pointer;
+                    pure function pointer-progress() -> float {
+                        return clamp((self.mouse-x - seek.inset) / max(1px, seek.track-width), 0.0, 1.0);
+                    }
+                    moved => { if seek.dragging { seek.drag-progress = self.pointer-progress(); } }
+                    pointer-event(event) => {
+                        if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                            seek.drag-generation = MediaPlayer.track-generation;
+                            seek.drag-progress = self.pointer-progress();
+                        } else if event.kind == PointerEventKind.cancel {
+                            seek.drag-generation = -1;
+                        } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
+                            if seek.drag-generation == MediaPlayer.track-generation { MediaPlayer.seek(self.pointer-progress()); }
+                            seek.drag-generation = -1;
+                        }
+                    }
+                }
+            }
+        }
+        if !root.terminal: MediaTimes {
+            height: 14px;
+            elapsed: root.elapsed;
+            duration: MediaPlayer.duration-text;
+        }
+    }
+    HorizontalLayout {
+        height: 32px; spacing: root.terminal ? 16px : 14px; alignment: center;
+        MediaButton {
+            label: I18n.t("Previous track", "Предыдущий трек");
+            shape: "M 2 2 L 3.5 2 L 3.5 10 L 2 10 Z M 10 2.2 L 4.5 6 L 10 9.8 Z";
+            activated => { MediaPlayer.prev(); }
+        }
+        MediaButton {
+            label: MediaPlayer.playing ? I18n.t("Pause", "Пауза") : I18n.t("Play", "Воспроизвести");
+            icon: MediaPlayer.playing ? @image-url("../icons/pause.svg") : @image-url("../icons/play.svg");
+            activated => { MediaPlayer.toggle(); }
+        }
+        MediaButton {
+            label: I18n.t("Next track", "Следующий трек");
+            shape: "M 2 2.2 L 7.5 6 L 2 9.8 Z M 8.5 2 L 10 2 L 10 10 L 8.5 10 Z";
+            activated => { MediaPlayer.next(); }
+        }
+    }
+}

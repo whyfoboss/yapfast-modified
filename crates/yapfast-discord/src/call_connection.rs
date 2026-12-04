@@ -9,7 +9,6 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc as channel,
     },
     time::Duration,
 };
@@ -23,7 +22,7 @@ use tokio::{
 
 use crate::{
     call_stats::{CallStats, PING_EVERY, Reported},
-    call_video::{self, Camera, Receiving, VideoFrame},
+    call_video::{self, Camera, KeyframeRequest, Receiving, SendWork, VideoSink},
     dave::Dave,
     opus, rtp,
     voice::{FRAME, Listener, MOVE_GRACE, Surplus},
@@ -62,7 +61,8 @@ const QUIET: f32 = 1e-5;
 const SPLICE: usize = FRAME / 4;
 /// At most this many datagrams waiting in the socket are read before a
 /// tick plays.
-const CATCH_UP: usize = 64;
+const CATCH_UP: usize = 128;
+const TWCC_INTERVAL: Duration = Duration::from_millis(100);
 /// A speaker heard from no more in this long gives up their decoder.
 const FORGET: Duration = Duration::from_secs(10);
 /// A tick this late means the call stalled rather than woke late: its
@@ -96,8 +96,7 @@ pub(crate) enum Order {
     /// Ask for these people's cameras, at a quality from 0 to 100 and the
     /// pixels they show at; no others.
     Want(HashMap<u64, (u8, u32)>),
-    /// Immediately request a keyframe (PLI+FIR) for a user's active camera SSRC.
-    RequestKeyframe(u64),
+    RequestKeyframe(u64, u32, KeyframeRequest),
     Leave,
 }
 
@@ -107,7 +106,7 @@ pub(crate) fn start(
     identity: Identity,
     listener: Arc<dyn Listener>,
     sending: Arc<Mutex<Option<Sending>>>,
-    video: channel::SyncSender<VideoFrame>,
+    video: VideoSink,
     stats: Arc<CallStats>,
 ) -> Result<(mpsc::UnboundedSender<Order>, oneshot::Receiver<Result<()>>)> {
     let (orders, ordered) = mpsc::unbounded_channel();
@@ -144,7 +143,7 @@ async fn run(
     mut identity: Identity,
     listener: Arc<dyn Listener>,
     sending: Arc<Mutex<Option<Sending>>>,
-    video: channel::SyncSender<VideoFrame>,
+    video: VideoSink,
     stats: Arc<CallStats>,
     mut orders: mpsc::UnboundedReceiver<Order>,
     ready: oneshot::Sender<Result<()>>,
@@ -211,11 +210,11 @@ async fn run(
                                     break Err(Ended::Moved(newer, reply));
                                     }
                                     Some(Order::Film(camera)) => {
-                                        media.filming = camera.map(|camera| call_video::Sending::new(camera, &connection));
+                                        media.filming = camera.map(|camera| call_video::Sending::new(camera, connection.video));
                                     }
                                     Some(Order::Want(wants)) => media.watching.want(wants),
-                                    Some(Order::RequestKeyframe(user)) => {
-                                        media.watching.request_keyframe(user);
+                                    Some(Order::RequestKeyframe(user, ssrc, request)) => {
+                                        media.watching.request_keyframe(user, ssrc, request);
                                     }
                                 },
                             result = &mut opening => break Ok(result),
@@ -296,7 +295,7 @@ fn closed(error: &anyhow::Error) -> Option<u16> {
         .and_then(|closed| closed.code)
 }
 
-/// What a call offers: Opus, H264 for the camera both ways, and VP8 to
+/// What a call offers: Opus, H264 for the camera both ways, and VP8 and AV1 to
 /// receive.
 fn codecs() -> Value {
     json!([
@@ -305,6 +304,8 @@ fn codecs() -> Value {
          "rtx_payload_type": rtp::H264_RTX, "encode": true, "decode": true},
         {"name": "VP8", "type": "video", "priority": 2000, "payload_type": rtp::VP8,
          "rtx_payload_type": rtp::VP8_RTX, "encode": false, "decode": true},
+        {"name": "AV1", "type": "video", "priority": 3000, "payload_type": rtp::AV1,
+         "rtx_payload_type": rtp::AV1_RTX, "encode": false, "decode": true},
     ])
 }
 
@@ -340,10 +341,12 @@ struct Media {
     /// last receiver reports said about this account's packets.
     stats: Arc<CallStats>,
     reported: Reported,
+    twcc: rtp::TwccFeedback,
+    twcc_media: u32,
 }
 
 impl Media {
-    fn new(video: channel::SyncSender<VideoFrame>, stats: Arc<CallStats>) -> Result<Self> {
+    fn new(video: VideoSink, stats: Arc<CallStats>) -> Result<Self> {
         Ok(Self {
             encoder: opus::Encoder::new(2, opus::Application::Audio, BITRATE)?,
             pcm: vec![0.0; FRAME * 2],
@@ -360,6 +363,8 @@ impl Media {
             watching: Receiving::new(video),
             stats,
             reported: Reported::default(),
+            twcc: rtp::TwccFeedback::new(std::time::Instant::now()),
+            twcc_media: 0,
         })
     }
 
@@ -373,6 +378,8 @@ impl Media {
         self.silent = 0;
         self.watching.reset();
         self.reported.reset();
+        self.twcc = rtp::TwccFeedback::new(std::time::Instant::now());
+        self.twcc_media = 0;
     }
 
     async fn run(
@@ -396,6 +403,8 @@ impl Media {
         // second each way; delaying them sent and played two thirds of that.
         ticks.set_missed_tick_behavior(MissedTickBehavior::Burst);
         let mut keepalive = tokio::time::interval(KEEPALIVE);
+        let mut twcc_tick = tokio::time::interval(TWCC_INTERVAL);
+        twcc_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut datagram = vec![0u8; 2048];
         let result: Result<Ended> = async {
             // A new connection hears about the camera again, and what's
@@ -414,7 +423,7 @@ impl Media {
                         None | Some(Order::Leave) => return Ok(Ended::Left),
                         Some(Order::Move(to, reply)) => return Ok(Ended::Moved(to, reply)),
                         Some(Order::Film(Some(camera))) => {
-                            let mut filming = call_video::Sending::new(camera, connection);
+                            let mut filming = call_video::Sending::new(camera, connection.video);
                             filming.announce(connection).await?;
                             self.filming = Some(filming);
                         }
@@ -427,18 +436,19 @@ impl Media {
                             self.watching.want(wants);
                             self.watching.ask(connection).await?;
                         }
-                        Some(Order::RequestKeyframe(user)) => {
-                            self.watching.request_keyframe(user);
+                        Some(Order::RequestKeyframe(user, ssrc, request)) => {
+                            self.watching.request_keyframe(user, ssrc, request);
                             self.watching.repair(connection).await?;
                         }
                     },
-                    frame = async {
+                    work = async {
                         match self.filming.as_mut() {
                             Some(filming) => filming.next().await,
                             None => std::future::pending().await,
                         }
-                    } => match (frame, self.filming.as_mut()) {
-                        (Some(frame), Some(filming)) => filming.send(connection, frame).await?,
+                    } => match (work, self.filming.as_mut()) {
+                        (SendWork::Frame(frame), Some(filming)) => filming.send(connection, frame),
+                        (SendWork::Packets, Some(filming)) => filming.send_due(connection).await?,
                         // The camera closed.
                         _ => {
                             self.filming = None;
@@ -465,6 +475,16 @@ impl Media {
                         self.hear(listener);
                         self.watching.repair(connection).await?;
                     }
+                    _ = twcc_tick.tick() => {
+                        if let Some(mut feedback) = self.twcc.build_feedback(
+                            connection.ssrc,
+                            self.twcc_media,
+                            std::time::Instant::now(),
+                        ) {
+                            connection.transport.seal(&mut feedback, rtp::RTCP_CLEAR)?;
+                            connection.udp.send(&feedback).await?;
+                        }
+                    }
                     _ = heartbeat.tick() => {
                         connection.heartbeat().await?;
                         self.secure(connection);
@@ -476,11 +496,26 @@ impl Media {
                     }
                     message = receive(&mut connection.ws, &mut connection.seq) => {
                         let handled = connection.handle(message?).await?;
-                        // DAVE's messages change the group, and its code.
+                        // DAVE's messages change the group, its code, and media keys.
                         self.secure(connection);
+                        if connection.dave.take_keyframe_needed() {
+                            self.watching.request_all_keyframes();
+                            if let Some(filming) = self.filming.as_mut() {
+                                filming.request_keyframe();
+                            }
+                        }
                         if let Some((op, data)) = handled {
                             if op == 6 && let Some(round_trip) = Connection::acked(&data) {
                                 self.stats.ping(round_trip);
+                                self.watching.set_round_trip(round_trip);
+                            }
+                            if op == 14
+                                && let Some(codec) =
+                                    data["video_codec"].as_str().and_then(rtp::Codec::from_name)
+                                && connection.codec != Some(codec)
+                            {
+                                tracing::info!(?codec, "Discord switched the call's video codec");
+                                connection.codec = Some(codec);
                             }
                             self.learn(op, &data);
                             if self.watching.learn(op, &data) {
@@ -519,11 +554,11 @@ impl Media {
                     Some(Order::Move(to, reply)) => return Ended::Moved(to, reply),
                     // Announced on the new connection.
                     Some(Order::Film(camera)) => {
-                        self.filming = camera.map(|camera| call_video::Sending::new(camera, connection));
+                        self.filming = camera.map(|camera| call_video::Sending::new(camera, connection.video));
                     }
                     Some(Order::Want(wants)) => self.watching.want(wants),
-                    Some(Order::RequestKeyframe(user)) => {
-                        self.watching.request_keyframe(user);
+                    Some(Order::RequestKeyframe(user, ssrc, request)) => {
+                        self.watching.request_keyframe(user, ssrc, request);
                     }
                 },
                 () = &mut given_up => return Ended::Left,
@@ -723,8 +758,10 @@ impl Media {
         let Some(packet) = rtp::parse(&plain) else {
             return Ok(false);
         };
+        let arrived = Instant::now();
+        self.record_transport(&plain, packet.ssrc, arrived.into_std());
         if packet.payload_type != rtp::OPUS {
-            return self.watching.receive(connection, &packet).await;
+            return Ok(self.watching.receive(&packet, connection.codec, arrived));
         }
         // DAVE keys each sender's frames by who they are, which only the
         // voice gateway tells.
@@ -772,6 +809,14 @@ impl Media {
         speaker.user = user;
         speaker.push(packet.sequence, opus);
         Ok(false)
+    }
+
+    fn record_transport(&mut self, plain: &[u8], ssrc: u32, arrived: std::time::Instant) {
+        if let Some(sequence) = rtp::transport_sequence(plain) {
+            // The sequence space covers the whole transport, including audio and RTX.
+            self.twcc.record(sequence, arrived);
+            self.twcc_media = ssrc;
+        }
     }
 
     /// Plays everyone's next 20 ms, and forgets those long gone.
@@ -1168,7 +1213,7 @@ mod tests {
 
     #[test]
     fn learns_whose_audio_from_speaking_and_video_messages() {
-        let (frames, _) = channel::sync_channel(1);
+        let frames = Arc::default();
         let mut media = Media::new(frames, Arc::default()).unwrap();
         media.learn(5, &json!({"user_id": "7", "ssrc": 100, "speaking": 1}));
         // Already talking when Yapfast joined: only op 12 names their audio.
@@ -1181,6 +1226,87 @@ mod tests {
             &json!({"user_id": "9", "audio_ssrc": 0, "video_ssrc": 0}),
         );
         assert_eq!(media.users, HashMap::from([(100, 7), (200, 8)]));
+    }
+
+    #[test]
+    fn call_twcc_tracks_audio_and_video_in_one_feedback() {
+        let mut media = Media::new(Arc::default(), Arc::default()).unwrap();
+        let now = std::time::Instant::now();
+        let arrival = |media: &mut Media, payload_type, sequence: u8, ssrc: u8| {
+            let bytes = [
+                0x90,
+                payload_type,
+                0,
+                sequence,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ssrc,
+                0xbe,
+                0xde,
+                0,
+                1,
+                0x51,
+                0,
+                sequence,
+                0,
+                1,
+            ];
+            let packet = rtp::parse(&bytes).unwrap();
+            media.record_transport(&bytes, packet.ssrc, now);
+        };
+        arrival(&mut media, rtp::OPUS, 10, 11);
+        arrival(&mut media, rtp::H264, 12, 22);
+        let poll = now + TWCC_INTERVAL;
+        let feedback = media
+            .twcc
+            .build_feedback(7, media.twcc_media, poll)
+            .unwrap();
+        assert_eq!(feedback[0] & !0x20, 0x8f);
+        assert_eq!(feedback[1], 205);
+        assert_eq!(&feedback[4..12], &[0, 0, 0, 7, 0, 0, 0, 22]);
+        assert_eq!(&feedback[12..16], &[0, 10, 0, 3]);
+        assert!(
+            media
+                .twcc
+                .build_feedback(7, media.twcc_media, poll)
+                .is_none()
+        );
+        media.reset();
+        arrival(&mut media, rtp::AV1, 12, 33);
+        let fresh = media
+            .twcc
+            .build_feedback(7, media.twcc_media, poll)
+            .unwrap();
+        assert_eq!(&fresh[12..16], &[0, 12, 0, 1]);
+        assert_eq!(
+            fresh[19], 0,
+            "a new transport starts its own feedback numbering"
+        );
+    }
+
+    #[test]
+    fn call_offers_av1_for_receive_and_keeps_h264_for_send() {
+        let offered = codecs();
+        let find = |name: &str| {
+            offered
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|codec| codec["name"] == name)
+                .unwrap()
+        };
+        assert_eq!(find("H264")["encode"], true);
+        assert_eq!(find("H264")["priority"], 1000);
+        assert_eq!(find("AV1")["encode"], false);
+        assert_eq!(find("AV1")["decode"], true);
+        assert_eq!(find("AV1")["priority"], 3000);
+        assert_eq!(find("AV1")["payload_type"], rtp::AV1);
+        assert_eq!(find("AV1")["rtx_payload_type"], rtp::AV1_RTX);
     }
 
     /// Plays `seconds` of someone talking without a pause, their packets

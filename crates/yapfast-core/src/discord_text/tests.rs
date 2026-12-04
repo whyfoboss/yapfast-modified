@@ -863,6 +863,67 @@ fn a_window_of_older_messages_shows_in_place_of_the_newest_until_it_reaches_them
 }
 
 #[test]
+fn latest_page_does_not_change_the_window_during_a_jump() {
+    let room = "discord:10:11";
+    for latest_first in [true, false] {
+        let mut open = OpenChannel::new(room).unwrap();
+        open.generation = 1;
+        open.focusing = true;
+        let (done, _) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut channels = Channels {
+            open: Some(open),
+            ..Default::default()
+        };
+        let loads = if latest_first {
+            [Load::Latest, Load::Around(900)]
+        } else {
+            [Load::Around(900), Load::Latest]
+        };
+        for load in loads {
+            let (generation, result) = if load == Load::Latest {
+                (0, shown(page(1050..1100)))
+            } else {
+                (1, shown(page(875..925)))
+            };
+            finished(
+                Done::History {
+                    room: room.into(),
+                    load,
+                    generation,
+                    result: Ok(result),
+                },
+                None,
+                &mut channels,
+                &done,
+                &events,
+            );
+            let open = channels.open.as_ref().unwrap();
+            if open.focusing {
+                assert!(ids(open).is_empty());
+            } else {
+                assert_eq!(ids(open), (875..925).collect::<Vec<_>>());
+            }
+        }
+        let open = channels.open.as_mut().unwrap();
+        assert!(open.detached());
+        open.present();
+        assert_eq!(ids(open), (1050..1100).collect::<Vec<_>>());
+    }
+
+    // A refresh that overlaps the displayed page still stays separate until
+    // the focus resolves. After a failed focus, the fresh page is shown.
+    let mut open = OpenChannel::new(room).unwrap();
+    open.loaded(Load::Latest, shown(page(1049..1099)));
+    open.focusing = true;
+    open.loaded(Load::Latest, shown(page(1050..1100)));
+    assert_eq!(ids(&open), (1049..1099).collect::<Vec<_>>());
+    open.around_failed();
+    assert!(!open.detached());
+    assert_eq!(ids(&open), (1049..1100).collect::<Vec<_>>());
+}
+
+#[test]
 fn pages_for_what_showed_before_are_dropped() {
     let mut channels = Channels::default();
     let mut open = OpenChannel::new("discord:10:11").unwrap();

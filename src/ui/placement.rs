@@ -40,8 +40,13 @@ pub(super) fn place(window: &YapfastWindow, placement: &Placement) {
 /// written once it holds still.
 pub(super) fn moved(adapter: &mut Adapter, window: &YapfastWindow) {
     let native = window.window();
-    // Minimized, Windows puts the window far off screen.
-    if native.is_minimized() {
+    // Minimized, Windows puts the window far off screen; full-screen resizes
+    // must not overwrite the saved desktop size/position/maximized state.
+    if native.is_minimized()
+        || native.is_fullscreen()
+        || adapter.fullscreen.blocks_placement()
+        || window.get_stage_full()
+    {
         return;
     }
     let size = native.size();

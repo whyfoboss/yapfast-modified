@@ -119,12 +119,7 @@ pub(super) struct Tracker {
     /// This gateway session, from READY; a voice state of this account with
     /// another is on another client.
     pub(super) session: Option<String>,
-    /// This account's Nitro, as [`Account::premium_type`].
-    premium: u8,
-    /// Whether this account has two-factor authentication on.
-    mfa: bool,
-    /// Whether it has an email address, as [`Account::has_email`].
-    email: bool,
+    account: Account,
     /// Changed through [`Self::server_mut`], which copies one a snapshot
     /// still shares.
     pub(super) servers: Vec<Arc<Server>>,
@@ -143,6 +138,8 @@ pub(super) struct Tracker {
     calls: HashMap<String, Vec<String>>,
     /// This account's roles, by server id.
     my_roles: HashMap<String, Vec<String>>,
+    /// Servers where this account still has `pending: true` membership screening.
+    my_pending: HashSet<String>,
     pub(super) unreads: Unreads,
     /// DMs and group DMs.
     private: Vec<Private>,
@@ -171,9 +168,7 @@ pub(super) struct Tracker {
     /// Whether the account shares the game it plays, from the settings, and
     /// the game it shows.
     pub(super) show_game: bool,
-    /// Whether Discord lets the account see age-restricted content, and
-    /// whether its settings offer age-restricted commands in DMs.
-    nsfw_allowed: bool,
+    /// Whether its settings offer age-restricted commands in DMs.
     nsfw_commands_in_dms: bool,
     /// User flags from `READY` / `USER_UPDATE` (`user.flags`).
     pub(super) user_flags: u64,
@@ -196,24 +191,15 @@ pub(super) struct Tracker {
     beside: Option<String>,
 }
 
-/// A user's Nitro from their user object, as [`Account::premium_type`].
-fn premium_type(user: &Value) -> u8 {
-    user["premium_type"]
-        .as_u64()
-        .and_then(|premium| u8::try_from(premium).ok())
-        .unwrap_or_default()
-}
-
 impl Tracker {
     pub(super) fn from_ready(me: String, ready: &Value, names: Arc<RwLock<Names>>) -> Self {
+        let mut account = Account::default();
+        account.apply_user_fields(&ready["user"]);
         let mut tracker = Self {
             me,
             persistent_version: 1,
             session: ready["session_id"].as_str().map(str::to_owned),
-            premium: premium_type(&ready["user"]),
-            mfa: ready["user"]["mfa_enabled"].as_bool().unwrap_or_default(),
-            email: ready["user"]["email"].is_string(),
-            nsfw_allowed: ready["user"]["nsfw_allowed"].as_bool().unwrap_or_default(),
+            account,
             nsfw_commands_in_dms: false,
             user_flags: ready["user"]["flags"].as_u64().unwrap_or_default(),
             servers: ready::servers(ready).into_iter().map(Arc::new).collect(),
@@ -224,6 +210,7 @@ impl Tracker {
             voice: HashMap::new(),
             calls: HashMap::new(),
             my_roles: HashMap::new(),
+            my_pending: HashSet::new(),
             unreads: Unreads::from_ready(ready),
             private: Vec::new(),
             presences: HashMap::new(),
@@ -274,6 +261,7 @@ impl Tracker {
         tracker.folders.shrink_to_fit();
         tracker.requests.shrink_to_fit();
         tracker.my_roles.shrink_to_fit();
+        tracker.my_pending.shrink_to_fit();
         tracker.voice.shrink_to_fit();
         tracker.presences.shrink_to_fit();
         tracker
@@ -489,7 +477,7 @@ impl Tracker {
                     self.learn_member(&server.id, member);
                 }
                 self.servers.retain(|known| known.id != server.id);
-                self.servers.push(Arc::new(server));
+                self.servers.insert(0, Arc::new(server));
                 self.sort_servers();
                 self.mark_persistent();
                 true
@@ -625,34 +613,31 @@ impl Tracker {
             // This account's Nitro, name and avatar can change while
             // connected, the last two from its profile editor.
             Event::UserUpdate if data["id"].as_str() == Some(self.me.as_str()) => {
-                let premium = premium_type(data);
                 let shown = |tracker: &Self| {
                     let names = tracker.read_names();
                     (
                         names.user_name(&tracker.me).map(str::to_owned),
+                        names.username(&tracker.me).map(str::to_owned),
                         names.avatar(None, &tracker.me),
                         names.decoration(None, &tracker.me),
                         names.nameplate(None, &tracker.me),
                     )
                 };
                 let before = shown(self);
-                self.learn_user(data);
-                let mfa = data["mfa_enabled"].as_bool().unwrap_or(self.mfa);
-                // Only this account's own USER_UPDATE has `email`, null
-                // for none.
-                let email = data.get("email").map_or(self.email, Value::is_string);
-                let nsfw = data["nsfw_allowed"].as_bool().unwrap_or(self.nsfw_allowed);
+                let account_changed = self.account.apply_user_fields(data);
+                if data.get("global_name").is_some() || data.get("username").is_some() {
+                    let mut user = data.clone();
+                    user["global_name"] = serde_json::json!(self.account.global_name);
+                    if user.get("username").is_none() {
+                        user["username"] = serde_json::json!(before.1);
+                    }
+                    self.learn_user(&user);
+                } else {
+                    self.learn_user(data);
+                }
                 let user_flags = data["flags"].as_u64().unwrap_or(self.user_flags);
-                let changed = premium != self.premium
-                    || mfa != self.mfa
-                    || email != self.email
-                    || nsfw != self.nsfw_allowed
-                    || user_flags != self.user_flags
-                    || shown(self) != before;
-                self.premium = premium;
-                self.mfa = mfa;
-                self.email = email;
-                self.nsfw_allowed = nsfw;
+                let changed =
+                    account_changed || user_flags != self.user_flags || shown(self) != before;
                 self.user_flags = user_flags;
                 if changed {
                     self.mark_persistent();
@@ -672,6 +657,8 @@ impl Tracker {
                 } else {
                     self.servers.retain(|server| server.id != id);
                     self.voice.retain(|(guild, _), _| guild != id);
+                    self.my_roles.remove(id);
+                    self.my_pending.remove(id);
                 }
                 self.mark_persistent();
                 true
@@ -1427,16 +1414,14 @@ impl Tracker {
             .enumerate()
             .map(|(index, id)| (id.as_str(), index))
             .collect();
-        self.servers.sort_by(|a, b| {
-            match (place.get(a.id.as_str()), place.get(b.id.as_str())) {
+        self.servers.sort_by(
+            |a, b| match (place.get(a.id.as_str()), place.get(b.id.as_str())) {
                 (Some(a), Some(b)) => a.cmp(b),
                 (Some(_), None) => std::cmp::Ordering::Greater,
                 (None, Some(_)) => std::cmp::Ordering::Less,
                 (None, None) => b.joined_at.cmp(&a.joined_at),
-            }
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.id.cmp(&b.id))
-        });
+            },
+        );
     }
 
     /// Takes in the channel on screen; returns whether what lists changed,
@@ -1852,6 +1837,13 @@ impl Tracker {
             .or_else(|| member["user"]["id"].as_str());
         if user == Some(self.me.as_str()) {
             self.unreads.learn_own_member(guild, member);
+            if let Some(pending) = member["pending"].as_bool() {
+                if pending {
+                    self.my_pending.insert(guild.to_owned());
+                } else {
+                    self.my_pending.remove(guild);
+                }
+            }
         }
         if user == Some(self.me.as_str())
             && let Some(roles) = member["roles"].as_array()
@@ -1961,6 +1953,7 @@ impl Tracker {
         let now = now_ms();
         for server in &self.servers {
             let roles = self.my_roles.get(&server.id).map_or(&[][..], Vec::as_slice);
+            let pending = self.my_pending.contains(&server.id);
             let timeout = names
                 .timed_out_until(&server.id, &self.me)
                 .filter(|until| *until > now);
@@ -1971,6 +1964,7 @@ impl Tracker {
             let last = last.filter(|last| {
                 Arc::ptr_eq(&last.source, server)
                     && last.listed.marks.roles == roles
+                    && last.listed.marks.pending == pending
                     && last.timeout == timeout
             });
             // What the account may do stays while the server, its roles
@@ -1999,7 +1993,8 @@ impl Tracker {
                         }),
                         None => server.clone(),
                     };
-                    let marks = ServerMarks::new(&server, &self.me, roles, &self.unreads, now);
+                    let marks =
+                        ServerMarks::new(&server, &self.me, roles, pending, &self.unreads, now);
                     MarkedServer {
                         server,
                         marks: Arc::new(marks),
@@ -2028,17 +2023,11 @@ impl Tracker {
             offline_fatal: false,
             persistent_version: self.persistent_version,
             user_id: Some(self.me.clone()),
-            account: names.user_name(&self.me).map(|name| Account {
-                name: name.to_owned(),
-                username: names.username(&self.me).unwrap_or_default().to_owned(),
-                avatar: names.avatar(None, &self.me),
-                decoration: names.decoration(None, &self.me),
-                nameplate: names.nameplate(None, &self.me),
-                premium_type: self.premium,
-                mfa_enabled: self.mfa,
-                has_email: self.email,
-                nsfw_allowed: self.nsfw_allowed,
-                nsfw_commands_in_dms: self.nsfw_commands_in_dms,
+            account: names.user_name(&self.me).map(|_| {
+                let mut account = self.account.clone();
+                account.set_identity(&names, &self.me);
+                account.nsfw_commands_in_dms = self.nsfw_commands_in_dms;
+                account
             }),
             servers,
             folders: self.folders.clone(),
@@ -2074,6 +2063,42 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn account_contacts_and_username_follow_partial_user_updates() {
+        let ready = json!({"user": {
+            "id": "1", "username": "alice", "global_name": "Alice",
+            "email": "alice@example.test", "verified": true, "phone": "+15550100234",
+            "mfa_enabled": true, "sms_mfa_enabled": true, "premium_type": 2
+        }});
+        let mut tracker = Tracker::from_ready("1".into(), &ready, Default::default());
+        let account = tracker.snapshot().account.unwrap();
+        assert_eq!(account.email.as_deref(), Some("alice@example.test"));
+        assert_eq!(account.phone.as_deref(), Some("+15550100234"));
+        assert!(account.email_verified && account.has_email && account.sms_mfa_enabled);
+        let rename = json!({"id": "1", "username": "alice.now"});
+        assert!(tracker.apply(&Event::UserUpdate, &rename));
+        assert!(!tracker.apply(&Event::UserUpdate, &rename));
+        let account = tracker.snapshot().account.unwrap();
+        assert_eq!(account.name, "Alice");
+        assert_eq!(account.username, "alice.now");
+        assert_eq!(account.premium_type, 2);
+        assert!(account.email_verified && account.mfa_enabled);
+
+        assert!(tracker.apply(
+            &Event::UserUpdate,
+            &json!({
+                "id": "1", "global_name": null, "email": "new@example.test", "phone": null
+            })
+        ));
+        let account = tracker.snapshot().account.unwrap();
+        assert_eq!(account.name, "alice.now");
+        assert_eq!(account.email.as_deref(), Some("new@example.test"));
+        assert!(account.has_email && !account.email_verified);
+        assert!(account.phone.is_none() && !account.sms_mfa_enabled);
+        assert!(tracker.apply(&Event::UserUpdate, &json!({"id": "1", "email": null})));
+        assert!(!tracker.snapshot().account.unwrap().has_email);
+    }
 
     #[test]
     fn channel_labels_follow_gateway_updates_and_the_saved_snapshot() {
@@ -2584,6 +2609,17 @@ mod tests {
             order(&tracker),
             ["Echo", "Bravo", "Charlie", "Alpha", "Delta"]
         );
+
+        // Even with equal/missing joined_at, a newly joined server sits above older unordered ones.
+        tracker.apply(
+            &Event::GuildCreate,
+            &guild("60", "Zulu", "2026-05-01T00:00:00+00:00"),
+        );
+        assert_eq!(
+            order(&tracker),
+            ["Zulu", "Echo", "Bravo", "Charlie", "Alpha", "Delta"]
+        );
+        tracker.apply(&Event::GuildDelete, &json!({"id": "60"}));
         tracker.apply(
             &Event::UserSettingsProtoUpdate,
             &json!({"settings": {"type": 1, "proto":
@@ -3164,6 +3200,39 @@ mod tests {
         assert_eq!(server.my_timeout, None);
         assert_eq!(access(server), [ready::Access::Join; 2]);
         assert_eq!(tracker.next_quiet(now), None);
+    }
+
+    #[test]
+    fn tracks_own_pending_membership_across_ready_guild_create_and_member_update() {
+        let ready = json!({
+            "user": {"id": "1"},
+            "guilds": [{"id": "10", "properties": {"name": "Screened"},
+                "roles": [{"id": "10", "permissions": "1024"}],
+                "channels": [{"id": "11", "name": "general", "type": 0, "position": 0}]}],
+            "merged_members": [[{"user_id": "1", "roles": [], "pending": true}]],
+        });
+        let mut tracker = Tracker::from_ready("1".into(), &ready, Default::default());
+        assert!(tracker.snapshot().servers[0].marks.pending);
+
+        tracker.apply(
+            &Event::GuildMemberUpdate,
+            &json!({"guild_id": "10", "user": {"id": "1"}, "roles": [], "pending": false}),
+        );
+        assert!(!tracker.snapshot().servers[0].marks.pending);
+
+        tracker.apply(
+            &Event::GuildCreate,
+            &json!({
+                "id": "20",
+                "properties": {"name": "NewScreened"},
+                "roles": [{"id": "20", "permissions": "1024"}],
+                "channels": [{"id": "21", "name": "rules", "type": 0, "position": 0}],
+                "members": [{"user": {"id": "1"}, "roles": [], "pending": true}],
+            }),
+        );
+        let snap = tracker.snapshot();
+        let new_server = snap.servers.iter().find(|s| s.id == "20").unwrap();
+        assert!(new_server.marks.pending);
     }
 
     #[test]

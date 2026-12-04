@@ -1,7 +1,7 @@
 import { ClientStyle } from "yapfast/style.slint";
 import { ListView, ScrollView } from "scrollview.slint";
 import { Theme, Tip, ReactionHover, Middle, Label, Twemoji, Popup, Looks, ThemeStyle, AnimConfig, MenuSurface, I18n } from "theme.slint";
-import { ActionButton, IconButton, Avatar, Picture, PictureStore, EmojiAnimations, Skeleton, SpoilerCover, MenuItem, TextField, ContextMenu, MenuRow, StyledName, NameStyleRow, ServerTagChip, VolumeSlider, Motion } from "controls.slint";
+import { ActionButton, IconButton, Avatar, Picture, PictureViewport, PictureStore, EmojiAnimations, Skeleton, SpoilerCover, MenuItem, TextField, ContextMenu, MenuRow, StyledName, NameStyleRow, ServerTagChip, VolumeSlider, Motion } from "controls.slint";
 import { FavoriteStar, GifFavorites } from "gifs.slint";
 import { CommandChoice } from "app_commands.slint";
 import { BotSelectBox } from "bot_select.slint";
@@ -749,6 +749,121 @@ export component PollView inherits HorizontalLayout {
     Rectangle { horizontal-stretch: 1; }
 }
 
+/// A Discord game or activity invite card (for example, a Fortnite party invite).
+export struct GameInviteCard {
+    header: string,
+    name: string,
+    status: string,
+    icon-url: string,
+    cover-url: string,
+    active: bool,
+    initial: string,
+    tint: color,
+}
+
+component GameInviteView inherits HorizontalLayout {
+    in property <GameInviteCard> invite;
+    property <string> icon-url: root.invite.icon-url;
+    property <string> cover-url: root.invite.cover-url;
+    property <image> icon-pic: self.icon-url != "" ? PictureStore.picture(self.icon-url, PictureStore.revision) : @image-url("");
+    property <image> cover-pic: self.cover-url != "" ? PictureStore.picture(self.cover-url, PictureStore.revision) : @image-url("");
+    init => {
+        if self.icon-url != "" && self.icon-pic.width == 0 { PictureStore.request(self.icon-url); }
+        if self.cover-url != "" && self.cover-pic.width == 0 { PictureStore.request(self.cover-url); }
+    }
+    changed icon-url => {
+        if self.icon-url != "" && self.icon-pic.width == 0 { PictureStore.request(self.icon-url); }
+    }
+    changed cover-url => {
+        if self.cover-url != "" && self.cover-pic.width == 0 { PictureStore.request(self.cover-url); }
+    }
+    padding-top: 4px;
+    Rectangle {
+        max-width: 432px;
+        horizontal-stretch: 100;
+        border-radius: min(10px, ThemeStyle.card-radius);
+        border-width: 1px;
+        border-color: #ffffff1c;
+        background: @linear-gradient(115deg, #065578 0%, #054463 55%, #03334c 100%);
+        clip: true;
+        accessible-role: groupbox;
+        accessible-label: root.invite.header + ": " + root.invite.name + ", " + root.invite.status;
+        if root.cover-pic.width > 0: Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.cover-pic;
+            image-fit: cover;
+            opacity: 0.24;
+            accessible-role: none;
+        }
+        if root.cover-pic.width > 0: Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: @linear-gradient(90deg, #03334ce0 0%, #054463b8 60%, #03334cc8 100%);
+        }
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            Text {
+                text: root.invite.header;
+                color: #e6f3fa;
+                font-size: 13px;
+                font-weight: 700;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Middle {
+                    Rectangle {
+                        width: 48px;
+                        height: 48px;
+                        border-radius: min(10px, ThemeStyle.card-radius);
+                        background: root.invite.tint;
+                        clip: true;
+                        if root.icon-pic.width > 0: Image {
+                            width: 48px;
+                            height: 48px;
+                            source: root.icon-pic;
+                            image-fit: cover;
+                            accessible-role: none;
+                        }
+                        if root.icon-pic.width == 0: Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: root.invite.initial;
+                            color: #ffffff;
+                            font-size: 20px;
+                            font-weight: 800;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 3px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: root.invite.name;
+                        color: #ffffff;
+                        font-size: 16px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.invite.status;
+                        color: root.invite.active ? #d0eefb : #b7d3e3;
+                        font-size: 13px;
+                        font-weight: 500;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+    Rectangle { horizontal-stretch: 1; }
+}
+
 export struct MessageRow {
     id: string, item: string, author: string, initial: string, tint: color, picture: image, body: string, time: string, short-time: string, own: bool,
     picture-url: string, reply-picture-url: string,
@@ -830,6 +945,8 @@ export struct MessageRow {
     thread-room: string, thread-name: string, thread-detail: string,
     /// The Discord poll it asks.
     poll: PollCard, has-poll: bool,
+    /// A Discord game or activity invite card.
+    game-invite: GameInviteCard, has-game-invite: bool,
     /// An app's answer only this account sees, with "Only you can see this ·
     /// Dismiss message" under it.
     ephemeral: bool,
@@ -1625,6 +1742,7 @@ export component MessageMenu inherits Rectangle {
 // A message's images with previews, laid out as a gallery. Clicking an image
 // opens it large.
 export component MessageGallery inherits HorizontalLayout {
+    in property <PictureViewport> animation-viewport;
     in property <[ImageCell]> images;
     in property <int> gallery-width;
     in property <int> gallery-height;
@@ -1649,7 +1767,7 @@ export component MessageGallery inherits HorizontalLayout {
             // Discord draws a transparent picture straight on the message background.
             background: ClientStyle.enabled && !cell.loading ? transparent : Theme.sunken;
             if cell.loading: Skeleton { width: parent.width; height: parent.height; }
-            if !cell.loading: Picture { still: cell.image; frames: cell.frames; delays: cell.delays; width: parent.width; height: parent.height; image-fit: cover; accessible-role: image; accessible-label: cell.spoiler ? I18n.t("Spoiler", "Спойлер") : cell.description != "" ? cell.description : cell.name; }
+            if !cell.loading: Picture { animation-viewport: root.animation-viewport; animate-picture: !cell.spoiler; still: cell.image; frames: cell.frames; delays: cell.delays; width: parent.width; height: parent.height; image-fit: cover; accessible-role: image; accessible-label: cell.spoiler ? I18n.t("Spoiler", "Спойлер") : cell.description != "" ? cell.description : cell.name; }
             if cell.spoiler: SpoilerCover {}
             cell-touch := TouchArea {
                 mouse-cursor: MouseCursor.pointer;
@@ -1688,6 +1806,7 @@ export component MessageGallery inherits HorizontalLayout {
 // A message's Discord stickers, drawn on their own at their size. A click
 // opens the sticker's card, by the attachment's index.
 export component MessageStickers inherits HorizontalLayout {
+    in property <PictureViewport> animation-viewport;
     in property <[ImageCell]> stickers;
     callback open(int, length, length, length, length);
     padding-top: 4px; spacing: 8px;
@@ -1701,6 +1820,7 @@ export component MessageStickers inherits HorizontalLayout {
                 clicked => { root.open(cell.index, touch.absolute-position.x, touch.absolute-position.y, touch.width, touch.height); }
             }
             Picture {
+                animation-viewport: root.animation-viewport;
                 still: cell.image; frames: cell.frames; delays: cell.delays;
                 width: parent.width; height: parent.height; image-fit: contain;
                 accessible-role: button; accessible-label: I18n.t("Sticker: ", "Стикер: ") + cell.name;
@@ -1855,7 +1975,7 @@ export component ThreadChip inherits HorizontalLayout {
 
 // Discord's tag after a bot's or app's name: white on blurple.
 export component BotTag inherits Rectangle {
-    width: tag-text.preferred-width + 8px; height: 16px; border-radius: 4px;
+    width: tag-text.preferred-width + 8px; height: 16px; border-radius: ThemeStyle.tui-chrome ? 2px : 4px;
     background: #5865f2;
     accessible-role: text; accessible-label: I18n.t("App", "Бот");
     tag-text := Text { text: I18n.t("APP", "БОТ"); color: #ffffff; font-size: 10px; font-weight: 700; letter-spacing: 0.3px; }
@@ -1936,6 +2056,7 @@ export component TextBlocks inherits VerticalLayout {
 
 // Link previews and bot cards, behind a bar of their colour.
 export component EmbedView inherits HorizontalLayout {
+    in property <PictureViewport> animation-viewport;
     in property <EmbedCard> embed;
     /// The message's item, which its pictures open by.
     in property <string> item;
@@ -2012,7 +2133,7 @@ export component EmbedView inherits HorizontalLayout {
                             x: cell.x * 1px; y: cell.y * 1px; width: cell.width * 1px; height: cell.height * 1px;
                             border-radius: 4px; clip: true; background: ClientStyle.enabled && !cell.loading ? transparent : Theme.sunken;
                             if cell.loading: Skeleton { width: parent.width; height: parent.height; }
-                            if !cell.loading: Picture { still: cell.image; frames: cell.frames; delays: cell.delays; width: parent.width; height: parent.height; image-fit: cover; accessible-role: image; accessible-label: cell.spoiler ? I18n.t("Spoiler", "Спойлер") : cell.name; }
+                            if !cell.loading: Picture { animation-viewport: root.animation-viewport; animate-picture: !cell.spoiler; still: cell.image; frames: cell.frames; delays: cell.delays; width: parent.width; height: parent.height; image-fit: cover; accessible-role: image; accessible-label: cell.spoiler ? I18n.t("Spoiler", "Спойлер") : cell.name; }
                             if cell.spoiler: SpoilerCover {}
                             if root.embed.video && !cell.spoiler && !cell.video: Rectangle {
                                 width: 48px; height: 48px; border-radius: 24px; background: #000000b3;
@@ -2098,6 +2219,7 @@ component CardButtonView inherits ActionButton {
 // A Discord message's container of components, or those outside one: text
 // beside a thumbnail or button, galleries, files, gaps, buttons and menus.
 export component CardView inherits HorizontalLayout {
+    in property <PictureViewport> animation-viewport;
     in property <ComponentCard> card;
     /// The message's item, which its pictures open by, and its delivery
     /// state, empty once it's sent.
@@ -2166,6 +2288,7 @@ export component CardView inherits HorizontalLayout {
                     }
                 }
                 if row.kind == CardRowKind.media && row.images.length > 0: MessageGallery {
+                    animation-viewport: root.animation-viewport;
                     images: row.images; gallery-width: row.gallery-width; gallery-height: row.gallery-height;
                     item: root.item; delivery: root.delivery; active-item: root.active-item; preview: root.preview;
                     reveal-attachment(id, index) => { root.reveal-attachment(id, index); }
@@ -2285,7 +2408,7 @@ export component HistoryEdge inherits HorizontalLayout {
         // The shimmer of the skeletons that stand in for other things loading.
         if root.loading: Rectangle {
             width: 120px; height: parent.height;
-            x: Motion.playing ? Math.mod(animation-tick() / 1ms, 1500) / 1500 * (parent.width + self.width) - self.width : -self.width;
+            x: Motion.playing && !Motion.surface-paused ? Math.mod(animation-tick() / 1ms, 1500) / 1500 * (parent.width + self.width) - self.width : -self.width;
             background: @linear-gradient(90deg, Theme.shimmer.with-alpha(0) 0%, Theme.shimmer 50%, Theme.shimmer.with-alpha(0) 100%);
         }
         content := HorizontalLayout {
@@ -2310,15 +2433,28 @@ export component UnreadBar inherits Rectangle {
     /// The divider is above the view, rather than below it.
     in property <bool> above;
     callback jump;
-    width: content.preferred-width; height: 32px; border-radius: 16px;
+    preferred-width: content.preferred-width;
+    width: self.preferred-width;
+    height: ThemeStyle.tui-chrome ? 28px : 32px;
+    border-radius: ThemeStyle.tui-chrome ? 0px : 16px;
     background: touch.has-hover ? Theme.accent-hover : Theme.accent;
-    drop-shadow-blur: 12px; drop-shadow-color: #00000060; drop-shadow-offset-y: 4px;
+    drop-shadow-blur: ThemeStyle.tui-chrome ? 0px : 12px;
+    drop-shadow-color: ThemeStyle.tui-chrome ? transparent : #00000060;
+    drop-shadow-offset-y: ThemeStyle.tui-chrome ? 0px : 4px;
     accessible-role: button;
     accessible-label: root.label + I18n.t(". Jump to the first unread message", ". Перейти к первому непрочитанному");
     accessible-action-default => { root.jump(); }
     content := HorizontalLayout {
-        padding-left: 14px; padding-right: 10px; spacing: 8px;
-        Text { text: root.label; color: Theme.on-accent; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+        padding-left: ThemeStyle.tui-chrome ? 12px : 14px; padding-right: 10px; spacing: 8px;
+        Text {
+            text: root.label; color: Theme.on-accent;
+            font-family: ThemeStyle.font-family;
+            font-size: ThemeStyle.tui-chrome ? 12px : 14px;
+            font-weight: ThemeStyle.tui-chrome ? 500 : 700;
+            letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
+            vertical-alignment: center; overflow: elide;
+            horizontal-stretch: ThemeStyle.tui-chrome ? 1 : 0;
+        }
         Image {
             source: @image-url("icons/chevron-down.svg"); width: 16px; image-fit: contain;
             colorize: Theme.on-accent; transform-rotation: root.above ? 180deg : 0deg;
@@ -2758,6 +2894,7 @@ export component VideoViewer inherits Rectangle {
 // thread and reactions: a timeline row without what scrolls and hovers it,
 // for the conversation's timeline and a thread's beside it.
 export component MessageContent inherits VerticalLayout {
+    in property <PictureViewport> animation-viewport;
     in property <MessageRow> message;
     /// The message the pointer or keyboard is on, whose time shows.
     in property <string> active-item;
@@ -2853,7 +2990,8 @@ export component MessageContent inherits VerticalLayout {
             // further left, into the padding.
             if !message.first && root.active-item == message.item: Text {
                 width: max(40px, self.preferred-width); x: 40px - self.width; y: 4px;
-                text: message.short-time; color: Theme.muted; font-size: 12px; font-weight: 500;
+                text: message.short-time; color: Theme.muted; font-size: 12px; font-weight: ThemeStyle.tui-chrome ? 400 : 500;
+                letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
                 horizontal-alignment: right; overflow: elide;
             }
         }
@@ -2873,7 +3011,7 @@ export component MessageContent inherits VerticalLayout {
                         // Discord quotes "@Name" in the author's role colour, regular weight.
                         text: ClientStyle.enabled ? "@" + message.reply-author : message.reply-author;
                         color: message.reply-has-color ? message.reply-color : Theme.secondary;
-                        font-size: 14px; font-weight: ClientStyle.enabled ? 400 : 700; vertical-alignment: center;
+                        font-size: ThemeStyle.tui-chrome ? 13px : 14px; font-weight: ThemeStyle.tui-chrome ? 500 : ClientStyle.enabled ? 400 : 700; letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px; vertical-alignment: center;
                     }
                     if message.reply-attachment != "": Middle {
                         Image {
@@ -2887,7 +3025,7 @@ export component MessageContent inherits VerticalLayout {
                         }
                     }
                     Text {
-                        text: message.reply-body; font-size: ClientStyle.enabled ? 13px : 14px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                        text: message.reply-body; font-size: ThemeStyle.tui-chrome ? 12.5px : ClientStyle.enabled ? 13px : 14px; letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                         color: reply-touch.has-hover ? Theme.text : ClientStyle.enabled ? Theme.secondary : Theme.muted;
                     }
                 }
@@ -2966,6 +3104,7 @@ export component MessageContent inherits VerticalLayout {
                         // A styled name measures in its own font.
                         font-family: message.name-style[0].family;
                         font-weight: message.name-style[0].family != "" ? message.name-style[0].weight : 500;
+                        letter-spacing: ThemeStyle.tui-chrome && message.name-style.length == 0 ? -0.4px : 0px;
                     }
                     author-name := StyledText {
                         width: parent.width; height: parent.height; visible: !ClientStyle.enabled && message.name-style.length == 0;
@@ -2974,6 +3113,7 @@ export component MessageContent inherits VerticalLayout {
                     if message.name-style.length > 0: StyledName {
                         width: parent.width; height: parent.height;
                         text: message.author; styles: message.name-style; ink: message.has-color ? message.color : Theme.text; font-size: root.message-font-size; font-weight: 500;
+                        letter-spacing: ThemeStyle.tui-chrome ? -0.4px : 0px;
                     }
                     // Underlined while pointed at, as a link is.
                     if author-touch.has-hover: Rectangle {
@@ -2993,7 +3133,7 @@ export component MessageContent inherits VerticalLayout {
                 }
                 if message.tag != "": Middle { ServerTagChip { text: message.tag; badge: message.tag-badge; font-size: root.message-font-size * 0.72; } }
                 if message.bot: Middle { BotTag { } }
-                StyledText { text: message.time-styled; link-color: Theme.link; default-color: Theme.muted; default-font-size: root.message-font-size - (ClientStyle.enabled ? 4px : 3px); max-lines: 1; vertical-alignment: center; }
+                StyledText { text: message.time-styled; link-color: Theme.link; default-color: Theme.muted; default-font-size: ThemeStyle.tui-chrome ? max(12px, root.message-font-size - 2.5px) : root.message-font-size - (ClientStyle.enabled ? 4px : 3px); max-lines: 1; vertical-alignment: center; }
                 Rectangle { horizontal-stretch: 1; }
             }
             // As Discord's client marks a forward, above what it carries.
@@ -3064,6 +3204,7 @@ export component MessageContent inherits VerticalLayout {
             if message.edited && !message.deleted: Text { text: I18n.t("(edited)", "(изменено)"); color: Theme.muted; font-size: 12px; }
             // Fixed-size children sit beside a spacer, so they do not cap the column's width.
             if message.images.length > 0: MessageGallery {
+                animation-viewport: root.animation-viewport;
                 images: message.images; gallery-width: message.gallery-width; gallery-height: message.gallery-height;
                 item: message.item; delivery: message.delivery; active-item: root.active-item; preview: root.preview;
                 reveal-attachment(id, index) => { root.reveal-attachment(id, index); }
@@ -3072,6 +3213,7 @@ export component MessageContent inherits VerticalLayout {
                 media-menu(id, index, video, x, y) => { root.media-menu(id, index, video, x, y); }
             }
             if message.stickers.length > 0: MessageStickers {
+                animation-viewport: root.animation-viewport;
                 stickers: message.stickers;
                 open(index, x, y, width, height) => { root.open-sticker(message.item, index, x, y, width, height); }
             }
@@ -3083,7 +3225,9 @@ export component MessageContent inherits VerticalLayout {
                 text: message.hidden-card; color: Theme.muted; font-size: root.message-font-size * 0.875; font-italic: true; wrap: word-wrap;
             }
             if message.has-poll: PollView { poll: message.poll; item: message.item; emoji-font: root.emoji-font; }
+            if message.has-game-invite: GameInviteView { invite: message.game-invite; }
             for embed in message.embeds: EmbedView {
+                animation-viewport: root.animation-viewport;
                 embed: embed; item: message.item;
                 open-link(link) => { root.open-link(link); }
                 reveal-attachment(id, index) => { root.reveal-attachment(id, index); }
@@ -3091,6 +3235,7 @@ export component MessageContent inherits VerticalLayout {
                 media-menu(id, index, video, x, y) => { root.media-menu(id, index, video, x, y); }
             }
             for card in message.cards: CardView {
+                animation-viewport: root.animation-viewport;
                 card: card; item: message.item; app-id: message.app-id; busy: root.bot-busy-item == message.item; delivery: message.delivery; active-item: root.active-item; preview: root.preview;
                 message-font-size: root.message-font-size;
                 open-link(link) => { root.open-link(link); }

@@ -34,6 +34,10 @@ pub struct ServerMarks {
     /// mentions, from calling on this account.
     pub suppress_everyone: bool,
     pub suppress_roles: bool,
+    /// Whether this account still has to complete the server's membership
+    /// verification screening before talking.
+    #[serde(default)]
+    pub pending: bool,
     /// Each text channel's, each voice channel's, then each thread's, in
     /// the server's order.
     pub channels: Vec<ChannelMarks>,

@@ -6,7 +6,7 @@ component CaptionButton inherits Rectangle {
     in property <string> label;
     in property <bool> close;
     callback clicked;
-    width: 36px;
+    width: ThemeStyle.tui-chrome ? 30px : 36px;
     background: pointer.has-hover || focus.has-focus ? (root.close ? Theme.danger : Theme.hover) : transparent;
     accessible-role: button;
     accessible-label: root.label;
@@ -25,7 +25,7 @@ component CaptionButton inherits Rectangle {
     }
 }
 
-component TrafficDot inherits Rectangle {
+export component TrafficDot inherits Rectangle {
     in property <color> dot-color;
     in property <string> label;
     callback clicked;
@@ -53,7 +53,9 @@ component BarButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> active;
     callback clicked;
-    width: 28px; height: 24px; border-radius: 4px;
+    width: ThemeStyle.tui-chrome ? 22px : 28px;
+    height: ThemeStyle.tui-chrome ? 20px : 24px;
+    border-radius: ThemeStyle.tui-chrome ? 0px : 4px;
     background: !root.enabled ? transparent : root.active ? Theme.overlay.with-alpha(0.12) : pointer.has-hover || focus.has-focus ? Theme.overlay.with-alpha(0.08) : transparent;
     animate background { duration: Theme.quick; }
     transform-scale: Popup.hover-scale(root.enabled && pointer.has-hover);
@@ -70,7 +72,7 @@ component BarButton inherits Rectangle {
         animate width { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
     }
     Image {
-        source: root.icon; width: 16px; height: 16px;
+        source: root.icon; width: ThemeStyle.tui-chrome ? 14px : 16px; height: self.width;
         transform-rotation: Popup.hover-spin(root.enabled && pointer.has-hover, 8deg);
         animate transform-rotation { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
         colorize: !root.enabled ? Theme.faint : root.active || pointer.has-hover ? Theme.text : Theme.secondary;
@@ -118,7 +120,8 @@ export component WindowBar inherits Rectangle {
     callback maximize-window;
     callback close-window;
     height: 32px;
-    background: ThemeStyle.header-style == 1 ? Theme.sunken
+    background: ThemeStyle.tui-chrome ? Theme.edge
+        : ThemeStyle.header-style == 1 ? Theme.sunken
         : ThemeStyle.header-style == 2 ? Theme.raised
         : ThemeStyle.header-style == 3 ? Theme.edge : Theme.rail;
     if ThemeStyle.fluent-elevation: Rectangle {
@@ -140,7 +143,13 @@ export component WindowBar inherits Rectangle {
         }
         double-clicked => { root.maximize-window(); }
     }
-    HorizontalLayout {
+    if ThemeStyle.tui-chrome: Text {
+        x: ThemeStyle.window-pad; y: 0px; height: parent.height;
+        text: "system24"; color: Theme.muted.mix(Theme.text, 0.10);
+        font-family: ThemeStyle.tui-legend-font; font-size: 15px; font-weight: 500;
+        vertical-alignment: center;
+    }
+    if !ThemeStyle.tui-chrome: HorizontalLayout {
         x: (parent.width - self.width) / 2; width: min(label.preferred-width + 26px, parent.width - 460px);
         height: parent.height; spacing: 8px;
         Middle {
@@ -164,7 +173,7 @@ export component WindowBar inherits Rectangle {
             vertical-alignment: center; overflow: elide;
         }
     }
-    HorizontalLayout {
+    if !ThemeStyle.tui-chrome: HorizontalLayout {
         alignment: start; padding-left: ThemeStyle.mac-window-controls ? 12px : 8px; spacing: ThemeStyle.mac-window-controls ? 6px : 4px;
         if ThemeStyle.mac-window-controls: Middle {
             HorizontalLayout {
@@ -181,7 +190,16 @@ export component WindowBar inherits Rectangle {
         alignment: end; spacing: 0px;
         if root.workspace: Middle {
             HorizontalLayout {
-                spacing: 4px; padding-right: 12px;
+                spacing: ThemeStyle.tui-chrome ? 2px : 4px;
+                padding-right: ThemeStyle.tui-chrome ? 8px : 12px;
+                if ThemeStyle.tui-chrome && root.can-go-back: BarButton {
+                    icon: @image-url("../icons/arrow-left.svg"); label: I18n.t("Back", "Назад");
+                    clicked => { root.go-back(); }
+                }
+                if ThemeStyle.tui-chrome && root.can-go-forward: BarButton {
+                    icon: @image-url("../icons/arrow-right.svg"); label: I18n.t("Forward", "Вперёд");
+                    clicked => { root.go-forward(); }
+                }
                 BarButton { icon: @image-url("../icons/inbox.svg"); label: I18n.t("Inbox", "Почта"); active: root.inbox-open; clicked => { root.toggle-inbox(); } }
                 BarButton { icon: @image-url("../icons/help-circle.svg"); label: I18n.t("Help", "Справка"); clicked => { root.open-help(); } }
             }

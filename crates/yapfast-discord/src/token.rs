@@ -476,6 +476,9 @@ fn remove_account_checked(
         store.tokens.remove(user_id);
         store.accounts.retain(|a| a.id != user_id);
         store.active = next;
+        if store.accounts.is_empty() {
+            store.legacy_token = None;
+        }
         crate::cache::forget_account(user_id);
         return Ok((store.accounts.clone(), store.active.clone()));
     }
@@ -521,6 +524,46 @@ pub fn store(token: &str) -> Result<()> {
         return keyring_set(&entry_name, &token);
     }
     keyring_set(ACCOUNT, &token)
+}
+
+/// Replace the credential that this request used, even if the user has
+/// switched accounts. A late response must never recreate a removed login.
+pub(crate) fn store_refreshed(id: Option<&str>, previous: &str, token: &str) -> Result<()> {
+    let token = clean(token)?;
+    if crate::client::test_server().is_some() {
+        let mut store = lock(test_store());
+        let active = store.active.clone();
+        if let Some(known) = id
+            .or(active.as_deref())
+            .and_then(|id| store.tokens.get_mut(id))
+        {
+            if known == previous {
+                *known = token;
+            }
+        } else if store.active.is_none() && store.legacy_token.as_deref() == Some(previous) {
+            store.legacy_token = Some(token);
+        }
+        return Ok(());
+    }
+    let _guard = lock(&INDEX_IO_LOCK);
+    let index = read_index_for_update()?;
+    if let Some(id) = id.or(index.active.as_deref())
+        && index.accounts.iter().any(|account| account.id == id)
+    {
+        let entry = account_entry_name(id)?;
+        match keyring_get(&entry)? {
+            Some(known) if known == previous => return keyring_set(&entry, &token),
+            Some(_) => return Ok(()),
+            None if index.accounts.len() == 1 && index.active.as_deref() == Some(id) => {}
+            None => return Ok(()),
+        }
+    } else if index.active.is_some() {
+        return Ok(());
+    }
+    if keyring_get(ACCOUNT)?.as_deref() == Some(previous) {
+        keyring_set(ACCOUNT, &token)?;
+    }
+    Ok(())
 }
 
 /// Loads the active Discord account's token, migrating an older probe entry
@@ -606,17 +649,13 @@ pub fn clean(token: &str) -> Result<String> {
 mod tests {
     use super::*;
 
-    static TEST_GUARD: Mutex<()> = Mutex::new(());
-
     struct MockGuard {
         _dir: tempfile::TempDir,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     fn setup_mock() -> MockGuard {
-        let _lock = TEST_GUARD
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = lock(&crate::cache::TEST_LOCK);
         let dir = tempfile::tempdir().unwrap();
         keep_in(dir.path().join("discord-accounts.json"));
         crate::cache::keep_in(dir.path().join("discord-account.json"));
@@ -694,6 +733,37 @@ mod tests {
         assert_eq!(active_account().as_deref(), Some("100"));
         assert_eq!(load().unwrap(), "old-alice");
         assert!(load_account("300").is_err());
+    }
+
+    #[test]
+    fn account_token_rotation_keeps_the_owner_and_does_not_restore_removed_credentials() {
+        let _guard = setup_mock();
+        let account = |id: &str, name: &str| SavedAccount {
+            id: id.into(),
+            name: name.into(),
+            username: name.to_lowercase(),
+            avatar: None,
+        };
+        store_linked_account(account("100", "Alice"), "fixture-alice", true).unwrap();
+        store_linked_account(account("200", "Bob"), "fixture-bob", false).unwrap();
+        set_active("200").unwrap();
+
+        store_refreshed(Some("100"), "fixture-alice", "fixture-alice-new").unwrap();
+        store_refreshed(Some("100"), "fixture-alice", "fixture-stale-response").unwrap();
+        assert_eq!(load_account("100").unwrap(), "fixture-alice-new");
+        assert_eq!(load().unwrap(), "fixture-bob");
+        let (accounts, active) = update_account_profile(account("100", "UpdatedAlice")).unwrap();
+        assert_eq!(active.as_deref(), Some("200"));
+        assert!(
+            accounts
+                .iter()
+                .any(|entry| entry.id == "100" && entry.username == "updatedalice")
+        );
+
+        remove_account("100").unwrap();
+        store_refreshed(Some("100"), "fixture-alice-new", "fixture-late-response").unwrap();
+        assert!(load_account("100").is_err());
+        assert_eq!(load().unwrap(), "fixture-bob");
     }
 
     #[test]

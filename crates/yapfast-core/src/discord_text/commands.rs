@@ -88,6 +88,49 @@ pub fn command(
         send_poll(discord, room, poll, events);
         return;
     }
+    if let Command::Discord(DiscordCommand::ViewPicture { room, item, url }) = command {
+        match discord {
+            Ok(discord) => {
+                open_channel::fetch_view_image(discord, done, room, item, 0, Some(url), None);
+            }
+            Err(_) => {
+                let _ = done.send(Done::Image {
+                    room,
+                    item,
+                    index: 0,
+                    picture: Err("Yapfast couldn't download this image from Discord. Try again."),
+                });
+            }
+        }
+        return;
+    }
+    if let Command::Discord(DiscordCommand::SavePicture { room, url, path }) = command {
+        if let Ok(discord) = discord {
+            open_channel::save_attachment(discord, done, room, Some(Arc::from(url)), path);
+        } else {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let _ = done.send(Done::Saved {
+                room,
+                name,
+                result: Err("Could not download the file from Discord. Try again."),
+            });
+        }
+        return;
+    }
+    if let Command::Discord(DiscordCommand::CopyPicture { room, url }) = command {
+        if let Ok(discord) = discord {
+            open_channel::copy_attachment(discord, done, room, Some(url), None);
+        } else {
+            let _ = done.send(Done::Copied {
+                room,
+                picture: Err("Yapfast couldn't copy this picture. Save it instead."),
+            });
+        }
+        return;
+    }
     if let Command::Discord(DiscordCommand::DismissEphemeral { room, item }) = &command {
         if let (Ok(discord), Some(channel)) = (discord, channels.shown_mut(room))
             && channel.dismiss(item)
@@ -451,7 +494,11 @@ pub fn command(
             None => {
                 let _ = events.send(Event::RoomError {
                     room: room.clone(),
-                    message: "Yapfast couldn't find that message.".into(),
+                    message: crate::clock::tr(
+                        "Yapfast couldn't find that message.",
+                        "Сообщение не найдено.",
+                    )
+                    .into(),
                 });
                 let _ = events.send(Event::HistoryLoaded {
                     room,
@@ -619,7 +666,7 @@ pub fn finished(
                 Load::Around(_) => Direction::Around,
             };
             let history = match (result, channel) {
-                // Asked for before what shows was replaced; it's dropped.
+                // Drop old window pages. The latest page still updates the present cache.
                 (_, Some(channel)) if load != Load::Latest && generation != channel.generation => {
                     None
                 }
@@ -643,7 +690,7 @@ pub fn finished(
                             Load::Later => channel.loading_later = false,
                             // What showed shows on.
                             Load::Around(_) => {
-                                channel.focusing = false;
+                                channel.around_failed();
                                 changed = true;
                             }
                         }
@@ -766,12 +813,24 @@ pub fn live(
         ));
         return;
     }
-    if let Ok(Live::MfaRequired { id, methods }) = &event {
+    if let Ok(Live::MfaRequired {
+        id,
+        methods,
+        account_request,
+    }) = &event
+    {
         let methods = methods
             .iter()
             .map(|&method| super::server_settings::method(method))
             .collect();
-        let _ = events.send(Event::MfaRequired { id: *id, methods });
+        let _ = events.send(match account_request {
+            Some(request) => Event::AccountMfaRequired {
+                request: *request,
+                id: *id,
+                methods,
+            },
+            None => Event::MfaRequired { id: *id, methods },
+        });
         return;
     }
     if let Ok(Live::ServerSettings { guild, settings }) = &event {

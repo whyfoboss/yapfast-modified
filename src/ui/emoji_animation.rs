@@ -5,8 +5,8 @@
 //! cannot be decoded while drawing without stalling the frame. The rows a
 //! refresh builds name the animated emoji on screen instead, and those go to
 //! the front of the queue while a worker elsewhere decodes them at the size
-//! jumbo text draws. This module is only the bookkeeping around that, with no
-//! thread, no timer and no window, so it is tested on its own.
+//! jumbo text draws. Only animations in the current view are registered with
+//! the renderer and keep its clock running.
 
 use super::*;
 
@@ -20,9 +20,9 @@ const DEFAULT_DELAY: u32 = 100;
 /// The images share the pixel buffers the decoder filled, so Slint and the
 /// renderer draw rather than copy them, and the bytes counted here are what
 /// they cost whoever holds them.
-pub(super) struct Frames {
-    images: Vec<slint::Image>,
-    delays: Vec<u32>,
+struct Frames {
+    animation: Rc<i_slint_core::yapfast_emoji::Animation>,
+    delay: Option<u32>,
     bytes: usize,
 }
 
@@ -32,10 +32,7 @@ impl Frames {
     ///
     /// A frame the delays do not reach takes the last delay given, so every
     /// image has one and the clock walks the frames one by one.
-    pub(super) fn new(
-        frames: Vec<slint::SharedPixelBuffer<slint::Rgba8Pixel>>,
-        delays: &[u32],
-    ) -> Self {
+    fn new(frames: Vec<slint::SharedPixelBuffer<slint::Rgba8Pixel>>, delays: &[u32]) -> Self {
         let bytes: usize = frames.iter().map(|frame| frame.as_bytes().len()).sum();
         let images: Vec<slint::Image> = frames.into_iter().map(slint::Image::from_rgba8).collect();
         let delays: Vec<u32> = (0..images.len())
@@ -47,26 +44,19 @@ impl Frames {
                     .unwrap_or(DEFAULT_DELAY)
             })
             .collect();
+        let animated = images.len() > 1;
+        let animation = Rc::new(i_slint_core::yapfast_emoji::Animation::new(images, &delays));
+        let delay = animated.then(|| animation.shortest_delay());
         Self {
-            images,
-            delays,
+            animation,
+            delay,
             bytes,
         }
     }
 
     /// What the frames cost, as the pixels they are made of.
-    pub(super) fn bytes(&self) -> usize {
+    fn bytes(&self) -> usize {
         self.bytes
-    }
-
-    /// The frames themselves, in the order they play.
-    pub(super) fn images(&self) -> &[slint::Image] {
-        &self.images
-    }
-
-    /// How long each frame shows, in milliseconds and in the same order.
-    pub(super) fn delays(&self) -> &[u32] {
-        &self.delays
     }
 }
 
@@ -157,8 +147,9 @@ pub(super) struct Cache {
 
 /// One emoji's frames, and when they last showed.
 struct Kept {
-    frames: Rc<Frames>,
+    frames: Frames,
     glyph: Option<char>,
+    registered: bool,
     shown: u64,
 }
 
@@ -177,31 +168,43 @@ impl Cache {
 
     /// Keeps frames that just arrived, shown from now on. Frames for a key
     /// already here replace them, which is what a new frame size amounts to.
-    pub(super) fn insert(&mut self, key: String, glyph: Option<char>, frames: Rc<Frames>) {
+    fn insert(&mut self, key: String, glyph: Option<char>, frames: Frames) {
         self.shown += 1;
         let shown = self.shown;
         self.bytes += frames.bytes();
         self.stills.remove(&key);
         let replaced = self.entries.insert(
-            key,
+            key.clone(),
             Kept {
                 frames,
                 glyph,
+                registered: false,
                 shown,
             },
         );
         if let Some(replaced) = replaced {
+            if replaced.registered {
+                i_slint_core::yapfast_emoji::remove(&key);
+            }
             self.bytes -= replaced.frames.bytes();
         }
     }
 
     /// The frames kept for `key`, if any, from now the last thing shown.
-    pub(super) fn get(&mut self, key: &str) -> Option<Rc<Frames>> {
+    fn get(&mut self, key: &str, glyph: Option<char>) -> Option<&Frames> {
         self.shown += 1;
         let shown = self.shown;
         let kept = self.entries.get_mut(key)?;
         kept.shown = shown;
-        Some(kept.frames.clone())
+        if let Some(glyph) = glyph
+            && kept.glyph != Some(glyph)
+        {
+            kept.glyph = Some(glyph);
+            if kept.registered {
+                i_slint_core::yapfast_emoji::set_glyph(key, glyph);
+            }
+        }
+        Some(&kept.frames)
     }
 
     /// Pins what a refresh just showed, so eviction never takes it.
@@ -232,7 +235,9 @@ impl Cache {
             if let Some(taken) = self.entries.remove(&key) {
                 // The renderer owns the same pixels through its registry.
                 // Dropping our cache entry alone does not release any frames.
-                i_slint_core::yapfast_emoji::remove(&key);
+                if taken.registered {
+                    i_slint_core::yapfast_emoji::remove(&key);
+                }
                 self.bytes -= taken.frames.bytes();
             }
         }
@@ -281,22 +286,50 @@ impl Cache {
     /// Drops all decoded emoji frames from both this cache and the renderer's
     /// registry while leaving failure markers intact.
     pub(super) fn clear_entries(&mut self) {
-        for key in self.entries.keys() {
-            i_slint_core::yapfast_emoji::remove(key);
-        }
+        self.unregister_all();
         self.entries.clear();
         self.entries.shrink_to_fit();
         self.pinned.clear();
         self.pinned.shrink_to_fit();
         self.bytes = 0;
     }
+
+    /// Cached frames can outlive the rows that draw them.
+    fn register_visible(&mut self, picker: &HashSet<String>) -> Option<u32> {
+        let mut delay = None::<u32>;
+        for (key, kept) in &mut self.entries {
+            let visible = self.pinned.contains(key) || picker.contains(key);
+            if visible != kept.registered {
+                if visible {
+                    i_slint_core::yapfast_emoji::insert(
+                        key,
+                        kept.glyph,
+                        kept.frames.animation.clone(),
+                    );
+                } else {
+                    i_slint_core::yapfast_emoji::remove(key);
+                }
+                kept.registered = visible;
+            }
+            if visible && let Some(next) = kept.frames.delay {
+                delay = Some(delay.map_or(next, |previous| previous.min(next)));
+            }
+        }
+        delay
+    }
+
+    fn unregister_all(&self) {
+        for (key, kept) in &self.entries {
+            if kept.registered {
+                i_slint_core::yapfast_emoji::remove(key);
+            }
+        }
+    }
 }
 
 impl Drop for Cache {
     fn drop(&mut self) {
-        for key in self.entries.keys() {
-            i_slint_core::yapfast_emoji::remove(key);
-        }
+        self.unregister_all();
     }
 }
 
@@ -330,8 +363,8 @@ pub(super) struct Animations {
     /// Moves the clock while anything plays; stopped otherwise, so a window
     /// with no animated emoji on screen has no wakeups.
     timer: slint::Timer,
-    /// How often the clock moves, for the fastest animation on screen.
-    interval: u64,
+    /// The shortest delay of the animations currently on screen.
+    visible_delay: Option<u32>,
 }
 
 impl Animations {
@@ -346,7 +379,7 @@ impl Animations {
             decoded,
             side: 48,
             timer: slint::Timer::default(),
-            interval: 0,
+            visible_delay: None,
         }
     }
 
@@ -360,12 +393,7 @@ impl Animations {
         let mut keys: Vec<String> = Vec::new();
         let mut wanted: Vec<(String, Option<char>, String)> = Vec::new();
         for (key, glyph, address) in shown {
-            // The font may have been made after the frames were kept, or made
-            // again since, so run of text that draws this emoji is named here.
-            if let Some(glyph) = glyph {
-                i_slint_core::yapfast_emoji::set_glyph(&key, glyph);
-            }
-            if self.cache.get(&key).is_some()
+            if self.cache.get(&key, glyph).is_some()
                 || self.cache.is_still(&key)
                 || self.decoding.contains(&key)
             {
@@ -391,6 +419,7 @@ impl Animations {
             });
         }
         self.prune_waiting();
+        self.visible_delay = self.cache.register_visible(&self.picker);
     }
 
     /// Wants frames for emoji shown somewhere that pins nothing, such as the
@@ -404,7 +433,7 @@ impl Animations {
         self.picker.clear();
         for (key, glyph, address) in shown {
             self.picker.insert(key.clone());
-            if self.cache.get(&key).is_some()
+            if self.cache.get(&key, glyph).is_some()
                 || self.cache.is_still(&key)
                 || self.decoding.contains(&key)
                 || !pictures.contains_key(&address)
@@ -418,6 +447,7 @@ impl Animations {
             });
         }
         self.prune_waiting();
+        self.visible_delay = self.cache.register_visible(&self.picker);
     }
 
     /// Queued work and late results belong only to messages or to the
@@ -440,6 +470,7 @@ impl Animations {
         self.picker.clear();
         self.prune_waiting();
         self.cache.evict_to(0);
+        self.visible_delay = self.cache.register_visible(&self.picker);
     }
 
     /// Stops playback timers and drops decoded animation frames during low-memory mode.
@@ -448,7 +479,7 @@ impl Animations {
         self.picker.clear();
         self.cache.clear_entries();
         self.timer.stop();
-        self.interval = 0;
+        self.visible_delay = None;
     }
 
     /// Starts decoding what is wanted, within the budget of work in flight.
@@ -477,6 +508,7 @@ impl Animations {
     /// Keeps the frames that arrived, and gives the registry each emoji's
     /// animation, so text and the picker draw them from now on.
     pub(super) fn drain(&mut self) {
+        let mut registered_changed = false;
         while let Ok(decoded) = self.decoded.try_recv() {
             self.decoding.remove(&decoded.key);
             if !self.cache.pinned.contains(&decoded.key) && !self.picker.contains(&decoded.key) {
@@ -495,14 +527,13 @@ impl Animations {
                 bytes[..count].copy_from_slice(&frame[..count]);
                 buffers.push(buffer);
             }
-            let frames = Rc::new(Frames::new(buffers, &decoded.delays));
-            let animation = Rc::new(i_slint_core::yapfast_emoji::Animation::new(
-                frames.images().to_vec(),
-                frames.delays(),
-            ));
-            i_slint_core::yapfast_emoji::insert(&decoded.key, decoded.glyph, animation);
+            let frames = Frames::new(buffers, &decoded.delays);
             self.cache.insert(decoded.key, decoded.glyph, frames);
             self.cache.evict();
+            registered_changed = true;
+        }
+        if registered_changed {
+            self.visible_delay = self.cache.register_visible(&self.picker);
         }
     }
 
@@ -510,15 +541,8 @@ impl Animations {
     /// draws what shows a frame again. Called each tick and each refresh, so a
     /// decode that finishes is seen at once rather than at the next change.
     pub(super) fn run(&mut self, window: &YapfastWindow, pictures: &HashMap<String, Arc<Picture>>) {
-        self.start(pictures);
         self.drain();
-        if self.decoding.is_empty()
-            && self.queue.len() == 0
-            && (!i_slint_core::yapfast_emoji::playing() || i_slint_core::yapfast_emoji::is_empty())
-        {
-            self.timer.stop();
-            self.interval = 0;
-        }
+        self.start(pictures);
         // Only a frame that changed, or one that came or went, draws again:
         // the clock ticks faster than most frames change, and each draw walks
         // the whole window.
@@ -530,9 +554,19 @@ impl Animations {
         }
     }
 
+    fn timer_interval(&self, playing: bool, high_fps: bool) -> Option<Duration> {
+        let minimum = if high_fps { 16 } else { 33 };
+        let decoding = !self.decoding.is_empty() || self.queue.len() > 0;
+        let delay = if decoding {
+            minimum
+        } else {
+            self.visible_delay.filter(|_| playing)?.max(minimum)
+        };
+        Some(Duration::from_millis(u64::from(delay)))
+    }
+
     /// Sets whether the clock may move, and starts or stops the timer: it runs
-    /// while frames are decoding/queued or while playback is active and emoji
-    /// are registered.
+    /// while frames are decoding/queued or while a visible animation plays.
     pub(super) fn sync(
         &mut self,
         window: &YapfastWindow,
@@ -541,33 +575,23 @@ impl Animations {
     ) {
         i_slint_core::yapfast_emoji::set_playing(playing);
         self.side = frame_side(window.window().scale_factor());
-        let waiting = !self.decoding.is_empty()
-            || self.queue.len() > 0
-            || (playing && !i_slint_core::yapfast_emoji::is_empty());
-        if !waiting {
-            self.timer.stop();
-            self.interval = 0;
-            return;
-        }
-        // Respect opt-in High-FPS cadence while keeping normal playback lightweight.
         let high_fps = window.global::<AnimConfig>().get_high_fps();
-        let delay = i_slint_core::yapfast_emoji::shortest_delay().unwrap_or(30);
-        let interval = u64::from(delay.clamp(if high_fps { 10 } else { 33 }, 50));
-        if self.timer.running() && self.interval == interval {
+        let Some(interval) = self.timer_interval(playing, high_fps) else {
+            self.timer.stop();
+            return;
+        };
+        if self.timer.running() {
+            if self.timer.interval() != interval {
+                self.timer.set_interval(interval);
+            }
             return;
         }
-        self.interval = interval;
-        let (weak, clock) = (
-            window.as_weak(),
-            Rc::new(Cell::new(std::time::Instant::now())),
-        );
-        self.timer.start(
-            slint::TimerMode::Repeated,
-            std::time::Duration::from_millis(interval),
-            move || {
+        let weak = window.as_weak();
+        let mut clock = std::time::Instant::now();
+        self.timer
+            .start(slint::TimerMode::Repeated, interval, move || {
                 let now = std::time::Instant::now();
-                let delta = now.saturating_duration_since(clock.replace(now));
-                i_slint_core::yapfast_emoji::advance(delta);
+                let delta = now.saturating_duration_since(std::mem::replace(&mut clock, now));
                 let (Some(adapter), Some(window)) = (adapter.upgrade(), weak.upgrade()) else {
                     return;
                 };
@@ -575,9 +599,20 @@ impl Animations {
                 let Adapter {
                     app, animations, ..
                 } = &mut *adapter;
+                let playing = i_slint_core::yapfast_emoji::playing();
+                if playing && animations.visible_delay.is_some() {
+                    i_slint_core::yapfast_emoji::advance(delta);
+                }
                 animations.run(&window, &app.state.pictures);
-            },
-        );
+                let high_fps = window.global::<AnimConfig>().get_high_fps();
+                if let Some(interval) = animations.timer_interval(playing, high_fps) {
+                    if animations.timer.interval() != interval {
+                        animations.timer.set_interval(interval);
+                    }
+                } else {
+                    animations.timer.stop();
+                }
+            });
     }
 }
 
@@ -668,9 +703,9 @@ mod tests {
 
     /// One emoji's frames: `count` pictures of 2 by 2 pixels, 16 bytes each,
     /// small enough that a test fills a budget of its own choosing.
-    fn small(count: usize) -> Rc<Frames> {
+    fn small(count: usize) -> Frames {
         let delays = vec![40; count];
-        Rc::new(Frames::new((0..count).map(|_| frame(2)).collect(), &delays))
+        Frames::new((0..count).map(|_| frame(2)).collect(), &delays)
     }
 
     fn job(key: &str, address: &str) -> Job {
@@ -719,8 +754,8 @@ mod tests {
         }
         assert_eq!(cache.bytes(), 48, "three frames of 2 by 2 pixels");
         // Showing a and c again leaves b the one not shown for longest.
-        assert!(cache.get("a").is_some());
-        assert!(cache.get("c").is_some());
+        assert!(cache.get("a", None).is_some());
+        assert!(cache.get("c", None).is_some());
         cache.evict_to(32);
         assert!(!cache.contains("b"), "shown longest ago");
         assert!(cache.contains("a") && cache.contains("c"));
@@ -736,13 +771,10 @@ mod tests {
         let mut cache = Cache::new();
         let key = "eviction-releases-registry:1";
         let frames = small(1);
-        let animation = Rc::new(i_slint_core::yapfast_emoji::Animation::new(
-            frames.images().to_vec(),
-            frames.delays(),
-        ));
-        let retained = Rc::downgrade(&animation);
-        i_slint_core::yapfast_emoji::insert(key, Some('\u{10ffe2}'), animation);
+        let retained = Rc::downgrade(&frames.animation);
         cache.insert(key.into(), Some('\u{10ffe2}'), frames);
+        cache.register_visible(&HashSet::from([key.to_owned()]));
+        assert!(i_slint_core::yapfast_emoji::frame_of_glyph('\u{10ffe2}').is_some());
         cache.evict_to(0);
         let still_retained = retained.upgrade().is_some();
         // Clean up even on the broken implementation, before asserting.
@@ -1021,7 +1053,7 @@ mod tests {
         assert_eq!(cache.bytes(), 48);
         cache.insert("a".to_owned(), Some('a'), small(1));
         assert_eq!(cache.bytes(), 16, "replaced rather than added");
-        assert!(cache.get("a").is_some());
+        assert!(cache.get("a", None).is_some());
         assert_eq!(cache.bytes(), 16, "showing costs nothing");
         assert_eq!(cache.glyph("a"), Some('a'));
         assert_eq!(cache.glyph("gone"), None);
@@ -1042,12 +1074,13 @@ mod tests {
     #[test]
     fn every_image_has_a_delay_to_show_for() {
         let frames = Frames::new(vec![frame(2), frame(2), frame(2)], &[40, 60]);
-        assert_eq!(frames.images().len(), 3);
-        assert_eq!(frames.delays(), &[40, 60, 60], "the last delay repeats");
+        assert_eq!(frames.animation.ends(), 160, "the last delay repeats");
+        assert_eq!(frames.delay, Some(40));
         let nothing = Frames::new(vec![frame(2)], &[]);
-        assert_eq!(nothing.delays(), &[DEFAULT_DELAY]);
+        assert_eq!(nothing.animation.ends(), DEFAULT_DELAY);
+        assert_eq!(nothing.delay, None, "a single frame never needs ticking");
         let more = Frames::new(vec![frame(2)], &[40, 60]);
-        assert_eq!(more.delays(), &[40], "a frame there is not, is not kept");
+        assert_eq!(more.animation.ends(), 40, "extra delays are ignored");
     }
 
     #[test]
@@ -1063,15 +1096,9 @@ mod tests {
         .unwrap();
 
         let key = "idle-timer-pause:1";
-        let frames = small(2);
-        let animation = Rc::new(i_slint_core::yapfast_emoji::Animation::new(
-            frames.images().to_vec(),
-            frames.delays(),
-        ));
-        i_slint_core::yapfast_emoji::insert(key, None, animation);
-
         let mut animations = Animations::new();
-        animations.cache.insert(key.to_owned(), None, frames);
+        animations.cache.insert(key.to_owned(), None, small(2));
+        animations.show([(key.into(), None, "test.gif".into())], &HashMap::new());
         animations.sync(&window, true, Rc::downgrade(&adapter));
         assert!(
             animations.timer.running(),
@@ -1091,5 +1118,65 @@ mod tests {
         assert!(!animations.timer.running());
         assert_eq!(animations.cache.bytes(), 0);
         assert!(i_slint_core::yapfast_emoji::is_empty());
+    }
+
+    #[test]
+    fn leaving_visible_emoji_stops_the_timer_with_frames_cached() {
+        i_slint_backend_testing::init_no_event_loop();
+        let directory = tempfile::tempdir().unwrap();
+        let window = YapfastWindow::new().unwrap();
+        let adapter = Adapter::new(
+            Arc::new(BackgroundRuntime::new().unwrap()),
+            directory.path().into(),
+            &window,
+        )
+        .unwrap();
+
+        let visible = "leaving-visible:1";
+        let fast = "previous-channel:2";
+        let global = window.global::<EmojiAnimations>();
+        window.global::<AnimConfig>().set_high_fps(true);
+        {
+            let mut state = adapter.borrow_mut();
+            state
+                .animations
+                .cache
+                .insert(visible.into(), None, small(2));
+            state.animations.cache.insert(
+                fast.into(),
+                None,
+                Frames::new(vec![frame(2), frame(2)], &[10, 10]),
+            );
+            state.animations.show(
+                [(visible.into(), None, "visible.gif".into())],
+                &HashMap::new(),
+            );
+            state.animations.run(&window, &HashMap::new());
+            state
+                .animations
+                .sync(&window, true, Rc::downgrade(&adapter));
+            assert!(state.animations.timer.running());
+            assert_eq!(state.animations.timer.interval(), Duration::from_millis(40));
+            assert!(i_slint_core::yapfast_emoji::frame_of_key(visible).is_some());
+            assert!(i_slint_core::yapfast_emoji::frame_of_key(fast).is_none());
+
+            assert!(!window.get_bar_reactions_shown());
+            assert!(!window.get_menu_open());
+            assert!(!window.get_soundboard_open());
+            state.show_emoji_animations(&window);
+            assert_eq!(state.animations.cache.bytes(), 64);
+            assert!(state.animations.cache.contains(visible));
+            assert!(!state.animations.timer.running());
+        }
+        let revision = global.get_revision();
+        let clock = i_slint_core::yapfast_emoji::elapsed();
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+        assert_eq!(i_slint_core::yapfast_emoji::elapsed(), clock);
+        assert_eq!(
+            global.get_revision(),
+            revision,
+            "no frame requested a redraw"
+        );
+        assert!(i_slint_core::yapfast_emoji::frame_of_key(visible).is_none());
     }
 }

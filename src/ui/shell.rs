@@ -111,11 +111,10 @@ impl Shell {
             return;
         }
         if let Some(window) = self.window.borrow_mut().take() {
-            self.adapter.borrow_mut().detach();
+            self.adapter.borrow_mut().detach(&window);
             drop(window);
         }
         tracing::info!("started in the tray");
-        slint::Timer::single_shot(Duration::from_millis(500), release_memory);
     }
 
     /// Shows the first window, which started hidden for a tray there wasn't.
@@ -202,8 +201,6 @@ impl Shell {
             return;
         }
         self.drop_window();
-        // Slint lets go of the window's last pieces as the event loop goes on.
-        slint::Timer::single_shot(Duration::from_millis(500), release_memory);
     }
 
     /// Drops the window, its component, models' views and renderer, keeping
@@ -218,11 +215,10 @@ impl Shell {
         });
         let mut adapter = self.adapter.borrow_mut();
         placement::moved(&mut adapter, &window);
-        adapter.visibility.stop_timers();
         if let Some(sharing) = adapter.app.state.voice.sharing.as_ref() {
             sharing.frames.set_preview_visible(false);
         }
-        adapter.detach();
+        adapter.detach(&window);
         drop(adapter);
         window.window().purge_caches();
         crate::icon::detach_window_icons(&window);
@@ -236,7 +232,6 @@ impl Shell {
         FOCUSED.set(false);
         super::SURFACE_PAUSED.set(false);
         i_slint_renderer_skia::yapfast_let_go_of_caches();
-        slint::Timer::single_shot(Duration::from_millis(500), release_memory);
         tracing::info!(released = weak.upgrade().is_none(), "window closed");
     }
 
@@ -309,7 +304,8 @@ impl Shell {
     fn make(self: &Rc<Self>) -> Result<YapfastWindow, slint::PlatformError> {
         let window = yapfast::window()?;
         let view = self.view.borrow_mut().take();
-        let adapter = self.adapter.borrow();
+        let mut adapter = self.adapter.borrow_mut();
+        adapter.visibility.stop_timers();
         title_bar::show(&window, adapter.layout.system_title_bar);
         if let Some(placement) = &adapter.layout.window {
             placement::place(&window, placement);
@@ -437,7 +433,10 @@ fn chosen(choice: Choice) {
 impl Adapter {
     /// The window closed: what only it used stops with it. The models stay, so
     /// the next window shows them without building them again.
-    pub(super) fn detach(&mut self) {
+    pub(super) fn detach(&mut self, window: &YapfastWindow) {
+        self.visibility.stop_timers();
+        self.clear_presented_frames(window);
+        self.media_cover_source = None;
         crate::keybinds::pause(false);
         self.meter = None;
         #[cfg(feature = "discord")]
@@ -454,6 +453,11 @@ impl Adapter {
             self.pictures.shrink_to_fit();
         }
         self.window = slint::Weak::default();
+        #[cfg(windows)]
+        self.visibility
+            .schedule_memory_release(&self.runtime, super::visibility::MINIMIZED_DEBOUNCE);
+        #[cfg(not(windows))]
+        slint::Timer::single_shot(Duration::from_millis(500), || release_memory(|| true));
     }
 
     /// Rings for a DM call that rings this account, except in Do Not Disturb,
@@ -475,6 +479,17 @@ impl Adapter {
         }
     }
 
+    /// Updates only the native taskbar unread badge without mutating Slint
+    /// properties (safe while the window surface is paused/occluded).
+    pub(super) fn show_taskbar_badge(&self, window: &YapfastWindow) {
+        let badge_count = if self.layout.taskbar_unread_badge.unwrap_or(true) {
+            unread_badge_count(&self.app.state.rooms)
+        } else {
+            0
+        };
+        crate::icon::set_unread_badge(window, badge_count);
+    }
+
     /// The window's title, counting the mentions waiting, as a browser
     /// tab's does; every message in a DM counts as one.
     pub(super) fn show_title(&self, window: &YapfastWindow) {
@@ -487,12 +502,7 @@ impl Adapter {
         if window.get_window_title() != title.as_str() {
             window.set_window_title(title.into());
         }
-        let badge_count = if self.layout.taskbar_unread_badge.unwrap_or(true) {
-            unread_badge_count(&self.app.state.rooms)
-        } else {
-            0
-        };
-        crate::icon::set_unread_badge(window, badge_count);
+        self.show_taskbar_badge(window);
     }
 
     /// The tray icon's unread dot, for a mention or an unread DM as Discord
@@ -537,10 +547,13 @@ pub(super) fn unread_badge_count(rooms: &[std::sync::Arc<yapfast_core::chat::Cha
 /// for reuse until trimmed. On Windows `trim()` runs `HeapOptimizeResources`
 /// and `SetProcessWorkingSetSize` trims pages the window used without blocking
 /// on a synchronous `HeapCompact`.
-pub(super) fn release_memory() {
+pub(super) fn release_memory(still_hidden: impl Fn() -> bool) {
+    if !still_hidden() {
+        return;
+    }
     trim();
     #[cfg(windows)]
-    {
+    if still_hidden() {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
         // SAFETY: acts on this process's own working set; -1 asks Windows to
         // trim unneeded pages.

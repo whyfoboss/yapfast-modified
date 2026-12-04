@@ -210,6 +210,47 @@ impl GatewayGrace {
     }
 }
 
+/// Adaptive cooldown for outgoing `POST /streams/{key}/preview` uploads so
+/// HTTP 429 or transient errors back off smoothly without spamming retries.
+#[derive(Debug, Default)]
+pub(crate) struct PreviewBackoff {
+    blocked_until: Option<std::time::Instant>,
+    delay: Duration,
+}
+
+impl PreviewBackoff {
+    pub(crate) fn can_upload(&self, now: std::time::Instant) -> bool {
+        self.blocked_until.is_none_or(|until| now >= until)
+    }
+
+    pub(crate) fn note_ok(&mut self) {
+        self.blocked_until = None;
+        self.delay = Duration::ZERO;
+    }
+
+    pub(crate) fn note_error(&mut self, now: std::time::Instant, retry_after: Option<Duration>) {
+        let next = match retry_after {
+            Some(wait) => {
+                let escalated = if self.delay.is_zero() {
+                    Duration::from_secs(15)
+                } else {
+                    (self.delay * 2).min(Duration::from_secs(300))
+                };
+                wait.max(escalated).min(Duration::from_secs(300))
+            }
+            None => {
+                if self.delay.is_zero() {
+                    Duration::from_secs(30)
+                } else {
+                    (self.delay * 2).min(Duration::from_secs(120))
+                }
+            }
+        };
+        self.delay = next;
+        self.blocked_until = Some(now + next);
+    }
+}
+
 /// Going live: the worker capturing the screen, then the stream Discord
 /// started for it.
 struct Share {
@@ -221,6 +262,7 @@ struct Share {
     reconnect: ReconnectBudget,
     /// Uploading the stream's latest preview.
     preview: Option<tokio::task::JoinHandle<()>>,
+    preview_backoff: Arc<std::sync::Mutex<PreviewBackoff>>,
 }
 
 impl Share {
@@ -249,6 +291,7 @@ impl Share {
             key: None,
             reconnect: ReconnectBudget::default(),
             preview: None,
+            preview_backoff: Arc::new(std::sync::Mutex::new(PreviewBackoff::default())),
         })
     }
 
@@ -258,32 +301,49 @@ impl Share {
             .next_delay(std::time::Instant::now(), &BACKOFF_SECS)
     }
 
-    /// Uploads a preview of the stream, in place of one still uploading.
-    /// A failed upload is tried again a minute later, as Discord's client
-    /// does, up to three times.
+    /// Uploads a preview of the stream, in place of one still uploading,
+    /// respecting the privacy toggle and adaptive 429 backoff.
     fn show_preview(&mut self, discord: &Discord, thumbnail: String) {
+        if stream_worker::hide_stream_preview() {
+            if let Some(older) = self.preview.take() {
+                older.abort();
+            }
+            return;
+        }
         let Some(key) = self.key.clone() else { return };
+        let allowed = self
+            .preview_backoff
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .can_upload(std::time::Instant::now());
+        if !allowed {
+            return;
+        }
         if let Some(older) = self.preview.take() {
             older.abort();
         }
         let discord = discord.clone();
+        let backoff = self.preview_backoff.clone();
         self.preview = Some(tokio::spawn(async move {
-            for attempt in 1..=3 {
-                if attempt > 1 {
-                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            match discord.stream_preview(&key, &thumbnail).await {
+                Ok(()) => {
+                    backoff
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .note_ok();
+                    tracing::debug!("uploaded the stream's preview");
                 }
-                match discord.stream_preview(&key, &thumbnail).await {
-                    Ok(()) => {
-                        tracing::debug!("uploaded the stream's preview");
-                        return;
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            error = format!("{error:#}"),
-                            attempt,
-                            "could not upload the stream's preview"
-                        )
-                    }
+                Err(error) => {
+                    let wait = yapfast_discord::api::rate_limit_wait(&error);
+                    backoff
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .note_error(std::time::Instant::now(), wait);
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        rate_limited = wait.is_some(),
+                        "could not upload the stream's preview"
+                    );
                 }
             }
         }));
@@ -731,7 +791,7 @@ pub(crate) async fn call(
     let microphone_thread = discord_audio::MicrophoneThread::default();
     let mut filming: Option<Filming> = None;
     let mut opening: Opening = None;
-    let mut cameras = Cameras::start(call.video_frames(), call.video_keyframe_requester());
+    let mut cameras = Cameras::start(&call);
     let mut share: Option<Share> = None;
     let mut starting: Starting = None;
     let mut watches: Vec<Watch> = Vec::new();
@@ -975,6 +1035,9 @@ pub(crate) async fn call(
                         Some(Command::Mute(true)) => {
                             capture = None;
                             state.muted = true;
+                            if state.deafened {
+                                state.muted_before_deafen = true;
+                            }
                         }
                         Some(Command::Mute(false)) => {
                             // Unmuting while deafened means wanting to talk, which needs hearing too.
@@ -982,6 +1045,7 @@ pub(crate) async fn call(
                                 state.deafened = false;
                                 hearing.set_deafened(false);
                             }
+                            state.muted_before_deafen = false;
                             match open_discord_microphone(state, &reverse, &microphone, &track, &microphone_thread) {
                                 Ok(opened) => {
                                     capture = Some(opened);
@@ -998,10 +1062,42 @@ pub(crate) async fn call(
                             if deafened {
                                 capture = None;
                             }
-                            apply_deafen_command(state, &hearing, deafened);
+                            let should_unmute = apply_deafen_command(state, &hearing, deafened);
+                            if should_unmute {
+                                match open_discord_microphone(state, &reverse, &microphone, &track, &microphone_thread) {
+                                    Ok(opened) => {
+                                        capture = Some(opened);
+                                        state.muted = false;
+                                        state.error = None;
+                                    }
+                                    Err(error) => {
+                                        state.muted = true;
+                                        state.report_error(Some(error.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                        Some(Command::DeafenOnJoin { muted_before }) => {
+                            capture = None;
+                            state.muted_before_deafen = muted_before;
+                            state.fake_deafen = false;
+                            state.muted = true;
+                            state.deafened = true;
+                            hearing.set_deafened(true);
                         }
                         Some(Command::FakeDeafen(enabled)) => {
                             apply_fake_deafen_command(state, &hearing, enabled);
+                        }
+                        Some(Command::HideStreamPreview(hide)) => {
+                            stream_worker::set_hide_stream_preview(hide);
+                            if let Some(going) = share.as_mut() {
+                                if hide
+                                    && let Some(task) = going.preview.take()
+                                {
+                                    task.abort();
+                                }
+                                let _ = going.worker.hide_preview(hide);
+                            }
                         }
                         Some(Command::Devices) => { let _ = devices(state); }
                         Some(Command::Microphone(id)) => {
@@ -1622,6 +1718,15 @@ pub(crate) async fn call(
                             tracing::info!("joined voice on another client; ending the call here");
                             break;
                         }
+                        // Moderator kicked this session from the voice channel (channel_id: null).
+                        Live::VoiceDisconnected { guild: left }
+                            if left == guild && rejoining_voice.is_none() =>
+                        {
+                            tracing::info!(
+                                "disconnected from voice channel by server; ending the call immediately"
+                            );
+                            break;
+                        }
                         Live::GatewayResumed => {
                             tracing::info!("Discord gateway resumed during voice call");
                             let mut resumed_any = false;
@@ -1918,10 +2023,7 @@ pub(crate) async fn call(
                                     }
                                 }
                             }
-                            cameras = Cameras::start(
-                                next_call.video_frames(),
-                                next_call.video_keyframe_requester(),
-                            );
+                            cameras = Cameras::start(&next_call);
                             link = next_call.stats();
                             *shared_stats
                                 .write()
@@ -2338,19 +2440,30 @@ fn send_self_state(discord: &Discord, guild: &str, channel: &str, state: &State)
     discord.set_self(guild, channel, mute, deaf, video);
 }
 
-pub(crate) fn apply_deafen_command(state: &mut State, hearing: &Hearing, deafened: bool) {
+pub(crate) fn apply_deafen_command(state: &mut State, hearing: &Hearing, deafened: bool) -> bool {
     if deafened {
+        if !state.deafened {
+            state.muted_before_deafen = state.muted;
+        }
         state.fake_deafen = false;
         state.muted = true;
+        state.deafened = true;
+        hearing.set_deafened(true);
+        false
+    } else {
+        let should_unmute = state.deafened && !state.muted_before_deafen;
+        state.deafened = false;
+        state.muted_before_deafen = false;
+        hearing.set_deafened(false);
+        should_unmute
     }
-    state.deafened = deafened;
-    hearing.set_deafened(deafened);
 }
 
 pub(crate) fn apply_fake_deafen_command(state: &mut State, hearing: &Hearing, enabled: bool) {
     state.fake_deafen = enabled;
     if enabled && state.deafened {
         state.deafened = false;
+        state.muted_before_deafen = false;
         hearing.set_deafened(false);
     }
 }

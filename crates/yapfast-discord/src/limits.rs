@@ -124,6 +124,10 @@ impl Refusals {
         self.lock().1 = true;
     }
 
+    pub fn login_refreshed(&self) {
+        self.lock().1 = false;
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, (Window, bool)> {
         self.inner
             .lock()
@@ -343,6 +347,8 @@ pub fn route(method: &Method, path: &str) -> String {
             segment
         } else if previous == "reactions" {
             ":emoji"
+        } else if previous == "streams" {
+            ":stream"
         } else if segment.bytes().all(|byte| byte.is_ascii_digit()) {
             ":id"
         } else {
@@ -393,6 +399,14 @@ mod tests {
         assert_eq!(
             route(&Method::POST, "/api/v9/reporting/message"),
             "POST /reporting/message"
+        );
+        assert_eq!(
+            route(&Method::GET, "/api/v9/streams/guild:1:2:3/preview"),
+            "GET /streams/:stream/preview"
+        );
+        assert_eq!(
+            route(&Method::POST, "/streams/call:2:3/preview"),
+            "POST /streams/:stream/preview"
         );
     }
 

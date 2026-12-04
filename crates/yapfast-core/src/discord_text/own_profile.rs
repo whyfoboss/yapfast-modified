@@ -37,6 +37,23 @@ pub(super) fn command(
     };
     let events = events.clone();
     match command {
+        DiscordCommand::EditAccount { id, operation } => {
+            let Ok(discord) = discord else {
+                let _ = events.send(Event::AccountEdited {
+                    id,
+                    result: Err(yapfast_discord::account::AccountError {
+                        message: discord.err().unwrap_or(NOT_DISCORD).into(),
+                        captcha: false,
+                    }),
+                });
+                return None;
+            };
+            let discord = discord.clone();
+            tokio::spawn(async move {
+                let result = discord.account_operation_for(operation, id).await;
+                let _ = events.send(Event::AccountEdited { id, result });
+            });
+        }
         DiscordCommand::OwnProfile { server } => {
             let guild = guild(server.as_deref());
             let (Ok(discord), Some(guild)) = (discord, guild) else {

@@ -44,6 +44,8 @@ pub struct Activity {
     pub state: Option<Box<str>>,
     /// How many are in their party, and how many it holds.
     pub party: Option<(u64, u64)>,
+    /// Discord party identifier used to match live game invites.
+    pub party_id: Option<Box<str>>,
     pub application_id: Option<Box<str>>,
     /// When it started and when it ends, in Unix milliseconds.
     pub start: Option<u64>,
@@ -315,6 +317,11 @@ pub(crate) fn activity(activity: &Value) -> Option<Activity> {
     let party = activity["party"]["size"]
         .as_array()
         .and_then(|size| Some((size.first()?.as_u64()?, size.get(1)?.as_u64()?)));
+    let party_id = activity["party"]["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(Box::from);
     Some(Activity {
         kind,
         name,
@@ -325,6 +332,7 @@ pub(crate) fn activity(activity: &Value) -> Option<Activity> {
             text("state")
         },
         party,
+        party_id,
         start: time(&timestamps["start"]),
         end: time(&timestamps["end"]),
         // A game Discord detected has no pictures, but its icon.

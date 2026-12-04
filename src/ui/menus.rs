@@ -85,6 +85,42 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
     if let Some(server) = id.strip_prefix(EVENTS) {
         return events(adapter, server);
     }
+    if !person && let Some(folder) = adapter.layout.local_folders.iter().find(|f| f.id == id) {
+        let icons = &adapter.icons;
+        let state = &adapter.app.state;
+        let has_unread = !state.preview
+            && state
+                .servers
+                .iter()
+                .filter(|server| folder.servers.iter().any(|sid| sid == &server.id))
+                .any(|server| {
+                    server.channels.iter().any(|channel| {
+                        state.rooms.iter().any(|room| {
+                            room.id == *channel && (room.unread > 0 || room.mentions > 0)
+                        })
+                    })
+                });
+        let mut rows = Vec::new();
+        if has_unread {
+            rows.push(MenuRow {
+                id: "local-folder-read".into(),
+                text: super::i18n::tr("Mark as read", "Отметить прочитанным").into(),
+                icon: icons.read.clone(),
+                plain: true,
+                ..Default::default()
+            });
+        }
+        rows.push(MenuRow {
+            id: "local-folder-ungroup".into(),
+            text: super::i18n::tr("Ungroup folder", "Расформировать папку").into(),
+            icon: icons.cancel.clone(),
+            separated: !rows.is_empty(),
+            plain: true,
+            ..Default::default()
+        });
+        let submenus = vec![Vec::new(); rows.len()];
+        return (rows, submenus);
+    }
     let icons = &adapter.icons;
     let app = &adapter.app;
     let state = &app.state;
@@ -1056,6 +1092,34 @@ pub(super) fn choose(
     }
     // A checkbox shows its new state at once, as the menu stays open.
     let ticked = toggle(window, id);
+    if !person && id == "local-folder-read" {
+        let server_ids: Vec<String> = adapter
+            .layout
+            .local_folders
+            .iter()
+            .find(|folder| folder.id == target)
+            .map(|folder| folder.servers.clone())
+            .unwrap_or_default();
+        for server_id in server_ids {
+            adapter.action(window, Action::MarkRead(server_id));
+        }
+        return;
+    }
+    if !person && id == "local-folder-ungroup" {
+        let Adapter { app, layout, .. } = &mut *adapter;
+        if super::refresh::ungroup_local_folder(
+            &app.state,
+            &mut layout.server_rail_order,
+            &mut layout.local_folders,
+            &mut layout.open_folders,
+            &target,
+        ) {
+            adapter.layout.write(&adapter.root);
+            adapter.sidebar = None;
+            adapter.show_sidebar(window);
+        }
+        return;
+    }
     // Someone's menu in a voice channel acts on them in its server.
     let in_voice = voice_target(&target).map(|(room, user)| (room.to_owned(), user.to_owned()));
     let target = match &in_voice {

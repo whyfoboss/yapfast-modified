@@ -1,7 +1,7 @@
 import { DmHeading } from "yapfast/dm-heading.slint";
 import { ClientStyle } from "yapfast/style.slint";
 import { ListView, ScrollView } from "scrollview.slint";
-import { Theme, ThemeStyle, TuiHeaderBar, AnimConfig, Tip, Middle, Label, Popup, Looks, I18n } from "theme.slint";
+import { Theme, ThemeStyle, AnimConfig, Tip, Middle, Label, FocusRing, Popup, Looks, I18n } from "theme.slint";
 import { Avatar, Nameplate, PictureStore, StatusText, StyledName, NameStyleRow, VoiceSpot, ServerTagChip } from "controls.slint";
 import { DiscordBadge } from "discord.slint";
 import { PersonRow, LivePill } from "voice.slint";
@@ -117,6 +117,29 @@ component CallBubble inherits Rectangle {
     }
 }
 
+component RailBadge inherits Rectangle {
+    in property <string> label;
+    width: max(16px, ceil(label-text.preferred-width / 1px) * 1px + 8px) + 6px;
+    height: 22px;
+    border-radius: self.height / 2;
+    background: ThemeStyle.rail-cards ? Theme.sidebar : Theme.rail;
+    Rectangle {
+        x: 3px; y: 3px;
+        width: parent.width - 6px;
+        height: parent.height - 6px;
+        border-radius: self.height / 2;
+        background: Theme.danger;
+        label-text := Text {
+            x: 0px; y: 0px;
+            width: parent.width; height: parent.height;
+            text: root.label; color: Theme.on-danger;
+            font-family: ThemeStyle.tui-chrome ? "Atkinson Hyperlegible Next" : "Inter Variable";
+            font-size: 11px; font-weight: 800;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+}
+
 // A server or the DM home: a circle that becomes a squircle, with a pill at the rail edge.
 export component RailItem inherits Rectangle {
     in property <string> label;
@@ -149,6 +172,9 @@ export component RailItem inherits Rectangle {
     /// Marks a Discord server.
     in property <bool> discord;
     in property <bool> reorderable;
+    in property <bool> pinned: false;
+    /// A dragged server is hovering directly over this server to form a folder.
+    in property <bool> folder-target: false;
     property <bool> dragging;
     callback drag-start(length, length, image);
     callback drag-move(length, length);
@@ -166,42 +192,57 @@ export component RailItem inherits Rectangle {
     forward-focus: focus;
     property <bool> lit: root.selected || pointer.has-hover;
     Rectangle {
-        x: 0px; y: (parent.height - self.height) / 2; width: 4px;
+        x: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
+        y: (parent.height - self.height) / 2; width: ThemeStyle.tui-chrome ? 3px : 4px;
         height: root.selected ? 40px : pointer.has-hover ? 20px : root.unread ? 8px : 0px;
-        border-top-right-radius: 4px; border-bottom-right-radius: 4px;
+        border-top-right-radius: ThemeStyle.tui-chrome ? 0px : 4px;
+        border-bottom-right-radius: self.border-top-right-radius;
         background: Theme.text;
         animate height { duration: 200ms; easing: ease-out; }
     }
     // A picture only changes shape when lit, as in Discord.
     tile := Rectangle {
-        x: root.tile-left + Popup.hover-shift(pointer.has-hover) * 0.5;
+        x: root.tile-left + Popup.hover-server-shift(pointer.has-hover) * 0.5;
         y: (parent.height - self.height) / 2 + Popup.hover-lift(pointer.has-hover);
         width: root.tile-size; height: root.tile-size;
         border-radius: ThemeStyle.button-style == 0 && ThemeStyle.nav-indicator-style == 0 && ThemeStyle.panel-gap == 0px
             ? (ClientStyle.enabled ? 12px : root.lit ? 16px : 24px)
             : ThemeStyle.server-tile-radius == 0px ? 0px
             : root.lit ? max(6px, ThemeStyle.server-tile-radius - 4px) : ThemeStyle.server-tile-radius;
-        background: root.lit && root.shown-picture.width == 0 ? Theme.accent
+        background: root.folder-target
+            ? (ThemeStyle.folder-surface != transparent ? ThemeStyle.folder-surface : Theme.accent.with-alpha(0.24))
+            : root.lit && root.shown-picture.width == 0 ? Theme.accent
             : ThemeStyle.rail-cards ? Theme.field : Theme.raised;
-        border-width: ThemeStyle.server-accent-ring && root.lit ? 2px : ThemeStyle.server-tile-border ? 1px : 0px;
-        border-color: (ThemeStyle.server-accent-ring && root.lit) || (ThemeStyle.server-tile-border && root.lit) ? Theme.accent : Theme.outline;
+        border-width: root.folder-target ? 2px : ThemeStyle.server-accent-ring && root.lit ? 2px : ThemeStyle.server-tile-border ? 1px : 0px;
+        border-color: root.folder-target || (ThemeStyle.server-accent-ring && root.lit) || (ThemeStyle.server-tile-border && root.lit) ? Theme.accent : Theme.outline;
         transform-scale: Popup.hover-scale(pointer.has-hover);
-        animate x, y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+        animate x { duration: pointer.has-hover ? Popup.nudge-enter : Popup.nudge-exit; easing: ease-out-expo; }
+        animate y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
         animate transform-scale { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: AnimConfig.hover-style == 5 ? ease-out-back : AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo; }
         animate border-radius, background { duration: Theme.quick; easing: ease-out; }
         clip: true;
-        if root.shown-picture.width > 0: Image {
-            source: root.shown-picture; width: root.tile-size; height: root.tile-size; image-fit: cover;
-        }
-        if root.icon.width > 0: Image {
-            source: root.icon; width: root.icon-size; height: root.icon-size;
-            colorize: root.lit ? Theme.on-accent : root.icon-color;
-            transform-rotation: Popup.hover-spin(pointer.has-hover, 8deg);
-            animate transform-rotation { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
-        }
-        if root.icon.width == 0 && root.shown-picture.width == 0: Text {
-            text: root.initial; font-size: ClientStyle.enabled ? 16px : 17px; font-weight: ClientStyle.enabled ? 500 : 700;
-            color: root.lit ? Theme.on-accent : Theme.text;
+        Rectangle {
+            x: root.folder-target ? (ClientStyle.enabled ? 4px : 6px) : 0px;
+            y: self.x;
+            width: root.folder-target ? (ClientStyle.enabled ? 19px : 16px) : root.tile-size;
+            height: self.width;
+            border-radius: root.folder-target ? (ThemeStyle.tui-chrome ? 0px : 5px) : 0px;
+            background: root.folder-target && root.shown-picture.width == 0 && root.icon.width == 0 ? Theme.raised : transparent;
+            clip: true;
+            animate x, y, width, height, border-radius { duration: 140ms; easing: ease-out; }
+            if root.shown-picture.width > 0: Image {
+                source: root.shown-picture; width: parent.width; height: parent.height; image-fit: cover;
+            }
+            if root.icon.width > 0: Image {
+                source: root.icon; width: root.icon-size; height: root.icon-size;
+                colorize: root.lit ? Theme.on-accent : root.icon-color;
+                transform-rotation: Popup.hover-spin(pointer.has-hover, 8deg);
+                animate transform-rotation { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
+            }
+            if root.icon.width == 0 && root.shown-picture.width == 0: Text {
+                text: root.initial; font-size: root.folder-target ? 9px : ClientStyle.enabled ? 16px : 17px; font-weight: ClientStyle.enabled ? 500 : 700;
+                color: root.lit && !root.folder-target ? Theme.on-accent : Theme.text;
+            }
         }
         if Popup.hover-accent-sweep(true) && !ThemeStyle.server-tile-border && !ThemeStyle.server-accent-ring: Rectangle {
             x: (parent.width - self.width) / 2; y: parent.height - 2px; height: 2px;
@@ -216,6 +257,15 @@ export component RailItem inherits Rectangle {
             border-color: Theme.text;
         }
     }
+    if root.folder-target: Rectangle {
+        x: root.tile-left - 6px;
+        y: (parent.height - self.height) / 2;
+        width: 12px; height: 12px;
+        border-radius: 6px;
+        background: Theme.accent;
+        border-width: 1.5px;
+        border-color: ThemeStyle.rail-cards ? Theme.sidebar : Theme.rail;
+    }
     // Discord's logo on its blurple, at the top left on a ring of the rail's
     // colour so it reads as a tag.
     if root.discord: DiscordBadge {
@@ -224,15 +274,9 @@ export component RailItem inherits Rectangle {
     }
     if root.call: CallBubble { x: root.tile-left + root.tile-size + 3px - self.width; y: (parent.height - root.tile-size) / 2 - 3px; }
     // The mention count, on a ring of the rail's colour.
-    if root.badge != "": Rectangle {
+    if root.badge != "": RailBadge {
         x: root.tile-left + root.tile-size + 4px - self.width; y: (parent.height + root.tile-size) / 2 + 4px - self.height;
-        width: max(16px, badge-text.preferred-width + 8px) + 6px; height: 16px + 6px; border-radius: self.height / 2;
-        background: ThemeStyle.rail-cards ? Theme.sidebar : Theme.rail;
-        Rectangle {
-            width: parent.width - 6px; height: parent.height - 6px; border-radius: self.height / 2;
-            background: Theme.danger;
-            badge-text := Text { text: root.badge; color: Theme.on-danger; font-size: 12px; font-weight: 700; }
-        }
+        label: root.badge;
     }
     focus := FocusScope {
         key-pressed(event) => {
@@ -247,6 +291,7 @@ export component RailItem inherits Rectangle {
         }
         pointer := TouchArea {
             mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
+            scroll-event(event) => { root.pinned ? accept : reject }
             clicked => { if !root.dragging { root.clicked(); } }
             moved => {
                 if self.pressed && root.reorderable && !root.dragging && (abs(self.mouse-y - self.pressed-y) > 4px || abs(self.mouse-x - self.pressed-x) > 4px) {
@@ -301,6 +346,8 @@ component FolderItem inherits Rectangle {
     in property <string> badge;
     /// In a call in one of its servers, shown at the top right while closed.
     in property <bool> call;
+    /// A dragged server is hovering directly over this folder to join it.
+    in property <bool> folder-target: false;
     property <bool> dragging;
     callback drag-start;
     callback drag-move(length, length);
@@ -318,29 +365,37 @@ component FolderItem inherits Rectangle {
     accessible-action-expand => { root.clicked(); }
     forward-focus: focus;
     Rectangle {
-        x: 0px; y: (parent.height - self.height) / 2; width: 4px;
+        x: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
+        y: (parent.height - self.height) / 2; width: ThemeStyle.tui-chrome ? 3px : 4px;
         height: root.open ? 0px : root.selected ? 40px : pointer.has-hover ? 20px : root.unread ? 8px : 0px;
-        border-top-right-radius: 4px; border-bottom-right-radius: 4px;
+        border-top-right-radius: ThemeStyle.tui-chrome ? 0px : 4px;
+        border-bottom-right-radius: self.border-top-right-radius;
         background: Theme.text;
         animate height { duration: 200ms; easing: ease-out; }
     }
     tile := Rectangle {
-        x: root.tile-left + Popup.hover-shift(pointer.has-hover) * 0.5;
+        x: root.tile-left + Popup.hover-server-shift(pointer.has-hover) * 0.5;
         y: (parent.height - self.height) / 2 + Popup.hover-lift(pointer.has-hover);
         width: root.tile-size; height: root.tile-size;
         transform-scale: Popup.hover-scale(pointer.has-hover);
-        animate x, y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+        animate x { duration: pointer.has-hover ? Popup.nudge-enter : Popup.nudge-exit; easing: ease-out-expo; }
+        animate y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
         animate transform-scale { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: AnimConfig.hover-style == 5 ? ease-out-back : AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo; }
         border-radius: ThemeStyle.server-tile-radius == 0px ? 0px
             : ThemeStyle.button-style == 0 && ThemeStyle.nav-indicator-style == 0 && ThemeStyle.panel-gap == 0px ? ClientStyle.folder-radius
             : min(ClientStyle.folder-radius, ThemeStyle.server-tile-radius + 2px);
         property <color> custom-folder-bg: Theme.dark ? ThemeStyle.folder-surface : Theme.raised;
-        background: ThemeStyle.folder-surface != transparent
-            ? (pointer.has-hover ? (Theme.dark ? self.custom-folder-bg.brighter(0.15) : self.custom-folder-bg.darker(0.06)) : root.open ? transparent : self.custom-folder-bg)
-            : root.open ? transparent : root.tint.with-alpha(pointer.has-hover ? 0.55 : 0.4);
+        background: ThemeStyle.tui-chrome
+            ? (root.open && !root.folder-target ? transparent : pointer.has-hover || root.folder-target ? (Theme.dark ? self.custom-folder-bg.brighter(0.18) : Theme.hover) : self.custom-folder-bg)
+            : ThemeStyle.folder-surface != transparent
+            ? (pointer.has-hover || root.folder-target ? (Theme.dark ? self.custom-folder-bg.brighter(0.15) : self.custom-folder-bg.darker(0.06)) : root.open ? transparent : self.custom-folder-bg)
+            : root.open && !root.folder-target ? transparent : root.tint.with-alpha(pointer.has-hover || root.folder-target ? 0.55 : 0.4);
+        border-width: root.folder-target ? 2px : 0px;
+        border-color: Theme.accent;
         animate background { duration: 160ms; easing: ease-out; }
         if root.open: Image {
-            source: @image-url("icons/folder.svg"); width: 24px; height: 24px; colorize: root.tint;
+            source: @image-url("icons/folder.svg"); width: 24px; height: 24px;
+            colorize: ThemeStyle.tui-chrome && pointer.has-hover ? Theme.text : root.tint;
             transform-rotation: Popup.hover-spin(pointer.has-hover, 8deg);
             animate transform-rotation { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
         }
@@ -353,17 +408,29 @@ component FolderItem inherits Rectangle {
         if !root.open: Rectangle {
             for server[index] in root.servers: Avatar {
                 x: (ClientStyle.enabled ? 4px : 6px) + Math.mod(index, 2) * (ClientStyle.enabled ? 21px : 20px); y: (ClientStyle.enabled ? 4px : 6px) + floor(index / 2) * (ClientStyle.enabled ? 21px : 20px);
-                size: ClientStyle.enabled ? 19px : 16px; corner: ClientStyle.enabled ? 4px : -1px;
-                corner-tl: ClientStyle.enabled && index == 0 ? 13px : -1px; corner-tr: ClientStyle.enabled && index == 1 ? 13px : -1px;
-                corner-bl: ClientStyle.enabled && index == 2 ? 13px : -1px; corner-br: ClientStyle.enabled && index == 3 ? 13px : -1px;
+                size: ClientStyle.enabled ? 19px : 16px;
+                corner: ThemeStyle.tui-chrome ? 0px : ClientStyle.enabled ? 4px : -1px;
+                corner-tl: !ThemeStyle.tui-chrome && ClientStyle.enabled && index == 0 ? 13px : -1px;
+                corner-tr: !ThemeStyle.tui-chrome && ClientStyle.enabled && index == 1 ? 13px : -1px;
+                corner-bl: !ThemeStyle.tui-chrome && ClientStyle.enabled && index == 2 ? 13px : -1px;
+                corner-br: !ThemeStyle.tui-chrome && ClientStyle.enabled && index == 3 ? 13px : -1px;
                 initial: server.initial; picture-url: server.picture-url; tint: Theme.raised;
             }
         }
         Rectangle {
-            width: root.tile-size; height: root.tile-size; border-radius: ClientStyle.folder-radius;
+            width: root.tile-size; height: root.tile-size; border-radius: tile.border-radius;
             border-width: focus.has-focus ? 2px : 0px;
             border-color: Theme.text;
         }
+    }
+    if root.folder-target: Rectangle {
+        x: root.tile-left - 6px;
+        y: (parent.height - self.height) / 2;
+        width: 12px; height: 12px;
+        border-radius: 6px;
+        background: Theme.accent;
+        border-width: 1.5px;
+        border-color: ThemeStyle.rail-cards ? Theme.sidebar : Theme.rail;
     }
     // Its servers are Discord's, so it carries Discord's mark as they do.
     if !root.open: DiscordBadge {
@@ -371,15 +438,9 @@ component FolderItem inherits Rectangle {
         size: 16px; ring: ThemeStyle.rail-cards ? Theme.sidebar : Theme.rail;
     }
     if root.call && !root.open: CallBubble { x: root.tile-left + root.tile-size + 3px - self.width; y: (parent.height - root.tile-size) / 2 - 3px; }
-    if root.badge != "" && !root.open: Rectangle {
+    if root.badge != "" && !root.open: RailBadge {
         x: root.tile-left + root.tile-size + 4px - self.width; y: (parent.height + root.tile-size) / 2 + 4px - self.height;
-        width: max(16px, badge-text.preferred-width + 8px) + 6px; height: 16px + 6px; border-radius: self.height / 2;
-        background: ThemeStyle.rail-cards ? Theme.sidebar : Theme.rail;
-        Rectangle {
-            width: parent.width - 6px; height: parent.height - 6px; border-radius: self.height / 2;
-            background: Theme.danger;
-            badge-text := Text { text: root.badge; color: Theme.on-danger; font-size: 12px; font-weight: 700; }
-        }
+        label: root.badge;
     }
     focus := FocusScope {
         key-pressed(event) => {
@@ -434,34 +495,36 @@ component FolderItem inherits Rectangle {
 export component StatusDot inherits Rectangle {
     in property <string> presence;
     in property <color> ring;
+    in property <bool> round: false;
+    private property <bool> square: ThemeStyle.tui-chrome && !root.round;
     property <bool> mobile: root.presence == "mobile";
     property <bool> online: root.presence == "online" || root.mobile || root.presence == "idle" || root.presence == "dnd";
-    width: 16px; height: 16px; border-radius: 8px;
+    width: 16px; height: 16px; border-radius: root.square ? 0px : self.width / 2;
     background: root.mobile ? transparent : root.ring;
     accessible-role: image;
     accessible-label: root.presence == "dnd" ? I18n.t("Do not disturb", "Не беспокоить") : root.presence == "idle" ? I18n.t("Idle", "Не активен") : root.presence == "online" ? I18n.t("Online", "В сети") : root.mobile ? I18n.t("Online on mobile", "В сети с телефона") : I18n.t("Offline", "Не в сети");
     // Idle is Discord's yellow whatever the accent is, and its moon a size larger.
     if !root.mobile: Rectangle {
-        width: root.presence == "idle" ? 12px : 10px; height: self.width; border-radius: self.width / 2;
+        width: root.presence == "idle" && !root.square ? 12px : 10px; height: self.width; border-radius: root.square ? 0px : self.width / 2;
         background: root.presence == "dnd" ? #f23f43 : root.presence == "idle" ? #f0b232 : root.presence == "online" ? Theme.live : Theme.faint;
     }
     if !root.online: Rectangle {
-        width: 4px; height: 4px; border-radius: 2px; background: root.ring;
+        width: 4px; height: 4px; border-radius: root.square ? 0px : 2px; background: root.ring;
     }
-    if root.presence == "idle": Rectangle {
+    if root.presence == "idle" && !root.square: Rectangle {
         x: 1px; y: 1px; width: 7px; height: 7px; border-radius: 3.5px; background: root.ring;
     }
     if root.presence == "dnd": Rectangle {
-        width: 6px; height: 2px; border-radius: 1px; background: root.ring;
+        width: 6px; height: 2px; border-radius: root.square ? 0px : 1px; background: root.ring;
     }
     // The phone keeps the dot's ring and bottom edge, and stands taller.
     if root.mobile: Rectangle {
         y: root.height - self.height; height: root.height + 5px;
-        border-radius: 4px; background: root.ring;
+        border-radius: root.square ? 1px : 4px; background: root.ring;
         Rectangle {
-            width: 10px; height: 15px; border-radius: 2px; background: Theme.live;
-            Rectangle { x: 2px; y: 2px; width: 6px; height: 9px; border-radius: 1px; background: root.ring; }
-            Rectangle { x: 4px; y: 12px; width: 2px; height: 2px; border-radius: 1px; background: root.ring; }
+            width: 10px; height: 15px; border-radius: root.square ? 1px : 2px; background: Theme.live;
+            Rectangle { x: 2px; y: 2px; width: 6px; height: 9px; border-radius: root.square ? 0px : 1px; background: root.ring; }
+            Rectangle { x: 4px; y: 12px; width: 2px; height: 2px; border-radius: root.square ? 0px : 1px; background: root.ring; }
         }
     }
 }
@@ -648,24 +711,25 @@ export component ChannelRow inherits Rectangle {
     /// A right click, or the Menu key or Shift+F10 when focused: where to open
     /// a menu in the window.
     callback context-menu(length, length);
+    property <bool> hovered: pointer.has-hover && !Tip.wheel-scrolling;
     property <bool> in-voice: root.voice-channel != "";
     property <bool> has-detail: root.detail != "" || root.detail-emoji != "";
-    property <bool> offers-wave: root.wave != "" && (pointer.has-hover || root.selected);
-    property <length> hover-shift: Popup.hover-shift(pointer.has-hover);
-    animate hover-shift { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out; }
+    property <bool> offers-wave: root.wave != "" && (root.hovered || root.selected);
+    property <length> hover-shift: Popup.hover-shift(root.hovered);
+    animate hover-shift { duration: root.hovered ? Popup.nudge-enter : Popup.nudge-exit; easing: ease-out; }
     height: root.person
         ? (ThemeStyle.compact-density ? min(36px, ClientStyle.dm-row-height) : ClientStyle.dm-row-height)
         : (ThemeStyle.compact-density ? min(28px, ClientStyle.channel-row-height) : ClientStyle.channel-row-height);
     border-radius: ThemeStyle.nav-indicator-style == 2 ? self.height / 2
         : ThemeStyle.nav-indicator-style == 3 ? 0px
         : ThemeStyle.button-radius == 0px ? 0px : min(10px, max(3px, ThemeStyle.button-radius));
-    background: root.voice-drop-hovered ? Theme.accent.with-alpha(0.25) : (root.selected || root.voice-connected) ? Theme.active : pointer.has-hover ? Theme.hover : transparent;
+    background: root.voice-drop-hovered ? Theme.accent.with-alpha(0.25) : (root.selected || root.voice-connected) ? Theme.active : root.hovered ? Theme.hover : transparent;
     animate background { duration: (Looks.better-animations ? 120ms : 90ms); }
     border-width: root.voice-drop-hovered ? 2px : focus.has-focus ? 2px : root.voice-drop-target ? 1px
-        : (root.selected && ThemeStyle.nav-indicator-style == 3) ? 1px : 0px;
+        : (root.selected && ThemeStyle.nav-indicator-style == 3 && !ThemeStyle.tui-chrome) ? 1px : 0px;
     border-color: root.voice-drop-hovered ? Theme.accent
         : focus.has-focus ? (ThemeStyle.subtle-control-borders ? Theme.outline.brighter(0.35) : Theme.accent)
-        : (root.selected && ThemeStyle.nav-indicator-style == 3) ? Theme.accent.with-alpha(0.6)
+        : (root.selected && ThemeStyle.nav-indicator-style == 3 && !ThemeStyle.tui-chrome) ? Theme.accent.with-alpha(0.6)
         : root.voice-drop-target ? Theme.accent.with-alpha(0.45) : transparent;
     animate border-color { duration: (Looks.better-animations ? 120ms : 0ms); }
     accessible-role: button;
@@ -676,12 +740,12 @@ export component ChannelRow inherits Rectangle {
         : ThemeStyle.accent-headings && !root.person ? (
             root.locked ? Theme.accent.with-alpha(0.45)
             : (root.selected || root.voice-connected || root.unread) ? Theme.accent-hover
-            : pointer.has-hover ? Theme.link : Theme.accent
+            : root.hovered ? Theme.link : Theme.accent
         )
         : root.locked ? (root.selected ? Theme.muted : Theme.faint)
         : ThemeStyle.accent-headings && (root.selected || root.voice-connected || root.unread) ? Theme.accent.mix(Theme.text, 0.45)
         : root.selected || root.voice-connected || root.unread ? Theme.text
-        : pointer.has-hover ? Theme.secondary : Theme.muted;
+        : root.hovered ? Theme.secondary : Theme.muted;
     // VS Code Dark+, Discord Dark, Win11 Fluent, DiscordNight bar, or System24 selection stripe.
     if ((root.selected && !root.suppress-selected-bar) || root.voice-connected) && ThemeStyle.flat-monolith: Rectangle {
         x: 0px; y: 0px;
@@ -689,7 +753,7 @@ export component ChannelRow inherits Rectangle {
         border-radius: 0px;
         background: Theme.accent;
     }
-    if (root.selected || root.voice-connected) && !ThemeStyle.flat-monolith && (ThemeStyle.nav-indicator-style == 1 || ThemeStyle.nav-indicator-style == 3 || ThemeStyle.nav-indicator-style == 4): Rectangle {
+    if (root.selected || root.voice-connected) && !ThemeStyle.flat-monolith && !ThemeStyle.tui-chrome && (ThemeStyle.nav-indicator-style == 1 || ThemeStyle.nav-indicator-style == 3 || ThemeStyle.nav-indicator-style == 4): Rectangle {
         x: 0px;
         y: ThemeStyle.nav-indicator-style == 4 ? (parent.height - self.height) / 2 : ThemeStyle.nav-indicator-style == 3 ? 2px : 5px;
         width: ThemeStyle.nav-indicator-style == 3 ? 2px : 3px;
@@ -700,26 +764,30 @@ export component ChannelRow inherits Rectangle {
     // Discord's client draws a DM row's plate only while the row is selected,
     // pointed at or focused, so a long list holds none. It stops short of the
     // focus ring.
-    if root.nameplate-url != "" && (root.selected || pointer.has-hover || focus.has-focus): Nameplate {
+    if root.nameplate-url != "" && (root.selected || root.hovered || focus.has-focus): Nameplate {
         x: root.border-width; y: root.border-width;
         width: root.width - root.border-width * 2; height: root.height - root.border-width * 2;
         radius: root.border-radius - root.border-width; channel: true;
         picture-url: root.nameplate-url; palette: Theme.dark ? root.nameplate-color : root.nameplate-light;
-        hovered: pointer.has-hover; selected: root.selected; animate: pointer.has-hover;
-        ground: root.selected ? Theme.active : pointer.has-hover ? Theme.hover : Theme.sidebar;
+        hovered: root.hovered; selected: root.selected; animate: root.hovered;
+        ground: root.selected ? Theme.active : root.hovered ? Theme.hover : Theme.sidebar;
         content-width: text-column.x + min(text-column.preferred-width, text-column.width);
     }
     // Unread activity is marked at the sidebar's edge, as on the server rail.
     if root.unread && !root.selected: Rectangle {
         // A thread sits further in, past the line from its channel.
-        x: root.thread ? -36px : -8px; y: (parent.height - self.height) / 2; width: 4px; height: 8px;
-        border-top-right-radius: 4px; border-bottom-right-radius: 4px; background: Theme.text;
+        x: root.thread ? -36px : ThemeStyle.tui-chrome ? -5px : -8px;
+        y: (parent.height - self.height) / 2;
+        width: 4px; height: ThemeStyle.tui-chrome ? 4px : 8px;
+        border-top-right-radius: ThemeStyle.tui-chrome ? 0px : 4px;
+        border-bottom-right-radius: self.border-top-right-radius;
+        background: Theme.text;
     }
     if Popup.hover-accent-sweep(true): Rectangle {
         x: 0px; y: (parent.height - self.height) / 2; width: 3px;
-        height: Popup.hover-accent-sweep(pointer.has-hover) ? parent.height - 8px : 0px;
+        height: Popup.hover-accent-sweep(root.hovered) ? parent.height - 8px : 0px;
         border-radius: 1.5px; background: Theme.accent;
-        animate height { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+        animate height { duration: root.hovered ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
     }
     focus := FocusScope {
         key-pressed(event) => {
@@ -777,41 +845,41 @@ export component ChannelRow inherits Rectangle {
             Rectangle {
                 width: parent.width;
                 height: parent.height;
-                y: !root.person ? Popup.hover-lift(pointer.has-hover) : 0px;
-                transform-scale: !root.person && AnimConfig.hover-style == 2 ? Popup.hover-row-scale(pointer.has-hover) : 1.0;
+                y: !root.person ? Popup.hover-lift(root.hovered) : 0px;
+                transform-scale: !root.person && AnimConfig.hover-style == 2 ? Popup.hover-row-scale(root.hovered) : 1.0;
                 transform-origin: { x: 16px, y: self.height / 2 };
-                animate y, transform-scale { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+                animate y, transform-scale { duration: root.hovered ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
                 HorizontalLayout {
                     width: parent.width; height: parent.height;
                     padding-left: 8px; padding-right: 8px; spacing: root.person ? 12px : 8px;
-                    opacity: root.muted && !root.selected && !pointer.has-hover ? 0.5 : 1;
+                    opacity: root.muted && !root.selected && !root.hovered ? 0.5 : 1;
                     if root.person: Middle {
                         Avatar {
                             size: 32px; initial: root.initial; tint: root.tint; picture: root.picture; picture-url: root.picture-url;
-                            decoration-url: root.decoration-url; animate: pointer.has-hover;
+                            decoration-url: root.decoration-url; animate: root.hovered;
                             if root.discord: DiscordBadge {
                                 x: -2px; y: -2px; size: 13px;
-                                ring: root.selected ? Theme.active : pointer.has-hover ? Theme.hover : Theme.sidebar;
+                                ring: root.selected ? Theme.active : root.hovered ? Theme.hover : Theme.sidebar;
                             }
                             if root.presence != "": StatusDot {
                                 x: 20px; y: 20px; presence: root.presence;
-                                ring: root.selected ? Theme.active : pointer.has-hover ? Theme.hover : Theme.sidebar;
+                                ring: root.selected ? Theme.active : root.hovered ? Theme.hover : Theme.sidebar;
                             }
                         }
                     }
                     if !root.person && !root.thread: Image {
-                        source: root.icon; width: 20px; image-fit: contain;
+                        source: root.icon; width: ThemeStyle.tui-chrome ? 18px : 20px; image-fit: contain;
                         colorize: root.danger ? Theme.danger
                             : ThemeStyle.accent-headings ? (
                                 root.locked ? Theme.accent.with-alpha(0.45)
-                                : (root.voice-connected || root.selected || root.unread || pointer.has-hover) ? Theme.accent-hover
+                                : (root.voice-connected || root.selected || root.unread || root.hovered) ? Theme.accent-hover
                                 : Theme.accent
                             )
                             : (root.voice-connected || (root.selected && ClientStyle.enabled)) ? Theme.text
                             : root.selected || root.unread ? Theme.secondary : Theme.faint;
-                        transform-scale: AnimConfig.hover-style == 2 ? 1.0 : Popup.hover-scale(pointer.has-hover);
-                        transform-rotation: Popup.hover-spin(pointer.has-hover, 8deg);
-                        animate transform-scale, transform-rotation { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
+                        transform-scale: AnimConfig.hover-style == 2 ? 1.0 : Popup.hover-scale(root.hovered);
+                        transform-rotation: Popup.hover-spin(root.hovered, 8deg);
+                        animate transform-scale, transform-rotation { duration: root.hovered ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
                     }
                 text-column := VerticalLayout {
                     alignment: center; spacing: 0px; horizontal-stretch: 1;
@@ -819,11 +887,17 @@ export component ChannelRow inherits Rectangle {
                         padding-left: root.hover-shift;
                         alignment: start; spacing: 4px;
                         if root.name-style.length == 0: Text {
-                            text: root.text; accessible-label: root.text; color: root.ink; font-size: ClientStyle.text-size; font-weight: ClientStyle.enabled ? 500 : root.unread ? 700 : root.selected ? 700 : 500;
+                            text: root.text; accessible-label: root.text; color: root.ink;
+                            font-size: ThemeStyle.tui-chrome ? 14px : ClientStyle.text-size;
+                            font-weight: ThemeStyle.tui-chrome ? (root.unread || root.selected ? 500 : 400) : ClientStyle.enabled ? 500 : root.unread ? 700 : root.selected ? 700 : 500;
+                            letter-spacing: ThemeStyle.tui-chrome ? -0.4px : 0px;
                             vertical-alignment: center; overflow: elide; horizontal-stretch: 0;
                         }
                         if root.name-style.length > 0: StyledName {
-                            text: root.text; styles: root.name-style; ink: root.ink; font-size: ClientStyle.text-size; font-weight: ClientStyle.enabled ? 500 : root.unread ? 700 : root.selected ? 700 : 500;
+                            text: root.text; styles: root.name-style; ink: root.ink;
+                            font-size: ThemeStyle.tui-chrome ? 14px : ClientStyle.text-size;
+                            font-weight: ThemeStyle.tui-chrome ? (root.unread || root.selected ? 500 : 400) : ClientStyle.enabled ? 500 : root.unread ? 700 : root.selected ? 700 : 500;
+                            letter-spacing: ThemeStyle.tui-chrome ? -0.4px : 0px;
                         }
                         if root.tag != "": Middle { ServerTagChip { text: root.tag; badge: root.tag-badge; } }
                         if root.official: Middle {
@@ -891,55 +965,77 @@ export component ChannelRow inherits Rectangle {
                 }
                 if root.badge != "": Middle {
                     Rectangle {
-                        width: max(18px, badge-text.preferred-width + 10px); height: 18px; border-radius: 9px; background: Theme.danger;
-                        badge-text := Text { text: root.badge; color: Theme.on-danger; font-size: 11px; font-weight: 700; }
-                    }
-                }
-                if root.user-limit > 0: Middle {
-                    Rectangle {
-                        height: 18px; width: limit-text.preferred-width + 10px; border-radius: 5px;
-                        background: root.voice-count >= root.user-limit ? Theme.danger.with-alpha(0.18) : Theme.sunken;
-                        border-width: 1px;
-                        border-color: root.voice-count >= root.user-limit ? Theme.danger.with-alpha(0.45) : Theme.line;
-                        limit-text := Text {
-                            text: root.voice-count + " / " + root.user-limit;
-                            color: root.voice-count >= root.user-limit ? Theme.danger : Theme.muted;
-                            font-size: 11px; font-weight: 600;
+                        width: max(18px, ceil(badge-text.preferred-width / 1px) * 1px + 10px); height: 18px; border-radius: 9px; background: Theme.danger;
+                        badge-text := Text {
+                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                            text: root.badge; color: Theme.on-danger;
+                            font-family: ThemeStyle.tui-chrome ? "Atkinson Hyperlegible Next" : "Inter Variable";
+                            font-size: 11px; font-weight: 800;
                             horizontal-alignment: center; vertical-alignment: center;
                         }
                     }
                 }
-                // A voice channel's chat opens without joining it, from a
-                // button shown on hover as in Discord. Like a voice spot, it
-                // takes no focus, which goes to the chat's composer; the
-                // row's menu opens the chat from the keyboard.
-                if root.chat && (pointer.has-hover || root.selected): Middle {
-                    Rectangle {
-                        width: 24px; height: 24px; border-radius: 6px;
-                        background: chat-pointer.has-hover ? Theme.overlay.with-alpha(0.08) : transparent;
-                        accessible-role: button;
-                        accessible-label: I18n.t("Open chat", "Открыть чат");
-                        accessible-action-default => { root.open-chat(); }
-                        chat-icon := Image {
-                            source: @image-url("icons/message-square-text.svg"); width: 16px; height: 16px;
-                            colorize: chat-pointer.has-hover ? Theme.text : Theme.secondary;
-                        }
-                        chat-pointer := TouchArea {
-                            mouse-cursor: MouseCursor.pointer;
-                            clicked => { Tip.text = ""; root.open-chat(); }
-                            changed has-hover => {
-                                if self.has-hover {
-                                    Tip.text = I18n.t("Open chat", "Открыть чат");
-                                    Tip.side = 0;
-                                    Tip.x = chat-icon.absolute-position.x + chat-icon.width / 2;
-                                    Tip.y = chat-icon.absolute-position.y;
-                                } else if Tip.text == I18n.t("Open chat", "Открыть чат") {
-                                    Tip.text = "";
-                                }
-                            }
+                if root.user-limit > 0 || root.chat: HorizontalLayout {
+                    spacing: 0px;
+                    if root.user-limit > 0: Middle {
+                        Rectangle {
+                            height: 18px; width: limit-text.preferred-width + 10px; border-radius: ThemeStyle.tui-chrome ? 2px : 5px;
+                            background: root.voice-count >= root.user-limit ? Theme.danger.with-alpha(0.18) : Theme.sunken;
+                            border-width: 1px;
+                            border-color: root.voice-count >= root.user-limit ? Theme.danger.with-alpha(0.45) : Theme.line;
+                            limit-text := Text {
+                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                text: root.voice-count + " / " + root.user-limit;
+                                color: root.voice-count >= root.user-limit ? Theme.danger-text : Theme.muted;
+                                font-size: 11px; font-weight: 600;
+                                horizontal-alignment: center; vertical-alignment: center;
                             }
                         }
                     }
+                    // A voice channel's chat opens without joining it, smoothly
+                    // sliding in on hover/selection so the user-limit badge glides left.
+                    if root.chat: chat-slot := Rectangle {
+                        property <bool> shown: root.hovered || root.selected;
+                        property <duration> slide-ms: Looks.better-animations && Looks.moving ? 160ms : 0ms;
+                        property <length> lead: root.user-limit > 0 ? 4px : 0px;
+                        width: self.shown ? 24px + self.lead : 0px;
+                        height: parent.height;
+                        clip: true;
+                        animate width { duration: self.slide-ms; easing: ease-out-quart; }
+                        Rectangle {
+                            x: chat-slot.shown ? chat-slot.lead : chat-slot.lead + 8px;
+                            y: (parent.height - self.height) / 2;
+                            width: 24px; height: 24px; border-radius: 6px;
+                            opacity: chat-slot.shown ? 1 : 0;
+                            animate x { duration: chat-slot.slide-ms; easing: ease-out-quart; }
+                            animate opacity { duration: chat-slot.slide-ms; easing: ease-out; }
+                            background: chat-pointer.has-hover && !Tip.wheel-scrolling ? Theme.overlay.with-alpha(0.08) : transparent;
+                            accessible-role: button;
+                            accessible-label: I18n.t("Open chat", "Открыть чат");
+                            accessible-enabled: chat-slot.shown;
+                            accessible-action-default => { if chat-slot.shown { root.open-chat(); } }
+                            chat-icon := Image {
+                                source: @image-url("icons/message-square-text.svg"); width: 16px; height: 16px;
+                                colorize: chat-pointer.has-hover && !Tip.wheel-scrolling ? Theme.text : Theme.secondary;
+                            }
+                            chat-pointer := TouchArea {
+                                enabled: chat-slot.shown;
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { Tip.text = ""; root.open-chat(); }
+                                changed has-hover => {
+                                    if self.has-hover {
+                                        Tip.text = I18n.t("Open chat", "Открыть чат");
+                                        Tip.side = 0;
+                                        Tip.x = chat-icon.absolute-position.x + chat-icon.width / 2;
+                                        Tip.y = chat-icon.absolute-position.y;
+                                    } else if Tip.text == I18n.t("Open chat", "Открыть чат") {
+                                        Tip.text = "";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 }
             }
         }
@@ -969,7 +1065,7 @@ component CategoryHeading inherits Rectangle {
     callback toggled;
     callback context-menu(length, length);
     // Discord keeps 17px above a category's name, then 21px for its line.
-    height: 38px;
+    height: ThemeStyle.tui-chrome ? 34px : 38px;
     accessible-role: button;
     accessible-label: root.text + (root.collapsed ? I18n.t(", collapsed", ", свёрнуто") : I18n.t(", expanded", ", развёрнуто"));
     accessible-action-default => { root.toggled(); }
@@ -978,20 +1074,20 @@ component CategoryHeading inherits Rectangle {
     /// pointer is over it.
     in property <bool> can-create;
     callback create;
-    property <color> ink: ThemeStyle.accent-headings || ThemeStyle.tui-chrome
+    property <color> ink: ThemeStyle.accent-headings
         ? (touch.has-hover ? Theme.accent-hover : Theme.accent)
         : touch.has-hover ? (ThemeStyle.spotify-dock ? Theme.text : Theme.secondary)
         : ThemeStyle.spotify-dock ? Theme.text.with-alpha(0.85)
         : Theme.muted;
     HorizontalLayout {
-        padding-left: 16px; padding-right: 8px; padding-top: 17px; spacing: 4px;
+        padding-left: 16px; padding-right: 8px; padding-top: ThemeStyle.tui-chrome ? 14px : 17px; spacing: 4px;
         Text {
-            text: ThemeStyle.tui-chrome ? "> " + root.text.to-uppercase() : root.text;
+            text: root.text;
             accessible-label: root.text; color: root.ink;
-            font-family: ThemeStyle.tui-chrome ? "Consolas" : ThemeStyle.font-family;
-            font-size: ThemeStyle.tui-chrome ? 11px : 12px;
-            font-weight: ThemeStyle.tui-chrome ? 700 : 600;
-            letter-spacing: ThemeStyle.tui-chrome ? 0.5px : 0px;
+            font-family: ThemeStyle.font-family;
+            font-size: ThemeStyle.tui-chrome ? 12.5px : 12px;
+            font-weight: ThemeStyle.tui-chrome ? 400 : 600;
+            letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
             vertical-alignment: center; overflow: elide; horizontal-stretch: 0;
         }
         Image {
@@ -1111,7 +1207,8 @@ export component ServerHeader inherits Rectangle {
             Text {
                 text: root.name; accessible-label: root.name; font-size: ThemeStyle.tui-chrome ? 14px : ClientStyle.text-size;
                 font-family: ThemeStyle.font-family;
-                font-weight: ThemeStyle.spotify-dock ? 700 : ClientStyle.enabled ? 600 : 700;
+                font-weight: ThemeStyle.tui-chrome ? 500 : ThemeStyle.spotify-dock ? 700 : ClientStyle.enabled ? 600 : 700;
+                letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
                 color: root.on-banner ? #ffffff : ThemeStyle.accent-headings ? Theme.accent : Theme.text;
                 vertical-alignment: center; overflow: elide;
             }
@@ -1124,9 +1221,9 @@ export component ServerHeader inherits Rectangle {
     }
     touch := TouchArea {
         mouse-cursor: MouseCursor.pointer;
-        clicked => { keys.focus(); root.clicked(); }
+        clicked => { root.clicked(); }
     }
-    if keys.has-focus: Rectangle {
+    if FocusRing.keyboard && keys.has-focus: Rectangle {
         border-radius: root.border-radius; border-width: 2px;
         border-color: ThemeStyle.subtle-control-borders ? Theme.outline.brighter(0.35) : Theme.accent;
     }
@@ -1145,6 +1242,7 @@ component ReadAllButton inherits Rectangle {
 
     area := TouchArea {
         mouse-cursor: pointer;
+        scroll-event(event) => { accept }
         clicked => { root.clicked(); }
     }
 
@@ -1173,9 +1271,13 @@ export component ServerRail inherits Rectangle {
     callback navigate-dms;
     callback navigate-server(string);
     callback reorder-server(string, string, bool);
+    /// A server was dropped directly onto another server or folder to create/join a folder.
+    callback combine-server-folder(string, string);
     property <string> drag-id;
+    property <bool> drag-is-folder;
     property <string> target-id;
     property <length> target-middle;
+    out property <bool> target-combine;
     property <length> drag-x;
     property <length> drag-y;
     in property <bool> window-focused: true;
@@ -1191,17 +1293,24 @@ export component ServerRail inherits Rectangle {
     property <length> grab-x;
     property <length> grab-y;
     function clear-drag() {
+        if root.drag-id != "" && Tip.side == 3 { Tip.text = ""; }
         root.drag-id = "";
+        root.drag-is-folder = false;
         root.target-id = "";
+        root.target-combine = false;
         root.preview-active = false;
         root.preview-picture = @image-url("");
     }
     function finish-drag(source: string, x: length, y: length) {
         let target = root.target-id;
         let before = y < root.target-middle;
+        let combine = root.target-combine && !root.drag-is-folder;
         let valid = root.drag-id == source && target != "" && target != source && root.within-rail(x, y);
         root.clear-drag();
-        if valid { root.reorder-server(source, target, before); }
+        if valid {
+            if combine { root.combine-server-folder(source, target); }
+            else { root.reorder-server(source, target, before); }
+        }
     }
     pure function within-rail(x: length, y: length) -> bool {
         return x >= list.absolute-position.x && x < list.absolute-position.x + list.width
@@ -1233,27 +1342,24 @@ export component ServerRail inherits Rectangle {
     border-width: ThemeStyle.panel-border-width;
     border-color: Theme.outline;
     clip: !ThemeStyle.rail-cards && ThemeStyle.rail-radius > 0px;
-    if ThemeStyle.tui-chrome: TuiHeaderBar {
-        x: ThemeStyle.panel-border-width; y: ThemeStyle.panel-border-width; z: 3;
-        width: max(0px, parent.width - 2 * ThemeStyle.panel-border-width);
-        label: "~ SYS";
-    }
     VerticalLayout {
-        padding-top: ThemeStyle.rail-cards ? 0px : ThemeStyle.tui-chrome ? 26px : 12px;
+        padding-top: ThemeStyle.rail-cards ? 0px : 12px;
         padding-bottom: ThemeStyle.rail-cards ? 0px : 12px;
-        spacing: ThemeStyle.rail-cards ? ThemeStyle.panel-gap : 8px;
+        spacing: ThemeStyle.rail-cards ? ThemeStyle.panel-gap : 0px;
         Rectangle {
+            z: 2;
             background: ThemeStyle.rail-cards ? Theme.sidebar : transparent;
             border-radius: ThemeStyle.rail-cards ? ThemeStyle.panel-radius : 0px;
             clip: ThemeStyle.rail-cards;
             VerticalLayout {
                 padding-top: ThemeStyle.rail-cards ? 10px : 0px;
-                padding-bottom: ThemeStyle.rail-cards ? 10px : 0px;
+                padding-bottom: ThemeStyle.rail-cards ? 10px : 8px;
                 spacing: 8px;
                 RailItem {
+                    pinned: true;
                     // The app's logo, as Discord puts its own here.
                     icon: @image-url("icons/logo.svg"); icon-color: ThemeStyle.rail-cards ? Theme.text : Theme.accent; icon-size: ClientStyle.enabled ? 24px : 32px;
-                    label: I18n.t("Direct messages", "Личные сообщения") + (root.dms-badge != "" ? ", " + root.dms-badge + I18n.t(" waiting", " непрочит.") : root.dms-unread ? I18n.t(", unread", ", есть непрочитанные") : "");
+                    label: I18n.t("Direct messages", "Личные сообщения") + (root.dms-badge != "" ? ", " + root.dms-badge + I18n.t(" waiting", " непрочит.") : root.dms-unread ? I18n.t(", unread", ", есть непрочитано") : "");
                     tip: I18n.t("Direct messages", "Личные сообщения");
                     selected: root.dms-selected; unread: root.dms-unread; badge: root.dms-badge;
                     clicked => { root.navigate-dms(); }
@@ -1271,10 +1377,11 @@ export component ServerRail inherits Rectangle {
             }
         }
         Rectangle {
+            z: 1;
             vertical-stretch: 1;
             background: ThemeStyle.rail-cards ? Theme.sidebar : transparent;
             border-radius: ThemeStyle.rail-cards ? ThemeStyle.panel-radius : 0px;
-            clip: ThemeStyle.rail-cards;
+            clip: true;
             VerticalLayout {
                 padding-top: ThemeStyle.rail-cards ? 10px : 0px;
                 padding-bottom: ThemeStyle.rail-cards ? 10px : 0px;
@@ -1296,7 +1403,8 @@ export component ServerRail inherits Rectangle {
                                 reject
                             }
                         }
-                        property <color> folder-tint: server.folder-default-color ? ThemeStyle.default-folder-color : server.tint;
+                        property <color> folder-tint: server.folder-default-color ? (ThemeStyle.tui-chrome ? Theme.accent : ThemeStyle.default-folder-color) : server.tint;
+                        property <length> tile-h: server.folder ? ClientStyle.folder-tile : ClientStyle.rail-tile;
                         property <length> middle: root.drag-id != "" ? self.absolute-position.y + self.height / 2 : 0px;
                         property <bool> picture-nearby:
                             self.absolute-position.y + self.height > list.absolute-position.y - ClientStyle.rail-tile
@@ -1304,15 +1412,33 @@ export component ServerRail inherits Rectangle {
                         property <bool> pointed: root.drag-id != "" && !server.dm && !server.divider
                             && root.within-rail(root.drag-x, root.drag-y)
                             && root.drag-y >= self.absolute-position.y && root.drag-y < self.absolute-position.y + self.height;
+                        property <bool> combine-zone: !root.drag-is-folder && root.drag-id != "" && root.drag-id != server.id
+                            && self.pointed
+                            && root.drag-y >= self.absolute-position.y + self.tile-h * 0.30
+                            && root.drag-y <= self.absolute-position.y + self.tile-h * 0.70;
                         function report-target() {
                             if self.pointed {
                                 root.target-id = server.id;
                                 root.target-middle = self.middle;
+                                root.target-combine = self.combine-zone;
+                                if self.combine-zone {
+                                    Tip.text = server.name;
+                                    Tip.side = 3;
+                                    Tip.x = self.absolute-position.x + self.width;
+                                    Tip.y = self.absolute-position.y + self.tile-h / 2;
+                                } else if Tip.text == server.name && Tip.side == 3 {
+                                    Tip.text = "";
+                                }
                             } else if root.target-id == server.id {
                                 root.target-id = "";
+                                root.target-combine = false;
+                                if Tip.text == server.name && Tip.side == 3 {
+                                    Tip.text = "";
+                                }
                             }
                         }
                         changed pointed => { if root.drag-id != "" || root.target-id == server.id { self.report-target(); } }
+                        changed combine-zone => { if root.drag-id != "" || root.target-id == server.id { self.report-target(); } }
                         changed middle => { if root.drag-id != "" { self.report-target(); } }
                         // Home already has a pinned separator. Keep the model's line
                         // only when it separates unread DMs from servers below them.
@@ -1324,11 +1450,12 @@ export component ServerRail inherits Rectangle {
                         // from its folder down to its last server.
                         if server.open || server.nested: Rectangle {
                             x: (72px - ClientStyle.folder-tile) / 2; y: 0px; width: ClientStyle.folder-tile; height: server.last ? ClientStyle.rail-tile + (ClientStyle.enabled ? 4px : 0px) : parent.height;
-                            border-top-left-radius: server.open ? (ClientStyle.enabled ? 12px : 16px) : 0px;
+                            border-top-left-radius: server.open ? (ThemeStyle.tui-chrome ? 0px : ClientStyle.enabled ? 12px : 16px) : 0px;
                             border-top-right-radius: self.border-top-left-radius;
-                            border-bottom-left-radius: server.last ? (ClientStyle.enabled ? 12px : 16px) : 0px;
+                            border-bottom-left-radius: server.last ? (ThemeStyle.tui-chrome ? 0px : ClientStyle.enabled ? 12px : 16px) : 0px;
                             border-bottom-right-radius: self.border-bottom-left-radius;
-                            background: ThemeStyle.folder-surface != transparent ? ThemeStyle.folder-surface : server-slot.folder-tint.with-alpha(0.16);
+                            background: ThemeStyle.tui-chrome ? (Theme.dark ? ThemeStyle.folder-surface.brighter(0.26) : Theme.active)
+                                : ThemeStyle.folder-surface != transparent ? ThemeStyle.folder-surface : server-slot.folder-tint.with-alpha(0.16);
                         }
                         if server.folder: FolderItem {
                             y: 0px;
@@ -1338,8 +1465,9 @@ export component ServerRail inherits Rectangle {
                             open: server.open; tint: server-slot.folder-tint;
                             servers: server-slot.picture-nearby ? server.preview : [];
                             selected: server.selected; unread: server.unread; badge: server.badge; call: server.call;
+                            folder-target: server-slot.combine-zone;
                             clicked => { root.toggle-folder(server.id); }
-                            drag-start => { root.target-id = ""; root.drag-id = server.id; }
+                            drag-start => { root.target-id = ""; root.target-combine = false; root.drag-is-folder = true; root.drag-id = server.id; }
                             drag-move(x, y) => { root.drag-x = x; root.drag-y = y; }
                             drag-end(x, y) => { root.finish-drag(server.id, x, y); }
                             context-menu(x, y) => { root.open-server-menu(server.id, x, y); }
@@ -1367,11 +1495,14 @@ export component ServerRail inherits Rectangle {
                             tip: server.unavailable ? server.name + I18n.t(" (unavailable in a Discord outage)", " (недоступен из-за сбоя Discord)") : server.discord && root.matrix-build ? server.name + " (Discord)" : server.name;
                             selected: server.selected; unread: server.unread; badge: server.badge; discord: server.discord;
                             call: server.call;
+                            folder-target: server-slot.combine-zone;
                             opacity: server.unavailable || root.drag-id == server.id ? 0.5 : 1;
                             clicked => { root.navigate-server(server.id); }
                             context-menu(x, y) => { root.open-server-menu(server.id, x, y); }
                             drag-start(x, y, picture) => {
                                 root.target-id = "";
+                                root.target-combine = false;
+                                root.drag-is-folder = false;
                                 root.drag-id = server.id;
                                 root.grab-x = x;
                                 root.grab-y = y;
@@ -1382,7 +1513,7 @@ export component ServerRail inherits Rectangle {
                             drag-move(x, y) => { root.drag-x = x; root.drag-y = y; }
                             drag-end(x, y) => { root.finish-drag(server.id, x, y); }
                         }
-                        if server-slot.pointed && root.drag-id != server.id: Rectangle {
+                        if server-slot.pointed && root.drag-id != server.id && !server-slot.combine-zone: Rectangle {
                             x: 9px; y: root.drag-y < server-slot.middle ? 0px : parent.height - 2px;
                             width: parent.width - 18px; height: 2px; border-radius: 1px; background: Theme.accent;
                         }
@@ -1502,6 +1633,9 @@ export component RoomList inherits Rectangle {
     /// Someone's LIVE tag in a voice channel was clicked: the channel's id
     /// and theirs.
     callback show-voice-person(string, string);
+    /// Hovering a streaming participant in a voice channel opens their stream preview card.
+    callback stream-preview-hover(string, PersonRow, length, length, length, length);
+    callback stream-preview-leave(string, string);
     /// Someone in a voice channel was clicked: their row, and where it is
     /// in the window, which their profile opens beside.
     callback open-voice-profile(PersonRow, length, length, length, length);
@@ -1718,13 +1852,13 @@ export component RoomList inherits Rectangle {
                 if room.heading != "" && room.pinned && !room.direct: HorizontalLayout {
                     height: 36px; padding-left: 16px;
                     Text {
-                        text: ThemeStyle.tui-chrome ? "> " + room.heading.to-uppercase() : room.heading;
+                        text: room.heading;
                         accessible-label: room.heading;
-                        color: ThemeStyle.accent-headings || ThemeStyle.tui-chrome ? Theme.accent : Theme.muted;
-                        font-family: ThemeStyle.tui-chrome ? "Consolas" : ThemeStyle.font-family;
-                        font-size: ThemeStyle.tui-chrome ? 11px : 12px;
-                        font-weight: ThemeStyle.tui-chrome ? 700 : 600;
-                        letter-spacing: ThemeStyle.tui-chrome ? 0.5px : 0px;
+                        color: ThemeStyle.accent-headings ? Theme.accent : Theme.muted;
+                        font-family: ThemeStyle.font-family;
+                        font-size: ThemeStyle.tui-chrome ? 12.5px : 12px;
+                        font-weight: ThemeStyle.tui-chrome ? 400 : 600;
+                        letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
                         vertical-alignment: center; overflow: elide; accessible-role: text;
                     }
                 }
@@ -1826,9 +1960,10 @@ export component RoomList inherits Rectangle {
                     dragged(y) => { root.drag-y = y; }
                     dropped => { root.finish(); }
                     // Who is in a voice channel lists under it, as part of it.
+                    property <length> voice-row-h: ThemeStyle.tui-chrome ? 28px : 30px;
                     property <length> people: !room.voice ? 0px
-                        : room.id == root.voice-channel ? root.participants.length * 30px + 4px
-                        : room.people.length > 0 ? room.people.length * 30px + 4px : 0px;
+                        : room.id == root.voice-channel ? root.participants.length * self.voice-row-h + 4px
+                        : room.people.length > 0 ? room.people.length * self.voice-row-h + 4px : 0px;
                     property <bool> over: root.arranging > 0 && room.place > 0 && root.scrolled >= 0
                         && root.drag-y >= self.absolute-position.y - 2px && root.drag-y < self.absolute-position.y + self.height + self.people;
                     changed over => {
@@ -1855,13 +1990,13 @@ export component RoomList inherits Rectangle {
                     padding-left: 32px; padding-bottom: 4px; spacing: 0px;
                     for person in room.people: remote-participant-row := Rectangle {
                         property <length> hover-shift: Popup.hover-shift(person-touch.has-hover);
-                        animate hover-shift { duration: person-touch.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out; }
+                        animate hover-shift { duration: person-touch.has-hover ? Popup.nudge-enter : Popup.nudge-exit; easing: ease-out; }
                         // A click opens their profile beside the row and a right
                         // click their menu, as in Discord; their LIVE tag watches
                         // their stream. This account in the call on another
                         // client is dimmed until hovered, without its icons.
                         property <string> tip: person.elsewhere ? I18n.t("Connected on another client", "Подключён с другого устройства") : "";
-                        height: 30px; border-radius: 4px;
+                        height: ThemeStyle.tui-chrome ? 28px : 30px; border-radius: ThemeStyle.tui-chrome ? 0px : 4px;
                         background: person-touch.has-hover ? Theme.hover : transparent;
                         animate background { duration: 90ms; }
                         if Popup.hover-accent-sweep(true): Rectangle {
@@ -1882,8 +2017,31 @@ export component RoomList inherits Rectangle {
                             property <length> press-x;
                             property <length> press-y;
                             property <bool> tracking-press;
+                            property <bool> over-live-pill: false;
+                            function sync-live-hover() {
+                                let px = self.absolute-position.x + self.mouse-x;
+                                let py = self.absolute-position.y + self.mouse-y;
+                                let hit = person.live && !person.elsewhere && self.has-hover && !root.dragging-voice
+                                    && remote-live-slot.width > 0px
+                                    && px >= remote-live-slot.absolute-position.x
+                                    && px <= remote-live-slot.absolute-position.x + remote-live-slot.width
+                                    && py >= remote-live-slot.absolute-position.y
+                                    && py <= remote-live-slot.absolute-position.y + remote-live-slot.height;
+                                if hit != self.over-live-pill {
+                                    self.over-live-pill = hit;
+                                    if hit {
+                                        root.stream-preview-hover(room.id, person, parent.absolute-position.x, parent.absolute-position.y, parent.width, parent.height);
+                                    } else {
+                                        root.stream-preview-leave(room.id, person.id);
+                                    }
+                                }
+                            }
                             mouse-cursor: root.dragging-voice && root.drag-voice-user == person.id ? MouseCursor.grabbing : MouseCursor.pointer;
                             clicked => {
+                                if person.live {
+                                    self.over-live-pill = false;
+                                    root.stream-preview-leave(room.id, person.id);
+                                }
                                 if !root.dragging-voice {
                                     root.open-voice-profile(person, parent.absolute-position.x, parent.absolute-position.y, parent.width, parent.height);
                                 }
@@ -1891,6 +2049,10 @@ export component RoomList inherits Rectangle {
                             pointer-event(event) => {
                                 if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                                     self.tracking-press = false;
+                                    if person.live {
+                                        self.over-live-pill = false;
+                                        root.stream-preview-leave(room.id, person.id);
+                                    }
                                     root.open-voice-menu(room.id, person, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                 }
                                 if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
@@ -1904,10 +2066,17 @@ export component RoomList inherits Rectangle {
                                         root.finish-voice-drag();
                                     }
                                 }
+                                if event.kind == PointerEventKind.move {
+                                    self.sync-live-hover();
+                                }
                             }
                             moved => {
                                 if self.pressed && self.tracking-press && !root.dragging-voice {
                                     if abs(self.mouse-x - self.press-x) > 6px || abs(self.mouse-y - self.press-y) > 6px {
+                                        if person.live {
+                                            self.over-live-pill = false;
+                                            root.stream-preview-leave(room.id, person.id);
+                                        }
                                         if !root.begin-voice-drag(room.id, person, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, self.press-x, self.press-y) {
                                             self.tracking-press = false;
                                         }
@@ -1924,39 +2093,53 @@ export component RoomList inherits Rectangle {
                                 } else if parent.tip != "" && Tip.text == parent.tip {
                                     Tip.text = "";
                                 }
+                                self.sync-live-hover();
                             }
                         }
                         HorizontalLayout {
-                            spacing: 8px; padding-left: 4px; padding-right: 8px;
-                            Middle { Avatar { size: 22px; initial: person.initial; tint: person.tint; picture: person.picture; } }
+                            spacing: 0px; padding-left: 4px; padding-right: 8px;
+                            Middle { Avatar { size: ThemeStyle.tui-chrome ? 20px : 22px; initial: person.initial; tint: person.tint; picture: person.picture; } }
                             HorizontalLayout {
-                                padding-left: remote-participant-row.hover-shift;
+                                padding-left: 8px + remote-participant-row.hover-shift;
                                 horizontal-stretch: 1;
                                 Text {
-                                    text: person.name; font-size: 15px; font-weight: 500;
+                                    text: person.name; font-size: ThemeStyle.tui-chrome ? 13px : 15px; font-weight: ThemeStyle.tui-chrome ? 400 : 500;
+                                    letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
                                     color: person.has-color ? person.color : Theme.secondary;
                                     vertical-alignment: center; overflow: elide;
                                 }
                             }
-                            if person.video && !person.elsewhere: Image {
-                                source: @image-url("icons/video.svg"); width: 16px; image-fit: contain;
-                                colorize: Theme.muted; accessible-role: image; accessible-label: I18n.t(person.name + "'s camera is on", "Камера " + person.name + " включена");
-                            }
-                            if person.live && !person.elsewhere: Middle {
-                                LivePill {
-                                    clickable: !person.local; label: I18n.t("Watch " + person.name + "'s stream", "Смотреть стрим " + person.name);
-                                    clicked => { root.show-voice-person(room.id, person.id); }
+                            if person.video && !person.elsewhere: HorizontalLayout {
+                                padding-left: 8px;
+                                Image {
+                                    source: @image-url("icons/video.svg"); width: 16px; image-fit: contain;
+                                    colorize: Theme.muted; accessible-role: image; accessible-label: I18n.t(person.name + "'s camera is on", "Камера " + person.name + " включена");
                                 }
                             }
-                            if (person.muted || person.deafened) && !person.elsewhere: Image {
-                                source: @image-url("icons/mic-off.svg"); width: 16px; image-fit: contain;
-                                colorize: person.server-muted ? Theme.danger : Theme.muted; accessible-role: image;
-                                accessible-label: person.name + (person.server-muted ? I18n.t(" is server muted", " заглушён сервером") : I18n.t(" is muted", " — микрофон выключен"));
+                            if person.live && !person.elsewhere: Rectangle { width: 8px; }
+                            remote-live-slot := Rectangle {
+                                width: person.live && !person.elsewhere ? remote-live-box.preferred-width : 0px;
+                                horizontal-stretch: 0;
+                                remote-live-box := VerticalLayout {
+                                    alignment: center;
+                                    if person.live && !person.elsewhere: LivePill { clickable: false; }
+                                }
                             }
-                            if person.deafened && !person.elsewhere: Image {
-                                source: @image-url("icons/headphone-off.svg"); width: 16px; image-fit: contain;
-                                colorize: person.server-deafened ? Theme.danger : Theme.muted; accessible-role: image;
-                                accessible-label: person.name + (person.server-deafened ? I18n.t(" is server deafened", " — звук отключён сервером") : I18n.t(" is deafened", " — звук отключён"));
+                            if (person.muted || person.deafened || person.server-muted) && !person.elsewhere: HorizontalLayout {
+                                padding-left: 8px;
+                                Image {
+                                    source: person.server-muted ? @image-url("icons/mic-server-off.svg") : @image-url("icons/mic-off.svg"); width: 16px; image-fit: contain;
+                                    colorize: person.server-muted ? Theme.alert-red : Theme.muted; accessible-role: image;
+                                    accessible-label: person.name + (person.server-muted ? I18n.t(" is server muted", " заглушён сервером") : I18n.t(" is muted", " — микрофон выключен"));
+                                }
+                            }
+                            if (person.deafened || person.server-deafened) && !person.elsewhere: HorizontalLayout {
+                                padding-left: 8px;
+                                Image {
+                                    source: person.server-deafened ? @image-url("icons/headphone-server-off.svg") : @image-url("icons/headphone-off.svg"); width: 16px; image-fit: contain;
+                                    colorize: person.server-deafened ? Theme.alert-red : Theme.muted; accessible-role: image;
+                                    accessible-label: person.name + (person.server-deafened ? I18n.t(" is server deafened", " — звук отключён сервером") : I18n.t(" is deafened", " — звук отключён"));
+                                }
                             }
                         }
                     }
@@ -1965,10 +2148,10 @@ export component RoomList inherits Rectangle {
                     padding-left: 32px; padding-bottom: 4px; spacing: 0px;
                     for person in root.participants: participant-row := Rectangle {
                         property <length> hover-shift: Popup.hover-shift(participant-touch.has-hover);
-                        animate hover-shift { duration: participant-touch.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out; }
+                        animate hover-shift { duration: participant-touch.has-hover ? Popup.nudge-enter : Popup.nudge-exit; easing: ease-out; }
                         // A click opens their profile and a right click their
                         // menu, as above.
-                        height: 30px; border-radius: 4px;
+                        height: ThemeStyle.tui-chrome ? 28px : 30px; border-radius: ThemeStyle.tui-chrome ? 0px : 4px;
                         background: participant-touch.has-hover ? Theme.hover : transparent;
                         animate background { duration: 90ms; }
                         if Popup.hover-accent-sweep(true): Rectangle {
@@ -1988,8 +2171,31 @@ export component RoomList inherits Rectangle {
                             property <length> press-x;
                             property <length> press-y;
                             property <bool> tracking-press;
+                            property <bool> over-live-pill: false;
+                            function sync-live-hover() {
+                                let px = self.absolute-position.x + self.mouse-x;
+                                let py = self.absolute-position.y + self.mouse-y;
+                                let hit = person.live && self.has-hover && !root.dragging-voice
+                                    && active-live-slot.width > 0px
+                                    && px >= active-live-slot.absolute-position.x
+                                    && px <= active-live-slot.absolute-position.x + active-live-slot.width
+                                    && py >= active-live-slot.absolute-position.y
+                                    && py <= active-live-slot.absolute-position.y + active-live-slot.height;
+                                if hit != self.over-live-pill {
+                                    self.over-live-pill = hit;
+                                    if hit {
+                                        root.stream-preview-hover(root.voice-channel, person, parent.absolute-position.x, parent.absolute-position.y, parent.width, parent.height);
+                                    } else {
+                                        root.stream-preview-leave(root.voice-channel, person.id);
+                                    }
+                                }
+                            }
                             mouse-cursor: root.dragging-voice && root.drag-voice-user == person.id ? MouseCursor.grabbing : MouseCursor.pointer;
                             clicked => {
+                                if person.live {
+                                    self.over-live-pill = false;
+                                    root.stream-preview-leave(root.voice-channel, person.id);
+                                }
                                 if !root.dragging-voice {
                                     root.open-voice-profile(person, parent.absolute-position.x, parent.absolute-position.y, parent.width, parent.height);
                                 }
@@ -1997,6 +2203,10 @@ export component RoomList inherits Rectangle {
                             pointer-event(event) => {
                                 if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                                     self.tracking-press = false;
+                                    if person.live {
+                                        self.over-live-pill = false;
+                                        root.stream-preview-leave(root.voice-channel, person.id);
+                                    }
                                     root.open-voice-menu(root.voice-channel, person, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                 }
                                 if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
@@ -2010,10 +2220,17 @@ export component RoomList inherits Rectangle {
                                         root.finish-voice-drag();
                                     }
                                 }
+                                if event.kind == PointerEventKind.move {
+                                    self.sync-live-hover();
+                                }
                             }
                             moved => {
                                 if self.pressed && self.tracking-press && !root.dragging-voice {
                                     if abs(self.mouse-x - self.press-x) > 6px || abs(self.mouse-y - self.press-y) > 6px {
+                                        if person.live {
+                                            self.over-live-pill = false;
+                                            root.stream-preview-leave(root.voice-channel, person.id);
+                                        }
                                         if !root.begin-voice-drag(root.voice-channel, person, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, self.press-x, self.press-y) {
                                             self.tracking-press = false;
                                         }
@@ -2023,38 +2240,54 @@ export component RoomList inherits Rectangle {
                                     root.update-voice-drag(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                 }
                             }
+                            changed has-hover => {
+                                self.sync-live-hover();
+                            }
                         }
                         HorizontalLayout {
-                            spacing: 8px; padding-left: 4px; padding-right: 8px;
-                            Middle { Avatar { size: 22px; initial: person.initial; tint: person.tint; picture: person.picture; speaking: person.speaking; } }
+                            spacing: 0px; padding-left: 4px; padding-right: 8px;
+                            Middle { Avatar { size: ThemeStyle.tui-chrome ? 20px : 22px; initial: person.initial; tint: person.tint; picture: person.picture; speaking: person.speaking; } }
                             HorizontalLayout {
-                                padding-left: participant-row.hover-shift;
+                                padding-left: 8px + participant-row.hover-shift;
                                 horizontal-stretch: 1;
                                 Text {
-                                    text: person.name; font-size: 15px; font-weight: person.speaking ? 700 : 500;
+                                    text: person.name; font-size: ThemeStyle.tui-chrome ? 13px : 15px; font-weight: ThemeStyle.tui-chrome ? (person.speaking ? 500 : 400) : (person.speaking ? 700 : 500);
+                                    letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
                                     color: person.has-color ? person.color : person.speaking ? Theme.text : person.connected ? Theme.secondary : Theme.muted;
                                     vertical-alignment: center; overflow: elide;
                                 }
                             }
-                            if person.video: Image {
-                                source: @image-url("icons/video.svg"); width: 16px; image-fit: contain;
-                                colorize: Theme.muted; accessible-role: image; accessible-label: I18n.t(person.name + "'s camera is on", "Камера " + person.name + " включена");
-                            }
-                            if person.live: Middle {
-                                LivePill {
-                                    clickable: !person.local; label: I18n.t("Watch " + person.name + "'s stream", "Смотреть стрим " + person.name);
-                                    clicked => { root.show-voice-person(room.id, person.id); }
+                            if person.video: HorizontalLayout {
+                                padding-left: 8px;
+                                Image {
+                                    source: @image-url("icons/video.svg"); width: 16px; image-fit: contain;
+                                    colorize: Theme.muted; accessible-role: image; accessible-label: I18n.t(person.name + "'s camera is on", "Камера " + person.name + " включена");
                                 }
                             }
-                            if person.muted || person.deafened: Image {
-                                source: @image-url("icons/mic-off.svg"); width: 16px; image-fit: contain;
-                                colorize: person.server-muted ? Theme.danger : Theme.muted; accessible-role: image;
-                                accessible-label: person.name + (person.server-muted ? I18n.t(" is server muted", " заглушён сервером") : I18n.t(" is muted", " — микрофон выключен"));
+                            if person.live: Rectangle { width: 8px; }
+                            active-live-slot := Rectangle {
+                                width: person.live ? active-live-box.preferred-width : 0px;
+                                horizontal-stretch: 0;
+                                active-live-box := VerticalLayout {
+                                    alignment: center;
+                                    if person.live: LivePill { clickable: false; }
+                                }
                             }
-                            if person.deafened: Image {
-                                source: @image-url("icons/headphone-off.svg"); width: 16px; image-fit: contain;
-                                colorize: person.server-deafened ? Theme.danger : Theme.muted; accessible-role: image;
-                                accessible-label: person.name + (person.server-deafened ? I18n.t(" is server deafened", " — звук отключён сервером") : I18n.t(" is deafened", " — звук отключён"));
+                            if person.muted || person.deafened || person.server-muted: HorizontalLayout {
+                                padding-left: 8px;
+                                Image {
+                                    source: person.server-muted ? @image-url("icons/mic-server-off.svg") : @image-url("icons/mic-off.svg"); width: 16px; image-fit: contain;
+                                    colorize: person.server-muted ? Theme.alert-red : Theme.muted; accessible-role: image;
+                                    accessible-label: person.name + (person.server-muted ? I18n.t(" is server muted", " заглушён сервером") : I18n.t(" is muted", " — микрофон выключен"));
+                                }
+                            }
+                            if person.deafened || person.server-deafened: HorizontalLayout {
+                                padding-left: 8px;
+                                Image {
+                                    source: person.server-deafened ? @image-url("icons/headphone-server-off.svg") : @image-url("icons/headphone-off.svg"); width: 16px; image-fit: contain;
+                                    colorize: person.server-deafened ? Theme.alert-red : Theme.muted; accessible-role: image;
+                                    accessible-label: person.name + (person.server-deafened ? I18n.t(" is server deafened", " — звук отключён сервером") : I18n.t(" is deafened", " — звук отключён"));
+                                }
                             }
                         }
                     }

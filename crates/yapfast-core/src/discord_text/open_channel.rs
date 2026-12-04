@@ -14,8 +14,8 @@ use crate::chat::SendOptions;
 use super::{
     channels::SharedPreviews,
     render::{
-        chat_card, chat_embed, chat_notice, chat_poll, custom_emoji, rendered, sent_id,
-        system_body, used_command,
+        chat_card, chat_embed, chat_game_invite, chat_notice, chat_poll, custom_emoji, rendered,
+        sent_id, system_body, used_command,
     },
     *,
 };
@@ -48,7 +48,7 @@ pub(super) struct PendingFile {
 
 /// Messages loaded with no gap between them, and what's known of what's
 /// before them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Run {
     /// By snowflake, oldest first.
     pub(super) messages: BTreeMap<u64, Message>,
@@ -186,6 +186,9 @@ pub struct OpenChannel {
     /// The messages around one jumped to are on their way; until they come,
     /// the timeline doesn't change.
     pub(super) focusing: bool,
+    /// The latest page arrived during a focus from the attached timeline.
+    /// If the focus fails, that timeline should resume showing the latest.
+    latest_during_focus: bool,
     /// Counts the times what shows was replaced, rather than added to, so a
     /// page asked for before is dropped when it comes.
     pub(super) generation: u64,
@@ -276,6 +279,7 @@ impl OpenChannel {
             loading_earlier: false,
             loading_later: false,
             focusing: false,
+            latest_during_focus: false,
             generation: 0,
             loaded: false,
             synced: false,
@@ -376,11 +380,20 @@ impl OpenChannel {
     /// Shows the channel's newest messages again in place of a window, as
     /// they were kept. A window on its way is dropped.
     pub fn present(&mut self) {
+        self.latest_during_focus = false;
         if let Some(latest) = self.latest.take() {
             self.shown = latest;
             self.replaced();
         } else if self.focusing {
             self.replaced();
+        }
+    }
+
+    pub(super) fn around_failed(&mut self) {
+        if self.latest_during_focus {
+            self.present();
+        } else {
+            self.focusing = false;
         }
     }
 
@@ -444,6 +457,10 @@ impl OpenChannel {
         match load {
             Load::Latest => {
                 self.synced = true;
+                if self.focusing && self.latest.is_none() {
+                    self.latest = Some(self.shown.clone());
+                    self.latest_during_focus = true;
+                }
                 let run = self.latest.as_mut().unwrap_or(&mut self.shown);
                 run.fit(&page);
                 // Only a page that's the whole channel says where it starts:
@@ -496,6 +513,7 @@ impl OpenChannel {
             }
             Load::Around(_) => {
                 self.focusing = false;
+                self.latest_during_focus = false;
                 let shown = std::mem::take(&mut self.shown);
                 if self.latest.is_none() {
                     self.latest = Some(shown);
@@ -519,6 +537,9 @@ impl OpenChannel {
 
     /// Once the window reaches the newest messages kept, they show with it.
     fn join(&mut self) {
+        if self.focusing {
+            return;
+        }
         let reached = self.latest.as_ref().is_some_and(|latest| {
             match (
                 self.shown.messages.keys().next_back(),
@@ -2045,6 +2066,7 @@ impl OpenChannel {
             poll: message.poll.as_ref().map(|poll| chat_poll(poll, own)),
             notice: chat_notice(message),
             report_target: message.starter_target.clone(),
+            game_invite: chat_game_invite(discord, message),
             author_timed_out_until: self.moderated_timeout(
                 discord,
                 server.zip(marks),

@@ -325,8 +325,11 @@ const BUFFERS: usize = 4;
 #[derive(Clone, Default)]
 pub struct Feed(Arc<Shared>);
 
+type FrameWake = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 struct Shared {
+    frame_wake: Mutex<Option<FrameWake>>,
     /// The size shown, in pixels, as width and height in a word; zero while
     /// it isn't on screen.
     shown_at: AtomicU64,
@@ -342,6 +345,8 @@ struct Shared {
 struct Buffers {
     /// Written and not taken yet.
     fresh: Option<Box<dyn FrameBuffer>>,
+    /// A notification awaits the presenter's next attempt, even if the fresh buffer is being reused.
+    wake_pending: bool,
     /// On screen, and the one before it.
     shown: Option<Box<dyn FrameBuffer>>,
     retired: Option<Box<dyn FrameBuffer>>,
@@ -429,6 +434,37 @@ impl Feed {
         self.shown_at().map(|bounds| fit(width, height, bounds))
     }
 
+    /// Wakes the presenter when a new frame is ready. If a fresh frame already
+    /// arrived before the wake callback was attached, fires immediately so the
+    /// feed can never deadlock on a stale `wake_pending` flag.
+    pub fn set_frame_wake(&self, wake: Option<FrameWake>) {
+        let wake_clone = wake.clone();
+        *self
+            .0
+            .frame_wake
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = wake;
+        let should_wake = {
+            let mut buffers = self.lock();
+            if wake_clone.is_some() && buffers.fresh.is_some() {
+                buffers.wake_pending = true;
+                true
+            } else {
+                buffers.wake_pending = false;
+                false
+            }
+        };
+        if should_wake && let Some(wake) = wake_clone {
+            wake();
+        }
+    }
+
+    /// Clears any latched `wake_pending` flag without consuming the buffered
+    /// frame (e.g. when a tick runs while the surface is temporarily hidden).
+    pub fn clear_wake(&self) {
+        self.lock().wake_pending = false;
+    }
+
     /// Makes the next frame, `width` by `height` RGBA pixels, with `fill`.
     pub fn write(&self, width: u32, height: u32, fill: impl FnOnce(&mut [u8])) {
         let reuse = {
@@ -451,11 +487,28 @@ impl Feed {
         };
         let mut buffer = reuse.unwrap_or_else(|| make_frame(width, height));
         fill(buffer.pixels_mut());
-        let mut buffers = self.lock();
-        // Released while this one was written: it counts again.
-        buffers.made = buffers.made.max(1);
-        if let Some(older) = buffers.fresh.replace(buffer) {
-            buffers.give_back(older);
+        let wake = self
+            .0
+            .frame_wake
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let should_wake = {
+            let mut buffers = self.lock();
+            // Released while this one was written: it counts again.
+            buffers.made = buffers.made.max(1);
+            if let Some(older) = buffers.fresh.replace(buffer) {
+                buffers.give_back(older);
+            }
+            if wake.is_some() {
+                !std::mem::replace(&mut buffers.wake_pending, true)
+            } else {
+                buffers.wake_pending = false;
+                false
+            }
+        };
+        if should_wake && let Some(wake) = wake {
+            wake();
         }
     }
 
@@ -492,6 +545,7 @@ impl Feed {
     /// The UI shows it until the next frame it takes.
     pub fn take<T>(&self, show: impl FnOnce(&dyn FrameBuffer) -> T) -> Option<T> {
         let mut buffers = self.lock();
+        buffers.wake_pending = false;
         let fresh = buffers.fresh.take()?;
         let shown = show(fresh.as_ref());
         // The one before last can't be on screen any more.
@@ -500,6 +554,11 @@ impl Feed {
             buffers.give_back(gone);
         }
         Some(shown)
+    }
+
+    /// Shows the last consumed frame again when its UI image was evicted.
+    pub fn show_latest<T>(&self, show: impl FnOnce(&dyn FrameBuffer) -> T) -> Option<T> {
+        self.lock().shown.as_deref().map(show)
     }
 
     /// Lets go of every buffer, as when the picture leaves the screen. The
@@ -546,6 +605,37 @@ mod tests {
         feed.show_at(None);
         assert_eq!(feed.lock().made, 0);
         assert!(feed.lock().shown.is_none());
+    }
+
+    #[test]
+    fn a_camera_feed_wakes_once_until_the_presenter_takes_the_frame() {
+        use std::sync::atomic::AtomicUsize;
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let feed = Feed::new();
+        let wakes = count.clone();
+        feed.set_frame_wake(Some(Arc::new(move || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        })));
+        feed.write(2, 2, |pixels| pixels.fill(1));
+        feed.write(2, 2, |pixels| pixels.fill(2));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(feed.take(first), Some(2));
+        assert!(feed.take(first).is_none());
+        feed.write(2, 2, |pixels| pixels.fill(3));
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        feed.write(2, 2, |pixels| {
+            assert!(
+                feed.take(first).is_none(),
+                "the pending buffer is being reused"
+            );
+            pixels.fill(4);
+        });
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        feed.set_frame_wake(None);
+        assert_eq!(feed.take(first), Some(4));
+        feed.write(2, 2, |pixels| pixels.fill(5));
+        assert_eq!(count.load(Ordering::Relaxed), 3);
     }
 
     #[test]
@@ -682,5 +772,35 @@ mod tests {
                 &y[row * y_stride as usize..row * y_stride as usize + w as usize]
             );
         }
+    }
+
+    #[test]
+    fn frame_written_before_wake_attached_still_wakes_ui() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let feed = Feed::new();
+        // Frame arrives before the UI has registered its wake callback.
+        feed.write(2, 2, |rgba| rgba.fill(255));
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = wakes.clone();
+        feed.set_frame_wake(Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        })));
+        assert_eq!(
+            wakes.load(Ordering::Relaxed),
+            1,
+            "attaching wake with a buffered fresh frame must wake immediately"
+        );
+
+        // Consuming the frame clears wake_pending so the next frame wakes again.
+        assert!(feed.take(|buf| buf.size()).is_some());
+        feed.write(2, 2, |rgba| rgba.fill(128));
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+
+        // Clearing wake while surface is hidden allows the next frame to wake.
+        feed.clear_wake();
+        feed.write(2, 2, |rgba| rgba.fill(64));
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
     }
 }

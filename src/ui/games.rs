@@ -461,30 +461,32 @@ fn player_source<'a>(
 pub(super) fn sync_media_player(adapter: &mut Adapter, window: &YapfastWindow) {
     use yapfast_core::activity::windows_smtc::format_media_time;
     let media = window.global::<yapfast_ui::MediaPlayer>();
-    let selected = window
-        .get_ui_theme_id()
-        .eq("spotify-discord")
-        .then(|| adapter.activity_manager.raw_media())
-        .flatten()
-        .and_then(|track| {
-            player_source(
-                track,
-                #[cfg(feature = "discord")]
-                adapter
-                    .app
-                    .state
-                    .discord_playing
-                    .as_ref()
-                    .and_then(|playing| playing.activity.as_deref()),
-            )
-            .map(|source| (track, source))
-        });
+    let selected = matches!(
+        window.get_ui_theme_id().as_str(),
+        "spotify-discord" | "system24" | "midnight"
+    )
+    .then(|| adapter.activity_manager.raw_media())
+    .flatten()
+    .and_then(|track| {
+        player_source(
+            track,
+            #[cfg(feature = "discord")]
+            adapter
+                .app
+                .state
+                .discord_playing
+                .as_ref()
+                .and_then(|playing| playing.activity.as_deref()),
+        )
+        .map(|source| (track, source))
+    });
     let Some((track, source)) = selected else {
         if media.get_has_track() {
             media.set_has_track(false);
             media.set_title(SharedString::default());
             media.set_artist(SharedString::default());
             media.set_source(SharedString::default());
+            media.set_album(SharedString::default());
             media.set_playing(false);
             media.set_duration_ms(0);
             media.set_position_ms(0);
@@ -530,6 +532,9 @@ pub(super) fn sync_media_player(adapter: &mut Adapter, window: &YapfastWindow) {
     }
     if media.get_source().as_str() != source {
         media.set_source(source.into());
+    }
+    if media.get_album().as_str() != track.album {
+        media.set_album(track.album.as_str().into());
     }
     if media.get_playing() != track.is_playing {
         media.set_playing(track.is_playing);

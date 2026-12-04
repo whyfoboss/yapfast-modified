@@ -79,7 +79,7 @@ fn logo_in_colours(
     );
     let svg = if unread {
         format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="12 12 78 78"><mask id="unread"><rect x="0" y="0" width="100" height="100" fill="#fff" /><circle cx="74" cy="74" r="21" fill="#000" /></mask>{body}<circle cx="74" cy="74" r="15" fill="#f0545e" /></svg>"##
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="12 12 78 78"><mask id="unread"><rect x="0" y="0" width="100" height="100" fill="#fff" /><circle cx="74" cy="26" r="20" fill="#000" /></mask>{body}<circle cx="74" cy="26" r="14" fill="#f0545e" /></svg>"##
         )
     } else {
         format!(
@@ -787,9 +787,15 @@ mod tests {
         assert!(!plain.as_slice().iter().any(red));
         assert!(unread.as_slice().iter().any(marigold));
         assert!(unread.as_slice().iter().any(dark));
-        // The dot is in the bottom-right corner.
-        let corner = (24 * 32 + 24) as usize;
-        assert!(red(&unread.as_slice()[corner]));
+        for size in [16, 32] {
+            let unread = super::logo(size, true).unwrap();
+            let x = 3 * size / 4;
+            let y = size / 4;
+            assert!(red(&unread.as_slice()[(y * size + x) as usize]));
+            assert!(!red(
+                &unread.as_slice()[((size - 1 - y) * size + x) as usize]
+            ));
+        }
     }
 
     #[test]

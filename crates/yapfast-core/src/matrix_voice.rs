@@ -445,17 +445,47 @@ async fn connected(
                         if !muted && state.deafened {
                             set_hearing(&call, true);
                             state.deafened = false;
+                            state.muted_before_deafen = false;
+                        } else if muted && state.deafened {
+                            state.muted_before_deafen = true;
                         }
                         let result = set_muted(&call, &audio, &mut microphone, muted).await;
                         match result { Ok(()) => { state.muted = muted; state.error = None; }, Err(error) => { state.muted = true; state.error = Some(error.to_string()); } }
                     }
                     Some(Command::Deafen(deafened)) => {
                         if deafened {
+                            if !state.deafened {
+                                state.muted_before_deafen = state.muted;
+                            }
                             set_muted(&call, &audio, &mut microphone, true).await?;
                             state.muted = true;
+                            state.deafened = true;
+                            set_hearing(&call, false);
+                        } else {
+                            let should_unmute = state.deafened && !state.muted_before_deafen;
+                            state.deafened = false;
+                            state.muted_before_deafen = false;
+                            set_hearing(&call, true);
+                            if should_unmute {
+                                match set_muted(&call, &audio, &mut microphone, false).await {
+                                    Ok(()) => { state.muted = false; state.error = None; }
+                                    Err(error) => { state.muted = true; state.error = Some(error.to_string()); }
+                                }
+                            }
                         }
-                        state.deafened = deafened;
-                        set_hearing(&call, !deafened);
+                    }
+                    Some(Command::DeafenOnJoin { muted_before }) => {
+                        state.muted_before_deafen = muted_before;
+                        set_muted(&call, &audio, &mut microphone, true).await?;
+                        state.muted = true;
+                        state.deafened = true;
+                        set_hearing(&call, false);
+                    }
+                    Some(Command::HideStreamPreview(hide)) => {
+                        #[cfg(feature = "discord")]
+                        crate::stream_worker::set_hide_stream_preview(hide);
+                        #[cfg(not(feature = "discord"))]
+                        let _ = hide;
                     }
                     Some(Command::Devices) => {
                         collect_devices(&audio, state);

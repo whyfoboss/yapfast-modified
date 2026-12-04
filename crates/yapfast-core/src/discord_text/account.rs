@@ -11,9 +11,26 @@ use super::{
     *,
 };
 use crate::chat::{
-    EventPreview, GiftPreview, InvitePreview, JoinedServer, MemberChange, Muting,
-    NotificationChange, NotifyLevel, OAuthGuild, OAuthPreview, RelationshipChange,
+    EventPreview, GiftPreview, InvitePreview, JoinError, JoinOutcome, JoinedServer, MemberChange,
+    Muting, NotificationChange, NotifyLevel, OAuthGuild, OAuthPreview, RelationshipChange,
+    VerificationField, VerificationFieldKind, VerificationForm, VerificationStatus,
 };
+
+/// Single in-flight stream preview fetch task so moving the pointer away or
+/// switching streamers cancels any previous HTTP request immediately.
+static STREAM_PREVIEW_TASK: std::sync::LazyLock<
+    std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+fn cancel_stream_preview_task() {
+    if let Some(handle) = STREAM_PREVIEW_TASK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        handle.abort();
+    }
+}
 
 /// Carries out a command about the account, or gives back any other.
 pub(super) fn command(
@@ -682,6 +699,95 @@ pub(super) fn command(
         }
         return None;
     }
+    if let Command::Discord(DiscordCommand::CancelStreamPreview) = command {
+        cancel_stream_preview_task();
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::StreamPreview {
+        room,
+        user,
+        request,
+        version,
+    }) = command
+    {
+        cancel_stream_preview_task();
+        let place = discord::parse_room(&room)
+            .map(|(guild, channel)| (guild.to_owned(), channel.to_owned()));
+        match (discord, place) {
+            (Ok(discord), Some((guild, channel))) => {
+                let stream_key = yapfast_discord::stream::key(&guild, &channel, &user);
+                let (discord, events) = (discord.clone(), events.clone());
+                let handle = tokio::spawn(async move {
+                    let picture = match discord.get_stream_preview(&stream_key, version).await {
+                        Ok(Some(url)) => {
+                            let bytes = if let Some((_, b64)) = url
+                                .strip_prefix("data:image/")
+                                .and_then(|rest| rest.split_once(";base64,"))
+                            {
+                                use base64::Engine;
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(b64)
+                                    .map_err(|error| {
+                                        anyhow::anyhow!("invalid preview data URI: {error}")
+                                    })
+                            } else {
+                                discord.download_ephemeral(&url, 2 << 20).await
+                            };
+                            match bytes {
+                                Ok(bytes) => tokio::task::spawn_blocking(move || {
+                                    crate::chat::decode_picture(&bytes, 512, 288).map(Arc::new)
+                                })
+                                .await
+                                .ok()
+                                .flatten(),
+                                Err(error) => {
+                                    let host = url
+                                        .strip_prefix("https://")
+                                        .and_then(|rest| rest.split('/').next())
+                                        .unwrap_or("unknown");
+                                    tracing::warn!(
+                                        host,
+                                        error = format!("{error:#}"),
+                                        "stream preview image download failed"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        Ok(None) => None,
+                        Err(error) => {
+                            tracing::warn!(
+                                error = format!("{error:#}"),
+                                "stream preview lookup failed"
+                            );
+                            None
+                        }
+                    };
+                    let unavailable = picture.is_none();
+                    let _ = events.send(Event::StreamPreview {
+                        room,
+                        user,
+                        request,
+                        picture,
+                        unavailable,
+                    });
+                });
+                *STREAM_PREVIEW_TASK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle.abort_handle());
+            }
+            _ => {
+                let _ = events.send(Event::StreamPreview {
+                    room,
+                    user,
+                    request,
+                    picture: None,
+                    unavailable: true,
+                });
+            }
+        }
+        return None;
+    }
     if let Command::Discord(DiscordCommand::Threads {
         room,
         query,
@@ -1207,7 +1313,7 @@ pub(super) fn command(
                                 error = format!("{error:#}"),
                                 "could not look up an invite"
                             );
-                            error.to_string()
+                            resolve_invite_error(&error)
                         });
                     let _ = events.send(Event::InviteResolved { code, result });
                 });
@@ -1240,29 +1346,28 @@ pub(super) fn command(
             (Ok(discord), Some(invite)) => {
                 let (discord, events) = (discord.clone(), events.clone());
                 tokio::spawn(async move {
-                    use yapfast_discord::invite::JoinFrom;
+                    use yapfast_discord::invite::{JoinFrom, JoinOutcome as DiscordJoinOutcome};
                     let from = if from_link {
                         JoinFrom::Link
                     } else {
                         JoinFrom::Dialog
                     };
-                    let captchas = events.clone();
                     let result = discord
-                        .join_invite(&invite, from, |page| {
-                            let _ = captchas.send(Event::JoinCaptcha {
-                                code: invite.code.clone(),
-                                page: page.to_owned(),
-                            });
-                        })
+                        .join_invite(&invite, from)
                         .await
-                        .map(|joined| JoinedServer {
-                            server: discord::server_id(&joined.guild),
-                            room: discord::room_id(&joined.guild, &joined.channel),
-                            form: joined.verification_form,
+                        .map(|outcome| match outcome {
+                            DiscordJoinOutcome::Joined(joined) => {
+                                JoinOutcome::Joined(JoinedServer {
+                                    server: discord::server_id(&joined.guild),
+                                    room: discord::room_id(&joined.guild, &joined.channel),
+                                    form: joined.verification_form,
+                                })
+                            }
+                            DiscordJoinOutcome::CaptchaRequired => JoinOutcome::CaptchaRequired,
                         })
                         .map_err(|error| {
                             tracing::warn!(error = format!("{error:#}"), "could not join a server");
-                            format!("Couldn't join the server: {error}")
+                            join_error(&error)
                         });
                     let _ = events.send(Event::ServerJoined { code, result });
                 });
@@ -1270,7 +1375,71 @@ pub(super) fn command(
             (discord, _) => {
                 let _ = events.send(Event::ServerJoined {
                     code,
-                    result: Err(discord.err().unwrap_or(NOT_DISCORD).into()),
+                    result: Err(JoinError::plain(discord.err().unwrap_or(NOT_DISCORD))),
+                });
+            }
+        }
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::LoadVerificationForm { guild, invite_code }) = command {
+        match discord {
+            Ok(discord) => {
+                let (discord, events) = (discord.clone(), events.clone());
+                tokio::spawn(async move {
+                    let result = discord
+                        .member_verification(&guild, invite_code.as_deref())
+                        .await
+                        .map(chat_verification_form)
+                        .map_err(|error| {
+                            tracing::warn!(
+                                error = format!("{error:#}"),
+                                "could not load membership verification form"
+                            );
+                            verification_load_error(&error)
+                        });
+                    let _ = events.send(Event::VerificationFormLoaded { guild, result });
+                });
+            }
+            Err(error) => {
+                let _ = events.send(Event::VerificationFormLoaded {
+                    guild,
+                    result: Err(error.into()),
+                });
+            }
+        }
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::SubmitVerificationForm { guild, form }) = command {
+        match discord {
+            Ok(discord) => {
+                let (discord, events) = (discord.clone(), events.clone());
+                let discord_form = discord_verification_form(*form);
+                tokio::spawn(async move {
+                    let result = discord
+                        .submit_member_verification(&guild, &discord_form)
+                        .await
+                        .map(|status| match status {
+                            yapfast_discord::verification::Status::Approved => {
+                                VerificationStatus::Approved
+                            }
+                            yapfast_discord::verification::Status::Submitted => {
+                                VerificationStatus::Submitted
+                            }
+                        })
+                        .map_err(|error| {
+                            tracing::warn!(
+                                error = format!("{error:#}"),
+                                "could not submit membership verification form"
+                            );
+                            verification_submit_error(&error)
+                        });
+                    let _ = events.send(Event::VerificationSubmitted { guild, result });
+                });
+            }
+            Err(error) => {
+                let _ = events.send(Event::VerificationSubmitted {
+                    guild,
+                    result: Err(error.into()),
                 });
             }
         }
@@ -2180,3 +2349,236 @@ async fn activity_feed(discord: Discord, events: UnboundedSender<Event>) {
 const FEED_WAIT_MS: u64 = 5 * 60 * 1000;
 /// The least wait however Discord answers, in milliseconds.
 const FEED_LEAST_WAIT_MS: u64 = 60 * 1000;
+
+fn resolve_invite_error(error: &anyhow::Error) -> String {
+    use crate::clock::tr;
+    use yapfast_discord::api;
+    match (api::code(error), api::status_code(error)) {
+        (Some(api::UNKNOWN_INVITE | api::INVALID_INVITE), _) => tr(
+            "This invite is invalid or has expired.",
+            "Приглашение недействительно или его срок действия истёк.",
+        )
+        .into(),
+        (_, Some(401)) => tr(
+            "Your Discord session expired. Link Discord again to join servers.",
+            "Сессия Discord истекла. Подключите аккаунт Discord заново.",
+        )
+        .into(),
+        _ => error.to_string(),
+    }
+}
+
+fn join_error(error: &anyhow::Error) -> JoinError {
+    use crate::clock::tr;
+    use yapfast_discord::api;
+    match (api::code(error), api::status_code(error)) {
+        (Some(api::VERIFY_ACCOUNT), _) => JoinError::with_browser(tr(
+            "Discord requires you to verify your account before joining this server. Open the invite in your browser to continue.",
+            "Discord требует подтвердить аккаунт перед входом на этот сервер. Откройте приглашение в браузере, чтобы продолжить.",
+        )),
+        (_, Some(401)) => JoinError::plain(tr(
+            "Your Discord session expired. Link Discord again to join servers.",
+            "Сессия Discord истекла. Подключите аккаунт Discord заново.",
+        )),
+        (Some(api::UNKNOWN_INVITE | api::INVALID_INVITE), _) => JoinError::plain(tr(
+            "This invite is invalid or has expired.",
+            "Приглашение недействительно или его срок действия истёк.",
+        )),
+        (Some(api::INVITES_PAUSED), _) => JoinError::plain(tr(
+            "This server has paused invites.",
+            "На этом сервере временно приостановлены приглашения.",
+        )),
+        (Some(api::BANNED), _) => JoinError::plain(tr(
+            "You're banned from this server.",
+            "Вы заблокированы на этом сервере.",
+        )),
+        (Some(api::SERVER_FULL), _) => JoinError::plain(tr(
+            "This server is full.",
+            "На этом сервере достигнут лимит участников.",
+        )),
+        (Some(api::TOO_MANY_SERVERS), _) => JoinError::plain(tr(
+            "You're in as many servers as Discord allows. Leave one to join another.",
+            "Достигнут лимит серверов Discord. Покиньте один из серверов, чтобы войти на новый.",
+        )),
+        (Some(api::UNKNOWN_MESSAGE), _) => JoinError::with_browser(tr(
+            "Discord rejected this invite request (error 10008). Open the invite in your browser to join.",
+            "Discord отклонил запрос приглашения (ошибка 10008). Откройте приглашение в браузере, чтобы войти.",
+        )),
+        _ => JoinError::plain(format!(
+            "{} {error}",
+            tr("Couldn't join the server:", "Не удалось войти на сервер:")
+        )),
+    }
+}
+
+fn verification_load_error(error: &anyhow::Error) -> String {
+    use crate::clock::tr;
+    use yapfast_discord::api;
+    match (api::code(error), api::status_code(error)) {
+        (_, Some(401)) => tr(
+            "Your Discord session expired. Link Discord again.",
+            "Сессия Discord истекла. Подключите аккаунт Discord заново.",
+        )
+        .into(),
+        (Some(api::MISSING_PERMISSIONS), _) => tr(
+            "You don't have permission to view this server's verification form.",
+            "Нет прав для просмотра анкеты участника этого сервера.",
+        )
+        .into(),
+        _ => format!(
+            "{} {error}",
+            tr(
+                "Couldn't load the verification form:",
+                "Не удалось загрузить анкету участника:",
+            )
+        ),
+    }
+}
+
+fn verification_submit_error(error: &anyhow::Error) -> String {
+    use crate::clock::tr;
+    use yapfast_discord::api;
+    match (api::code(error), api::status_code(error)) {
+        (Some(api::INVALID_FORM_BODY), _) => format!(
+            "{} {error}",
+            tr("Please check your answers:", "Проверьте заполненные поля:",)
+        ),
+        (Some(api::VERIFY_ACCOUNT), _) => tr(
+            "Discord requires you to verify your account before completing this form.",
+            "Discord требует подтвердить аккаунт перед отправкой этой анкеты.",
+        )
+        .into(),
+        (_, Some(401)) => tr(
+            "Your Discord session expired. Link Discord again.",
+            "Сессия Discord истекла. Подключите аккаунт Discord заново.",
+        )
+        .into(),
+        _ => format!(
+            "{} {error}",
+            tr(
+                "Couldn't submit the verification form:",
+                "Не удалось отправить анкету участника:",
+            )
+        ),
+    }
+}
+
+fn chat_verification_form(form: yapfast_discord::verification::Form) -> VerificationForm {
+    use yapfast_discord::verification::FieldKind;
+    VerificationForm {
+        version: form.version,
+        description: form.description,
+        fields: form
+            .fields
+            .into_iter()
+            .map(|field| VerificationField {
+                raw_json: field.raw_json,
+                kind: match field.kind {
+                    FieldKind::Terms {
+                        label,
+                        values,
+                        required,
+                        response,
+                    } => VerificationFieldKind::Terms {
+                        label,
+                        values,
+                        required,
+                        response,
+                    },
+                    FieldKind::TextInput {
+                        label,
+                        required,
+                        response,
+                    } => VerificationFieldKind::TextInput {
+                        label,
+                        required,
+                        response,
+                    },
+                    FieldKind::Paragraph {
+                        label,
+                        required,
+                        response,
+                    } => VerificationFieldKind::Paragraph {
+                        label,
+                        required,
+                        response,
+                    },
+                    FieldKind::MultipleChoice {
+                        label,
+                        choices,
+                        required,
+                        response,
+                    } => VerificationFieldKind::MultipleChoice {
+                        label,
+                        choices,
+                        required,
+                        response,
+                    },
+                    FieldKind::Unsupported { field_type, label } => {
+                        VerificationFieldKind::Unsupported { field_type, label }
+                    }
+                },
+            })
+            .collect(),
+    }
+}
+
+fn discord_verification_form(form: VerificationForm) -> yapfast_discord::verification::Form {
+    use yapfast_discord::verification::{Field, FieldKind, Form};
+    Form {
+        version: form.version,
+        description: form.description,
+        fields: form
+            .fields
+            .into_iter()
+            .map(|field| Field {
+                raw_json: field.raw_json,
+                kind: match field.kind {
+                    VerificationFieldKind::Terms {
+                        label,
+                        values,
+                        required,
+                        response,
+                    } => FieldKind::Terms {
+                        label,
+                        values,
+                        required,
+                        response,
+                    },
+                    VerificationFieldKind::TextInput {
+                        label,
+                        required,
+                        response,
+                    } => FieldKind::TextInput {
+                        label,
+                        required,
+                        response,
+                    },
+                    VerificationFieldKind::Paragraph {
+                        label,
+                        required,
+                        response,
+                    } => FieldKind::Paragraph {
+                        label,
+                        required,
+                        response,
+                    },
+                    VerificationFieldKind::MultipleChoice {
+                        label,
+                        choices,
+                        required,
+                        response,
+                    } => FieldKind::MultipleChoice {
+                        label,
+                        choices,
+                        required,
+                        response,
+                    },
+                    VerificationFieldKind::Unsupported { field_type, label } => {
+                        FieldKind::Unsupported { field_type, label }
+                    }
+                },
+            })
+            .collect(),
+    }
+}

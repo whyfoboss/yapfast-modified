@@ -41,15 +41,18 @@ const SOME_LOSS: u8 = 5;
 /// Each drop takes the target to this share, in hundredths, of what the
 /// server received.
 const BACK_OFF: u64 = 85;
-/// Each rise adds this share, in hundredths: about 17 s from the start to
-/// 1080p's cap, with a report a second.
-const RAMP: u64 = 8;
+/// Each rise adds this share, in hundredths.
+const RAMP: u64 = 10;
 /// Near the rate it last backed off from, from this share of it in
-/// hundredths, each rise adds a hundredth of that rate instead.
+/// hundredths, each rise adds [`NEAR_CAPACITY_RAMP`] percent of that rate instead.
 const NEAR_CAPACITY: u64 = 80;
+const NEAR_CAPACITY_RAMP: u64 = 3;
 /// Past this share of that rate, in hundredths, the uplink carries more than
 /// it did, and the target rises by [`RAMP`] again.
 const PAST_CAPACITY: u64 = 115;
+/// Forget an old backoff capacity ceiling after this long without congestion
+/// so transient hiccups cannot cap bitrate recovery indefinitely.
+const CAPACITY_EXPIRE: Duration = Duration::from_secs(20);
 /// The target doesn't rise past this share of what was sent, in hundredths.
 const HEADROOM: u64 = 150;
 /// What was sent is measured over this long, in slices of [`SLICE`], so it
@@ -63,7 +66,7 @@ const RECEIVING: Duration = Duration::from_millis(400);
 /// add up, as after the sequence numbers restart.
 const UNLIKELY: u64 = 4;
 /// After a drop, the target doesn't rise for this long.
-const HOLD: Duration = Duration::from_secs(3);
+const HOLD: Duration = Duration::from_secs(2);
 /// The lowest round trip is the lowest of those measured this long ago or
 /// since, so a path that changes gets a new one.
 const BASELINE: Duration = Duration::from_secs(60);
@@ -126,9 +129,9 @@ pub struct Controller {
     queuing: u32,
     /// Until when the target doesn't rise.
     held: Option<Instant>,
-    /// The bit/s the server received when it last backed off, which is what
-    /// the uplink carried then, until the target rises well past it.
-    capacity: Option<u64>,
+    /// The bit/s the server received when it last backed off and when that
+    /// happened, until the target rises well past it or the sample ages out.
+    capacity: Option<(u64, Instant)>,
     /// What went out within [`SENDING`], oldest first, video and resends,
     /// and when the first packet did.
     slices: VecDeque<Slice>,
@@ -316,15 +319,28 @@ impl Controller {
         if let Some(reason) = drop {
             self.queuing = 0;
             self.held = Some(now + HOLD);
-            // Below what the uplink carried, which is what the server got
-            // while the queue built, however much more went out: a picture
-            // that turned busy at once sends far past it.
-            let carried = self
-                .received
-                .or(self.sending(now))
-                .map_or(self.target, |carried| carried.min(self.target));
-            self.capacity = Some(carried);
-            let lower = (carried * BACK_OFF / 100).max(FLOOR);
+            let sending_now = self.sending(now);
+            // A calm screen sends far below target; if the server still received
+            // nearly everything we sent during a transient RTT wobble, do not
+            // pin `capacity` to the tiny idle bitrate and crush video quality.
+            let idle_jitter = reason == Reason::Queuing
+                && sending_now.is_some_and(|sent| {
+                    sent < self.target / 2
+                        && self.received.is_some_and(|recv| recv >= sent * 90 / 100)
+                });
+            let lower = if idle_jitter {
+                (self.target * BACK_OFF / 100).max(FLOOR)
+            } else {
+                // Below what the uplink carried, which is what the server got
+                // while the queue built, however much more went out: a picture
+                // that turned busy at once sends far past it.
+                let carried = self
+                    .received
+                    .or(sending_now)
+                    .map_or(self.target, |carried| carried.min(self.target));
+                self.capacity = Some((carried, now));
+                (carried * BACK_OFF / 100).max(FLOOR)
+            };
             return (lower < self.target).then(|| {
                 self.target = lower;
                 reason
@@ -338,14 +354,16 @@ impl Controller {
         }
         // Only a rate the encoder came near was tried on the uplink.
         let sending = self.sending(now)?;
-        if self
-            .capacity
-            .is_some_and(|capacity| self.target > capacity * PAST_CAPACITY / 100)
-        {
+        if self.capacity.is_some_and(|(capacity, at)| {
+            self.target > capacity * PAST_CAPACITY / 100
+                || now.saturating_duration_since(at) >= CAPACITY_EXPIRE
+        }) {
             self.capacity = None;
         }
         let step = match self.capacity {
-            Some(capacity) if self.target >= capacity * NEAR_CAPACITY / 100 => capacity / 100,
+            Some((capacity, _)) if self.target >= capacity * NEAR_CAPACITY / 100 => {
+                (capacity * NEAR_CAPACITY_RAMP / 100).max(50_000)
+            }
             _ => self.target * RAMP / 100,
         };
         let higher = (self.target + step)
@@ -482,7 +500,7 @@ mod tests {
         );
         assert_eq!(
             uplink.target(),
-            2_500_000 * 108 / 100 * 108 / 100 * 108 / 100
+            2_500_000 * 110 / 100 * 110 / 100 * 110 / 100
         );
         uplink.busy(30, Some(ms(50)), 0);
         assert_eq!(uplink.target(), CAP, "within NEAR of the lowest");
@@ -515,8 +533,8 @@ mod tests {
             "{}",
             uplink.target()
         );
-        // Held a while, even with the round trip short again.
-        assert_eq!(uplink.busy(2, Some(ms(50)), 0), [None, None]);
+        // Held briefly, even with the round trip short again.
+        assert_eq!(uplink.busy(1, Some(ms(50)), 0), [None]);
         assert_eq!(uplink.busy(1, Some(ms(50)), 0), [Some(Reason::Ramp)]);
     }
 
@@ -592,7 +610,7 @@ mod tests {
         uplink.busy(3, Some(ms(40)), 0);
         assert_eq!(
             uplink.target(),
-            2_500_000 * 108 / 100 * 108 / 100 * 108 / 100
+            2_500_000 * 110 / 100 * 110 / 100 * 110 / 100
         );
     }
 
@@ -648,12 +666,12 @@ mod tests {
         assert_eq!(said, [None, Some(Reason::Queuing)]);
         let target = uplink.target();
         assert!(near(target, 5_000_000 * 85 / 100), "{target}");
-        // It remembers what the uplink carried, and comes back to it slowly.
-        uplink.busy(3, Some(ms(40)), 0);
+        // It remembers what the uplink carried, and probes back cautiously.
+        uplink.busy(2, Some(ms(40)), 0);
         let after = uplink.target();
         uplink.busy(1, Some(ms(40)), 0);
         let step = uplink.target() - after;
-        assert!(near(step, 50_000), "{step}");
+        assert!(near(step, 150_000), "{step}");
     }
 
     #[test]
@@ -663,24 +681,57 @@ mod tests {
         let capacity = uplink.target();
         uplink.busy(1, None, 40);
         assert!(near(uplink.target(), capacity * 85 / 100));
-        // Held, then a hundredth of that rate a report.
-        uplink.busy(3, Some(ms(40)), 0);
+        // Held briefly, then 3% of that rate per clean report.
+        uplink.busy(2, Some(ms(40)), 0);
         let after = uplink.target();
         uplink.busy(1, Some(ms(40)), 0);
         let step = uplink.target() - after;
-        assert!(near(step, capacity / 100), "{step} of {capacity}");
-        // Well past it, the uplink carries more, and it rises faster again.
+        assert!(near(step, capacity * 3 / 100), "{step} of {capacity}");
+        // Past 115% of capacity (or after CAPACITY_EXPIRE), it ramps at full RAMP again.
         let mut reached = None;
-        for _ in 0..60 {
+        for _ in 0..20 {
             let before = uplink.target();
             uplink.busy(1, Some(ms(40)), 0);
-            if uplink.target() - before > capacity * 2 / 100 {
+            if uplink.target() - before > capacity * 5 / 100 {
                 reached = Some(before);
                 break;
             }
         }
         let reached = reached.expect("rose faster again");
         assert!(reached > capacity * 115 / 100, "{reached} of {capacity}");
+    }
+
+    #[test]
+    fn calm_screen_rtt_spike_does_not_collapse_capacity_to_idle_rate() {
+        let mut uplink = Uplink::new(CAP);
+        uplink.busy(20, Some(ms(40)), 0);
+        assert_eq!(uplink.target(), CAP);
+        // Calm menu/desktop sends ~800 kbps and the server receives all of it.
+        uplink.seconds(3, 800_000, Some(ms(40)), 0);
+        // Brief external RTT wobble across two reports while screen is still calm.
+        assert_eq!(
+            uplink.seconds(2, 800_000, Some(ms(220)), 0),
+            [None, Some(Reason::Queuing)]
+        );
+        // Target backs off gently from CAP (~7.65 Mbps), NOT collapsed to 680 kbps!
+        assert!(
+            uplink.target() >= CAP * 80 / 100,
+            "calm screen jitter must not crush target: {}",
+            uplink.target()
+        );
+    }
+
+    #[test]
+    fn recovers_past_capacity_promptly_after_transient_loss() {
+        let mut uplink = Uplink::new(CAP);
+        uplink.busy(20, Some(ms(40)), 0);
+        assert_eq!(uplink.target(), CAP);
+        // Transient burst loss drops bitrate from 9 Mbps -> ~7.65 Mbps.
+        uplink.busy(1, Some(ms(40)), 40);
+        assert!(uplink.target() < CAP);
+        // Within 10 clean reports (instead of 30+), target returns to full CAP.
+        uplink.busy(10, Some(ms(40)), 0);
+        assert_eq!(uplink.target(), CAP);
     }
 
     #[test]

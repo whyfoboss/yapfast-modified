@@ -227,13 +227,14 @@ impl Application {
     pub(super) fn open_profile(
         &mut self,
         room: String,
-        profile: Profile,
+        mut profile: Profile,
         large: bool,
         role_color: Option<u32>,
         server_context: bool,
     ) -> Vec<Effect> {
         let fetch = Network::of(&room) == Network::Discord && !self.state.preview;
         let user = profile.id.clone();
+        self.sync_own_handle(&mut profile);
         self.state.profile = Some(ProfileView {
             profile,
             large,
@@ -263,6 +264,10 @@ impl Application {
         user: String,
         result: Result<Profile, String>,
     ) -> Vec<Effect> {
+        let result = result.map(|mut profile| {
+            self.sync_own_handle(&mut profile);
+            profile
+        });
         if let Ok(profile) = &result {
             self.keep_own_profile(&user, profile);
         }
@@ -282,13 +287,22 @@ impl Application {
 
     /// Fills in a profile on screen with the one kept from before, until
     /// Discord's comes.
-    pub(super) fn show_kept_profile(&mut self, user: String, profile: Profile) -> Vec<Effect> {
+    pub(super) fn show_kept_profile(&mut self, user: String, mut profile: Profile) -> Vec<Effect> {
+        self.sync_own_handle(&mut profile);
         self.keep_own_profile(&user, &profile);
         for view in self.loading_profiles(&user) {
             fill_profile(view, &profile);
             view.kept = true;
         }
         self.ask_open_tabs()
+    }
+
+    fn sync_own_handle(&self, profile: &mut Profile) {
+        if self.state.discord_user.as_deref() == Some(profile.id.as_str())
+            && let Some(handle) = &self.state.account_username
+        {
+            profile.handle.clone_from(handle);
+        }
     }
 
     /// Asks for the account's own profile, which its card draws from: the

@@ -126,6 +126,19 @@ impl std::fmt::Display for RateLimitedError {
 
 impl std::error::Error for RateLimitedError {}
 
+/// Returns Discord's requested rate-limit cooldown if `error` failed with HTTP 429
+/// or an active local rate-limit bucket.
+pub fn rate_limit_wait(error: &anyhow::Error) -> Option<std::time::Duration> {
+    error
+        .downcast_ref::<RateLimitedError>()
+        .map(|e| e.0)
+        .or_else(|| {
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<RateLimitedError>().map(|e| e.0))
+        })
+}
+
 /// Which of a channel's messages a page holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Span<'a> {
@@ -306,6 +319,31 @@ impl std::fmt::Display for DiscordMessage {
 }
 
 impl std::error::Error for DiscordMessage {}
+
+/// Marker attached when Discord refuses a request with a `captcha_key` challenge,
+/// even if the challenge uses a provider or payload without an hCaptcha sitekey.
+#[derive(Debug)]
+pub struct CaptchaRequired;
+
+impl std::fmt::Display for CaptchaRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("captcha required")
+    }
+}
+
+impl std::error::Error for CaptchaRequired {}
+
+/// Whether `error` represents a Discord captcha challenge (`400` with `captcha_key`).
+pub fn is_captcha_required(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<CaptchaRequired>().is_some() || error.downcast_ref::<Captcha>().is_some()
+}
+
+/// The HTTP status code Discord refused a request with, if it gave one.
+pub fn status_code(error: &anyhow::Error) -> Option<u16> {
+    error
+        .downcast_ref::<Refused>()
+        .map(|refused| refused.0.as_u16())
+}
 
 /// The code Discord refused a request with, if it gave one.
 pub fn code(error: &anyhow::Error) -> Option<u64> {
@@ -491,7 +529,7 @@ impl Api {
         request.header(header::AUTHORIZATION, token.as_str())
     }
 
-    fn token(&self) -> std::sync::RwLockReadGuard<'_, String> {
+    pub(crate) fn token(&self) -> std::sync::RwLockReadGuard<'_, String> {
         self.token
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -499,10 +537,14 @@ impl Api {
 
     /// Asks with `token` from now on: Discord refreshed the login to it.
     pub fn relogin(&self, token: &str) {
-        *self
+        let mut current = self
             .token
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = token.to_owned();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current.as_str() != token {
+            *current = token.to_owned();
+            self.refusals.login_refreshed();
+        }
     }
 
     /// Trades a remote login's ticket for the login, encrypted with the key
@@ -539,6 +581,28 @@ impl Api {
     pub async fn me(&self) -> Result<User> {
         let body = self.json(self.request(Method::GET, "/users/@me")).await?;
         serde_json::from_value(body).context("could not understand Discord's answer")
+    }
+
+    pub(crate) async fn account_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        let request = self.request(method, path);
+        let request = match body {
+            Some(body) => with_json(request, body),
+            None => request,
+        };
+        let response = self.execute(request).await?;
+        let bytes = response
+            .bytes()
+            .await
+            .context("could not read Discord's answer")?;
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&bytes).context("could not understand Discord's answer")
     }
 
     /// Streams the games Discord detects to `file`, so no whole copy of the
@@ -2236,25 +2300,50 @@ impl Api {
 
     /// Joins a server by an invite, from this gateway `session`, as
     /// Discord's client does; `context` says where, as
-    /// [`crate::invite::Preview::context`] makes it. Discord may ask for a
-    /// [`Captcha`] first, whose solution goes with the next try.
+    /// [`crate::invite::Preview::context`] makes it, and `referer` matches
+    /// the web client page it came from. If Discord requires a captcha, the
+    /// error carries [`CaptchaRequired`] and the caller directs the user to
+    /// Discord's own invite page instead of replaying a local token.
     pub async fn accept_invite(
         &self,
         code: &str,
         session: &str,
         context: &Value,
-        solved: Option<(&Captcha, &str)>,
+        referer: &str,
     ) -> Result<Value> {
+        if session.trim().is_empty() {
+            bail!("Discord isn't connected yet. Try again in a moment.");
+        }
         let path = format!("/invites/{}", encode(code));
         let body = json!({"session_id": session});
-        let mut request = with_json(self.request(Method::POST, &path), &body)
-            .header("X-Context-Properties", encoded_context(context));
-        if let Some((captcha, solution)) = solved {
-            for (name, value) in captcha.headers(solution) {
-                request = request.header(name, value);
-            }
-        }
+        let request = with_json(self.request(Method::POST, &path), &body)
+            .header("X-Context-Properties", encoded_context(context))
+            .header(header::ORIGIN, "https://discord.com")
+            .header(header::REFERER, referer);
         self.json(request).await
+    }
+
+    /// A server's membership verification (rules screening / application) form,
+    /// from `GET /guilds/{guild}/member-verification`.
+    pub async fn member_verification(
+        &self,
+        guild: &str,
+        invite_code: Option<&str>,
+    ) -> Result<Value> {
+        let mut path = format!("/guilds/{guild}/member-verification?with_guild=false");
+        if let Some(code) = invite_code.filter(|code| !code.is_empty()) {
+            path.push_str("&invite_code=");
+            path.push_str(&encode(code));
+        }
+        self.json(self.request(Method::GET, &path)).await
+    }
+
+    /// Submits a completed membership verification form via
+    /// `PUT /guilds/{guild}/requests/@me`.
+    pub async fn submit_member_verification(&self, guild: &str, body: &Value) -> Result<Value> {
+        let path = format!("/guilds/{guild}/requests/@me");
+        self.json(with_json(self.request(Method::PUT, &path), body))
+            .await
     }
 
     /// A channel object, as `GET /channels/{id}` gives it.
@@ -2347,12 +2436,65 @@ impl Api {
     }
 
     /// Shows `thumbnail`, a JPEG as a data URI, as the preview of this
-    /// account's live stream, as Discord's client does every few minutes.
+    /// account's live stream. Fails fast when the route is rate-limited so the
+    /// caller can back off cleanly without stalling or spamming retries.
     pub async fn stream_preview(&self, stream_key: &str, thumbnail: &str) -> Result<()> {
         let path = format!("/streams/{stream_key}/preview");
+        let route = limits::route(&Method::POST, &path);
+        let wait = self.limits.wait_time(&route);
+        if !wait.is_zero() {
+            return Err(anyhow!(RateLimitedError(wait)));
+        }
         let body = json!({"thumbnail": thumbnail});
-        self.empty(with_json(self.request(Method::POST, &path), &body))
+        self.send_request(with_json(self.request(Method::POST, &path), &body), false)
             .await
+            .map(drop)
+    }
+
+    /// Asks Discord for the current CDN thumbnail URL of a live stream, with
+    /// cache-busting `version`. Returns `Ok(None)` when the stream has no
+    /// uploaded preview or is no longer accessible.
+    pub async fn get_stream_preview(
+        &self,
+        stream_key: &str,
+        version: u64,
+    ) -> Result<Option<String>> {
+        let path = format!("/streams/{stream_key}/preview");
+        let route = limits::route(&Method::GET, &path);
+        let wait = self.limits.wait_time(&route);
+        if !wait.is_zero() {
+            return Err(anyhow!(RateLimitedError(wait)));
+        }
+        let path_with_version = format!("{path}?version={version}");
+        let request = self.request(Method::GET, &path_with_version);
+        let response = match self.send_request(request, false).await {
+            Ok(response) => response,
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause.downcast_ref::<Refused>().is_some_and(|r| {
+                        matches!(r.0, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN)
+                    })
+                }) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if response.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let body: Value = serde_json::from_slice(
+            &response
+                .bytes()
+                .await
+                .context("could not read Discord's answer")?,
+        )
+        .context("could not understand Discord's answer")?;
+        Ok(body["url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned))
     }
 
     /// Discord's own soundboard sounds, which every account may play.
@@ -2407,6 +2549,13 @@ impl Api {
     /// Downloads a file as [`Self::download`] does, without waiting for a
     /// turn: one someone opened, such as the image the viewer shows, which
     /// shouldn't wait behind the previews and avatars a channel asks for.
+    /// Downloads a file directly from a permitted Discord/preview CDN URL without
+    /// writing it into the disk cache.
+    pub async fn download_stream_preview(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
+        allowed_stream_preview(url)?;
+        self.read_file(url, limit).await
+    }
+
     pub async fn download_now(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
         allowed(url)?;
         self.read_file(url, limit).await
@@ -2630,6 +2779,7 @@ impl Api {
                 );
             }
             let again = if retried { None } else { request.try_clone() };
+            let authorization = request.headers().get(header::AUTHORIZATION).cloned();
             let response = client
                 .execute(request)
                 .await
@@ -2643,7 +2793,12 @@ impl Api {
                 let body = body(response).await;
                 // Discord's answer to a login it no longer takes, rather than
                 // to one request.
-                if body["code"] == 0 {
+                let current = self.token();
+                if body["code"] == 0
+                    && authorization
+                        .as_ref()
+                        .is_some_and(|sent| sent == current.as_str())
+                {
                     tracing::warn!("Discord refused the login; Yapfast stops asking");
                     self.refusals.unauthorized();
                 }
@@ -2819,8 +2974,10 @@ fn refusal(status: StatusCode, body: &Value) -> anyhow::Error {
                 let message = "Discord asked for a captcha. Do this in the Discord app for now.";
                 // The captcha, for a caller that can show it.
                 return match Captcha::from_body(body) {
-                    Some(captcha) => anyhow::Error::new(captcha).context(message),
-                    None => anyhow!(message),
+                    Some(captcha) => anyhow::Error::new(captcha)
+                        .context(CaptchaRequired)
+                        .context(message),
+                    None => anyhow::Error::new(CaptchaRequired).context(message),
                 };
             }
             _ => match body["message"].as_str() {
@@ -2874,11 +3031,12 @@ const REQUESTS_CLOSED: u64 = 80000;
 const UNKNOWN_USERNAME: u64 = 80004;
 const ALREADY_FRIENDS: u64 = 80007;
 const UNKNOWN_APPLICATION: u64 = 10002;
-const UNKNOWN_INVITE: u64 = 10006;
-const INVALID_INVITE: u64 = 50020;
-const BANNED: u64 = 40007;
-const TOO_MANY_SERVERS: u64 = 30001;
-const SERVER_FULL: u64 = 30019;
+pub const UNKNOWN_INVITE: u64 = 10006;
+pub const UNKNOWN_MESSAGE: u64 = 10008;
+pub const INVALID_INVITE: u64 = 50020;
+pub const BANNED: u64 = 40007;
+pub const TOO_MANY_SERVERS: u64 = 30001;
+pub const SERVER_FULL: u64 = 30019;
 const UNKNOWN_GIFT: u64 = 10038;
 const GIFT_EXHAUSTED: u64 = 50050;
 const GIFT_OWNED: u64 = 50051;
@@ -2887,13 +3045,13 @@ const GIFT_FRAUD_REJECTED: u64 = 50097;
 const GIFT_SUBSCRIPTION_MANAGED: u64 = 100021;
 const GIFT_SUBSCRIPTION_INCOMPATIBLE: u64 = 100023;
 const GIFT_INVOICE_OPEN: u64 = 100024;
-const INVITES_PAUSED: u64 = 40069;
+pub const INVITES_PAUSED: u64 = 40069;
 const UNKNOWN_EVENT: u64 = 10070;
 pub const SLOWMODE_RATE_LIMIT: u64 = 20016;
 pub const VERIFY_ACCOUNT: u64 = 40002;
 pub const SEND_MESSAGES_TEMPORARILY_DISABLED: u64 = 40004;
 pub const MISSING_PERMISSIONS: u64 = 50013;
-const INVALID_FORM_BODY: u64 = 50035;
+pub const INVALID_FORM_BODY: u64 = 50035;
 pub const AUTOMOD_BLOCKED: u64 = 200000;
 
 /// The X-Context-Properties header Discord's client sends: where an action
@@ -3038,13 +3196,40 @@ fn allowed(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `url` is a permitted Discord Go Live stream preview image URL.
+/// Accepts standard Discord CDN/proxy URLs plus Discord-owned subdomains and
+/// signed Google Cloud Storage preview buckets returned by `/streams/.../preview`.
+fn allowed_stream_preview(url: &str) -> Result<()> {
+    if allowed(url).is_ok() {
+        return Ok(());
+    }
+    let Some(host) = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(host, _)| host)
+    else {
+        bail!("not a Discord stream preview URL");
+    };
+    let discord_sub = host.ends_with(".discordapp.com")
+        || host.ends_with(".discordapp.net")
+        || host.ends_with(".discord.com")
+        || (host.starts_with("discord-") && host.ends_with(".storage.googleapis.com"))
+        || (host.starts_with("stream-preview") && host.ends_with(".storage.googleapis.com"))
+        || (host == "storage.googleapis.com"
+            && url.starts_with("https://storage.googleapis.com/discord-"));
+    if discord_sub {
+        Ok(())
+    } else {
+        bail!("not a Discord stream preview URL");
+    }
+}
+
 /// Whether `url` is a permitted HTTP redirect destination for `Api::http`.
 fn allowed_redirect(url: &str) -> bool {
-    allowed(url).is_ok()
+    allowed_stream_preview(url).is_ok()
         || url.starts_with("https://discord.com/")
         || url.starts_with("https://canary.discord.com/")
         || url.starts_with("https://ptb.discord.com/")
-        || url.starts_with("https://discord-attachments-uploads-prd.storage.googleapis.com/")
 }
 
 /// Whether `url` is on Discord's CDN or its media proxy, which serves
@@ -3337,12 +3522,26 @@ mod tests {
 
     #[test]
     fn a_429_is_a_rate_limit_and_other_refusals_are_not() {
-        use super::{Refused, StatusCode};
+        use super::{RateLimitedError, Refused, StatusCode, rate_limit_wait, refusal};
         assert!(Refused(StatusCode::TOO_MANY_REQUESTS).rate_limited());
         assert!(!Refused(StatusCode::NOT_FOUND).rate_limited());
         assert!(!Refused(StatusCode::FORBIDDEN).rate_limited());
         assert!(Refused(StatusCode::NOT_FOUND).gone());
         assert!(!Refused(StatusCode::TOO_MANY_REQUESTS).gone());
+
+        let wait = std::time::Duration::from_secs(49);
+        let direct = anyhow::anyhow!(RateLimitedError(wait));
+        assert_eq!(rate_limit_wait(&direct), Some(wait));
+        let wrapped = refusal(
+            StatusCode::TOO_MANY_REQUESTS,
+            &serde_json::json!({"message": "rate limited"}),
+        )
+        .context(RateLimitedError(wait));
+        assert_eq!(
+            rate_limit_wait(&wrapped),
+            Some(wait),
+            "RateLimitedError attached via anyhow::Error::context must be extracted"
+        );
     }
 
     #[test]
@@ -3407,5 +3606,38 @@ mod tests {
             err.to_string()
                 .contains("don't have permission to do that here")
         );
+    }
+
+    #[test]
+    fn captcha_and_status_helpers_detect_all_captcha_challenges() {
+        use super::{UNKNOWN_MESSAGE, code, is_captcha_required, refusal, status_code};
+        use reqwest::StatusCode;
+
+        let hcaptcha = serde_json::json!({
+            "captcha_key": ["captcha-required"],
+            "captcha_service": "hcaptcha",
+            "captcha_sitekey": "1111-2222",
+            "captcha_rqdata": "rq",
+            "captcha_rqtoken": "tok"
+        });
+        let err = refusal(StatusCode::BAD_REQUEST, &hcaptcha);
+        assert!(is_captcha_required(&err));
+
+        // Even a non-hCaptcha / missing-sitekey challenge must still be flagged.
+        let turnstile = serde_json::json!({
+            "captcha_key": ["captcha-required"],
+            "captcha_service": "turnstile"
+        });
+        let err = refusal(StatusCode::BAD_REQUEST, &turnstile);
+        assert!(is_captcha_required(&err));
+
+        let unknown_msg = serde_json::json!({
+            "code": UNKNOWN_MESSAGE,
+            "message": "Unknown Message"
+        });
+        let err = refusal(StatusCode::NOT_FOUND, &unknown_msg);
+        assert!(!is_captcha_required(&err));
+        assert_eq!(code(&err), Some(UNKNOWN_MESSAGE));
+        assert_eq!(status_code(&err), Some(404));
     }
 }

@@ -1,7 +1,7 @@
 import { ClientStyle } from "yapfast/style.slint";
 import { ScrollView, ListView } from "scrollview.slint";
 import { Theme, ThemeStyle, Middle, Label, Popup, MenuSurface, I18n } from "theme.slint";
-import { ActionButton, IconButton, Avatar, Picture, Skeleton, SpoilerCover, TextField } from "controls.slint";
+import { ActionButton, IconButton, Avatar, Picture, PictureViewport, Skeleton, SpoilerCover, TextField } from "controls.slint";
 import { StatusDot } from "rail.slint";
 import { ImageCell, PollCard, PollView, TextBlock, TextBlocks } from "messages.slint";
 
@@ -76,6 +76,7 @@ export struct SearchFilterItem {
     label: string,
     detail: string,
     avatar: image,
+    picture-url: string,
     initial: string,
     tint: color,
     color: color,
@@ -136,9 +137,10 @@ export component HeaderSearch inherits Rectangle {
     // Discord's box: 243px with a faint outline, wider while it's used.
     width: input.has-focus || root.text != "" ? 300px : ThemeStyle.spotify-dock ? 160px : ClientStyle.enabled ? 240px : 180px;
     animate width { duration: Theme.quick; }
-    height: ClientStyle.enabled ? 30px : 28px; border-radius: ThemeStyle.subtle-control-borders ? ThemeStyle.input-radius : ClientStyle.enabled ? 8px : 6px;
-    background: ThemeStyle.spotify-dock ? Theme.field : Theme.sunken;
-    border-width: ThemeStyle.focus-only-input-borders
+    height: ClientStyle.enabled ? 30px : 28px;
+    border-radius: ThemeStyle.tui-chrome ? 0px : ThemeStyle.subtle-control-borders ? ThemeStyle.input-radius : ClientStyle.enabled ? 8px : 6px;
+    background: ThemeStyle.tui-chrome || ThemeStyle.spotify-dock ? Theme.field : Theme.sunken;
+    border-width: ThemeStyle.tui-chrome || ThemeStyle.focus-only-input-borders
         ? (input.has-focus ? 1px : 0px)
         : (input.has-focus || ClientStyle.enabled ? 1px : 0px);
     border-color: ThemeStyle.focus-only-input-borders
@@ -289,6 +291,7 @@ export component SearchFilterDropdown inherits MenuSurface {
                                 initial: item.initial;
                                 tint: item.tint;
                                 picture: item.avatar;
+                                picture-url: item.avatar.width > 0 ? "" : item.picture-url;
                             }
                         }
                         if item.kind == 0: Middle {
@@ -370,6 +373,7 @@ export component SearchFilterDropdown inherits MenuSurface {
 // A message found: its author, when, and what it says. Clicking it, or its
 // Jump button, shows it in the conversation.
 export component FoundCard inherits Rectangle {
+    in property <PictureViewport> animation-viewport;
     in property <FoundRow> found;
     in property <bool> highlighted;
     callback jump;
@@ -395,7 +399,7 @@ export component FoundCard inherits Rectangle {
             VerticalLayout {
                 spacing: 2px; horizontal-stretch: 1;
                 HorizontalLayout {
-                    spacing: 8px; padding-right: 52px;
+                    spacing: 8px; padding-right: jump-button.width;
                     Text {
                         text: root.found.author; color: root.found.has-color ? root.found.color : Theme.text;
                         font-size: 15px; font-weight: 600; overflow: elide; horizontal-stretch: 0;
@@ -423,6 +427,7 @@ export component FoundCard inherits Rectangle {
                             border-radius: 8px; clip: true; background: Theme.sunken;
                             if cell.loading: Skeleton { width: parent.width; height: parent.height; }
                             if !cell.loading: Picture {
+                                animation-viewport: root.animation-viewport; animate-picture: !cell.spoiler;
                                 still: cell.image; frames: cell.frames; delays: cell.delays;
                                 width: parent.width; height: parent.height; image-fit: cover;
                                 accessible-role: image; accessible-label: cell.spoiler ? I18n.t("Spoiler", "Спойлер") : cell.name;
@@ -453,7 +458,8 @@ export component FoundCard inherits Rectangle {
                 }
             }
         }
-        if pointer.has-hover: ActionButton {
+        jump-button := ActionButton {
+            visible: pointer.has-hover;
             x: parent.width - self.width - 8px; y: 8px;
             width: self.min-width; height: self.min-height;
             text: I18n.t("Jump", "Перейти"); label: I18n.t("Jump to the message", "Перейти к сообщению"); small: true;
@@ -524,13 +530,14 @@ export component PinsPopover inherits Rectangle {
             Text { text: root.note; color: Theme.muted; font-size: 14px; wrap: word-wrap; horizontal-alignment: center; }
         }
         // Always there, so its height can be read; empty while a note shows.
-        ScrollView {
+        pinned-scroll := ScrollView {
             vertical-stretch: root.note == "" ? 1 : 0;
             max-height: root.note == "" ? 100000px : 0px;
             visible: root.note == "";
             list := VerticalLayout {
                 padding: 12px; spacing: 8px; alignment: start;
                 for pin in root.pins: FoundCard {
+                    animation-viewport: { limited: true, top: pinned-scroll.absolute-position.y, bottom: pinned-scroll.absolute-position.y + pinned-scroll.visible-height };
                     found: pin;
                     jump => { root.jump(pin.item); }
                     view-image(index) => { root.view-image(pin.item, index); }
@@ -942,7 +949,7 @@ export component SearchPanel inherits Rectangle {
     background: Theme.sidebar;
     accessible-role: list;
     accessible-label: I18n.t("Search results", "Результаты поиска");
-    Rectangle { x: 0; width: 1px; background: Theme.edge; }
+    if ThemeStyle.panel-border-width == 0px: Rectangle { x: 0; width: 1px; background: Theme.edge; }
     VerticalLayout {
         Rectangle {
             min-height: header-col.preferred-height;
@@ -1002,6 +1009,7 @@ export component SearchPanel inherits Rectangle {
                             Text { text: found.heading; color: Theme.secondary; font-size: 13px; font-weight: 700; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
                         }
                         FoundCard {
+                            animation-viewport: { limited: true, top: results-list.absolute-position.y, bottom: results-list.absolute-position.y + results-list.visible-height };
                             found: found;
                             highlighted: false;
                             jump => { root.jump(found.room, found.item); }

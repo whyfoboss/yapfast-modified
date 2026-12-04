@@ -119,13 +119,11 @@ fn prepare_emoji_rows(adapter: &mut Adapter, window: &YapfastWindow, first: usiz
     adapter.publish_emoji_grid();
 }
 
-/// Decodes the animations of the custom emoji in the rows ready around those
-/// shown, so the grid moves without waiting for a message to show them first.
+/// Decodes the animations of the custom emoji currently in the picker viewport.
 /// Called again as pictures arrive: an animation decodes from its picture, so
 /// one whose picture had not come yet when its row scrolled in starts then.
 pub(super) fn want_shown_animations(adapter: &mut Adapter, window: &YapfastWindow) {
     let (first, last) = adapter.emoji_grid.shown;
-    let (first, last) = ready_rows(first, last);
     let rows = &adapter.models.emoji_rows;
     let count = rows.row_count();
     if count == 0 || first >= count {
@@ -548,6 +546,8 @@ fn show_emoji(adapter: &Rc<RefCell<Adapter>>, window: &YapfastWindow, query: &st
 }
 
 pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
+    #[cfg(feature = "discord")]
+    super::account_settings::bind(window, adapter);
     super::app_commands::bind(window, adapter);
     super::games::bind(window, adapter);
     super::keybinds::bind(window, adapter);
@@ -629,6 +629,19 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         .on_frame(|key, _revision| {
             i_slint_core::yapfast_emoji::frame_of_key(key.as_str()).unwrap_or_default()
         });
+    let emoji_surfaces = Rc::new(slint::Timer::default());
+    let emoji_state = state.clone();
+    let emoji_window = weak.clone();
+    window.on_emoji_surfaces_changed(move || {
+        if !emoji_surfaces.running() {
+            let (state, weak) = (emoji_state.clone(), emoji_window.clone());
+            emoji_surfaces.start(slint::TimerMode::SingleShot, Duration::ZERO, move || {
+                if let (Some(adapter), Some(window)) = (state.upgrade(), weak.upgrade()) {
+                    adapter.borrow_mut().show_emoji_animations(&window);
+                }
+            });
+        }
+    });
     window
         .global::<PictureStore>()
         .on_animated(|url| animated_url(url.as_str()).into());
@@ -1095,6 +1108,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     );
     bind!(on_dismiss_composer_error, Action::DismissComposerError);
     bind!(on_close_image, Action::CloseImage);
+    bind!(on_view_profile_avatar, Action::ViewProfileAvatar);
     {
         let adapter = adapter.clone();
         let weak = window.as_weak();
@@ -1375,8 +1389,84 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     bind!(on_open_gift_in_browser, Action::OpenGiftInBrowser);
     bind!(on_close_gift, Action::CloseGift);
     bind!(on_open_join_captcha, Action::OpenJoinCaptcha);
-    bind!(on_open_join_form, Action::OpenJoinForm);
     bind!(on_close_join, Action::CloseJoin);
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_open_verification(move || {
+            let server = {
+                let adapter = adapter.borrow();
+                let state = &adapter.app.state;
+                state
+                    .selected
+                    .as_deref()
+                    .and_then(|id| {
+                        state
+                            .servers
+                            .iter()
+                            .find(|s| s.channels.iter().any(|c| c == id))
+                            .map(|s| s.id.clone())
+                    })
+                    .or_else(|| match &state.navigation {
+                        Navigation::Server(id) => Some(id.clone()),
+                        _ => None,
+                    })
+            };
+            if let (Some(window), Some(server)) = (weak.upgrade(), server) {
+                adapter
+                    .borrow_mut()
+                    .action(&window, Action::OpenVerificationForm(server));
+            }
+        });
+    }
+    bind!(on_reload_verification, Action::ReloadVerificationForm);
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_set_verification_terms(move |index, agreed| {
+            if let (Some(window), Ok(index)) = (weak.upgrade(), usize::try_from(index)) {
+                adapter
+                    .borrow_mut()
+                    .action(&window, Action::SetVerificationTerms { index, agreed });
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_set_verification_text(move |index, text| {
+            if let (Some(window), Ok(index)) = (weak.upgrade(), usize::try_from(index)) {
+                adapter.borrow_mut().action(
+                    &window,
+                    Action::SetVerificationText {
+                        index,
+                        text: text.into(),
+                    },
+                );
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_set_verification_choice(move |index, choice| {
+            if let (Some(window), Ok(index), Ok(choice)) = (
+                weak.upgrade(),
+                usize::try_from(index),
+                usize::try_from(choice),
+            ) {
+                adapter
+                    .borrow_mut()
+                    .action(&window, Action::SetVerificationChoice { index, choice });
+            }
+        });
+    }
+    bind!(on_submit_verification, Action::SubmitVerificationForm);
+    bind!(
+        on_open_verification_in_browser,
+        Action::OpenVerificationInBrowser
+    );
+    bind!(on_close_verification, Action::CloseVerificationForm);
     bind!(on_toggle_event_interest, Action::ToggleEventInterest);
     bind!(on_close_event, Action::CloseEvent);
     bind_item!(on_find_invite, Action::FindInvite);
@@ -1773,6 +1863,183 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             }
         });
     }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_stream_preview_hover(move |room, person, x, y, width, _height| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            if !person.live || person.elsewhere {
+                return;
+            }
+            let target = super::StreamPreviewTarget {
+                room: room.to_string(),
+                user: person.id.to_string(),
+                name: person.name.to_string(),
+                initial: person.initial.to_string(),
+                tint: person.tint,
+                avatar: person.picture,
+                local: person.local,
+                x: x + width,
+                y,
+            };
+            let mut ad = adapter.borrow_mut();
+            ad.stream_preview_close_due.stop();
+            ad.stream_preview_row_hovered = true;
+            if ad
+                .stream_preview_active
+                .as_ref()
+                .is_some_and(|active| active.room == target.room && active.user == target.user)
+            {
+                window.set_stream_preview_x(target.x);
+                window.set_stream_preview_y(target.y);
+                return;
+            }
+            // If another streamer's preview is already open, switch immediately
+            // instead of flashing closed and waiting again.
+            if ad.stream_preview_active.is_some() && window.get_stream_preview_open() {
+                ad.open_stream_preview(&window, target);
+                return;
+            }
+            ad.stream_preview_pending = Some(target);
+            let state = Rc::downgrade(&adapter);
+            let weak = weak.clone();
+            ad.stream_preview_open_due.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(260),
+                move || {
+                    let (Some(adapter), Some(window)) = (state.upgrade(), weak.upgrade()) else {
+                        return;
+                    };
+                    let mut ad = adapter.borrow_mut();
+                    if !ad.stream_preview_row_hovered {
+                        ad.stream_preview_pending = None;
+                        return;
+                    }
+                    if let Some(pending) = ad.stream_preview_pending.take() {
+                        ad.open_stream_preview(&window, pending);
+                    }
+                },
+            );
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_stream_preview_leave(move |room, user| {
+            let mut ad = adapter.borrow_mut();
+            if ad.stream_preview_pending.as_ref().is_some_and(|pending| {
+                pending.room == room.as_str() && pending.user == user.as_str()
+            }) {
+                ad.stream_preview_open_due.stop();
+                ad.stream_preview_pending = None;
+            }
+            let leaving_active = ad
+                .stream_preview_active
+                .as_ref()
+                .is_some_and(|active| active.room == room.as_str() && active.user == user.as_str());
+            if leaving_active || ad.stream_preview_active.is_none() {
+                ad.stream_preview_row_hovered = false;
+            }
+            if leaving_active && !ad.stream_preview_card_hovered {
+                let state = Rc::downgrade(&adapter);
+                let weak = weak.clone();
+                ad.stream_preview_close_due.start(
+                    slint::TimerMode::SingleShot,
+                    Duration::from_millis(260),
+                    move || {
+                        let (Some(adapter), Some(window)) = (state.upgrade(), weak.upgrade())
+                        else {
+                            return;
+                        };
+                        let mut ad = adapter.borrow_mut();
+                        if !ad.stream_preview_row_hovered && !ad.stream_preview_card_hovered {
+                            ad.close_stream_preview(&window);
+                        }
+                    },
+                );
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_stream_preview_card_hover(move |hovered| {
+            let mut ad = adapter.borrow_mut();
+            ad.stream_preview_card_hovered = hovered;
+            if hovered {
+                ad.stream_preview_close_due.stop();
+            } else if !ad.stream_preview_row_hovered && ad.stream_preview_active.is_some() {
+                let state = Rc::downgrade(&adapter);
+                let weak = weak.clone();
+                ad.stream_preview_close_due.start(
+                    slint::TimerMode::SingleShot,
+                    Duration::from_millis(200),
+                    move || {
+                        let (Some(adapter), Some(window)) = (state.upgrade(), weak.upgrade())
+                        else {
+                            return;
+                        };
+                        let mut ad = adapter.borrow_mut();
+                        if !ad.stream_preview_row_hovered && !ad.stream_preview_card_hovered {
+                            ad.close_stream_preview(&window);
+                        }
+                    },
+                );
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_stream_preview_watch(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let mut ad = adapter.borrow_mut();
+            let active = ad.stream_preview_active.clone();
+            ad.close_stream_preview(&window);
+            let Some(target) = active else {
+                return;
+            };
+            if target.local {
+                ad.action(&window, Action::Open(target.room));
+            } else {
+                ad.action(
+                    &window,
+                    Action::ShowVoicePerson {
+                        room: target.room,
+                        user: target.user,
+                    },
+                );
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_hide_stream_preview_changed(move |hide| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let mut ad = adapter.borrow_mut();
+            ad.layout.hide_stream_preview = hide;
+            window.set_hide_stream_preview(hide);
+            ad.layout.write(&ad.root);
+            #[cfg(feature = "discord")]
+            yapfast_core::stream_worker::set_hide_stream_preview(hide);
+            if ad.app.state.voice.active() {
+                ad.action(
+                    &window,
+                    Action::Voice(yapfast_core::voice::Command::HideStreamPreview(hide)),
+                );
+            }
+            if ad.stream_preview_active.as_ref().is_some_and(|t| t.local) {
+                ad.show_stream_preview(&window);
+            }
+        });
+    }
     bind!(on_close_role, Action::CloseRole);
     bind!(on_close_new_dm, Action::CloseNewDm);
     bind!(on_more_results, Action::MoreResults);
@@ -1911,7 +2178,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let weak = window.as_weak();
         window.on_search_input_edited(move |text| {
             if let Some(window) = weak.upgrade() {
-                let remote_query = {
+                let (remote_query, missing_avatars) = {
                     let mut adapter = adapter.borrow_mut();
                     let adapter = &mut *adapter;
                     super::search::prune_search_bindings(&text, &mut adapter.search_bindings);
@@ -1922,6 +2189,8 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         &mut adapter.pictures,
                         role_colors,
                     );
+                    let missing =
+                        super::search::missing_suggestion_avatars(&adapter.app.state, &suggestions);
                     adapter
                         .models
                         .search_filter_suggestions
@@ -1931,10 +2200,16 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     } else {
                         window.set_search_suggestion_index(-1);
                     }
-                    super::search::active_person_filter_query(&text)
+                    let remote = super::search::active_person_filter_query(&text)
                         .filter(|(_, q)| !q.is_empty())
-                        .map(|(_, q)| q.to_owned())
+                        .map(|(_, q)| q.to_owned());
+                    (remote, missing)
                 };
+                if !missing_avatars.is_empty() {
+                    adapter
+                        .borrow_mut()
+                        .action(&window, Action::LoadPictures(missing_avatars));
+                }
                 if let Some(query) = remote_query {
                     adapter
                         .borrow_mut()
@@ -1948,78 +2223,97 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let weak = window.as_weak();
         window.on_choose_search_suggestion(move |index| {
             if let Some(window) = weak.upgrade() {
-                let mut adapter = adapter.borrow_mut();
-                let adapter = &mut *adapter;
-                let index = index as usize;
-                let current_query = window.get_search_text();
-                let item = adapter.models.search_filter_suggestions.row_data(index);
-                if let Some(item) = item {
-                    let new_query = super::search::apply_search_suggestion(
-                        &current_query,
-                        item.kind,
-                        &item.token,
-                        &item.label,
-                    );
-                    if item.kind == 1 && !item.user_id.is_empty() {
-                        let filter = if ["mentions:", "from:"]
-                            .into_iter()
-                            .filter_map(|op| current_query.rfind(op).map(|pos| (pos, op)))
-                            .max_by_key(|(pos, _)| *pos)
-                            .is_some_and(|(_, op)| op == "mentions:")
-                        {
-                            yapfast_core::chat::SearchUserFilter::Mentions
+                let missing_avatars = {
+                    let mut adapter = adapter.borrow_mut();
+                    let adapter = &mut *adapter;
+                    let index = index as usize;
+                    let current_query = window.get_search_text();
+                    let item = adapter.models.search_filter_suggestions.row_data(index);
+                    if let Some(item) = item {
+                        let new_query = super::search::apply_search_suggestion(
+                            &current_query,
+                            item.kind,
+                            &item.token,
+                            &item.label,
+                        );
+                        if item.kind == 1 && !item.user_id.is_empty() {
+                            let filter = if item.token.to_ascii_lowercase().starts_with("mentions:")
+                            {
+                                yapfast_core::chat::SearchUserFilter::Mentions
+                            } else if item.token.to_ascii_lowercase().starts_with("from:") {
+                                yapfast_core::chat::SearchUserFilter::From
+                            } else if ["mentions:", "from:"]
+                                .into_iter()
+                                .filter_map(|op| current_query.rfind(op).map(|pos| (pos, op)))
+                                .max_by_key(|(pos, _)| *pos)
+                                .is_some_and(|(_, op)| op == "mentions:")
+                            {
+                                yapfast_core::chat::SearchUserFilter::Mentions
+                            } else {
+                                yapfast_core::chat::SearchUserFilter::From
+                            };
+                            let norm =
+                                super::search::normalized_binding_token(&item.token, &item.label);
+                            adapter
+                                .search_bindings
+                                .retain(|b| !(b.filter == filter && b.token == norm));
+                            super::search::prune_search_bindings(
+                                &new_query,
+                                &mut adapter.search_bindings,
+                            );
+                            adapter
+                                .search_bindings
+                                .push(yapfast_core::chat::SearchUserBinding {
+                                    filter,
+                                    token: norm,
+                                    user_id: item.user_id.into(),
+                                });
                         } else {
-                            yapfast_core::chat::SearchUserFilter::From
-                        };
-                        let norm =
-                            super::search::normalized_binding_token(&item.token, &item.label);
-                        adapter
-                            .search_bindings
-                            .retain(|b| !(b.filter == filter && b.token == norm));
-                        super::search::prune_search_bindings(
+                            super::search::prune_search_bindings(
+                                &new_query,
+                                &mut adapter.search_bindings,
+                            );
+                        }
+                        window.set_search_text(new_query.as_str().into());
+                        window.set_search_suggestion_caret(
+                            i32::try_from(new_query.len()).unwrap_or(i32::MAX),
+                        );
+                        window.set_search_suggestion_edit(
+                            window.get_search_suggestion_edit().wrapping_add(1),
+                        );
+                        let role_colors = adapter.layout.role_colors_everywhere;
+                        let next_suggestions = super::search::compute_search_suggestions(
+                            &adapter.app.state,
                             &new_query,
-                            &mut adapter.search_bindings,
+                            &mut adapter.pictures,
+                            role_colors,
+                        );
+                        let missing = super::search::missing_suggestion_avatars(
+                            &adapter.app.state,
+                            &next_suggestions,
                         );
                         adapter
-                            .search_bindings
-                            .push(yapfast_core::chat::SearchUserBinding {
-                                filter,
-                                token: norm,
-                                user_id: item.user_id.into(),
-                            });
+                            .models
+                            .search_filter_suggestions
+                            .set_vec(next_suggestions);
+                        if adapter.models.search_filter_suggestions.row_count() > 0 {
+                            window.set_search_suggestion_index(0);
+                        } else {
+                            window.set_search_suggestion_index(-1);
+                        }
+                        window.set_search_dropdown_open(
+                            !new_query.ends_with(' ')
+                                && adapter.models.search_filter_suggestions.row_count() > 0,
+                        );
+                        missing
                     } else {
-                        super::search::prune_search_bindings(
-                            &new_query,
-                            &mut adapter.search_bindings,
-                        );
+                        Vec::new()
                     }
-                    window.set_search_text(new_query.as_str().into());
-                    window.set_search_suggestion_caret(
-                        i32::try_from(new_query.len()).unwrap_or(i32::MAX),
-                    );
-                    window.set_search_suggestion_edit(
-                        window.get_search_suggestion_edit().wrapping_add(1),
-                    );
-                    let role_colors = adapter.layout.role_colors_everywhere;
-                    let next_suggestions = super::search::compute_search_suggestions(
-                        &adapter.app.state,
-                        &new_query,
-                        &mut adapter.pictures,
-                        role_colors,
-                    );
+                };
+                if !missing_avatars.is_empty() {
                     adapter
-                        .models
-                        .search_filter_suggestions
-                        .set_vec(next_suggestions);
-                    if adapter.models.search_filter_suggestions.row_count() > 0 {
-                        window.set_search_suggestion_index(0);
-                    } else {
-                        window.set_search_suggestion_index(-1);
-                    }
-                    window.set_search_dropdown_open(
-                        !new_query.ends_with(' ')
-                            && adapter.models.search_filter_suggestions.row_count() > 0,
-                    );
+                        .borrow_mut()
+                        .action(&window, Action::LoadPictures(missing_avatars));
                 }
             }
         });
@@ -2280,6 +2574,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let mut adapter = state.borrow_mut();
         adapter.emoji_due.stop();
         adapter.animations.hide_picker();
+        adapter.run_emoji_animations(&window);
         adapter.models.emoji_rows.set_vec(Vec::new());
         adapter.models.emoji_sections.set_vec(Vec::new());
         adapter.models.emoji_rail.set_vec(Vec::new());
@@ -3060,6 +3355,9 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         layout.gpu_rendering = window.get_gpu_rendering();
         layout.gpu_encoding = Some(window.get_gpu_encoding());
         layout.enhanced_live_preview = window.get_enhanced_live_preview();
+        let prev_hide_stream_preview = layout.hide_stream_preview;
+        let next_hide_stream_preview = window.get_hide_stream_preview();
+        layout.hide_stream_preview = next_hide_stream_preview;
         let prev_stream_stats = layout.show_stream_stats;
         let next_stream_stats = window.get_show_stream_stats();
         layout.show_stream_stats = next_stream_stats;
@@ -3067,12 +3365,30 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         {
             yapfast_core::stream_worker::set_hardware_encoding(window.get_gpu_encoding());
             yapfast_core::stream_worker::set_enhanced_live_preview(layout.enhanced_live_preview);
+            yapfast_core::stream_worker::set_hide_stream_preview(next_hide_stream_preview);
         }
         layout.close_to_tray = Some(window.get_close_to_tray());
         layout.multiple_windows = window.get_multiple_windows();
         layout.developer_mode = window.get_developer_mode();
         layout.start_minimized = window.get_start_minimized();
         adapter.layout.write(&adapter.root);
+        if next_hide_stream_preview != prev_hide_stream_preview {
+            if adapter.app.state.voice.active() {
+                adapter.action(
+                    &window,
+                    Action::Voice(yapfast_core::voice::Command::HideStreamPreview(
+                        next_hide_stream_preview,
+                    )),
+                );
+            }
+            if adapter
+                .stream_preview_active
+                .as_ref()
+                .is_some_and(|t| t.local)
+            {
+                adapter.show_stream_preview(&window);
+            }
+        }
         #[cfg(feature = "discord")]
         if adapter.layout.sound_set == SoundSet::Discord {
             yapfast_core::sounds::ensure_discord_sounds_cached(
@@ -3669,6 +3985,17 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let state = adapter.clone();
     window.on_attachment_link(move |item, index| {
         let adapter = state.borrow();
+        let index_usize = usize::try_from(index).ok();
+        if let Some(viewer) = adapter
+            .app
+            .state
+            .viewer
+            .as_ref()
+            .filter(|v| v.item == item.as_str() && Some(v.index) == index_usize)
+            && let Some(standalone) = &viewer.standalone
+        {
+            return standalone.url.as_str().into();
+        }
         let hint = adapter
             .app
             .state
@@ -3676,8 +4003,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             .as_ref()
             .filter(|v| v.item == item.as_str())
             .map(|v| v.room.as_str());
-        usize::try_from(index)
-            .ok()
+        index_usize
             .and_then(|index| {
                 adapter
                     .app
@@ -3698,20 +4024,31 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let index = usize::try_from(index).unwrap_or_default();
         let name = {
             let adapter = state.borrow();
-            let hint = adapter
+            if let Some(standalone) = adapter
                 .app
                 .state
                 .viewer
                 .as_ref()
-                .filter(|v| v.item == item.as_str())
-                .map(|v| v.room.as_str());
-            adapter
-                .app
-                .state
-                .attachment_message(hint, &item)
-                .and_then(|(_, message)| message.attachments.get(index))
-                .map(|attachment| attachment.name.clone())
-                .unwrap_or_default()
+                .filter(|v| v.item == item.as_str() && v.index == index)
+                .and_then(|v| v.standalone.as_ref())
+            {
+                standalone.name.clone()
+            } else {
+                let hint = adapter
+                    .app
+                    .state
+                    .viewer
+                    .as_ref()
+                    .filter(|v| v.item == item.as_str())
+                    .map(|v| v.room.as_str());
+                adapter
+                    .app
+                    .state
+                    .attachment_message(hint, &item)
+                    .and_then(|(_, message)| message.attachments.get(index))
+                    .map(|attachment| attachment.name.clone())
+                    .unwrap_or_default()
+            }
         };
         let weak = Rc::downgrade(&state);
         state.borrow_mut().dialog(async move {
@@ -3784,14 +4121,35 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     window.on_reorder_server(move |source, target, before| {
         let Some(window) = weak.upgrade() else { return };
         let mut adapter = state.borrow_mut();
-        if let Some(order) = refresh::move_rail_server(
-            &adapter.app.state,
-            &adapter.layout.server_rail_order,
+        let Adapter { app, layout, .. } = &mut *adapter;
+        if refresh::move_rail_server(
+            &app.state,
+            &mut layout.server_rail_order,
+            &mut layout.local_folders,
+            &mut layout.open_folders,
             &source,
             &target,
             before,
         ) {
-            adapter.layout.server_rail_order = order;
+            adapter.layout.write(&adapter.root);
+            adapter.sidebar = None;
+            adapter.show_sidebar(&window);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_combine_server_folder(move |source, target| {
+        let Some(window) = weak.upgrade() else { return };
+        let mut adapter = state.borrow_mut();
+        let Adapter { app, layout, .. } = &mut *adapter;
+        if refresh::combine_rail_folder(
+            &app.state,
+            &mut layout.server_rail_order,
+            &mut layout.local_folders,
+            &mut layout.open_folders,
+            &source,
+            &target,
+        ) {
             adapter.layout.write(&adapter.root);
             adapter.sidebar = None;
             adapter.show_sidebar(&window);
@@ -4174,7 +4532,40 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 state.borrow_mut().toggle_on_join(&window, false);
                 return;
             }
-            let muted = state.borrow().app.state.voice.muted;
+            let (muted, server_muted, server_deafened) = {
+                let adapter = state.borrow();
+                let voice = &adapter.app.state.voice;
+                let local = voice.participants.iter().find(|person| person.local);
+                (
+                    voice.muted,
+                    local.is_some_and(|person| person.server_muted),
+                    local.is_some_and(|person| person.server_deafened),
+                )
+            };
+            if server_deafened {
+                let mut adapter = state.borrow_mut();
+                adapter.app.state.voice.report_error(Some(
+                    super::i18n::tr(
+                        "Server Deafened — ask a moderator to undeafen you to hear and speak in this channel.",
+                        "Звук отключён сервером — попросите модератора включить вам звук, чтобы слышать и говорить в этом канале.",
+                    )
+                    .into(),
+                ));
+                adapter.show_voice(&window);
+                return;
+            }
+            if server_muted {
+                let mut adapter = state.borrow_mut();
+                adapter.app.state.voice.report_error(Some(
+                    super::i18n::tr(
+                        "Server Muted — ask a moderator to unmute you to speak in this channel.",
+                        "Микрофон отключён сервером — попросите модератора включить ваш микрофон, чтобы говорить в этом канале.",
+                    )
+                    .into(),
+                ));
+                adapter.show_voice(&window);
+                return;
+            }
             state
                 .borrow_mut()
                 .action(&window, Action::Voice(voice::Command::Mute(!muted)));
@@ -4546,11 +4937,13 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let state = adapter.clone();
     let weak = window.as_weak();
     let mut rgba_scratch = Vec::new();
+    #[cfg(test)]
     let mut share_pool = FramePool::new();
+    #[cfg(test)]
     let mut watch_pools: std::collections::HashMap<_, FramePool> = std::collections::HashMap::new();
     let mut video_pool = FramePool::new();
-    #[cfg(not(test))]
-    let stream_wake_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stream_wake = make_stream_wake(&weak, &Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    adapter.borrow_mut().stream_wake = Some(stream_wake.clone());
     #[cfg(not(test))]
     let mut share_converter: Option<AsyncStreamConverter> = None;
     #[cfg(not(test))]
@@ -4562,18 +4955,21 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             return;
         };
         let Ok(adapter) = state.try_borrow() else {
+            // Re-schedule after the current RefCell borrow finishes so camera
+            // placement and frames are never dropped during show_voice/visibility updates.
+            stream_wake();
             return;
         };
         let voice = &adapter.app.state.voice;
         let surface_hidden = window.get_stream_surface_hidden()
             || window.window().is_minimized()
             || super::SURFACE_PAUSED.get();
-        let grid_shown = window.get_grid_shown();
-        let pip_shown = window.get_pip_shown();
+        let grid_shown = !surface_hidden && window.get_grid_shown();
+        let pip_shown = !surface_hidden && window.get_pip_shown();
         let pip_kind = window.get_pip_kind();
         let voice_grid_mode = window.get_voice_grid_mode();
         let compact_call = window.get_compact_call();
-        let streams_visible = !surface_hidden && (grid_shown || pip_shown);
+        let streams_visible = grid_shown || pip_shown;
         let force_refresh = streams_visible && adapter.stream_refresh_needed.replace(false);
         let stream_count = voice.watching.len() + usize::from(voice.sharing.is_some());
         let mut any_scaled_target = false;
@@ -4608,7 +5004,6 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 any_scaled_target = true;
             }
             if let Some(sharing) = voice.sharing.as_ref() {
-                let needs_immediate = force_refresh || window.get_share_frame().size().width == 0;
                 #[cfg(not(test))]
                 let frame = {
                     let converter = match share_converter.as_mut() {
@@ -4617,28 +5012,14 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                             existing
                         }
                         _ => {
-                            let wake = make_stream_wake(&weak, &stream_wake_pending);
                             share_converter.insert(AsyncStreamConverter::start(
                                 sharing.frames.clone(),
                                 target,
-                                wake,
+                                stream_wake.clone(),
                             ))
                         }
                     };
-                    converter.take_ready().or_else(|| {
-                        needs_immediate
-                            .then(|| {
-                                fill_stream_frame(
-                                    &sharing.frames,
-                                    &mut share_pool,
-                                    target,
-                                    &mut rgba_scratch,
-                                    true,
-                                )
-                                .map(|(img, _)| img)
-                            })
-                            .flatten()
-                    })
+                    converter.take_ready()
                 };
                 #[cfg(test)]
                 let frame = fill_stream_frame(
@@ -4646,7 +5027,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     &mut share_pool,
                     target,
                     &mut rgba_scratch,
-                    needs_immediate,
+                    force_refresh || window.get_share_frame().size().width == 0,
                 )
                 .map(|(img, _)| img);
                 if let Some(frame) = frame {
@@ -4658,6 +5039,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             {
                 share_converter = None;
             }
+            #[cfg(test)]
             if !share_pool.is_empty() {
                 share_pool.clear();
             }
@@ -4668,30 +5050,55 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let placement_key = video_placement_key(&adapter, &window, grid_shown, pip_shown);
         if force_refresh || placement_key != last_video_placement {
             if placement_key.is_some() {
-                place_videos(&adapter, &window);
+                place_videos(&adapter, &window, grid_shown, pip_shown);
                 last_video_placement = video_placement_key(&adapter, &window, grid_shown, pip_shown);
             } else {
                 last_video_placement = None;
             }
         }
-        let frames = &adapter.models.participant_frames;
-        for (index, person) in voice.participants.iter().enumerate() {
-            if let Some(frame) = person
-                .video
-                .as_ref()
-                .and_then(|feed| feed.take(pictures::frame))
-                && index < frames.row_count()
-            {
-                frames.set_row_data(index, frame);
+        if !surface_hidden {
+            let frames = &adapter.models.participant_frames;
+            for (index, person) in voice.participants.iter().enumerate() {
+                if let Some(feed) = &person.video
+                    && index < frames.row_count()
+                    && let Some(frame) = feed.take(pictures::frame).or_else(|| {
+                        let empty = frames
+                            .row_data(index)
+                            .is_none_or(|image| image.size().width == 0);
+                        if force_refresh || empty {
+                            feed.show_latest(pictures::frame)
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    frames.set_row_data(index, frame);
+                }
+            }
+            if let Some(frame) = adapter.camera_test.as_ref().and_then(|(_, feed)| {
+                feed.take(pictures::frame).or_else(|| {
+                    if window.get_camera_preview().size().width == 0 {
+                        feed.show_latest(pictures::frame)
+                    } else {
+                        None
+                    }
+                })
+            }) {
+                window.set_camera_preview(frame);
+            }
+        } else {
+            // Clear latched wake flags so returning from hidden/minimized visibility
+            // never deadlocks subsequent camera frames.
+            for person in &voice.participants {
+                if let Some(feed) = &person.video {
+                    feed.clear_wake();
+                }
+            }
+            if let Some((_, feed)) = adapter.camera_test.as_ref() {
+                feed.clear_wake();
             }
         }
-        if let Some(frame) = adapter
-            .camera_test
-            .as_ref()
-            .and_then(|(_, feed)| feed.take(pictures::frame))
-        {
-            window.set_camera_preview(frame);
-        }
+        #[cfg(test)]
         if !watch_pools.is_empty() {
             watch_pools.retain(|user, _| voice.watching.iter().any(|w| &w.user == user));
         }
@@ -4729,6 +5136,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         any_scaled_target = true;
                     }
                     if let Some(frames) = watching.frames.as_ref() {
+                        #[cfg(test)]
                         let needs_current = force_refresh
                             || (is_focused && window.get_watch_frame().size().width == 0)
                             || (index < stream_frames.row_count()
@@ -4741,33 +5149,20 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                                 .get(&person.id)
                                 .is_none_or(|c| !c.same_frames(frames));
                             if replace {
-                                let wake = make_stream_wake(&weak, &stream_wake_pending);
                                 watch_converters.insert(
                                     person.id.clone(),
-                                    AsyncStreamConverter::start(frames.clone(), target, wake),
+                                    AsyncStreamConverter::start(
+                                        frames.clone(),
+                                        target,
+                                        stream_wake.clone(),
+                                    ),
                                 );
                             } else if let Some(converter) = watch_converters.get(&person.id) {
                                 converter.update_target(target, force_refresh);
                             }
-                            let ready = watch_converters
+                            watch_converters
                                 .get(&person.id)
-                                .and_then(AsyncStreamConverter::take_ready);
-                            ready.or_else(|| {
-                                needs_current
-                                    .then(|| {
-                                        let pool =
-                                            watch_pools.entry(person.id.clone()).or_default();
-                                        fill_stream_frame(
-                                            frames,
-                                            pool,
-                                            target,
-                                            &mut rgba_scratch,
-                                            true,
-                                        )
-                                        .map(|(img, _)| img)
-                                    })
-                                    .flatten()
-                            })
+                                .and_then(AsyncStreamConverter::take_ready)
                         };
                         #[cfg(test)]
                         let frame = {
@@ -4824,6 +5219,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     {
                         watch_converters.remove(&person.id);
                     }
+                    #[cfg(test)]
                     if let Some(pool) = watch_pools.get_mut(&person.id) {
                         pool.clear();
                     }
@@ -5007,7 +5403,10 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let weak = window.as_weak();
     window.on_join_deafened(move || {
         if let Some(window) = weak.upgrade() {
-            state.borrow_mut().action(&window, Action::DeafenOnJoin);
+            let muted_before = !state.borrow().layout.unmute_on_join.unwrap_or(true);
+            state
+                .borrow_mut()
+                .action(&window, Action::DeafenOnJoinRemember { muted_before });
         }
     });
     let state = adapter.clone();
@@ -5028,11 +5427,42 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 state.borrow_mut().toggle_on_join(&window, true);
                 return;
             }
-            let deafened = state.borrow().app.state.voice.deafened;
+            let (deafened, server_deafened) = {
+                let adapter = state.borrow();
+                let voice = &adapter.app.state.voice;
+                let local = voice.participants.iter().find(|person| person.local);
+                (
+                    voice.deafened,
+                    local.is_some_and(|person| person.server_deafened),
+                )
+            };
+            if server_deafened {
+                let mut adapter = state.borrow_mut();
+                adapter.app.state.voice.report_error(Some(
+                    super::i18n::tr(
+                        "Server Deafened — ask a moderator to undeafen you to hear and speak in this channel.",
+                        "Звук отключён сервером — попросите модератора включить вам звук, чтобы слышать и говорить в этом канале.",
+                    )
+                    .into(),
+                ));
+                adapter.show_voice(&window);
+                return;
+            }
             state
                 .borrow_mut()
                 .action(&window, Action::Voice(voice::Command::Deafen(!deafened)));
         }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_search_settings(move |query| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let with_discord = window.get_discord_build();
+        let hits =
+            super::settings_search::search(query.as_str(), with_discord, super::i18n::is_ru());
+        state.borrow().models.settings_search_hits.set_vec(hits);
     });
     let state = adapter.clone();
     let weak = window.as_weak();
@@ -5198,6 +5628,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     });
     let state = adapter.clone();
     let weak = window.as_weak();
+    let pending_tiles = Rc::new(Cell::new(None));
     window.on_call_tiles(
         move |columns,
               width,
@@ -5210,10 +5641,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
               focus_width,
               focus_height| {
             let Some(window) = weak.upgrade() else { return };
-            let Ok(mut adapter) = state.try_borrow_mut() else {
-                return;
-            };
-            adapter.tiles = Some(Tiles {
+            let tiles = Tiles {
                 columns: columns.max(0) as u32,
                 width,
                 height,
@@ -5224,8 +5652,23 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 focused: usize::try_from(focused).ok(),
                 focus_width,
                 focus_height,
-            });
-            place_videos(&adapter, &window);
+            };
+            if let Ok(mut adapter) = state.try_borrow_mut() {
+                pending_tiles.set(None);
+                apply_call_tiles(&mut adapter, &window, tiles);
+            } else if pending_tiles.replace(Some(tiles)).is_none() {
+                // Property changes during a refresh can synchronously report
+                // layout while the adapter is still borrowed.
+                let (state, weak, pending) =
+                    (Rc::downgrade(&state), weak.clone(), pending_tiles.clone());
+                slint::Timer::single_shot(Duration::ZERO, move || {
+                    if let (Some(state), Some(window), Some(tiles)) =
+                        (state.upgrade(), weak.upgrade(), pending.take())
+                    {
+                        apply_call_tiles(&mut state.borrow_mut(), &window, tiles);
+                    }
+                });
+            }
         },
     );
     let state = adapter.clone();
@@ -5540,6 +5983,7 @@ fn composer_caret(
 fn start_camera_test(adapter: &mut Adapter, window: &YapfastWindow) {
     let scale = window.window().scale_factor();
     let feed = yapfast_core::picture::Feed::new();
+    feed.set_frame_wake(adapter.stream_wake.clone());
     feed.show_at(Some(((400.0 * scale) as u32, (225.0 * scale) as u32)));
     let camera = adapter.app.state.voice.camera.clone();
     match yapfast_core::camera::Camera::open(camera.as_deref(), Box::new(feed.sink())) {
@@ -5610,17 +6054,30 @@ fn video_placement_key(
     })
 }
 
+fn apply_call_tiles(adapter: &mut Adapter, window: &YapfastWindow, tiles: Tiles) {
+    adapter.tiles = Some(tiles);
+    let visible = !window.get_stream_surface_hidden()
+        && !window.window().is_minimized()
+        && !super::SURFACE_PAUSED.get();
+    place_videos(
+        adapter,
+        window,
+        visible && window.get_grid_shown(),
+        visible && window.get_pip_shown(),
+    );
+}
+
 /// Tells each camera in the call where its tile shows, or that it doesn't,
 /// so pictures are made only for tiles in sight, at their size, and
 /// whether it's the tile in focus. With the call off screen, the camera in
 /// the corner shows there.
-fn place_videos(adapter: &Adapter, window: &YapfastWindow) {
+fn place_videos(adapter: &Adapter, window: &YapfastWindow, grid_shown: bool, pip_shown: bool) {
     let voice = &adapter.app.state.voice;
-    let shown = window.get_grid_shown() && voice.active();
+    let shown = grid_shown && voice.active();
     let scale = window.window().scale_factor();
     let corner = usize::try_from(window.get_pip_person())
         .ok()
-        .filter(|_| window.get_pip_shown() && voice.active());
+        .filter(|_| pip_shown && voice.active());
     let pixels = |side: f32| (side * scale).round() as u32;
     // Shared screens take the grid's first places.
     let before = Stage {
@@ -5644,6 +6101,7 @@ fn place_videos(adapter: &Adapter, window: &YapfastWindow) {
                 && adapter
                     .tiles
                     .is_some_and(|tiles| tiles.focused == Some(index + before));
+            feed.set_frame_wake(at.and(adapter.stream_wake.clone()));
             feed.show_at(at);
             feed.show_large(large);
         }
@@ -5790,6 +6248,7 @@ const PIP_BOUNDS: (u32, u32) = (480, 270);
 /// Maximum target dimensions per stream when multiple streams share the grid.
 const MULTI_GRID_BOUNDS: (u32, u32) = (1280, 720);
 
+#[cfg(test)]
 fn fill_stream_frame(
     frames: &yapfast_core::frames::Frames,
     pool: &mut FramePool,
@@ -5824,6 +6283,7 @@ struct FramePool {
     next: usize,
     last_target: Option<(u32, u32)>,
     last_bounds: Option<Option<(u32, u32)>>,
+    #[cfg(test)]
     last_frames_ptr: usize,
 }
 
@@ -5837,24 +6297,28 @@ impl FramePool {
         self.next = 0;
         self.last_target = None;
         self.last_bounds = None;
-        self.last_frames_ptr = 0;
+        #[cfg(test)]
+        {
+            self.last_frames_ptr = 0;
+        }
     }
 
     fn is_empty(&self) -> bool {
         self.slots.iter().all(Option::is_none)
             && self.last_target.is_none()
             && self.last_bounds.is_none()
-            && self.last_frames_ptr == 0
     }
 
     fn bounds_changed(&self, max_size: Option<(u32, u32)>) -> bool {
         self.last_bounds != Some(max_size)
     }
 
+    #[cfg(test)]
     fn frames_changed(&self, frames: &yapfast_core::frames::Frames) -> bool {
         self.last_frames_ptr != std::ptr::from_ref(frames) as usize
     }
 
+    #[cfg(test)]
     fn note_frames(&mut self, frames: &yapfast_core::frames::Frames) {
         self.last_frames_ptr = std::ptr::from_ref(frames) as usize;
     }
@@ -5926,7 +6390,6 @@ fn unpack_stream_bounds(word: u64) -> Option<(u32, u32)> {
     (word != 0).then_some(((word >> 32) as u32, word as u32))
 }
 
-#[cfg(not(test))]
 fn make_stream_wake(
     weak: &slint::Weak<YapfastWindow>,
     pending: &Arc<std::sync::atomic::AtomicBool>,
@@ -6016,7 +6479,7 @@ impl AsyncStreamConverter {
                         wake();
                         continue;
                     }
-                    worker_frames.wait_fresh(Duration::from_millis(16));
+                    worker_frames.wait_fresh(Duration::from_millis(250));
                 }
             })
             .ok();

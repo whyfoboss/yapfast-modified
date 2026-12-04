@@ -20,6 +20,38 @@ pub(super) struct CallTimer {
     solo_dm_timer: Timer,
 }
 
+impl CallTimer {
+    /// Pauses UI ticking while the surface is paused/occluded, keeping `since`
+    /// intact so elapsed call duration stays exact when the window wakes.
+    pub(super) fn pause(&mut self) {
+        self.timer.stop();
+    }
+
+    /// Resumes ticking after leaving low-memory visibility mode and syncs the
+    /// displayed call duration immediately.
+    pub(super) fn resume(&mut self, window: &YapfastWindow) {
+        let Some((_, started)) = self.since else {
+            if !window.get_voice_time().is_empty() {
+                window.set_voice_time(Default::default());
+            }
+            return;
+        };
+        window.set_voice_time(elapsed(started.elapsed()).into());
+        if self.timer.running() {
+            return;
+        }
+        let weak = window.as_weak();
+        self.timer
+            .start(TimerMode::Repeated, Duration::from_secs(1), move || {
+                if !super::SURFACE_PAUSED.get()
+                    && let Some(window) = weak.upgrade()
+                {
+                    window.set_voice_time(elapsed(started.elapsed()).into());
+                }
+            });
+    }
+}
+
 impl Adapter {
     /// Starts timing the call in `room` once it connects, and stops when it
     /// ends; a call that moves to another room starts again.
@@ -35,17 +67,25 @@ impl Adapter {
         let Some(room) = room else {
             self.call_timer.since = None;
             self.call_timer.timer.stop();
-            window.set_voice_time(Default::default());
+            if !super::SURFACE_PAUSED.get() {
+                window.set_voice_time(Default::default());
+            }
             return;
         };
         let started = Instant::now();
         self.call_timer.since = Some((room.to_owned(), started));
+        if super::SURFACE_PAUSED.get() {
+            self.call_timer.timer.stop();
+            return;
+        }
         window.set_voice_time(elapsed(Duration::ZERO).into());
         let window = window.as_weak();
         self.call_timer
             .timer
             .start(TimerMode::Repeated, Duration::from_secs(1), move || {
-                if let Some(window) = window.upgrade() {
+                if !super::SURFACE_PAUSED.get()
+                    && let Some(window) = window.upgrade()
+                {
                     window.set_voice_time(elapsed(started.elapsed()).into());
                 }
             });

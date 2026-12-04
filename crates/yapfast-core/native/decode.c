@@ -77,6 +77,7 @@ struct yapfast_decoder *yapfast_decoder_new(int codec, unsigned threads) {
     return NULL;
   }
   decoder->context->thread_count = (int)threads;
+  decoder->context->thread_type = FF_THREAD_SLICE;
   decoder->context->max_pixels = (int64_t)MAX_SIDE * MAX_SIDE;
   /* Show each intact frame as soon as it's decoded; never emit error-concealed
    * corrupt pictures that mask loss from recovery. */

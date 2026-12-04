@@ -1001,6 +1001,7 @@ impl SelectedActivity {
                 details: app.details.map(String::into_boxed_str),
                 state: app.state.map(String::into_boxed_str),
                 party: app.party,
+                party_id: None,
                 application_id: None,
                 start: app.started_ms,
                 end: None,
@@ -1033,6 +1034,7 @@ impl SelectedActivity {
                     details: opt(&custom.details),
                     state: opt(&custom.state),
                     party: None,
+                    party_id: None,
                     application_id: None,
                     start: custom
                         .show_elapsed
@@ -1088,6 +1090,7 @@ impl SelectedActivity {
                     details,
                     state,
                     party: None,
+                    party_id: None,
                     application_id: None,
                     start: Some(start_ms),
                     end: Some(end_ms),

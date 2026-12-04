@@ -36,6 +36,8 @@ use yapfast_core::{
 use crate::drop::Drag;
 use crate::{autostart, custom_emoji, emoji, emoji_text, graphics, zoom};
 
+#[cfg(feature = "discord")]
+mod account_settings;
 mod app_commands;
 mod appearance;
 mod away;
@@ -48,6 +50,7 @@ mod custom_sounds;
 mod emoji_animation;
 mod emoji_grid;
 mod font;
+mod fullscreen;
 mod games;
 mod gifs;
 mod i18n;
@@ -64,6 +67,7 @@ mod profile;
 mod refresh;
 mod search;
 mod server_settings;
+mod settings_search;
 mod shell;
 mod stickers;
 mod theme;
@@ -101,6 +105,106 @@ pub enum Exit {
 /// Skia disables partial repainting while a rendering notifier is installed,
 /// so startup is confirmed by the native window rather than by a frame.
 const GPU_START_CONFIRMATION: Duration = Duration::from_secs(3);
+
+// Flickable animates a discrete wheel step for 180 ms.
+const WHEEL_HOVER_DELAY: Duration = Duration::from_millis(200);
+// Viewport movement within this window after a wheel event counts as wheel-driven scrolling.
+const WHEEL_SCROLL_WINDOW: Duration = Duration::from_millis(300);
+
+#[derive(Default)]
+struct WheelHover {
+    cursor: Rc<Cell<Option<slint::winit_030::winit::dpi::PhysicalPosition<f64>>>>,
+    last_wheel: Cell<Option<std::time::Instant>>,
+    timer: slint::Timer,
+    recover_timer: slint::Timer,
+}
+
+impl WheelHover {
+    fn note_wheel(&self) {
+        if self.cursor.get().is_some() {
+            self.last_wheel.set(Some(std::time::Instant::now()));
+        }
+    }
+
+    fn recover(&self, window: &YapfastWindow) {
+        if self.timer.running() || self.recover_timer.running() || self.cursor.get().is_none() {
+            return;
+        }
+        let window = window.as_weak();
+        let cursor = self.cursor.clone();
+        self.recover_timer
+            .start(slint::TimerMode::SingleShot, Duration::ZERO, move || {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                if !window.global::<Tip>().get_wheel_scrolling()
+                    && !window.get_browsing()
+                    && let Some(position) = cursor.get()
+                {
+                    let position =
+                        position.to_logical::<f32>(f64::from(window.window().scale_factor()));
+                    window
+                        .window()
+                        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                            position: slint::LogicalPosition::new(position.x, position.y),
+                        });
+                }
+            });
+    }
+
+    fn viewport_scrolled(&self, window: &YapfastWindow) {
+        if self.cursor.get().is_some()
+            && self
+                .last_wheel
+                .get()
+                .is_some_and(|at| at.elapsed() <= WHEEL_SCROLL_WINDOW)
+        {
+            self.recover_timer.stop();
+            self.scroll(window);
+        }
+    }
+
+    fn scroll(&self, window: &YapfastWindow) {
+        if self.timer.running() {
+            self.timer.restart();
+            return;
+        }
+        let tip = window.global::<Tip>();
+        tip.set_wheel_scrolling(true);
+        tip.set_text(SharedString::default());
+        window.invoke_clear_message_hover();
+        let window = window.as_weak();
+        let cursor = self.cursor.clone();
+        self.timer
+            .start(slint::TimerMode::SingleShot, WHEEL_HOVER_DELAY, move || {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                window.global::<Tip>().set_wheel_scrolling(false);
+                if let Some(position) = cursor.get()
+                    && !window.get_browsing()
+                {
+                    let position =
+                        position.to_logical::<f32>(f64::from(window.window().scale_factor()));
+                    window
+                        .window()
+                        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                            position: slint::LogicalPosition::new(position.x, position.y),
+                        });
+                }
+            });
+    }
+
+    fn leave(&self, window: &YapfastWindow) {
+        self.cursor.set(None);
+        self.last_wheel.set(None);
+        self.timer.stop();
+        self.recover_timer.stop();
+        let tip = window.global::<Tip>();
+        tip.set_text(SharedString::default());
+        tip.set_wheel_scrolling(false);
+    }
+}
 
 pub fn run(
     runtime: BackgroundRuntime,
@@ -720,7 +824,6 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
         };
         FOCUSED.set(focused);
         window.set_window_focused(focused);
-        window.set_limit_background_share_preview(cfg!(windows));
         SURFACE_PAUSED.set(false);
         visibility::set_occluded_hint(false);
         show_motion(&window);
@@ -739,7 +842,16 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
         zoom::apply(window.window(), base.get(), level.get());
         let note = Rc::new(slint::Timer::default());
         let mut keys = zoom::Keys::default();
-        let mut cursor = None;
+        let wheel_hover = Rc::new(WheelHover::default());
+        {
+            let wheel_hover = wheel_hover.clone();
+            let weak = window.as_weak();
+            window.global::<Tip>().on_viewport_scrolled(move || {
+                if let Some(window) = weak.upgrade() {
+                    wheel_hover.viewport_scrolled(&window);
+                }
+            });
+        }
         // The winit window exists by the first event it sends.
         #[cfg(target_os = "linux")]
         let mut watching = false;
@@ -868,6 +980,9 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                         }
                         if let Some(adapter) = adapter.upgrade() {
                             if let Ok(mut adapter) = adapter.try_borrow_mut() {
+                                if !*focused {
+                                    adapter.close_stream_preview(&window);
+                                }
                                 adapter.action(&window, Action::WindowFocused(*focused));
                             }
                             visibility::refresh_visibility_soon(&adapter, &window);
@@ -905,8 +1020,11 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                             if let (Some(adapter), Some(window)) =
                                 (adapter.upgrade(), weak.upgrade())
                             {
-                                window.set_window_maximized(window.window().is_maximized());
-                                placement::moved(&mut adapter.borrow_mut(), &window);
+                                let mut ad = adapter.borrow_mut();
+                                if !ad.fullscreen.blocks_placement() && !window.get_stage_full() {
+                                    window.set_window_maximized(window.window().is_maximized());
+                                    placement::moved(&mut ad, &window);
+                                }
                             }
                             // A window held to one display's density, as by
                             // Windows' HIGHDPIAWARE compatibility setting, is
@@ -953,6 +1071,26 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                 if let Some(window) = weak.upgrade()
                     && keybinds::record(&window, &adapter, event)
                 {
+                    return EventResult::PreventDefault;
+                }
+                // Always allow Escape or F11 to leave call full-screen even if focus moved.
+                if let WindowEvent::KeyboardInput { event: key, .. } = event
+                    && key.state == ElementState::Pressed
+                    && matches!(
+                        key.physical_key,
+                        PhysicalKey::Code(KeyCode::Escape | KeyCode::F11)
+                    )
+                    && let Some(window) = weak.upgrade()
+                    && window.get_stage_full()
+                {
+                    if !key.repeat {
+                        let weak = weak.clone();
+                        slint::Timer::single_shot(Duration::ZERO, move || {
+                            if let Some(window) = weak.upgrade() {
+                                window.set_stage_full(false);
+                            }
+                        });
+                    }
                     return EventResult::PreventDefault;
                 }
                 // Ctrl+K opens the quick switcher, or closes it, wherever the
@@ -1052,9 +1190,20 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                 // Shift turns a message's hover bar into its quick actions,
                 // as in Discord's client, wherever the focus is.
                 match event {
-                    WindowEvent::CursorMoved { position, .. } => cursor = Some(*position),
-                    WindowEvent::CursorLeft { .. } => cursor = None,
+                    WindowEvent::CursorMoved { position, .. } => {
+                        wheel_hover.cursor.set(Some(*position));
+                    }
+                    WindowEvent::CursorLeft { .. } => {
+                        if let Some(window) = weak.upgrade() {
+                            wheel_hover.leave(&window);
+                        }
+                    }
                     WindowEvent::MouseWheel { delta, .. } => {
+                        let cursor = wheel_hover.cursor.get();
+                        wheel_hover.note_wheel();
+                        if let Some(window) = weak.upgrade() {
+                            wheel_hover.recover(&window);
+                        }
                         let scroll_speed = SCROLL_SPEED.get().clamp(50, 300);
                         let mut scaled_wheel = false;
                         if scroll_speed != 100
@@ -1085,22 +1234,6 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                             );
                             scaled_wheel = true;
                         }
-                        if let Some(position) = cursor
-                            && let Some(window) = weak.upgrade()
-                            && !window.get_browsing()
-                        {
-                            let scale = slint_window.scale_factor();
-                            let logical = position.to_logical::<f32>(f64::from(scale));
-                            let position = slint::LogicalPosition::new(logical.x, logical.y);
-                            let weak = weak.clone();
-                            slint::Timer::single_shot(Duration::from_millis(16), move || {
-                                if let Some(window) = weak.upgrade() {
-                                    window.window().dispatch_event(
-                                        slint::platform::WindowEvent::PointerMoved { position },
-                                    );
-                                }
-                            });
-                        }
                         if scaled_wheel {
                             return EventResult::PreventDefault;
                         }
@@ -1130,8 +1263,9 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                     // the tooltip and highlight belong to what a click does.
                     // Not while the keyboard walks the messages, whose choice
                     // a row newly under the pointer would take.
-                    if let Some(position) = cursor
+                    if let Some(position) = wheel_hover.cursor.get()
                         && !window.get_browsing()
+                        && !wheel_hover.timer.running()
                     {
                         let position =
                             position.to_logical::<f32>(f64::from(slint_window.scale_factor()));
@@ -1180,7 +1314,7 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                     button: slint::winit_030::winit::event::MouseButton::Left,
                     ..
                 } = event
-                    && let Some(position) = cursor
+                    && let Some(position) = wheel_hover.cursor.get()
                     && let Some(window) = weak.upgrade()
                     && window.get_search_jump_focused()
                 {
@@ -1845,6 +1979,17 @@ struct KeptStickerUse {
     uses: u32,
 }
 
+/// A user-created or locally edited server folder on the rail, persisted in `layout.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct LocalFolder {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    pub servers: Vec<String>,
+}
+
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Layout {
@@ -1871,6 +2016,9 @@ struct Layout {
     /// The rail's open folders, by folder ID.
     open_folders: std::collections::BTreeSet<String>,
     server_rail_order: Vec<String>,
+    /// Locally created or edited server folders on the rail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    local_folders: Vec<LocalFolder>,
     /// How often this device added each reaction, for the frequent reactions.
     reactions: HashMap<String, u32>,
     /// The stickers this device sent, and how often, for Frequently Used.
@@ -2070,6 +2218,9 @@ struct Layout {
     /// Show the local Go Live preview at full stream resolution and frame rate.
     #[serde(default)]
     enhanced_live_preview: bool,
+    /// Privacy: suppress capturing and uploading outgoing Go Live stream previews.
+    #[serde(default)]
+    hide_stream_preview: bool,
     /// Show codec, resolution, FPS, and bitrate overlay on watched Go Live streams on hover.
     #[serde(default)]
     show_stream_stats: bool,
@@ -2149,6 +2300,7 @@ struct BetterAnimSettings {
     modal_style: i32,
     menu_style: i32,
     hover_style: i32,
+    hover_nudge: bool,
     speed: i32,
     high_fps: bool,
     settings_expanded: bool,
@@ -2157,7 +2309,7 @@ struct BetterAnimSettings {
 impl Default for BetterAnimSettings {
     fn default() -> Self {
         Self {
-            version: 3,
+            version: 4,
             switch_style: 1,
             workspace_style: 1,
             tooltip_style: 1,
@@ -2167,6 +2319,7 @@ impl Default for BetterAnimSettings {
             modal_style: 1,
             menu_style: 1,
             hover_style: 1,
+            hover_nudge: false,
             speed: 1,
             high_fps: false,
             settings_expanded: false,
@@ -2218,6 +2371,18 @@ impl BetterAnimSettings {
             // Both former staged presets now use Layer Build.
             self.menu_style = self.menu_style.clamp(0, 5);
             self.version = 3;
+        }
+        if self.version < 4 {
+            // Nudge moved to an independent toggle (`hover_nudge`) so it can combine
+            // with one other hover effect (at most 2 active).
+            if self.hover_style == 3 && !self.hover_nudge {
+                self.hover_nudge = true;
+                self.hover_style = 0;
+            }
+            self.version = 4;
+        } else if self.hover_style == 3 {
+            self.hover_nudge = true;
+            self.hover_style = 0;
         }
     }
 }
@@ -2584,7 +2749,12 @@ impl Layout {
         anim.set_easing_choice(self.anim.easing_choice.clamp(0, 3));
         anim.set_modal_style(self.anim.modal_style.clamp(0, 5));
         anim.set_menu_style(self.anim.menu_style.clamp(0, 5));
-        anim.set_hover_style(self.anim.hover_style.clamp(0, 5));
+        let hover_style = match self.anim.hover_style {
+            1 | 2 | 4 | 5 => self.anim.hover_style,
+            _ => 0,
+        };
+        anim.set_hover_style(hover_style);
+        anim.set_hover_nudge(self.anim.hover_nudge || self.anim.hover_style == 3);
         anim.set_speed(self.anim.speed.clamp(0, 4));
         anim.set_high_fps(self.anim.high_fps);
         anim.set_settings_expanded(self.anim.settings_expanded);
@@ -2610,8 +2780,12 @@ impl Layout {
         let effective = self.better_animations && !reduced;
         looks.set_better_animations(effective);
         let anim = window.global::<AnimConfig>();
+        let hover_style = match anim.get_hover_style() {
+            1 | 2 | 4 | 5 => anim.get_hover_style(),
+            _ => 0,
+        };
         self.anim = BetterAnimSettings {
-            version: 3,
+            version: 4,
             switch_style: anim.get_switch_style().clamp(0, 4),
             workspace_style: anim.get_workspace_style().clamp(0, 3),
             tooltip_style: anim.get_tooltip_style().clamp(0, 4),
@@ -2620,7 +2794,8 @@ impl Layout {
             easing_choice: anim.get_easing_choice().clamp(0, 3),
             modal_style: anim.get_modal_style().clamp(0, 5),
             menu_style: anim.get_menu_style().clamp(0, 5),
-            hover_style: anim.get_hover_style().clamp(0, 5),
+            hover_style,
+            hover_nudge: anim.get_hover_nudge(),
             speed: anim.get_speed().clamp(0, 4),
             high_fps: anim.get_high_fps(),
             settings_expanded: anim.get_settings_expanded(),
@@ -2990,11 +3165,13 @@ impl Layout {
         window.set_gpu_rendering(self.gpu_rendering);
         window.set_gpu_encoding(self.gpu_encoding.unwrap_or(true));
         window.set_enhanced_live_preview(self.enhanced_live_preview);
+        window.set_hide_stream_preview(self.hide_stream_preview);
         window.set_show_stream_stats(self.show_stream_stats);
         #[cfg(feature = "discord")]
         {
             yapfast_core::stream_worker::set_hardware_encoding(self.gpu_encoding.unwrap_or(true));
             yapfast_core::stream_worker::set_enhanced_live_preview(self.enhanced_live_preview);
+            yapfast_core::stream_worker::set_hide_stream_preview(self.hide_stream_preview);
         }
         if autostart::mode() == autostart::Mode::Off {
             window.set_start_minimized(self.start_minimized);
@@ -3216,6 +3393,7 @@ struct Models {
     device_names: HashMap<String, SharedString>,
     staged: Rc<VecModel<StagedFile>>,
     aside_staged: Rc<VecModel<StagedFile>>,
+    settings_search_hits: Rc<VecModel<SettingsSearchHit>>,
 }
 
 impl Models {
@@ -3282,6 +3460,7 @@ impl Models {
         window.set_cameras(ModelRc::from(self.cameras.clone()));
         window.set_staged(ModelRc::from(self.staged.clone()));
         window.set_aside_staged(ModelRc::from(self.aside_staged.clone()));
+        window.set_settings_search_hits(ModelRc::from(self.settings_search_hits.clone()));
     }
 }
 
@@ -3454,6 +3633,20 @@ impl NavTransition {
     }
 }
 
+/// Pending or active hover preview target for a live Go Live stream.
+#[derive(Clone)]
+struct StreamPreviewTarget {
+    room: String,
+    user: String,
+    name: String,
+    initial: String,
+    tint: slint::Color,
+    avatar: slint::Image,
+    local: bool,
+    x: f32,
+    y: f32,
+}
+
 struct Adapter {
     // Cancel the UI event receiver before releasing the actor and runtime.
     events: Option<slint::JoinHandle<()>>,
@@ -3559,6 +3752,17 @@ struct Adapter {
     /// Debounces Alt-hover channel Peek so sweeping across the sidebar never spams HTTP.
     peek_due: slint::Timer,
     peek_pending: Option<(String, f32, f32)>,
+    /// Tracks borderless full-screen state and preserves pre-fullscreen maximized/placement.
+    fullscreen: fullscreen::FullscreenState,
+    /// Hover stream preview timers and bridge state (open delay, close grace, 10s live refresh).
+    stream_preview_open_due: slint::Timer,
+    stream_preview_close_due: slint::Timer,
+    stream_preview_refresh_due: slint::Timer,
+    stream_preview_pending: Option<StreamPreviewTarget>,
+    stream_preview_active: Option<StreamPreviewTarget>,
+    stream_preview_row_hovered: bool,
+    stream_preview_card_hovered: bool,
+    stream_preview_version: u64,
     /// Shows pictures that arrived, together with those that follow them closely.
     pictures_due: slint::Timer,
     /// A custom emoji's picture arrived for the emoji picker, shown with
@@ -3590,6 +3794,7 @@ struct Adapter {
     /// Forces the next `stream_tick` after leaving low-memory visibility mode
     /// to re-read the latest frame from every active stream's `Frames` buffer.
     stream_refresh_needed: Cell<bool>,
+    stream_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The size, in pixels, of the cell the video playing shows in when it
     /// isn't full screen.
     video_cell: Cell<(u32, u32)>,
@@ -3610,6 +3815,8 @@ struct Adapter {
     pictures_seen: u64,
     /// The last jump to a message the timeline made; see `AppState::jump`.
     jumped: Option<(String, u64)>,
+    /// Room id and chronological order key of the viewport midpoint captured
+    /// immediately before `Action::Jump` / `Action::JumpInRoom`.
     /// `AppState::unread_jump` when the timeline last brought the first
     /// unread message to its top.
     unread_jumped: u64,
@@ -4021,6 +4228,15 @@ impl Adapter {
                 pictures_due: slint::Timer::default(),
                 peek_due: slint::Timer::default(),
                 peek_pending: None,
+                fullscreen: fullscreen::FullscreenState::default(),
+                stream_preview_open_due: slint::Timer::default(),
+                stream_preview_close_due: slint::Timer::default(),
+                stream_preview_refresh_due: slint::Timer::default(),
+                stream_preview_pending: None,
+                stream_preview_active: None,
+                stream_preview_row_hovered: false,
+                stream_preview_card_hovered: false,
+                stream_preview_version: 0,
                 emoji_due: slint::Timer::default(),
                 layout_due: slint::Timer::default(),
                 #[cfg(windows)]
@@ -4046,6 +4262,7 @@ impl Adapter {
                 video_quiet_since: Cell::new(None),
                 high_res_timer: None,
                 stream_refresh_needed: Cell::new(false),
+                stream_wake: None,
                 video_cell: Cell::new((0, 0)),
                 pictures: HashMap::new(),
                 emoji_card: None,
@@ -4445,8 +4662,13 @@ impl Adapter {
                                 }
                             }
                             // Without a window, a call still rings, and the tray shows
-                            // what's unread and offers Disconnect in a call.
+                            // what's unread and offers Disconnect in a call. While in
+                            // low-memory visibility mode (minimized or occluded), defer
+                            // Slint property updates so hidden frames never re-fault RAM.
                             match window {
+                                Some(window) if adapter.visibility.is_low_memory() => {
+                                    adapter.defer_hidden_update(&window);
+                                }
                                 Some(window) => {
                                     adapter.show(&window, reach);
                                     adapter.open_pending_link(&window);
@@ -4600,8 +4822,7 @@ impl Adapter {
         }
     }
 
-    /// Plays one of Yapfast's sounds as the person set them. While deafened, only
-    /// deafening toggles and leaving the call itself play.
+    /// Plays one of Yapfast's sounds as the person set them.
     fn sound(&self, sound: Sound) {
         if should_play_sound(&self.app.state.voice, sound) {
             self.play(sound);
@@ -5113,6 +5334,141 @@ impl Adapter {
         Self::clear_cube_transition(window);
     }
 
+    /// Whether `(room, user)` is currently listed as sharing a live stream.
+    fn is_streamer_live(&self, room: &str, user: &str) -> bool {
+        let state = &self.app.state;
+        if state.voice.room.as_deref() == Some(room) {
+            return state
+                .voice
+                .participants
+                .iter()
+                .any(|person| person.id == user && person.streaming);
+        }
+        state
+            .rooms
+            .iter()
+            .find(|entry| entry.id == room)
+            .is_some_and(|entry| {
+                entry
+                    .people
+                    .iter()
+                    .any(|person| person.id == user && person.streaming && !person.elsewhere)
+            })
+    }
+
+    /// Opens the hover stream preview card for `target` and schedules a 10 s
+    /// thumbnail refresh while the popover remains visible for a remote stream.
+    fn open_stream_preview(&mut self, window: &YapfastWindow, target: StreamPreviewTarget) {
+        self.stream_preview_open_due.stop();
+        self.stream_preview_close_due.stop();
+        self.stream_preview_refresh_due.stop();
+        self.stream_preview_pending = None;
+        self.stream_preview_active = Some(target.clone());
+
+        window.set_stream_preview_x(target.x);
+        window.set_stream_preview_y(target.y);
+        window.set_stream_preview_room(target.room.as_str().into());
+        window.set_stream_preview_user(target.user.as_str().into());
+        window.set_stream_preview_name(target.name.as_str().into());
+        window.set_stream_preview_initial(target.initial.as_str().into());
+        window.set_stream_preview_tint(target.tint);
+        window.set_stream_preview_avatar(target.avatar.clone());
+        window.set_stream_preview_local(target.local);
+        window.set_stream_preview_watching(
+            self.app
+                .state
+                .voice
+                .watching
+                .iter()
+                .any(|w| w.user == target.user),
+        );
+        window.set_stream_preview_open(true);
+
+        if target.local {
+            if self.app.state.stream_preview.is_some() {
+                self.action(window, Action::ClearStreamPreview);
+            }
+            self.show_stream_preview(window);
+            return;
+        }
+
+        self.stream_preview_version = self
+            .stream_preview_version
+            .saturating_add(1)
+            .max(yapfast_core::clock::now_ms());
+        let version = self.stream_preview_version;
+        self.action(
+            window,
+            Action::FetchStreamPreview {
+                room: target.room.clone(),
+                user: target.user.clone(),
+                version,
+            },
+        );
+
+        let adapter_weak = self.weak.clone();
+        let window_weak = window.as_weak();
+        self.stream_preview_refresh_due.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(10),
+            move || {
+                let (Some(adapter), Some(window)) = (adapter_weak.upgrade(), window_weak.upgrade())
+                else {
+                    return;
+                };
+                let mut ad = adapter.borrow_mut();
+                if !window.get_stream_preview_open() {
+                    ad.close_stream_preview(&window);
+                    return;
+                }
+                let Some(active) = ad.stream_preview_active.clone() else {
+                    ad.stream_preview_refresh_due.stop();
+                    return;
+                };
+                if active.local {
+                    ad.stream_preview_refresh_due.stop();
+                    return;
+                }
+                if !ad.is_streamer_live(&active.room, &active.user) {
+                    ad.close_stream_preview(&window);
+                    return;
+                }
+                ad.stream_preview_version = ad
+                    .stream_preview_version
+                    .saturating_add(1)
+                    .max(yapfast_core::clock::now_ms());
+                let version = ad.stream_preview_version;
+                ad.action(
+                    &window,
+                    Action::FetchStreamPreview {
+                        room: active.room,
+                        user: active.user,
+                        version,
+                    },
+                );
+            },
+        );
+    }
+
+    /// Closes the hover stream preview card, stops all timers, releases the
+    /// preview texture, and cancels any in-flight thumbnail fetch.
+    fn close_stream_preview(&mut self, window: &YapfastWindow) {
+        self.stream_preview_open_due.stop();
+        self.stream_preview_close_due.stop();
+        self.stream_preview_refresh_due.stop();
+        self.stream_preview_pending = None;
+        self.stream_preview_active = None;
+        self.stream_preview_row_hovered = false;
+        self.stream_preview_card_hovered = false;
+        window.set_stream_preview_open(false);
+        window.set_stream_preview_image(slint::Image::default());
+        window.set_stream_preview_loading(false);
+        window.set_stream_preview_unavailable(false);
+        if self.app.state.stream_preview.is_some() {
+            self.action(window, Action::ClearStreamPreview);
+        }
+    }
+
     fn action(&mut self, window: &YapfastWindow, action: Action) {
         // A keystroke in the composer changes only the composer, and one in
         // the profile editor only the editor; the rest of the window
@@ -5124,6 +5480,12 @@ impl Adapter {
                 | Action::SearchSelect(_)
                 | Action::ToggleSelect(_)
                 | Action::RemoveModalFile { .. }
+        );
+        let verification_input = matches!(
+            action,
+            Action::SetVerificationTerms { .. }
+                | Action::SetVerificationText { .. }
+                | Action::SetVerificationChoice { .. }
         );
         let profiling = matches!(action, Action::WriteProfile { .. });
         // Typing on Roles changes only the settings, too.
@@ -5160,6 +5522,10 @@ impl Adapter {
         // Timeline scroll viewport updates only need animated emoji tracking if items changed.
         let visible_messages = matches!(action, Action::VisibleMessages { .. });
         let peeking = matches!(action, Action::PeekChannel(_) | Action::ClosePeek);
+        let stream_previewing = matches!(
+            action,
+            Action::FetchStreamPreview { .. } | Action::ClearStreamPreview
+        );
         #[cfg(windows)]
         let previous_heap = self.media_heap_state();
         let effects = self.app.dispatch(action);
@@ -5176,8 +5542,17 @@ impl Adapter {
             }
             return;
         }
+        if self.visibility.is_low_memory() {
+            self.defer_hidden_update(window);
+            self.show_tray();
+            return;
+        }
         if peeking {
             self.show_peek(window);
+            return;
+        }
+        if stream_previewing {
+            self.show_stream_preview(window);
             return;
         }
         if channel_setting {
@@ -5186,6 +5561,8 @@ impl Adapter {
             self.show_composer(window);
         } else if bot_input {
             self.show_bot_interactions(window);
+        } else if verification_input {
+            self.show_verification(window);
         } else if profiling {
             self.show_profile_editor(window);
         } else if setting {
@@ -5196,6 +5573,24 @@ impl Adapter {
         }
         // A handed link may have waited for the dialog this closed.
         self.open_pending_link(window);
+    }
+
+    /// Keeps non-visual side effects (ringing, call timer bookkeeping, solo-DM
+    /// leave timer, high-res audio timer, taskbar badge) current while the
+    /// window is in low-memory mode without mutating Slint properties.
+    fn defer_hidden_update(&mut self, window: &YapfastWindow) {
+        self.visibility.mark_deferred_refresh();
+        self.sync_high_res_timer();
+        self.ring();
+        let timed = matches!(
+            self.app.state.voice.phase,
+            Phase::Connected | Phase::Reconnecting
+        )
+        .then(|| self.app.state.voice.room.clone())
+        .flatten();
+        self.time_call(window, timed.as_deref());
+        self.sync_solo_dm_leave(window);
+        self.show_taskbar_badge(window);
     }
 
     /// Applies a backend event; the caller shows what it can have changed after.
@@ -5608,6 +6003,29 @@ fn same_list<T: Clone + PartialEq + 'static>(old: &ModelRc<T>, new: ModelRc<T>) 
     if equal { old.clone() } else { new }
 }
 
+/// Keeps a list showing the same rows, by `key`, in the same order, and
+/// updates changed rows in place so virtualized `ListView` scroll positions stay put.
+fn same_rows<T: Clone + PartialEq + 'static, K: PartialEq>(
+    old: &ModelRc<T>,
+    new: ModelRc<T>,
+    key: impl Fn(&T) -> K,
+) -> ModelRc<T> {
+    let same = old.row_count() == new.row_count()
+        && old
+            .iter()
+            .zip(new.iter())
+            .all(|(old, new)| key(&old) == key(&new));
+    if !same {
+        return new;
+    }
+    for (index, row) in new.iter().enumerate() {
+        if old.row_data(index).as_ref() != Some(&row) {
+            old.set_row_data(index, row);
+        }
+    }
+    old.clone()
+}
+
 /// The width role chips fill in the profile card and the full profile: the
 /// cards' widths less their padding.
 const PROFILE_CARD_WIDTH: f32 = 300. - 2. * 16.;
@@ -5837,14 +6255,11 @@ fn update_model_by_id<T: Clone + PartialEq + 'static>(
     }
 }
 
-/// Whether `sound` should play given the current voice state. While deafened
-/// in a call, only deafen toggles and leaving the call itself play; remote
-/// call events and chat notifications stay silent.
-fn should_play_sound(voice: &voice::State, sound: Sound) -> bool {
-    !(voice.active()
-        && voice.deafened
-        && !matches!(sound, Sound::Deafen | Sound::Undeafen)
-        && !(voice.phase == Phase::Leaving && sound == Sound::Leave))
+/// Whether `sound` should play given the current voice state. Muting or
+/// deafening in a call only silences live voice/stream audio — call events
+/// (join/leave, streams, viewers), toggles, and notifications keep playing.
+fn should_play_sound(_voice: &voice::State, _sound: Sound) -> bool {
+    true
 }
 
 #[cfg(test)]

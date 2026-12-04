@@ -207,6 +207,89 @@ impl Application {
         }
     }
 
+    pub(super) fn fetch_stream_preview(
+        &mut self,
+        room: String,
+        user: String,
+        version: u64,
+    ) -> Vec<Effect> {
+        if self.state.preview || Network::of(&room) != Network::Discord {
+            self.state.stream_preview = Some(StreamPreview {
+                room,
+                user,
+                loading: false,
+                unavailable: true,
+                picture: None,
+            });
+            return vec![];
+        }
+        self.stream_preview_request = self.stream_preview_request.wrapping_add(1);
+        let request = self.stream_preview_request;
+        // Keep the existing frame while refreshing the same stream every ~10 s so it never flickers.
+        let same_stream = self
+            .state
+            .stream_preview
+            .as_ref()
+            .filter(|existing| existing.room == room && existing.user == user);
+        let keep_picture = same_stream.and_then(|existing| existing.picture.clone());
+        let loading = keep_picture.is_none();
+        self.state.stream_preview = Some(StreamPreview {
+            room: room.clone(),
+            user: user.clone(),
+            loading,
+            unavailable: false,
+            picture: keep_picture,
+        });
+        vec![Effect::Backend(Command::Discord(
+            DiscordCommand::StreamPreview {
+                room,
+                user,
+                request,
+                version,
+            },
+        ))]
+    }
+
+    pub(super) fn clear_stream_preview(&mut self) -> Vec<Effect> {
+        let had = self.state.stream_preview.take().is_some();
+        self.stream_preview_request = self.stream_preview_request.wrapping_add(1);
+        if had && !self.state.preview {
+            vec![Effect::Backend(Command::Discord(
+                DiscordCommand::CancelStreamPreview,
+            ))]
+        } else {
+            vec![]
+        }
+    }
+
+    pub(super) fn stream_preview_came(
+        &mut self,
+        room: String,
+        user: String,
+        request: u64,
+        picture: Option<Arc<Picture>>,
+        unavailable: bool,
+    ) {
+        if self.stream_preview_request != request {
+            return;
+        }
+        let Some(preview) = self
+            .state
+            .stream_preview
+            .as_mut()
+            .filter(|existing| existing.room == room && existing.user == user)
+        else {
+            return;
+        };
+        preview.loading = false;
+        if let Some(picture) = picture {
+            preview.picture = Some(picture);
+            preview.unavailable = false;
+        } else {
+            preview.unavailable = unavailable || preview.picture.is_none();
+        }
+    }
+
     pub(super) fn search(
         &mut self,
         query: String,

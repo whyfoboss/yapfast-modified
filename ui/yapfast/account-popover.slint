@@ -45,6 +45,7 @@ component AccountImageEdit inherits FocusScope {
 // styled name, server tag and badges, as Discord's own card shows them.
 export component AccountPopover inherits Rectangle {
     in property <string> name;
+    in property <string> username;
     in property <string> initial;
     in property <color> tint;
     in property <image> picture;
@@ -57,6 +58,7 @@ export component AccountPopover inherits Rectangle {
     in property <string> game-duration;
     /// The account's own profile; its id is empty until it has come.
     in property <ProfileData> profile;
+    property <string> handle: root.profile.handle != "" ? root.profile.handle : root.username;
     property <bool> themed: root.profile.has-theme && !ThemeStyle.night-chrome;
     property <bool> light: root.themed && ProfileTheme.light(root.profile.theme-primary);
     property <color> theme-start: ProfileTheme.wash(root.profile.theme-primary, root.light);
@@ -119,7 +121,7 @@ export component AccountPopover inherits Rectangle {
             spacing: 0px;
             header := Rectangle {
                 property <length> banner-height: ThemeStyle.night-chrome ? 88px : 120px;
-                height: self.banner-height + 76px;
+                height: self.banner-height + 44px;
                 property <color> banner-colour: root.profile.has-accent ? root.profile.accent : root.themed ? root.profile.theme-primary : Theme.sunken;
                 property <color> ring: root.themed ? root.theme-start : ThemeStyle.night-chrome ? Theme.sidebar : Theme.panel;
                 Rectangle {
@@ -134,20 +136,37 @@ export component AccountPopover inherits Rectangle {
                 }
                 Rectangle {
                     x: 12px; y: header.banner-height - 44px; opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.16, root.opens-above, 2)); width: 88px; height: 88px;
-                    border-radius: 44px; background: header.ring;
-                    Avatar { size: 80px; initial: root.initial; tint: root.tint; picture: root.picture; decoration-url: AccountLook.decoration-url; animate: true; dimmed: avatar-edit.highlighted; }
+                    border-radius: self.width / 2;
+                    background: header.ring;
+                    Avatar { size: 80px; corner: self.size / 2; initial: root.initial; tint: root.tint; picture: root.picture; decoration-url: AccountLook.decoration-url; animate: true; dimmed: avatar-edit.highlighted; }
                     avatar-edit := AccountImageEdit {
                         x: 4px; y: 4px; width: 80px; height: 80px;
                         label: I18n.t("Edit profile avatar", "Изменить аватар профиля");
                         activated => { root.edit-profile(); }
                     }
-                    StatusDot { x: 66px; y: 65px; width: 20px; height: 20px; border-radius: 10px; presence: root.status == "invisible" ? "offline" : root.status; ring: header.ring; }
+                    StatusDot {
+                        x: 66px; y: 65px; width: 20px; height: 20px; round: true;
+                        presence: root.status == "invisible" ? "offline" : root.status; ring: header.ring;
+                    }
                 }
+            }
+            VerticalLayout {
+                padding-left: 16px; padding-right: 16px; padding-top: 4px; padding-bottom: 4px; spacing: 2px;
+                opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.28, root.opens-above, 1));
                 HorizontalLayout {
-                    x: 16px; y: header.banner-height + 48px; opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, 0.28, root.opens-above, 1)); width: parent.width - 32px; height: 24px; spacing: 6px; alignment: start;
+                    height: 24px; spacing: 6px; alignment: start;
                     if root.profile.name-style.length == 0: Text { text: root.name; color: root.ink; font-size: 20px; font-weight: 700; overflow: elide; }
                     if root.profile.name-style.length > 0: StyledName { text: root.name; styles: root.profile.name-style; ink: root.ink; font-size: 20px; font-weight: 700; }
                     if root.profile.tag != "": Middle { ServerTagChip { text: root.profile.tag; badge: root.profile.tag-badge; fill: root.light ? #ffffff3d : #97979f33; } }
+                }
+                if root.handle != "" || root.profile.pronouns != "": TextInput {
+                    min-width: 0px; width: 100%; height: 20px;
+                    text: root.handle + (root.handle != "" && root.profile.pronouns != "" ? " • " : "") + root.profile.pronouns;
+                    color: root.themed ? root.ink : Theme.secondary; font-size: 14px;
+                    vertical-alignment: center; read-only: true; single-line: true; text-cursor-width: 0px;
+                    selection-background-color: Theme.accent.with-alpha(0.35);
+                    selection-foreground-color: root.ink;
+                    accessible-label: I18n.t("Username and pronouns", "Имя пользователя и местоимения");
                 }
             }
             // Its badges wrapped neatly across up to two rows without early truncation.

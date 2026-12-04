@@ -35,6 +35,7 @@ impl ServerMarks {
         server: &Server,
         me: &str,
         roles: &[String],
+        pending: bool,
         unreads: &Unreads,
         now: u64,
     ) -> Self {
@@ -77,6 +78,7 @@ impl ServerMarks {
             notifications: settings(server, unreads),
             suppress_everyone,
             suppress_roles,
+            pending,
             channels,
         }
     }
@@ -118,6 +120,7 @@ impl ServerMarks {
             notifications,
             suppress_everyone,
             suppress_roles,
+            pending: self.pending,
             channels: changed.unwrap_or_else(|| self.channels.clone()),
         })
     }
@@ -147,7 +150,7 @@ mod tests {
             ..Default::default()
         };
         let unreads = Unreads::default();
-        let marks = ServerMarks::new(&server, "1", &["20".into()], &unreads, 0);
+        let marks = ServerMarks::new(&server, "1", &["20".into()], false, &unreads, 0);
         assert_eq!(marks.channels.len(), 3);
         assert_eq!(marks.unread(&server, &unreads, 0), None);
         // Read since: only that channel's marks change.

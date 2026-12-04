@@ -157,6 +157,58 @@ fn fake_deafen_state_transitions_and_wire_self_state() {
 }
 
 #[test]
+fn undeafen_restores_microphone_only_when_it_was_unmuted_before_deafen() {
+    let (ended, _endings) = mpsc::unbounded_channel();
+    let hearing = Hearing::new(ended);
+
+    // 1. Live mic -> deafen -> undeafen asks caller to reopen mic.
+    let mut state = State {
+        phase: Phase::Connected,
+        muted: false,
+        deafened: false,
+        ..State::default()
+    };
+    assert!(!apply_deafen_command(&mut state, &hearing, true));
+    assert!(state.deafened && state.muted && !state.muted_before_deafen);
+    assert!(apply_deafen_command(&mut state, &hearing, false));
+    assert!(!state.deafened && !hearing.is_deafened());
+
+    // 2. Muted mic -> deafen -> undeafen keeps mic muted.
+    let mut muted_state = State {
+        phase: Phase::Connected,
+        muted: true,
+        deafened: false,
+        ..State::default()
+    };
+    assert!(!apply_deafen_command(&mut muted_state, &hearing, true));
+    assert!(muted_state.deafened && muted_state.muted && muted_state.muted_before_deafen);
+    assert!(!apply_deafen_command(&mut muted_state, &hearing, false));
+    assert!(!muted_state.deafened && muted_state.muted && !hearing.is_deafened());
+}
+
+#[test]
+fn stream_preview_backoff_respects_retry_after_and_resets_on_ok() {
+    let mut backoff = PreviewBackoff::default();
+    let t0 = std::time::Instant::now();
+    assert!(backoff.can_upload(t0));
+
+    // HTTP 429 with 45s Retry-After blocks uploads until t0 + 45s.
+    backoff.note_error(t0, Some(Duration::from_secs(45)));
+    assert!(!backoff.can_upload(t0 + Duration::from_secs(10)));
+    assert!(!backoff.can_upload(t0 + Duration::from_secs(44)));
+    assert!(backoff.can_upload(t0 + Duration::from_secs(45)));
+
+    // Second 429 escalates (at least 2x previous delay, capped at 300s).
+    backoff.note_error(t0 + Duration::from_secs(45), Some(Duration::from_secs(10)));
+    assert!(!backoff.can_upload(t0 + Duration::from_secs(45 + 89)));
+    assert!(backoff.can_upload(t0 + Duration::from_secs(45 + 90)));
+
+    // Successful upload clears cooldown immediately.
+    backoff.note_ok();
+    assert!(backoff.can_upload(t0 + Duration::from_secs(45)));
+}
+
+#[test]
 fn reconnect_budget_caps_attempts_and_resets_after_healthy_window() {
     let schedule = [1, 2, 4, 8, 10];
     let mut budget = ReconnectBudget::default();

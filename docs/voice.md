@@ -172,8 +172,8 @@ buffers go. `testing/measure_cameras.py` measures a five-person call as the
 others' cameras and then Alice's turn on.
 
 In a Discord call, Yapfast encodes the camera in H264 itself and sends it over
-the call's own voice connection, and decodes each remote camera on one
-thread, into its tile's feed; [Camera video](discord/voice.md#camera-video)
+the call's own voice connection. A bounded pool of workers decodes remote
+cameras independently into their tiles' feeds. [Camera video](discord/voice.md#camera-video)
 has the details.
 
 libwebrtc's module was chosen over V4L2 directly, PipeWire's camera portal

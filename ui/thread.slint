@@ -1,5 +1,5 @@
 import { ListView } from "scrollview.slint";
-import { Theme, Middle, I18n } from "theme.slint";
+import { Theme, ThemeStyle, Middle, I18n } from "theme.slint";
 import { IconButton, PingToggle, ActionButton, MessagesSkeleton, TextField } from "controls.slint";
 import { FoundRow, FoundCard } from "header.slint";
 import { SettingsSwitch } from "settings.slint";
@@ -49,6 +49,11 @@ export component ThreadPanel inherits Rectangle {
     in property <string> emoji-font;
     in property <length> message-font-size;
     in property <[EmojiCell]> bar-reactions;
+    callback bar-reactions-changed(bool);
+    property <bool> bar-reactions-shown: root.new-reactions-enabled
+        && thread-hover.item != "" && thread-hover.item != root.confirm-delete
+        && (!root.shift-held || thread-hover.item == root.react-item || thread-hover.item == root.menu-item);
+    changed bar-reactions-shown => { root.bar-reactions-changed(root.bar-reactions-shown); }
     thread-hover := MessageHover { width: 0px; height: 0px; }
     property <int> hover-message-count: root.messages.length;
     changed hover-message-count => { thread-hover.clear(); }
@@ -143,7 +148,7 @@ export component ThreadPanel inherits Rectangle {
     background: Theme.chat;
     accessible-role: list;
     accessible-label: I18n.t(" thread", "Ветка ") + root.name;
-    Rectangle { x: 0; width: 1px; background: Theme.edge; }
+    if ThemeStyle.panel-border-width == 0px: Rectangle { x: 0; width: 1px; background: Theme.edge; }
 
     // The newest message stays in view as rows come, until scrolled away from,
     // as in the timeline. Earlier pages hold the rows in view where they were.
@@ -279,6 +284,7 @@ export component ThreadPanel inherits Rectangle {
                                 Rectangle { horizontal-stretch: 1; Rectangle { height: 1px; background: Theme.line; } }
                             }
                             MessageContent {
+                                animation-viewport: { limited: true, top: thread-list.absolute-position.y, bottom: thread-list.absolute-position.y + thread-list.visible-height };
                                 message: message; active-item: thread-hover.item; reactions-enabled: root.reactions-enabled; bot-busy-item: root.bot-busy-item; bot-failed-item: root.bot-failed-item; bot-failed-text: root.bot-failed-text;
                                 emoji-font: root.emoji-font; message-font-size: root.message-font-size;
                                 end-padding: 16px; collapse-long: root.collapse-long;
@@ -527,7 +533,7 @@ export component NewThreadPanel inherits Rectangle {
     background: Theme.chat;
     accessible-role: groupbox;
     accessible-label: I18n.t("New Thread", "Новая ветка");
-    Rectangle { x: 0; width: 1px; background: Theme.edge; }
+    if ThemeStyle.panel-border-width == 0px: Rectangle { x: 0; width: 1px; background: Theme.edge; }
     VerticalLayout {
         Rectangle {
             height: 48px;

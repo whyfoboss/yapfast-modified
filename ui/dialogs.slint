@@ -470,8 +470,14 @@ export component QuickSwitcher inherits Rectangle {
                                 }
                                 if place.badge != "": Middle {
                                     Rectangle {
-                                        width: max(18px, badge-text.preferred-width + 10px); height: 18px; border-radius: 9px; background: Theme.danger;
-                                        badge-text := Text { text: place.badge; color: Theme.on-danger; font-size: 11px; font-weight: 700; }
+                                        width: max(18px, ceil(badge-text.preferred-width / 1px) * 1px + 10px); height: 18px; border-radius: 9px; background: Theme.danger;
+                                        badge-text := Text {
+                                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                            text: place.badge; color: Theme.on-danger;
+                                            font-family: ThemeStyle.tui-chrome ? "Atkinson Hyperlegible Next" : "Inter Variable";
+                                            font-size: 11px; font-weight: 800;
+                                            horizontal-alignment: center; vertical-alignment: center;
+                                        }
                                     }
                                 }
                             }

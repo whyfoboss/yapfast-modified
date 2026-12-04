@@ -13,15 +13,31 @@ use slint::{ComponentHandle, Model};
 
 use super::{Adapter, YapfastWindow};
 
-/// Delay before entering low-memory mode after minimizing or losing visibility
-/// so quick Alt+Tab glances or transient focus shifts do not churn caches.
-pub(super) const LOW_MEMORY_DEBOUNCE: Duration = Duration::from_secs(4);
+pub(super) const MINIMIZED_DEBOUNCE: Duration = Duration::from_millis(650);
+const OCCLUSION_DEBOUNCE: Duration = Duration::from_millis(1_800);
+#[cfg(any(windows, test))]
+const OCCLUSION_POLL_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(windows)]
+const MEMORY_RELEASE_RETRY: Duration = Duration::from_millis(800);
+#[cfg(windows)]
+const POST_PAUSE_PURGE_DELAY: Duration = Duration::from_millis(150);
+#[cfg(windows)]
+const OCCLUDED_MEMORY_RELEASE_DELAY: Duration = Duration::from_millis(220);
 
-/// Interval between lightweight Win32 occlusion probes while unfocused.
-#[cfg(any(windows, test))]
-const OCCLUSION_POLL_INTERVAL: Duration = Duration::from_secs(2);
-#[cfg(any(windows, test))]
-const OCCLUSION_LOW_MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hidden {
+    Minimized,
+    Occluded,
+}
+
+impl Hidden {
+    const fn debounce(self) -> Duration {
+        match self {
+            Self::Minimized => MINIMIZED_DEBOUNCE,
+            Self::Occluded => OCCLUSION_DEBOUNCE,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -60,7 +76,7 @@ pub(super) const fn evaluate_transition(phase: Phase, hidden_now: bool) -> Trans
     }
 }
 
-/// Computes the transition when the 4-second debounce timer fires.
+/// Computes the transition when the visibility debounce expires.
 pub(super) const fn evaluate_debounce_expiry(phase: Phase, hidden_now: bool) -> Transition {
     match (phase, hidden_now) {
         (Phase::Debouncing, true) => Transition::EnterLowMemory,
@@ -72,7 +88,6 @@ pub(super) const fn evaluate_debounce_expiry(phase: Phase, hidden_now: bool) -> 
 /// Chooses whether Windows occlusion polling should run, and at what cadence.
 #[cfg(any(windows, test))]
 const fn occlusion_poll_interval(
-    phase: Phase,
     focused: bool,
     has_window: bool,
     minimized: bool,
@@ -80,22 +95,26 @@ const fn occlusion_poll_interval(
     if focused || !has_window || minimized {
         return None;
     }
-    Some(match phase {
-        Phase::LowMemory => OCCLUSION_LOW_MEMORY_POLL_INTERVAL,
-        Phase::Active | Phase::Debouncing => OCCLUSION_POLL_INTERVAL,
-    })
+    Some(OCCLUSION_POLL_INTERVAL)
 }
 
 #[derive(Default)]
 pub(super) struct Tracker {
     phase: Phase,
     debounce: slint::Timer,
+    debouncing: Option<Hidden>,
+    deferred_refresh: bool,
     #[cfg(windows)]
     poll: slint::Timer,
     #[cfg(windows)]
-    poll_interval: Option<Duration>,
+    purge_settle: slint::Timer,
+    #[cfg(windows)]
+    memory_release: Option<(
+        std::sync::Arc<()>,
+        yapfast_core::runtime::BackgroundTask<()>,
+    )>,
     #[cfg(test)]
-    test_hidden: Option<bool>,
+    test_hidden: Option<Option<Hidden>>,
 }
 
 impl Tracker {
@@ -104,42 +123,91 @@ impl Tracker {
         self.phase
     }
 
+    pub(super) fn is_low_memory(&self) -> bool {
+        self.phase == Phase::LowMemory
+    }
+
+    pub(super) fn mark_deferred_refresh(&mut self) {
+        self.deferred_refresh = true;
+    }
+
+    pub(super) fn take_deferred_refresh(&mut self) -> bool {
+        std::mem::replace(&mut self.deferred_refresh, false)
+    }
+
     pub(super) fn stop_timers(&mut self) {
         self.debounce.stop();
+        self.debouncing = None;
+        self.deferred_refresh = false;
+        self.phase = Phase::Active;
         #[cfg(windows)]
         {
             self.poll.stop();
-            self.poll_interval = None;
+            self.purge_settle.stop();
+            self.memory_release = None;
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn set_test_hidden(&mut self, hidden: Option<bool>) {
-        self.test_hidden = hidden;
+    #[cfg(windows)]
+    pub(super) fn schedule_memory_release(
+        &mut self,
+        runtime: &yapfast_core::runtime::BackgroundRuntime,
+        delay: Duration,
+    ) {
+        let ticket = std::sync::Arc::new(());
+        let pending = std::sync::Arc::downgrade(&ticket);
+        let task = runtime.spawn(async move {
+            for wait in [delay, MEMORY_RELEASE_RETRY] {
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                if pending.strong_count() == 0 {
+                    break;
+                }
+                // A blocking job can outlive its async parent if the window reopens.
+                let pending = pending.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    super::shell::release_memory(|| pending.strong_count() != 0);
+                })
+                .await;
+            }
+        });
+        self.memory_release = Some((ticket, task));
     }
 
-    pub(super) fn is_hidden_now(&self, window: &YapfastWindow, focused: bool) -> bool {
+    #[cfg(test)]
+    pub(super) fn set_test_hidden(&mut self, hidden: Option<Hidden>) {
+        self.test_hidden = Some(hidden);
+    }
+
+    fn hidden_now(&self, window: &YapfastWindow, focused: bool) -> Option<Hidden> {
         #[cfg(test)]
         if let Some(hidden) = self.test_hidden {
             return hidden;
         }
-        detect_hidden(window, focused, OCCLUDED_HINT.get())
+        if is_minimized(window) {
+            return Some(Hidden::Minimized);
+        }
+        if focused {
+            return None;
+        }
+        let hint = OCCLUDED_HINT.get();
+        #[cfg(windows)]
+        if let Some(hidden) = win32::is_window_occluded(window, hint) {
+            return hidden.then_some(Hidden::Occluded);
+        }
+        hint.then_some(Hidden::Occluded)
     }
 }
 
-#[cfg_attr(not(windows), allow(unused_variables))]
-fn detect_hidden(window: &YapfastWindow, focused: bool, occluded_hint: bool) -> bool {
+fn is_minimized(window: &YapfastWindow) -> bool {
     if window.window().is_minimized() {
         return true;
     }
     #[cfg(windows)]
-    if let Some(hidden) = win32::is_window_hidden_or_occluded(window, focused, occluded_hint) {
-        return hidden;
-    }
-    if focused {
-        return false;
-    }
-    occluded_hint
+    return win32::is_minimized(window);
+    #[cfg(not(windows))]
+    false
 }
 
 #[cfg(any(windows, test))]
@@ -157,6 +225,31 @@ impl RectPx {
         self.right > self.left && self.bottom > self.top
     }
 
+    pub(super) const fn intersect(self, other: Self) -> Self {
+        Self {
+            left: if self.left > other.left {
+                self.left
+            } else {
+                other.left
+            },
+            top: if self.top > other.top {
+                self.top
+            } else {
+                other.top
+            },
+            right: if self.right < other.right {
+                self.right
+            } else {
+                other.right
+            },
+            bottom: if self.bottom < other.bottom {
+                self.bottom
+            } else {
+                other.bottom
+            },
+        }
+    }
+
     /// True if `cover` covers `self` on every edge within a 2px invisible border tolerance.
     pub(super) const fn is_covered_by(self, cover: Self) -> bool {
         self.is_valid()
@@ -166,6 +259,25 @@ impl RectPx {
             && cover.right >= self.right - 2
             && cover.bottom >= self.bottom - 2
     }
+}
+
+/// Clips a maximized window's invisible Win32 overhang (e.g. `-8px` resize
+/// borders and the strip behind the taskbar) to its monitor work area without
+/// clipping non-maximized windows that may span across monitors.
+#[cfg(any(windows, test))]
+pub(super) const fn normalize_window_rect(
+    raw: RectPx,
+    maximized: bool,
+    work_area: Option<RectPx>,
+) -> RectPx {
+    if !maximized {
+        return raw;
+    }
+    let Some(work) = work_area else {
+        return raw;
+    };
+    let clipped = raw.intersect(work);
+    if clipped.is_valid() { clipped } else { raw }
 }
 
 #[cfg(windows)]
@@ -185,12 +297,13 @@ mod win32 {
             WindowsAndMessaging::{
                 GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow,
                 GetLayeredWindowAttributes, GetWindow, GetWindowLongW, GetWindowRect,
-                GetWindowTextLengthW, IsIconic, IsWindowVisible, IsZoomed, LWA_ALPHA,
+                GetWindowTextLengthW, IsIconic, IsWindowVisible, IsZoomed, LWA_ALPHA, LWA_COLORKEY,
                 WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
             },
         },
     };
 
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
     const DWMWA_CLOAKED: u32 = 14;
 
     #[link(name = "dwmapi")]
@@ -231,10 +344,13 @@ mod win32 {
             // Per-pixel alpha (`UpdateLayeredWindow`) overlays may be transparent.
             return true;
         }
+        if flags & LWA_COLORKEY != 0 {
+            return true;
+        }
         flags & LWA_ALPHA != 0 && alpha < 255
     }
 
-    const MAX_Z_WALK: usize = 256;
+    const MAX_Z_WALK: usize = 1024;
 
     const fn rect_from_win32(r: RECT) -> RectPx {
         RectPx {
@@ -245,8 +361,88 @@ mod win32 {
         }
     }
 
+    unsafe fn monitor_bounds(
+        hwnd: HWND,
+    ) -> (
+        windows_sys::Win32::Graphics::Gdi::HMONITOR,
+        Option<(RectPx, RectPx)>,
+    ) {
+        // SAFETY: caller provides a valid Win32 HWND.
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rcWork: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dwFlags: 0,
+        };
+        // SAFETY: `info` has `cbSize` initialized to `size_of::<MONITORINFO>()`.
+        let rects = if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+            Some((
+                rect_from_win32(info.rcMonitor),
+                rect_from_win32(info.rcWork),
+            ))
+        } else {
+            None
+        };
+        (monitor, rects)
+    }
+
+    unsafe fn visible_window_rect(hwnd: HWND, work_area: Option<RectPx>) -> Option<(RectPx, bool)> {
+        let mut raw = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: caller provides a valid Win32 HWND and valid `RECT` out buffer.
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut raw as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+        };
+        let rect = if hr == S_OK && rect_from_win32(raw).is_valid() {
+            rect_from_win32(raw)
+        } else {
+            // SAFETY: caller provides a valid Win32 HWND and valid `RECT` out buffer.
+            if unsafe { GetWindowRect(hwnd, &mut raw) } == 0 {
+                return None;
+            }
+            rect_from_win32(raw)
+        };
+        // SAFETY: caller provides a valid Win32 HWND.
+        let maximized = unsafe { IsZoomed(hwnd) != 0 };
+        let work = if maximized {
+            work_area.or_else(|| unsafe { monitor_bounds(hwnd).1.map(|(_, work)| work) })
+        } else {
+            None
+        };
+        Some((
+            super::normalize_window_rect(rect, maximized, work),
+            maximized,
+        ))
+    }
+
     pub(super) fn has_native_window(window: &super::YapfastWindow) -> bool {
         hwnd_of(window).is_some()
+    }
+
+    pub(super) fn is_foreground(window: &super::YapfastWindow) -> Option<bool> {
+        let hwnd = hwnd_of(window)?;
+        // SAFETY: `GetForegroundWindow` has no preconditions.
+        Some(unsafe { GetForegroundWindow() == hwnd })
     }
 
     pub(super) fn is_minimized(window: &super::YapfastWindow) -> bool {
@@ -270,60 +466,27 @@ mod win32 {
             .flatten()
     }
 
-    pub(super) fn is_window_hidden_or_occluded(
+    pub(super) fn is_window_occluded(
         window: &super::YapfastWindow,
-        focused: bool,
         occluded_hint: bool,
     ) -> Option<bool> {
         let hwnd = hwnd_of(window)?;
         // SAFETY: `hwnd` is a live top-level Win32 window owned by this UI thread for `window`.
         unsafe {
-            if IsIconic(hwnd) != 0 {
-                return Some(true);
-            }
-            if focused {
-                return Some(false);
-            }
-            if occluded_hint {
+            if occluded_hint || is_cloaked(hwnd) {
                 return Some(true);
             }
 
-            let mut raw_our = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetWindowRect(hwnd, &mut raw_our) == 0 {
+            let (our_monitor, monitor_bounds_opt) = monitor_bounds(hwnd);
+            let monitor_rect = monitor_bounds_opt.map(|(monitor, _)| monitor);
+            let work_rect = monitor_bounds_opt.map(|(_, work)| work);
+
+            let Some((our_rect, our_maximized)) = visible_window_rect(hwnd, work_rect) else {
                 return Some(false);
-            }
-            let our_rect = rect_from_win32(raw_our);
+            };
             if !our_rect.is_valid() {
                 return Some(true);
             }
-
-            let our_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut monitor_info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                rcMonitor: RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-                rcWork: RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-                dwFlags: 0,
-            };
-            let monitor_rect = if GetMonitorInfoW(our_monitor, &mut monitor_info) != 0 {
-                Some(rect_from_win32(monitor_info.rcMonitor))
-            } else {
-                None
-            };
 
             let fg = GetForegroundWindow();
             let mut state = QUNS_ACCEPTS_NOTIFICATIONS;
@@ -332,7 +495,8 @@ mod win32 {
                 && !fg.is_null()
                 && fg != hwnd
                 && MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == our_monitor
-                && monitor_rect.is_some_and(|monitor| our_rect.is_covered_by(monitor))
+                && (our_maximized
+                    || monitor_rect.is_some_and(|monitor| our_rect.is_covered_by(monitor)))
             {
                 return Some(true);
             }
@@ -355,30 +519,21 @@ mod win32 {
                 {
                     continue;
                 }
-                if MonitorFromWindow(prev, MONITOR_DEFAULTTONEAREST) != our_monitor {
+                let Some((other_rect, maximized)) = visible_window_rect(prev, None) else {
                     continue;
-                }
-                let mut raw_other = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
                 };
-                if GetWindowRect(prev, &mut raw_other) == 0 {
-                    continue;
-                }
-                let other_rect = rect_from_win32(raw_other);
                 if !our_rect.is_covered_by(other_rect) {
                     continue;
                 }
 
-                let maximized = IsZoomed(prev) != 0;
                 let fills_monitor =
                     monitor_rect.is_some_and(|monitor| monitor.is_covered_by(other_rect));
-                let active_titled_cover = !fg.is_null()
-                    && (prev == fg || GetWindow(fg, GW_OWNER) == prev)
-                    && GetWindowTextLengthW(prev) > 0;
-                if maximized || fills_monitor || active_titled_cover {
+                let has_title = GetWindowTextLengthW(prev) > 0;
+                let fills_work_area =
+                    has_title && work_rect.is_some_and(|work| work.is_covered_by(other_rect));
+                let active_titled_cover =
+                    !fg.is_null() && (prev == fg || GetWindow(fg, GW_OWNER) == prev) && has_title;
+                if maximized || fills_monitor || fills_work_area || active_titled_cover {
                     return Some(true);
                 }
             }
@@ -389,36 +544,37 @@ mod win32 {
 }
 
 impl Adapter {
+    fn live_focused(window: &YapfastWindow) -> bool {
+        #[cfg(windows)]
+        {
+            super::FOCUSED.get() && win32::is_foreground(window).unwrap_or(true)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = window;
+            super::FOCUSED.get()
+        }
+    }
+
     /// Re-evaluates whether the window is minimized or occluded and arms or
     /// cancels low-memory mode accordingly.
     pub(super) fn refresh_visibility(&mut self, window: &YapfastWindow) {
-        let focused = super::FOCUSED.get();
-        let hidden_now = self.visibility.is_hidden_now(window, focused);
-        self.sync_stream_visibility(window, hidden_now);
+        let focused = Self::live_focused(window);
+        let hidden = self.visibility.hidden_now(window, focused);
+        self.sync_stream_visibility(window, hidden.is_some());
 
-        match evaluate_transition(self.visibility.phase, hidden_now) {
-            Transition::None => {}
-            Transition::StartDebounce => {
-                self.visibility.phase = Phase::Debouncing;
-                let weak_adapter = self.weak.clone();
-                let weak_window = window.as_weak();
-                self.visibility.debounce.start(
-                    slint::TimerMode::SingleShot,
-                    LOW_MEMORY_DEBOUNCE,
-                    move || {
-                        let (Some(adapter), Some(window)) =
-                            (weak_adapter.upgrade(), weak_window.upgrade())
-                        else {
-                            return;
-                        };
-                        if let Ok(mut adapter) = adapter.try_borrow_mut() {
-                            adapter.finish_visibility_debounce(&window);
-                        }
-                    },
-                );
+        match evaluate_transition(self.visibility.phase, hidden.is_some()) {
+            Transition::StartDebounce | Transition::None => {
+                if self.visibility.phase != Phase::LowMemory
+                    && let Some(reason) = hidden
+                    && self.visibility.debouncing != hidden
+                {
+                    self.start_visibility_debounce(window, reason);
+                }
             }
             Transition::CancelDebounce => {
                 self.visibility.debounce.stop();
+                self.visibility.debouncing = None;
                 self.visibility.phase = Phase::Active;
             }
             Transition::EnterLowMemory => self.enter_low_memory(window),
@@ -428,14 +584,42 @@ impl Adapter {
         self.sync_visibility_poll(window, focused);
     }
 
+    fn start_visibility_debounce(&mut self, window: &YapfastWindow, reason: Hidden) {
+        self.visibility.phase = Phase::Debouncing;
+        self.visibility.debouncing = Some(reason);
+        let weak_adapter = self.weak.clone();
+        let weak_window = window.as_weak();
+        self.visibility.debounce.start(
+            slint::TimerMode::SingleShot,
+            reason.debounce(),
+            move || {
+                if let (Some(adapter), Some(window)) =
+                    (weak_adapter.upgrade(), weak_window.upgrade())
+                    && let Ok(mut adapter) = adapter.try_borrow_mut()
+                {
+                    adapter.finish_visibility_debounce(&window);
+                }
+            },
+        );
+    }
+
     pub(super) fn finish_visibility_debounce(&mut self, window: &YapfastWindow) {
-        let focused = super::FOCUSED.get();
-        let hidden_now = self.visibility.is_hidden_now(window, focused);
-        self.sync_stream_visibility(window, hidden_now);
-        match evaluate_debounce_expiry(self.visibility.phase, hidden_now) {
-            Transition::EnterLowMemory => self.enter_low_memory(window),
+        let focused = Self::live_focused(window);
+        let hidden = self.visibility.hidden_now(window, focused);
+        self.sync_stream_visibility(window, hidden.is_some());
+        match evaluate_debounce_expiry(self.visibility.phase, hidden.is_some()) {
+            Transition::EnterLowMemory => {
+                if let Some(reason) = hidden
+                    && self.visibility.debouncing != hidden
+                {
+                    self.start_visibility_debounce(window, reason);
+                } else {
+                    self.enter_low_memory(window);
+                }
+            }
             Transition::CancelDebounce => {
                 self.visibility.debounce.stop();
+                self.visibility.debouncing = None;
                 self.visibility.phase = Phase::Active;
             }
             Transition::None | Transition::StartDebounce | Transition::Restore => {}
@@ -445,7 +629,9 @@ impl Adapter {
     }
 
     fn sync_stream_visibility(&self, window: &YapfastWindow, hidden: bool) {
-        window.set_stream_surface_hidden(hidden);
+        if window.get_stream_surface_hidden() != hidden {
+            window.set_stream_surface_hidden(hidden);
+        }
         if hidden && let Some(sharing) = self.app.state.voice.sharing.as_ref() {
             sharing.frames.set_preview_visible(false);
         }
@@ -454,20 +640,17 @@ impl Adapter {
     #[cfg(windows)]
     fn sync_visibility_poll(&mut self, window: &YapfastWindow, focused: bool) {
         let desired = occlusion_poll_interval(
-            self.visibility.phase,
             focused,
             win32::has_native_window(window),
-            window.window().is_minimized() || win32::is_minimized(window),
+            is_minimized(window),
         );
         let Some(interval) = desired else {
             self.visibility.poll.stop();
-            self.visibility.poll_interval = None;
             return;
         };
-        if self.visibility.poll.running() && self.visibility.poll_interval == Some(interval) {
+        if self.visibility.poll.running() {
             return;
         }
-        self.visibility.poll_interval = Some(interval);
         let weak_adapter = self.weak.clone();
         let weak_window = window.as_weak();
         self.visibility
@@ -483,14 +666,37 @@ impl Adapter {
             });
     }
 
+    pub(super) fn clear_presented_frames(&self, window: &YapfastWindow) {
+        window.set_watch_frame(slint::Image::default());
+        window.set_share_frame(slint::Image::default());
+        window.set_camera_preview(slint::Image::default());
+        for frames in [&self.models.stream_frames, &self.models.participant_frames] {
+            for row in 0..frames.row_count() {
+                if frames
+                    .row_data(row)
+                    .is_some_and(|frame| frame.size().width > 0)
+                {
+                    frames.set_row_data(row, slint::Image::default());
+                }
+            }
+        }
+        self.stream_refresh_needed.set(true);
+    }
+
     fn enter_low_memory(&mut self, window: &YapfastWindow) {
+        let reason = self.visibility.debouncing;
         self.visibility.debounce.stop();
+        self.visibility.debouncing = None;
         self.visibility.phase = Phase::LowMemory;
         super::SURFACE_PAUSED.set(true);
         super::show_motion(window);
 
         self.animations.purge_decoded();
         self.activity_clock.stop();
+        self.call_timer.pause();
+        self.pictures_due.stop();
+        self.emoji_due.stop();
+        self.picker_due.stop();
         self.idle_trim_due.stop();
         #[cfg(windows)]
         self.media_heap_due.stop();
@@ -508,22 +714,47 @@ impl Adapter {
         crate::emoji_text::forget_cards();
         crate::twemoji::forget();
 
-        // Purge Slint and Skia CPU/GPU caches directly without calling
-        // request_redraw(); redrawing now would reallocate textures offscreen.
+        self.clear_presented_frames(window);
+        i_slint_renderer_skia::yapfast_let_go_of_caches();
         window.window().purge_caches();
 
         #[cfg(windows)]
         {
-            self.voice_heap_release = Some(self.runtime.spawn(async {
-                let _ = tokio::task::spawn_blocking(super::shell::release_memory).await;
-            }));
+            // Changing `Motion.surface_paused` or clearing presented frames can
+            // queue one final redraw on a non-minimized occluded window. Purge
+            // Skia's CPU/GPU caches once that redraw settles, without touching
+            // any Slint properties, then release heap & working-set pages.
+            let weak_adapter = self.weak.clone();
+            let weak_window = window.as_weak();
+            self.visibility.purge_settle.start(
+                slint::TimerMode::SingleShot,
+                POST_PAUSE_PURGE_DELAY,
+                move || {
+                    let (Some(adapter), Some(window)) =
+                        (weak_adapter.upgrade(), weak_window.upgrade())
+                    else {
+                        return;
+                    };
+                    if adapter.borrow().visibility.is_low_memory() {
+                        i_slint_renderer_skia::yapfast_let_go_of_caches();
+                        window.window().purge_caches();
+                    }
+                },
+            );
+            let release_delay = match reason {
+                Some(Hidden::Minimized) => Duration::ZERO,
+                _ => OCCLUDED_MEMORY_RELEASE_DELAY,
+            };
+            self.visibility
+                .schedule_memory_release(&self.runtime, release_delay);
         }
-        tracing::info!("entered low-memory visibility mode");
+        tracing::info!(?reason, "entered low-memory visibility mode");
     }
 
     fn leave_low_memory(&mut self, window: &YapfastWindow) {
         self.visibility.debounce.stop();
         let was_low_memory = self.visibility.phase == Phase::LowMemory;
+        self.visibility.debouncing = None;
         self.visibility.phase = Phase::Active;
         super::SURFACE_PAUSED.set(false);
         super::show_motion(window);
@@ -532,8 +763,10 @@ impl Adapter {
         }
         #[cfg(windows)]
         {
-            self.voice_heap_release = None;
+            self.visibility.purge_settle.stop();
+            self.visibility.memory_release = None;
         }
+        self.call_timer.resume(window);
         super::pictures::refresh_avatar_sources(&self.app.state);
         self.app.state.picture_changes += 1;
         self.avatar_sources_version = self.app.state.picture_changes;
@@ -541,13 +774,17 @@ impl Adapter {
             .global::<super::PictureStore>()
             .set_revision(self.app.state.picture_changes as i32);
         self.pictures_seen = self.app.state.picture_changes;
-        self.tick_activities(window);
-        self.show_emoji_animations(window);
-        if self.models.emoji_rows.row_count() > 0 {
-            super::callbacks::want_shown_animations(self, window);
+        if self.visibility.take_deferred_refresh() {
+            self.refresh(window);
+            self.open_pending_link(window);
+        } else {
+            self.tick_activities(window);
+            self.show_emoji_animations(window);
+            if self.models.emoji_rows.row_count() > 0 {
+                super::callbacks::want_shown_animations(self, window);
+            }
+            self.show_stage(window);
         }
-        self.stream_refresh_needed.set(true);
-        self.show_stage(window);
         let weak_window = window.as_weak();
         slint::Timer::single_shot(Duration::ZERO, move || {
             if !super::SURFACE_PAUSED.get()
@@ -672,25 +909,28 @@ mod tests {
 
         {
             let mut guard = adapter.borrow_mut();
-            guard.visibility.set_test_hidden(Some(true));
+            guard.visibility.set_test_hidden(Some(Hidden::Occluded));
             guard.refresh_visibility(&window);
             assert_eq!(guard.visibility.phase(), Phase::Debouncing);
-            assert!(
-                !window.global::<super::super::Motion>().get_surface_paused(),
-                "must wait 4s debounce before pausing surface"
-            );
+            assert_eq!(guard.visibility.debouncing, Some(Hidden::Occluded));
+            assert!(!window.global::<super::super::Motion>().get_surface_paused());
 
-            // Restoring visibility before debounce expires cancels low-memory entry.
-            guard.visibility.set_test_hidden(Some(false));
+            guard.visibility.set_test_hidden(None);
             guard.refresh_visibility(&window);
             assert_eq!(guard.visibility.phase(), Phase::Active);
             assert!(!window.global::<super::super::Motion>().get_surface_paused());
 
-            // Staying hidden until debounce expiry enters low-memory mode cleanly.
-            guard.visibility.set_test_hidden(Some(true));
+            guard.visibility.set_test_hidden(Some(Hidden::Occluded));
             guard.refresh_visibility(&window);
-            assert_eq!(guard.visibility.phase(), Phase::Debouncing);
-            guard.finish_visibility_debounce(&window);
+            guard.visibility.set_test_hidden(Some(Hidden::Minimized));
+            guard.refresh_visibility(&window);
+            assert_eq!(guard.visibility.debouncing, Some(Hidden::Minimized));
+        }
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(649));
+        assert_eq!(adapter.borrow().visibility.phase(), Phase::Debouncing);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+        {
+            let mut guard = adapter.borrow_mut();
             assert_eq!(guard.visibility.phase(), Phase::LowMemory);
             assert!(window.global::<super::super::Motion>().get_surface_paused());
             assert!(!window.global::<super::super::Motion>().get_playing());
@@ -698,7 +938,7 @@ mod tests {
 
             // Restoring via Alt+Tab / taskbar wakes immediately.
             super::super::FOCUSED.set(true);
-            guard.visibility.set_test_hidden(Some(false));
+            guard.visibility.set_test_hidden(None);
             guard.refresh_visibility(&window);
             assert_eq!(guard.visibility.phase(), Phase::Active);
             assert!(!window.global::<super::super::Motion>().get_surface_paused());
@@ -713,34 +953,122 @@ mod tests {
     }
 
     #[test]
-    fn occlusion_poll_interval_stops_on_focus_or_minimize_and_backs_off_in_low_memory() {
+    fn occlusion_poll_runs_every_second_while_unfocused_and_not_minimized() {
+        assert_eq!(occlusion_poll_interval(true, true, false), None);
+        assert_eq!(occlusion_poll_interval(false, false, false), None);
+        assert_eq!(occlusion_poll_interval(false, true, true), None);
         assert_eq!(
-            occlusion_poll_interval(Phase::Active, true, true, false),
-            None
+            occlusion_poll_interval(false, true, false),
+            Some(Duration::from_secs(1))
         );
+        assert_eq!(Hidden::Occluded.debounce(), Duration::from_millis(1_800));
+    }
+
+    #[test]
+    fn maximized_win32_overhang_is_covered_by_borderless_fullscreen_and_maximized_apps() {
+        let mon1 = RectPx {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work1 = RectPx {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let work2 = RectPx {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1040,
+        };
+        // Maximized Win11 window reports -8px border overhang on every edge.
+        let yapfast_max_raw = RectPx {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 1048,
+        };
+        let yapfast_max = normalize_window_rect(yapfast_max_raw, true, Some(work1));
+        assert_eq!(yapfast_max, work1);
+        // Borderless fullscreen game (e.g. Dota 2) fills rcMonitor (0,0,1920,1080).
+        assert!(yapfast_max.is_covered_by(mon1));
+        // Another maximized desktop window (e.g. Firefox) covers rcWork (0,0,1920,1040).
+        let firefox_max = normalize_window_rect(yapfast_max_raw, true, Some(work1));
+        assert!(yapfast_max.is_covered_by(firefox_max));
+
+        // Multi-monitor isolation: Yapfast maximized on monitor 2 is NOT covered by monitor 1 game.
+        let yapfast_mon2 = normalize_window_rect(
+            RectPx {
+                left: 1912,
+                top: -8,
+                right: 3848,
+                bottom: 1048,
+            },
+            true,
+            Some(work2),
+        );
+        assert_eq!(yapfast_mon2, work2);
+        assert!(!yapfast_mon2.is_covered_by(mon1));
+
+        // Non-maximized window straddling two monitors is NOT clipped to monitor 1.
+        let straddling = RectPx {
+            left: 1500,
+            top: 100,
+            right: 2500,
+            bottom: 900,
+        };
         assert_eq!(
-            occlusion_poll_interval(Phase::Active, false, false, false),
-            None
+            normalize_window_rect(straddling, false, Some(work1)),
+            straddling
         );
-        assert_eq!(
-            occlusion_poll_interval(Phase::Active, false, true, true),
-            None
-        );
-        assert_eq!(
-            occlusion_poll_interval(Phase::LowMemory, false, true, true),
-            None
-        );
-        assert_eq!(
-            occlusion_poll_interval(Phase::Active, false, true, false),
-            Some(OCCLUSION_POLL_INTERVAL)
-        );
-        assert_eq!(
-            occlusion_poll_interval(Phase::Debouncing, false, true, false),
-            Some(OCCLUSION_POLL_INTERVAL)
-        );
-        assert_eq!(
-            occlusion_poll_interval(Phase::LowMemory, false, true, false),
-            Some(OCCLUSION_LOW_MEMORY_POLL_INTERVAL)
-        );
+        assert!(!straddling.is_covered_by(mon1));
+    }
+
+    #[test]
+    fn occluded_low_memory_defers_ui_updates_and_flushes_on_restore() {
+        i_slint_backend_testing::init_no_event_loop();
+        let directory = tempfile::tempdir().unwrap();
+        let window = super::super::YapfastWindow::new().unwrap();
+        let adapter = super::super::Adapter::new(
+            Arc::new(BackgroundRuntime::new().unwrap()),
+            directory.path().into(),
+            &window,
+        )
+        .unwrap();
+        super::super::FOCUSED.set(false);
+        super::super::SURFACE_PAUSED.set(false);
+
+        {
+            let mut guard = adapter.borrow_mut();
+            guard.time_call(&window, Some("discord:10:20"));
+            assert_eq!(window.get_voice_time(), "0:00");
+            guard.visibility.set_test_hidden(Some(Hidden::Occluded));
+            guard.refresh_visibility(&window);
+        }
+        i_slint_backend_testing::mock_elapsed_time(OCCLUSION_DEBOUNCE);
+        {
+            let mut guard = adapter.borrow_mut();
+            assert!(guard.visibility.is_low_memory());
+            assert!(super::super::SURFACE_PAUSED.get());
+
+            // Background update while occluded records deferred refresh without touching Slint UI.
+            guard.app.state.notice = Some("Arrived while occluded".into());
+            guard.defer_hidden_update(&window);
+            assert!(guard.visibility.deferred_refresh);
+            assert_eq!(window.get_notice(), "");
+
+            // Leaving low-memory immediately flushes the deferred refresh.
+            super::super::FOCUSED.set(true);
+            guard.visibility.set_test_hidden(None);
+            guard.refresh_visibility(&window);
+            assert!(!guard.visibility.is_low_memory());
+            assert!(!guard.visibility.deferred_refresh);
+            assert_eq!(window.get_notice(), "Arrived while occluded");
+        }
+        window.window().purge_caches();
+        super::super::SURFACE_PAUSED.set(false);
     }
 }

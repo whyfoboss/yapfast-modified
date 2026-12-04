@@ -55,8 +55,10 @@ export global AnimConfig {
     in-out property <int> modal-style: 1;
     /// Context menu & popover style: 0=Off, 1=Accordion / Unroll, 2=Fan / Pivot, 3=Point Bloom, 4=Slip, 5=Layer Build
     in-out property <int> menu-style: 1;
-    /// Hover response style: 0=Off, 1=Subtle, 2=Lift, 3=Nudge, 4=Accent Sweep, 5=Pop / Spin
+    /// Hover response style: 0=Off, 1=Subtle, 2=Lift, 3=Nudge (legacy), 4=Accent Sweep, 5=Pop / Spin
     in-out property <int> hover-style: 1;
+    /// Independent list-item nudge hover toggle (can combine with up to one other hover-style).
+    in-out property <bool> hover-nudge: false;
     /// Speed indexes 0–2 retain the saved Fast, Normal and Relaxed choices.
     in-out property <int> speed: 1;
     /// Opt-in 60–100 FPS animation frame cadence (off by default to conserve CPU/GPU).
@@ -75,19 +77,22 @@ export global AnimConfig {
     out property <duration> modal-enter: root.enter(220ms, root.modal-style);
     out property <duration> modal-exit: root.enter(145ms, root.modal-style);
     out property <duration> menu-enter: root.enter(root.menu-style == 5 ? 300ms : 150ms, root.menu-style);
-    out property <duration> hover-enter: root.enter(160ms, root.hover-style);
-    out property <duration> hover-exit: root.enter(130ms, root.hover-style);
+    out property <duration> hover-enter: root.enter(160ms, root.hover-style != 0 || root.hover-nudge ? 1 : 0);
+    out property <duration> hover-exit: root.enter(130ms, root.hover-style != 0 || root.hover-nudge ? 1 : 0);
+    out property <duration> nudge-enter: Looks.better-animations ? 160ms : 0ms;
+    out property <duration> nudge-exit: Looks.better-animations ? 130ms : 0ms;
     out property <duration> switch-enter: root.enter(200ms, root.switch-style);
     out property <duration> switch-exit: root.enter(80ms, root.switch-style);
-    out property <duration> effect-frame-ms: root.high-fps ? 12ms : 41ms;
-    out property <int> effect-step-ms: root.high-fps ? 12 : 41;
-    out property <int> picture-min-delay-ms: root.high-fps ? 10 : 40;
+    out property <duration> effect-frame-ms: root.high-fps ? 16ms : 41ms;
+    out property <int> effect-step-ms: root.high-fps ? 16 : 41;
+    out property <int> picture-min-delay-ms: root.high-fps ? 16 : 40;
 }
 
 // Scalar layout geometry tokens for built-in custom UI themes. Defaults match Yap 1:1
 // so switching UI themes or colour palettes never recreates UI widgets.
 export global ThemeStyle {
     in-out property <string> font-family: "";
+    out property <string> tui-legend-font: font-family == "DM Mono" ? "Yapfast Legend Mono" : font-family;
     in-out property <length> panel-radius: 0px;
     in-out property <length> card-radius: 12px;
     in-out property <length> button-radius: 6px;
@@ -118,6 +123,7 @@ export global ThemeStyle {
     in-out property <bool> message-cards: false;
     in-out property <bool> mac-window-controls: false;
     in-out property <bool> spotify-dock: false;
+    in-out property <bool> midnight-player: false;
     in-out property <bool> server-accent-ring: false;
     in-out property <bool> server-tile-border: false;
     in-out property <bool> fluent-elevation: false;
@@ -143,13 +149,13 @@ export global ThemeStyle {
     in-out property <bool> focus-only-input-borders: false;
 }
 
-/// Global Windows SMTC / simulated media player state for the Spotify Discord dock.
-/// Idle timer runs strictly while `ThemeStyle.spotify-dock && has-track && playing`.
+/// Windows SMTC and preview transport state shared by the themed media docks.
 export global MediaPlayer {
     in-out property <bool> has-track: false;
     in-out property <string> title: "";
     in-out property <string> artist: "";
     in-out property <string> source: "";
+    in-out property <string> album: "";
     in-out property <bool> playing: false;
     in-out property <int> duration-ms: 0;
     in-out property <int> position-ms: 0;
@@ -202,13 +208,16 @@ export global Theme {
     // A message that mentions you: Discord's hsl(39.4 100% 48.6%) at 12%, 16% under the pointer.
     in-out property <color> mentioned: #f8a5001f;
     in-out property <color> mentioned-hover: #f8a50029;
-    in-out property <color> danger: #f0545e;
-    in-out property <color> danger-hover: #f46f77;
+    in-out property <color> danger: #df3137;
+    in-out property <color> danger-hover: #c0282e;
+    out property <color> call-danger: #d22d39;
+    out property <color> call-danger-hover: #a9232e;
+    out property <color> alert-red: #ed4245;
     /// A destructive menu row's text and icon, Discord's lighter red on a dark theme.
     /// Discord's composer: a hair lighter than a plain field, with a dimmer placeholder.
     out property <color> composer: self.dark ? self.field.mix(#ffffff, 0.99) : self.field;
     out property <color> placeholder: self.dark ? self.muted.mix(self.field, 0.66) : self.muted;
-    out property <color> danger-text: self.dark ? #fa777c : self.danger;
+    out property <color> danger-text: self.dark ? #ff7074 : self.danger;
     /// Text and icons on a danger fill: badges, the LIVE pill, leaving a call.
     in-out property <color> on-danger: #ffffff;
     in-out property <color> live: #3ecf7e;
@@ -230,7 +239,7 @@ export global Theme {
     in-out property <color> avatar: #6b7280;
     /// Whether the theme is dark, for the std-widgets that follow the system's scheme.
     in-out property <bool> dark: true;
-    out property <duration> quick: !Looks.moving || AnimConfig.hover-style == 0 ? 0ms : AnimConfig.speed == 0 ? 85ms : AnimConfig.speed == 2 ? 175ms : 120ms;
+    out property <duration> quick: !Looks.moving || (AnimConfig.hover-style == 0 && !AnimConfig.hover-nudge) ? 0ms : AnimConfig.speed == 0 ? 85ms : AnimConfig.speed == 2 ? 175ms : 120ms;
 }
 
 // Whether the keyboard, rather than the pointer, moved the focus. A focus
@@ -246,12 +255,16 @@ export global FocusRing {
 // One tooltip for the whole window, drawn above everything else.
 export global Tip {
     in-out property <string> text;
+    in-out property <bool> wheel-scrolling;
     in-out property <length> x;
     in-out property <length> y;
     /// 0 above, 1 right, 2 below, 3 right of a server tile, 4 above Settings.
     in-out property <int> side;
     /// Whether it pops up with a fade, as a badge's does, not at once.
     in-out property <bool> pop;
+    /// Fired when a scrollable viewport actually moves, so wheel hover suppression
+    /// only triggers during real scrolling and never flickers stationary tooltips/tiles.
+    callback viewport-scrolled();
 }
 
 // The tooltip of a badge that levels up, as Discord's client shows it: a
@@ -281,29 +294,24 @@ export global ReactionHover {
 }
 
 // Centres a fixed-size child across a row, which Slint layouts align to the top.
-/// Clean inline TUI header strip pinned inside panel headers when ThemeStyle.tui-chrome is set.
-export component TuiHeaderBar inherits Rectangle {
+/// Lowercase inset legend cutting cleanly across the top 2px border of system24 panels.
+export component TuiLegend inherits Rectangle {
     in property <string> label;
-    in property <string> meta;
-    height: 18px;
-    background: Theme.sunken;
-    clip: true;
-    HorizontalLayout {
-        padding-left: 8px; padding-right: 8px; spacing: 6px;
-        Text {
-            text: root.label; color: Theme.accent; font-family: "Consolas";
-            font-size: 10px; font-weight: 700; letter-spacing: 0.4px;
-            vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
-        }
-        if root.meta != "": Text {
-            text: root.meta; color: Theme.muted; font-family: "Consolas";
-            font-size: 9px; font-weight: 600;
-            vertical-alignment: center; overflow: elide; horizontal-stretch: 0;
-        }
-    }
-    Rectangle {
-        y: parent.height - 1px; width: parent.width; height: 1px;
-        background: Theme.line;
+    in property <color> ground: Theme.edge;
+    in property <color> ink: Theme.outline.mix(Theme.muted, 0.42);
+    width: ceil(legend-text.preferred-width / 1px) * 1px + 12px;
+    height: 16px;
+    background: root.ground;
+    legend-text := Text {
+        x: 6px;
+        width: parent.width - 12px;
+        height: parent.height;
+        text: root.label;
+        color: root.ink;
+        font-family: ThemeStyle.tui-legend-font;
+        font-size: 15px;
+        font-weight: 400;
+        vertical-alignment: center;
     }
 }
 
@@ -343,6 +351,8 @@ export global Popup {
     out property <duration> popover-exit: AnimConfig.enter(105ms, AnimConfig.menu-style);
     out property <duration> hover-enter: AnimConfig.hover-enter;
     out property <duration> hover-exit: AnimConfig.hover-exit;
+    out property <duration> nudge-enter: AnimConfig.nudge-enter;
+    out property <duration> nudge-exit: AnimConfig.nudge-exit;
     // Navigation / Channel & Workspace switch transitions:
     // Channel (horiz=false): 0=Off, 1=Slide, 2=Cube Turn, 3=Iris / Portal, 4=Whip-Flip
     // Workspace (horiz=true): 0=Off, 1=Slide, 2=Iris / Portal, 3=Whip-Flip
@@ -408,7 +418,10 @@ export global Popup {
         Looks.better-animations && hovered && AnimConfig.hover-style == 2 ? -2px : 0px
     }
     public pure function hover-shift(hovered: bool) -> length {
-        Looks.better-animations && hovered && AnimConfig.hover-style == 3 ? 6px : 0px
+        Looks.better-animations && hovered && (AnimConfig.hover-nudge || AnimConfig.hover-style == 3) ? 6px : 0px
+    }
+    public pure function hover-server-shift(hovered: bool) -> length {
+        Looks.better-animations && hovered && ((AnimConfig.hover-nudge && AnimConfig.hover-style == 0) || AnimConfig.hover-style == 3) ? 6px : 0px
     }
     public pure function hover-accent-sweep(hovered: bool) -> bool {
         Looks.better-animations && hovered && AnimConfig.hover-style == 4

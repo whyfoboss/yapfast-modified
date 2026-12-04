@@ -1,13 +1,17 @@
 /* Cameras through libwebrtc's video capture module, inside Yapfast's libwebrtc
  * archive: V4L2 on Linux, and DirectShow on Windows. Frames arrive raw from
- * the device (YUY2, MJPEG, NV12 and so on), on the module's own capture
- * thread, and come out as I420 planes in buffers this camera reuses for every
- * frame. */
+ * the device (YUY2, MJPEG, NV12 and so on). The capture thread only copies
+ * the newest raw frame; another thread converts it and invokes the sink. */
 #include <stdint.h>
 #include <string.h>
 
 #include <algorithm>
+#include <condition_variable>
+#include <cstdlib>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 #include "libyuv/convert.h"
@@ -61,22 +65,67 @@ struct Planes {
 class Sink : public webrtc::RawVideoSinkInterface {
  public:
   Sink(int max_width, int max_height, yapfast_camera_frame frame, void *user)
-      : max_width_(max_width), max_height_(max_height), frame_(frame), user_(user) {}
+      : max_width_(max_width), max_height_(max_height), frame_(frame), user_(user),
+        worker_([this] { run(); }) {}
+
+  ~Sink() override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopped_ = true;
+    }
+    changed_.notify_one();
+    worker_.join();
+  }
 
   int32_t OnRawFrame(uint8_t *data, size_t length,
                      const webrtc::VideoCaptureCapability &info,
                      webrtc::VideoRotation, int64_t) override {
+    if (!data || !length) return -1;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      next_.data.assign(data, data + length);
+      next_.info = info;
+      ready_ = true;
+    }
+    changed_.notify_one();
+    return 0;
+  }
+
+ private:
+  struct RawFrame {
+    std::vector<uint8_t> data;
+    webrtc::VideoCaptureCapability info;
+  };
+
+  void run() {
+    RawFrame frame;
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        changed_.wait(lock, [this] { return stopped_ || ready_; });
+        if (stopped_) return;
+        // The swap returns the worker's previous buffer for the next capture.
+        std::swap(frame, next_);
+        ready_ = false;
+      }
+      deliver(frame);
+    }
+  }
+
+  void deliver(const RawFrame &raw) {
+    const auto &info = raw.info;
     int width = info.width;
-    int height = std::abs(info.height);
-    if (width <= 0 || height <= 0) return -1;
+    const int64_t abs_height = std::abs((int64_t)info.height);
+    if (width <= 0 || abs_height == 0 || abs_height > INT32_MAX) return;
+    int height = (int)abs_height;
     converted_.resize(width, height);
     // Devices fill in the size of formats such as YUY2 themselves.
     int failed = libyuv::ConvertToI420(
-        data, length, converted_.y(), converted_.width, converted_.u(),
+        raw.data.data(), raw.data.size(), converted_.y(), converted_.width, converted_.u(),
         converted_.chroma_stride(), converted_.v(), converted_.chroma_stride(), 0, 0,
         width, info.height, width, height, libyuv::kRotate0,
         webrtc::ConvertVideoType(info.videoType));
-    if (failed) return -1;
+    if (failed) return;
     // A device that can't capture as small as asked is scaled down to fit,
     // keeping its shape, at even sizes as encoders want.
     double scale = std::min({1.0, (double)max_width_ / width, (double)max_height_ / height});
@@ -96,17 +145,53 @@ class Sink : public webrtc::RawVideoSinkInterface {
       picture = scaled_.picture();
     }
     frame_(user_, &picture);
-    return 0;
   }
 
- private:
   int max_width_;
   int max_height_;
   yapfast_camera_frame frame_;
   void *user_;
   Planes converted_;
   Planes scaled_;
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  RawFrame next_;
+  bool ready_ = false;
+  bool stopped_ = false;
+  std::thread worker_;
 };
+
+#ifdef _WIN32
+constexpr int format_priority(webrtc::VideoType type) {
+  using webrtc::VideoType;
+  switch (type) {
+    case VideoType::kNV12:
+    case VideoType::kI420:
+    case VideoType::kIYUV: return 0;
+    case VideoType::kMJPEG: return 1;
+    case VideoType::kYUY2: return 2;
+    case VideoType::kUnknown: return 4;
+    default: return 3;
+  }
+}
+
+constexpr auto capability_rank(int width, int height, int fps, webrtc::VideoType format,
+                               bool interlaced, int wanted_width, int wanted_height,
+                               int wanted_fps) {
+  auto distance = [](int64_t a, int64_t b) { return std::max(a, b) - std::min(a, b); };
+  return std::tuple(std::max(0, wanted_fps - std::max(0, fps)),
+                    distance(width, wanted_width) + distance(height, wanted_height),
+                    interlaced, format_priority(format));
+}
+
+using webrtc::VideoType;
+static_assert(capability_rank(1280, 720, 30, VideoType::kMJPEG, false, 1280, 720, 30) <
+              capability_rank(1280, 720, 15, VideoType::kYUY2, false, 1280, 720, 30));
+static_assert(capability_rank(1280, 720, 30, VideoType::kNV12, false, 1280, 720, 30) <
+              capability_rank(1280, 720, 30, VideoType::kMJPEG, false, 1280, 720, 30));
+static_assert(capability_rank(1280, 720, 30, VideoType::kMJPEG, false, 1280, 720, 30) <
+              capability_rank(1280, 720, 30, VideoType::kYUY2, false, 1280, 720, 30));
+#endif
 
 }  // namespace
 
@@ -146,9 +231,29 @@ struct yapfast_camera *yapfast_camera_open(const char *id, int width, int height
   wanted.width = width;
   wanted.height = height;
   wanted.maxFPS = fps;
-  webrtc::VideoCaptureCapability chosen;
-  // A device that lists no capabilities takes what was asked.
-  if (info->GetBestMatchedCapability(id, wanted, chosen) < 0) chosen = wanted;
+  webrtc::VideoCaptureCapability chosen = wanted;
+#ifdef _WIN32
+  const int count = info->NumberOfCapabilities(id);
+  bool found = false;
+  auto rank = [&](const webrtc::VideoCaptureCapability &cap) {
+    return capability_rank(cap.width, std::abs(cap.height), cap.maxFPS, cap.videoType, cap.interlaced,
+                           width, height, fps);
+  };
+  for (int index = 0; index < count; ++index) {
+    webrtc::VideoCaptureCapability cap;
+    if (info->GetCapability(id, index, cap) < 0 || cap.width <= 0 ||
+        cap.height == 0 || cap.height == INT32_MIN) continue;
+    if (!found || rank(cap) < rank(chosen)) {
+      chosen = cap;
+      found = true;
+    }
+  }
+  if (!found)
+#endif
+  {
+    // A device that lists no capabilities takes what was asked.
+    if (info->GetBestMatchedCapability(id, wanted, chosen) < 0) chosen = wanted;
+  }
   chosen.maxFPS = std::min(chosen.maxFPS > 0 ? chosen.maxFPS : fps, fps);
 
   auto camera = std::make_unique<yapfast_camera>();

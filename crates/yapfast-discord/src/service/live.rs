@@ -283,6 +283,9 @@ pub(super) fn live_events(
                     guild: guild.to_owned(),
                     channel: channel.to_owned(),
                 }],
+                (guild, None) if here => vec![Live::VoiceDisconnected {
+                    guild: guild.unwrap_or(PRIVATE).to_owned(),
+                }],
                 _ => vec![],
             }
         }
@@ -427,5 +430,49 @@ mod tests {
                 vote(4, false, true)
             ]
         );
+    }
+
+    #[test]
+    fn voice_state_disconnect_emits_voice_disconnected_only_for_this_session() {
+        let names = RwLock::default();
+        // Kicked from a guild voice channel on our active session -> VoiceDisconnected.
+        let kicked = live_events(
+            "3",
+            Some("sess-local"),
+            &names,
+            &Event::VoiceStateUpdate,
+            &json!({"user_id": "3", "guild_id": "77", "channel_id": null, "session_id": "sess-local"}),
+            None,
+        );
+        assert!(matches!(
+            kicked.as_slice(),
+            [Live::VoiceDisconnected { guild }] if guild == "77"
+        ));
+        assert!(kicked[0].is_voice_control());
+
+        // Disconnected on a different client session -> ignored.
+        let other_client = live_events(
+            "3",
+            Some("sess-local"),
+            &names,
+            &Event::VoiceStateUpdate,
+            &json!({"user_id": "3", "guild_id": "77", "channel_id": null, "session_id": "sess-phone"}),
+            None,
+        );
+        assert!(other_client.is_empty());
+
+        // Moved to another channel -> VoiceChannel, not VoiceDisconnected.
+        let moved = live_events(
+            "3",
+            Some("sess-local"),
+            &names,
+            &Event::VoiceStateUpdate,
+            &json!({"user_id": "3", "guild_id": "77", "channel_id": "88", "session_id": "sess-local"}),
+            None,
+        );
+        assert!(matches!(
+            moved.as_slice(),
+            [Live::VoiceChannel { guild, channel }] if guild == "77" && channel == "88"
+        ));
     }
 }

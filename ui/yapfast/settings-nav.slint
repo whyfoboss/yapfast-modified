@@ -3,6 +3,12 @@ import { Avatar, TextField } from "../controls.slint";
 import { ChannelRow, LiquidAccentBar } from "../rail.slint";
 import { ScrollView } from "../scrollview.slint";
 
+export struct SettingsSearchHit {
+    title: string,
+    section-name: string,
+    section-id: int,
+}
+
 // Section IDs are the existing SettingsScreen contract. Only implemented pages
 // belong here; Discord's billing and subscription destinations have no adapter.
 export component SettingsNavigation inherits Rectangle {
@@ -14,8 +20,10 @@ export component SettingsNavigation inherits Rectangle {
     in property <color> account-tint;
     in property <image> account-picture;
     in property <string> update-badge-version;
+    in property <[SettingsSearchHit]> search-hits;
     callback chose(int);
     callback edit-profile;
+    callback search(string);
     property <string> query;
     property <bool> liquid-nav: ThemeStyle.flat-monolith && Looks.better-animations && Looks.moving;
     property <length> liquid-x: 16px;
@@ -26,9 +34,7 @@ export component SettingsNavigation inherits Rectangle {
     changed query => {
         root.liquid-has = false;
         root.liquid-tick += 1;
-    }
-    function matches(text: string) -> bool {
-        return root.query == "" || text.to-lowercase().replace-all(root.query.to-lowercase(), "") != text.to-lowercase();
+        root.search(root.query);
     }
     width: 266px; horizontal-stretch: 0; background: Theme.chat;
     VerticalLayout {
@@ -69,6 +75,41 @@ export component SettingsNavigation inherits Rectangle {
                 height: entries.preferred-height;
                 entries := VerticalLayout {
                 padding-left: 16px; padding-right: 16px; padding-bottom: 16px; spacing: 0px; alignment: start;
+                if root.query != "": VerticalLayout {
+                    spacing: 2px;
+                    for hit in root.search-hits: Rectangle {
+                        height: hit.section-name != "" ? 46px : 38px;
+                        border-radius: 6px;
+                        background: root.selected == hit.section-id ? Theme.active : hit-touch.has-hover ? Theme.hover : transparent;
+                        animate background { duration: Theme.quick; }
+                        VerticalLayout {
+                            padding-left: 10px; padding-right: 10px; alignment: center; spacing: 2px;
+                            Text {
+                                text: hit.title;
+                                color: root.selected == hit.section-id || hit-touch.has-hover ? Theme.text : Theme.secondary;
+                                font-size: 13px; font-weight: 600; overflow: elide;
+                            }
+                            if hit.section-name != "": Text {
+                                text: hit.section-name;
+                                color: Theme.muted;
+                                font-size: 11px; overflow: elide;
+                            }
+                        }
+                        hit-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.chose(hit.section-id); }
+                        }
+                    }
+                    if root.search-hits.length == 0: HorizontalLayout {
+                        padding: 10px;
+                        Text {
+                            text: I18n.t("No settings found.", "Настройки не найдены.");
+                            color: Theme.muted; font-size: 13px; wrap: word-wrap;
+                        }
+                    }
+                }
+                if root.query == "": VerticalLayout {
+                spacing: 0px;
                 for entry in [
                     { heading: true, text: I18n.t("Account", "Учётная запись"), id: -1 },
                     { text: I18n.t("My Account", "Моя учётная запись"), icon: @image-url("../icons/user.svg"), id: 0 },
@@ -87,13 +128,13 @@ export component SettingsNavigation inherits Rectangle {
                     { text: I18n.t("Advanced", "Расширенные"), icon: @image-url("../icons/settings.svg"), id: 6 },
                     { text: I18n.t("About", "О программе"), icon: @image-url("../icons/help-circle.svg"), id: 11 },
                 ]: VerticalLayout {
-                    if entry.heading && root.query == "": VerticalLayout {
+                    if entry.heading: VerticalLayout {
                         padding-left: 8px;
                         padding-top: entry.text == I18n.t("Account", "Учётная запись") ? 0px : 16px;
                         height: entry.text == I18n.t("Account", "Учётная запись") ? 24px : 40px;
                         Text { text: entry.text; color: ThemeStyle.accent-headings ? Theme.accent : Theme.muted; font-size: 12px; font-weight: 600; vertical-alignment: center; }
                     }
-                    if !entry.heading && root.matches(entry.text) && (root.with-discord || entry.id != 4): Rectangle {
+                    if !entry.heading && (root.with-discord || entry.id != 4): Rectangle {
                         height: 40px;
                         property <int> tick: root.liquid-tick;
                         changed tick => {
@@ -131,6 +172,7 @@ export component SettingsNavigation inherits Rectangle {
                             }
                         }
                     }
+                }
                 }
                 }
                 LiquidAccentBar {

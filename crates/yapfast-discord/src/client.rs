@@ -40,15 +40,24 @@ fn firefox_version() -> i64 {
     FIRST + days.max(0) / 14 - 1
 }
 
-/// The `User-Agent` of a current Firefox on Linux.
-pub fn user_agent() -> &'static str {
-    static AGENT: OnceLock<String> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let version = firefox_version();
+/// The `User-Agent` of a current Firefox on the host OS.
+fn user_agent_for(windows: bool) -> String {
+    let version = firefox_version();
+    if windows {
+        format!(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{version}.0) Gecko/20100101 Firefox/{version}.0"
+        )
+    } else {
         format!(
             "Mozilla/5.0 (X11; Linux x86_64; rv:{version}.0) Gecko/20100101 Firefox/{version}.0"
         )
-    })
+    }
+}
+
+/// The `User-Agent` of a current Firefox matching this platform.
+pub fn user_agent() -> &'static str {
+    static AGENT: OnceLock<String> = OnceLock::new();
+    AGENT.get_or_init(|| user_agent_for(cfg!(target_os = "windows")))
 }
 
 /// The web client's build number when Yapfast last checked, for when its page
@@ -165,17 +174,23 @@ fn heartbeat_session_id() -> String {
         .unwrap_or_default()
 }
 
-/// The `properties` object sent when identifying on the gateway.
-pub fn properties() -> Value {
+/// The `properties` object sent when identifying on the gateway or in
+/// `X-Super-Properties`, parameterized by platform so tests can verify both.
+fn properties_for(windows: bool) -> Value {
+    let (os, os_version) = if windows {
+        ("Windows", "10")
+    } else {
+        ("Linux", "")
+    };
     json!({
-        "os": "Linux",
+        "os": os,
         "browser": "Firefox",
         "device": "",
         "system_locale": "en-US",
         "has_client_mods": false,
-        "browser_user_agent": user_agent(),
+        "browser_user_agent": user_agent_for(windows),
         "browser_version": format!("{}.0", firefox_version()),
-        "os_version": "",
+        "os_version": os_version,
         "referrer": "",
         "referring_domain": "",
         "referrer_current": "",
@@ -187,6 +202,11 @@ pub fn properties() -> Value {
         "launch_signature": launch_signature(),
         "client_heartbeat_session_id": heartbeat_session_id(),
     })
+}
+
+/// The `properties` object sent when identifying on the gateway.
+pub fn properties() -> Value {
+    properties_for(cfg!(target_os = "windows"))
 }
 
 /// The same properties for HTTP requests' `X-Super-Properties` header.
@@ -230,5 +250,23 @@ mod tests {
     fn claims_a_firefox_from_this_year() {
         assert!(firefox_version() >= 157);
         assert!(user_agent().contains(&format!("Firefox/{}.0", firefox_version())));
+    }
+
+    #[test]
+    fn platform_headers_match_windows_and_linux_consistently() {
+        let win_ua = user_agent_for(true);
+        let win_props = properties_for(true);
+        assert!(win_ua.contains("Windows NT 10.0; Win64; x64"));
+        assert!(!win_ua.contains("Linux"));
+        assert_eq!(win_props["os"], "Windows");
+        assert_eq!(win_props["os_version"], "10");
+        assert_eq!(win_props["browser_user_agent"], win_ua);
+
+        let linux_ua = user_agent_for(false);
+        let linux_props = properties_for(false);
+        assert!(linux_ua.contains("X11; Linux x86_64"));
+        assert_eq!(linux_props["os"], "Linux");
+        assert_eq!(linux_props["os_version"], "");
+        assert_eq!(linux_props["browser_user_agent"], linux_ua);
     }
 }

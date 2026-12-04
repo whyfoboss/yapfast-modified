@@ -30,8 +30,10 @@ use crate::{
     settings::{self, CustomStatus},
     soundboard,
     stream::StreamServer,
+    verification,
 };
 
+mod account;
 mod live;
 mod marks;
 mod member_lists;
@@ -81,9 +83,11 @@ pub struct VoiceMember {
 }
 
 /// The linked account, as Discord shows it outside any server.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Account {
     pub name: String,
+    #[serde(default)]
+    pub global_name: Option<String>,
     /// Its username, such as `derfayberr`, which the account card shows
     /// under the pointer; empty while unknown.
     #[serde(default)]
@@ -103,10 +107,17 @@ pub struct Account {
     #[serde(default)]
     pub mfa_enabled: bool,
     /// It has an email address, to which Discord sends the code that gives
-    /// a server away when two-factor authentication is off; only whether,
-    /// not the address.
+    /// a server away when two-factor authentication is off.
     #[serde(default)]
     pub has_email: bool,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub email_verified: bool,
+    #[serde(default)]
+    pub phone: Option<String>,
+    #[serde(default)]
+    pub sms_mfa_enabled: bool,
     /// Discord lets it see age-restricted content, as its `nsfw_allowed`
     /// says: an adult's, by the birthday it gave. Apps' age-restricted
     /// commands are offered to no other.
@@ -598,6 +609,12 @@ pub enum Live {
     VoiceElsewhere {
         guild: String,
     },
+    /// This session's voice state in `guild` (or [`PRIVATE`] for a DM call)
+    /// was cleared (`channel_id: null`), e.g. when a moderator disconnects
+    /// this account from a voice channel.
+    VoiceDisconnected {
+        guild: String,
+    },
     /// Discord moved this account's call in `guild`, or with [`PRIVATE`] its
     /// DM call, to another voice server, which the call connects to.
     VoiceMoved {
@@ -614,6 +631,7 @@ pub enum Live {
     MfaRequired {
         id: u64,
         methods: Vec<mfa::Method>,
+        account_request: Option<u64>,
     },
     /// A server's settings changed, as GUILD_UPDATE gives them, for its
     /// settings' pages while they're open.
@@ -675,6 +693,7 @@ impl Live {
         matches!(
             self,
             Self::VoiceElsewhere { .. }
+                | Self::VoiceDisconnected { .. }
                 | Self::VoiceChannel { .. }
                 | Self::VoiceMoved { .. }
                 | Self::StreamMoved(_)
@@ -711,6 +730,8 @@ impl std::fmt::Debug for VoiceServer {
 }
 
 enum Request {
+    Relogin(String),
+    AccountUser(Value),
     /// A thread about to open, from its channel object, for the tracker to
     /// know and list: in place of the channel on screen, or beside it.
     OpenThread {
@@ -876,6 +897,8 @@ pub struct Discord {
     live: broadcast::Sender<Live>,
     voice_live: broadcast::Sender<Live>,
     api: Arc<Api>,
+    account_writes: Arc<tokio::sync::Mutex<()>>,
+    credentials: Arc<tokio::sync::Mutex<()>>,
     names: Arc<RwLock<Names>>,
     /// Bounded cache of recently seen Discord user presences (guild & DM).
     presences: Arc<RwLock<PresenceCache>>,
@@ -1018,8 +1041,8 @@ impl Discord {
         let activity = crate::own_activity::start(api.clone(), watcher.clone(), shown);
         tokio::spawn(cache::keep(watcher.clone(), names.clone()));
         let safety: Arc<Mutex<SafetyState>> = Arc::default();
+        let credentials = Arc::new(tokio::sync::Mutex::new(()));
         tokio::spawn(session::run(
-            token,
             receiver,
             Shared {
                 snapshots,
@@ -1029,6 +1052,7 @@ impl Discord {
                 presences: presences.clone(),
                 notes: notes.clone(),
                 api: api.clone(),
+                credentials: credentials.clone(),
                 lists: MemberLists::new(
                     lists,
                     live.clone(),
@@ -1053,6 +1077,8 @@ impl Discord {
             live,
             voice_live,
             api,
+            account_writes: Arc::default(),
+            credentials,
             names,
             presences,
             profiles: Arc::default(),
@@ -2145,7 +2171,19 @@ impl Discord {
     /// authentication, asks the person with [`Live::MfaRequired`] and does
     /// it again once they confirm, as Discord's client does. Cancelling
     /// fails it. `work` may send several requests; each carries the token.
-    pub async fn stepping_up<T, F, Work>(&self, mut work: Work) -> Result<T>
+    pub async fn stepping_up<T, F, Work>(&self, work: Work) -> Result<T>
+    where
+        Work: FnMut() -> F,
+        F: std::future::Future<Output = Result<T>>,
+    {
+        self.stepping_up_for(None, work).await
+    }
+
+    async fn stepping_up_for<T, F, Work>(
+        &self,
+        account_request: Option<u64>,
+        mut work: Work,
+    ) -> Result<T>
     where
         Work: FnMut() -> F,
         F: std::future::Future<Output = Result<T>>,
@@ -2164,10 +2202,17 @@ impl Discord {
                 return Err(error);
             };
             let (id, answered) = self.mfa.ask(required.ticket.clone());
-            let _ = self.live.send(Live::MfaRequired {
-                id,
-                methods: required.methods.clone(),
-            });
+            if self
+                .live
+                .send(Live::MfaRequired {
+                    id,
+                    methods: required.methods.clone(),
+                    account_request,
+                })
+                .is_err()
+            {
+                self.cancel_mfa(id);
+            }
             match answered.await {
                 Ok(mfa::Answer::Token(confirmed)) => token = Some(confirmed),
                 Ok(mfa::Answer::Cancelled) | Err(_) => {
@@ -3299,16 +3344,17 @@ impl Discord {
         invite::Preview::of(&invite).context("This invite isn't to a server.")
     }
 
-    /// Joins a server by the invite `preview` shows, as Discord's client
-    /// does from `from`, showing each captcha Discord asks for first:
-    /// `captcha` hears its page's address. The server's GUILD_CREATE
-    /// follows, and a snapshot lists it.
+    /// Joins a server by the invite `preview` shows, as Discord's web client
+    /// does from `from`. If Discord demands a captcha, returns
+    /// [`invite::JoinOutcome::CaptchaRequired`] instead of launching a local
+    /// hCaptcha window or replaying `X-Captcha-Key`, so the caller can direct
+    /// the user to `https://discord.com/invite/{code}` in their browser.
+    /// The server's GUILD_CREATE follows, and a snapshot lists it.
     pub async fn join_invite(
         &self,
         preview: &invite::Preview,
         from: invite::JoinFrom,
-        captcha: impl FnMut(&str),
-    ) -> Result<invite::Joined> {
+    ) -> Result<invite::JoinOutcome> {
         let (reply, answer) = oneshot::channel();
         self.requests
             .send(Request::Session(reply))
@@ -3317,20 +3363,44 @@ impl Discord {
             .await
             .ok()
             .flatten()
+            .filter(|id| !id.trim().is_empty())
             .context("Discord isn't connected yet. Try again in a moment.")?;
-        let (api, session, context) = (&self.api, &session, &preview.context(from));
-        let answer = crate::captcha::solving(
-            |solved| async move {
-                let solved = solved
-                    .as_ref()
-                    .map(|(captcha, solution)| (captcha, solution.as_str()));
-                api.accept_invite(&preview.code, session, context, solved)
-                    .await
-            },
-            captcha,
-        )
-        .await?;
-        Ok(invite::Joined::of(&answer, preview))
+        let context = preview.context(from);
+        let referer = from.referer(&preview.code);
+        match self
+            .api
+            .accept_invite(&preview.code, &session, &context, &referer)
+            .await
+        {
+            Ok(answer) => Ok(invite::JoinOutcome::Joined(invite::Joined::of(
+                &answer, preview,
+            ))),
+            Err(error) if api::is_captcha_required(&error) => {
+                Ok(invite::JoinOutcome::CaptchaRequired)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Loads a server's membership verification (rules screening) form.
+    pub async fn member_verification(
+        &self,
+        guild: &str,
+        invite_code: Option<&str>,
+    ) -> Result<verification::Form> {
+        let value = self.api.member_verification(guild, invite_code).await?;
+        verification::Form::of(&value)
+    }
+
+    /// Submits a completed membership verification form.
+    pub async fn submit_member_verification(
+        &self,
+        guild: &str,
+        form: &verification::Form,
+    ) -> Result<verification::Status> {
+        let body = form.submit_body();
+        let value = self.api.submit_member_verification(guild, &body).await?;
+        Ok(verification::Status::of(&value))
     }
 
     /// A server's preview, by its id; see [`Api::guild_preview`].
@@ -3994,6 +4064,20 @@ impl Discord {
     /// JPEG as a data URI.
     pub async fn stream_preview(&self, stream_key: &str, thumbnail: &str) -> Result<()> {
         self.api.stream_preview(stream_key, thumbnail).await
+    }
+
+    /// Returns the CDN thumbnail URL for an active live stream, or `None` if unavailable.
+    pub async fn get_stream_preview(
+        &self,
+        stream_key: &str,
+        version: u64,
+    ) -> Result<Option<String>> {
+        self.api.get_stream_preview(stream_key, version).await
+    }
+
+    /// Downloads bytes directly from `url` without persisting them in the picture cache.
+    pub async fn download_ephemeral(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
+        self.api.download_stream_preview(url, limit).await
     }
 
     /// Downloads a file from Discord's CDN, or a picture kept on disk.

@@ -44,11 +44,11 @@ const STREAM_MIN_PIXEL_COUNT: u32 = 1920 * 1080;
 const STREAM_MAX_PIXEL_COUNT: u32 = 2560 * 1440;
 /// How often to gently re-request `preferred_video` while temporarily on a lower
 /// simulcast layer with low packet loss.
-const SIMULCAST_UPGRADE_POLL: Duration = Duration::from_secs(10);
+const SIMULCAST_UPGRADE_POLL: Duration = Duration::from_secs(3);
 /// Receiver-report loss fraction threshold (<5% of 256) before requesting an upgrade.
 const SIMULCAST_UPGRADE_MAX_LOSS_FRACTION: u8 = 13;
 /// Cadence for RTCP transport-wide congestion control feedback when ID 5 packets arrive.
-const TWCC_INTERVAL: Duration = Duration::from_millis(100);
+const TWCC_INTERVAL: Duration = Duration::from_millis(50);
 /// Give the sender several keyframe requests before falling back to H264.
 const VIDEO_RECOVERY_GRACE: Duration = Duration::from_secs(4);
 /// A pause in video traffic restarts the recovery grace period.
@@ -62,7 +62,7 @@ const UNANNOUNCED_SSRC_SWITCH_GAP: Duration = Duration::from_millis(250);
 /// Encoded frames buffered before the pacer drops and requests a keyframe.
 const SEND_QUEUE_CAPACITY: usize = 16;
 /// Maximum paced RTP packets buffered across frames while sending a large keyframe.
-const MAX_PENDING_PACKETS: usize = 192;
+const MAX_PENDING_PACKETS: usize = 384;
 /// Decrypted frames buffered between network receiver and video decoder.
 const RECEIVE_QUEUE_CAPACITY: usize = 64;
 /// How often a streamer sends an RTCP sender report.
@@ -88,7 +88,7 @@ const MAX_SSRCS: usize = 4;
 /// A frame's packets past the first `BURST` go out paced, at
 /// [`pacing_rate`]: a 1080p keyframe sent at once can overflow buffers on
 /// the way, and fills the uplink's queue.
-const BURST: usize = 8;
+pub(crate) const BURST: usize = 8;
 /// The sender reports the last round trips are measured against, by the
 /// time in them a receiver report echoes.
 const ECHOED: usize = 4;
@@ -97,14 +97,14 @@ const ECHOED: usize = 4;
 /// at `target` bit/s: 2.5 times the target, as libwebrtc's pacer, but fast
 /// enough to send the frame within two frames' time, so a keyframe doesn't
 /// hold the frames after it until the queue before the encoder drops them.
-fn pacing_rate(target: u64, bytes: usize, fps: u32) -> u64 {
+pub(crate) fn pacing_rate(target: u64, bytes: usize, fps: u32) -> u64 {
     let within = bytes as u64 * 8 * u64::from(fps.max(1)) / 2;
     (target * 5 / 2).max(within).max(1)
 }
 
 /// When each of a frame's packets is due, from `started`: the first
 /// [`BURST`] at once, then the rest at `rate` bit/s.
-fn schedule(
+pub(crate) fn schedule(
     started: Instant,
     packets: Vec<Vec<u8>>,
     rate: u64,
@@ -179,8 +179,10 @@ pub enum Link {
 struct Shared {
     link: Mutex<Link>,
     /// Sending: the next frame should be a keyframe. Receiving: ask the
-    /// streamer for one.
+    /// streamer for one (hard PLI + FIR and gate assembler until keyframe).
     keyframe: AtomicBool,
+    /// Receiving: ask the streamer for a soft PLI without stalling playback.
+    soft_keyframe: AtomicBool,
     size: Mutex<(u32, u32)>,
     /// Sending: the bit/s to encode at, as [`Controller`] decides.
     target: AtomicU64,
@@ -216,6 +218,7 @@ impl Shared {
         Arc::new(Self {
             link: Mutex::new(Link::Connecting),
             keyframe: AtomicBool::new(true),
+            soft_keyframe: AtomicBool::new(false),
             size: Mutex::new(size),
             target: AtomicU64::new(congestion::start(max_bitrate(size.1).into())),
             offers: Mutex::new(vec![SEND_CODEC]),
@@ -454,6 +457,12 @@ impl StreamReceiver {
     /// Asks the streamer for a keyframe, as after a frame that wouldn't decode.
     pub fn request_keyframe(&self) {
         self.shared.keyframe.store(true, Ordering::Relaxed);
+    }
+
+    /// Requests a gentle PLI-only keyframe without gating the RTP assembler,
+    /// so playback continues uninterrupted if subsequent frames still decode.
+    pub fn request_soft_keyframe(&self) {
+        self.shared.soft_keyframe.store(true, Ordering::Relaxed);
     }
 
     /// Measures startup stalls against decoded pictures. The caller handles
@@ -1920,11 +1929,14 @@ async fn receive_stream_once(
         if let Some(media) = streamer.video
             && shared.keyframe.swap(false, Ordering::Relaxed)
         {
+            shared.soft_keyframe.store(false, Ordering::Relaxed);
             recovering = true;
             hard_keyframe = true;
             if let Some(video) = incoming.get_mut(&media) {
                 video.require_keyframe();
             }
+        } else if shared.soft_keyframe.swap(false, Ordering::Relaxed) {
+            recovering = true;
         }
         let now = std::time::Instant::now();
         for (&ssrc, video) in &mut incoming {

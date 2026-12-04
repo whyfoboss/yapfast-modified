@@ -205,27 +205,34 @@ never joins by itself.
   typed into the dialog when it was. An invite that isn't to a server's
   channel, such as a friend invite, is refused.
 - `POST /invites/{code}` with `{"session_id": ...}`, this gateway session's
-  id from READY, and an `X-Context-Properties` of the location, "Join Guild"
-  from the dialog or "Desktop Invite Modal" from a link, with
-  `location_guild_id`, `location_channel_id` and `location_channel_type`
-  naming the invite's server and channel, as Discord's client sends them.
+  id from READY, matching `Origin`/`Referer`, and an `X-Context-Properties` of
+  the location, "Join Guild" from the dialog or "Accept Invite Page" from a
+  link, with `location_guild_id`, `location_channel_id` and
+  `location_channel_type` naming the invite's server and channel, as Discord's
+  web client sends them.
 
-Discord often asks for a captcha before joining. Yapfast shows it as linking
-does (`application/join.rs`), and the dialog says so and can open it again. The
-server's GUILD_CREATE lists it, and Yapfast opens the invite's channel once
-it's listed. An invite to a server the account is in opens the server
-instead of joining, at once for a link; the dialog says so and its button
-opens it. Discord's refusals come back in the dialog's words: an invalid or
-expired invite (10006, 50020), a ban (40007), too many servers (30001), a
-full server (30019) and paused invites (40069).
+When Discord asks for a captcha before joining, Yapfast does not launch a local
+hCaptcha page or replay `X-Captcha-Key`; instead the dialog explains that
+Discord requires a captcha and offers an **Open in browser** button pointing to
+`https://discord.com/invite/{code}` while keeping `pending_open` armed so the
+invite's channel opens once `GUILD_CREATE` arrives. An invite to a server the
+account is in opens the server instead of joining, at once for a link; the
+dialog says so and its button opens it. Discord's refusals come back in the
+dialog's words: an invalid or expired invite (10006, 50020), a ban (40007), too
+many servers (30001), a full server (30019), paused invites (40069), account
+verification (40002), and rejected invite context (10008, offering a browser
+fallback).
 
-When the answer has `show_verification_form`, the server asks new members
-to fill in its form, such as accepting its rules, before they may talk.
-Yapfast doesn't show forms or onboarding questions yet, so the dialog says
-so and opens the channel in Discord's web app, where the form waits. A voice
+When the answer has `show_verification_form` (or the member is `pending` in
+`READY`/`GUILD_CREATE`/`GUILD_MEMBER_UPDATE`), Yapfast loads the server's
+membership verification form via `GET /guilds/{guild}/member-verification` and
+submits answers via `PUT /guilds/{guild}/requests/@me`, supporting `TERMS`,
+`TEXT_INPUT`, `PARAGRAPH`, and `MULTIPLE_CHOICE` (with an honest browser
+fallback for unknown field types). Pending servers also display a composer
+banner with a button to reopen the verification dialog until approved. A voice
 channel's invite joins the server and opens the channel without joining the
-call. Discord's client also sends `invite_instance_id` from a message's
-invite card, which Yapfast doesn't show yet, so it leaves that out.
+call. Discord's client also sends `invite_instance_id` from a message's invite
+card, which Yapfast doesn't show yet, so it leaves that out.
 
 ## Event links
 

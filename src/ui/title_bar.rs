@@ -139,6 +139,24 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
             native.set_maximized(!native.is_maximized());
         }
     });
+    let fs_adapter = Rc::downgrade(adapter);
+    let weak = window.as_weak();
+    window.on_set_window_fullscreen(move |on| {
+        if let (Some(adapter), Some(window)) = (fs_adapter.upgrade(), weak.upgrade()) {
+            if let Ok(mut ad) = adapter.try_borrow_mut() {
+                fullscreen::set(&mut ad, &window, on);
+            } else {
+                let adapter = fs_adapter.clone();
+                let weak = weak.clone();
+                slint::Timer::single_shot(Duration::ZERO, move || {
+                    if let (Some(adapter), Some(window)) = (adapter.upgrade(), weak.upgrade()) {
+                        let on = window.get_stage_full_active();
+                        fullscreen::set(&mut adapter.borrow_mut(), &window, on);
+                    }
+                });
+            }
+        }
+    });
     let weak = window.as_weak();
     window.on_close_window(move || {
         // As the desktop's close button: to the tray, or quit; see Shell::close.

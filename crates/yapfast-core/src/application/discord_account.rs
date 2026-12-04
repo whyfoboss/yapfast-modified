@@ -188,6 +188,7 @@ impl Application {
             }
         }
         effects.extend(self.show_lists());
+        effects.extend(self.sync_join_and_verification_after_snapshot());
         effects
     }
 
@@ -462,21 +463,11 @@ impl Application {
         if self.state.discord_online && !was_online {
             tracing::debug!(target: "yapfast_startup", "online account reached application state");
         }
-        if let Some(account) = &snapshot.account {
-            self.state.account_username =
-                Some(account.username.clone()).filter(|name| !name.is_empty());
-        }
         // Without Matrix, the account is Discord's.
         #[cfg(not(feature = "matrix"))]
         {
             use yapfast_discord::service::Status;
             self.state.online = self.state.discord_online;
-            if let Some(account) = &snapshot.account {
-                self.state.account_name = Some(account.name.clone());
-                self.state.account_avatar = Some(account.avatar.clone());
-                self.state.account_decoration = account.decoration.clone();
-                self.state.account_nameplate = account.nameplate.clone().map(Into::into);
-            }
             self.state.account_status = Some(match &snapshot.status {
                 Status::Online => "Online".into(),
                 Status::Connecting => "Connecting to Discord...".into(),
@@ -501,6 +492,9 @@ impl Application {
         }
         self.state.discord_linked = true;
         self.state.discord_user = snapshot.user_id.clone();
+        if let Some(account) = &snapshot.account {
+            self.update_account_details(account);
+        }
         let restriction = snapshot
             .restriction
             .as_ref()
@@ -850,6 +844,14 @@ impl Application {
     }
 
     pub(super) fn logout_discord_account(&mut self, user_id: String) -> Vec<Effect> {
+        self.remove_discord_account(user_id, false)
+    }
+
+    pub(super) fn remove_discord_account(
+        &mut self,
+        user_id: String,
+        server_closed: bool,
+    ) -> Vec<Effect> {
         if self.state.preview || self.state.switching_account || !cfg!(feature = "discord") {
             return vec![];
         }
@@ -869,12 +871,13 @@ impl Application {
                 DiscordCommand::RemoveAccount {
                     user_id,
                     generation,
+                    server_closed,
                 },
             ))]
         }
         #[cfg(not(feature = "discord"))]
         {
-            let _ = user_id;
+            let _ = (user_id, server_closed);
             vec![]
         }
     }
@@ -913,6 +916,7 @@ impl Application {
         self.state.account_restriction = None;
         self.state.account_restriction_dismissed = false;
         self.state.account_profile = None;
+        self.state.account_settings = Default::default();
         self.state.status_editor = None;
         self.state.new_dm = None;
         self.state.pins = None;

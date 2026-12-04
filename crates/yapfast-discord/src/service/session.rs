@@ -41,6 +41,7 @@ pub(super) struct Shared {
     /// new session, which may have missed some, forgets them.
     pub(super) notes: super::Notes,
     pub(super) api: Arc<Api>,
+    pub(super) credentials: Arc<tokio::sync::Mutex<()>>,
     pub(super) lists: MemberLists,
     /// The presence this session last sent, which it identifies with again.
     pub(super) presence: Value,
@@ -69,11 +70,7 @@ impl Shared {
     }
 }
 
-pub(super) async fn run(
-    mut token: String,
-    mut requests: mpsc::UnboundedReceiver<Request>,
-    mut shared: Shared,
-) {
+pub(super) async fn run(mut requests: mpsc::UnboundedReceiver<Request>, mut shared: Shared) {
     let snapshots = shared.snapshots.clone();
     let mut reconnects = Reconnects::default();
     let started = tokio::time::Instant::now();
@@ -92,7 +89,8 @@ pub(super) async fn run(
         api.learn_build_number().await;
         tracing::debug!(target: "yapfast_startup", ms = started.elapsed().as_millis() as u64, "Discord build page checked");
     });
-    loop {
+    'connect: loop {
+        let mut token = shared.api.token().clone();
         snapshots.send_modify(|snapshot| {
             let snapshot = Arc::make_mut(snapshot);
             snapshot.status = Status::Connecting;
@@ -117,9 +115,18 @@ pub(super) async fn run(
         let (error, up) = match connected {
             Ok((gateway, ready)) => {
                 if let Some(refreshed) = ready::auth_token(&ready) {
+                    relogin(
+                        &shared.api,
+                        &shared.credentials,
+                        refreshed,
+                        Some(&token),
+                        ready["user"]["id"].as_str(),
+                        || (),
+                    )
+                    .await;
                     token = refreshed.to_owned();
-                    relogin(&shared.api, &token).await;
                 }
+                gateway.relogin(shared.api.token().as_str());
                 let started = tokio::time::Instant::now();
                 let ended = connected_session(gateway, ready, &mut requests, &mut shared).await;
                 shared.lists.disconnected();
@@ -130,6 +137,9 @@ pub(super) async fn run(
             }
             Err(error) => (error, None),
         };
+        if shared.api.token().as_str() != token {
+            continue;
+        }
         tracing::warn!(%error, "Discord connection ended");
         let stopped = if error.downcast_ref::<Closed>().is_some_and(Closed::is_final) {
             Some("Discord refused the saved login. Link your Discord account again.")
@@ -151,6 +161,10 @@ pub(super) async fn run(
             });
             // Keep answering until Yapfast drops the handles.
             while let Some(request) = requests.recv().await {
+                if matches!(request, Request::Relogin(_)) && shared.api.token().as_str() != token {
+                    reconnects = Reconnects::default();
+                    continue 'connect;
+                }
                 refuse(request, &mut shared);
             }
             return;
@@ -168,6 +182,7 @@ pub(super) async fn run(
             tokio::select! {
                 () = &mut wait => break,
                 request = requests.recv() => match request {
+                    Some(Request::Relogin(_)) if shared.api.token().as_str() != token => break,
                     Some(request) => refuse(request, &mut shared),
                     None => return,
                 },
@@ -176,16 +191,28 @@ pub(super) async fn run(
     }
 }
 
-/// Discord refreshed the login in READY, and the one Yapfast identified with
-/// is to go: requests, identifying again, the credential store and the
-/// files kept all take the new one. The gateway takes it from READY itself.
-async fn relogin(api: &Api, token: &str) {
+/// Update both live clients and the persisted credential in rotation order.
+pub(super) async fn relogin(
+    api: &Api,
+    credentials: &tokio::sync::Mutex<()>,
+    token: &str,
+    identified_with: Option<&str>,
+    id: Option<&str>,
+    notify: impl FnOnce(),
+) {
+    let _serial = credentials.lock().await;
+    let previous = api.token().clone();
+    if previous == token || identified_with.is_some_and(|used| previous != used) {
+        return;
+    }
     tracing::info!("Discord refreshed the login");
     api.relogin(token);
+    notify();
     let token = token.to_owned();
+    let id = id.map(str::to_owned);
     let stored = tokio::task::spawn_blocking(move || {
-        cache::relogin(&token);
-        token::store(&token)
+        cache::relogin(&previous, &token);
+        token::store_refreshed(id.as_deref(), &previous, &token)
     })
     .await;
     if let Ok(Err(error)) = stored {
@@ -738,6 +765,19 @@ impl Session<'_> {
     async fn request(&mut self, request: Request) -> Result<()> {
         let gateway = &mut self.gateway;
         match request {
+            Request::Relogin(token) => {
+                if self.shared.api.token().as_str() == token {
+                    gateway.relogin(&token);
+                }
+                Ok(())
+            }
+            Request::AccountUser(data) => {
+                self.event(Dispatch {
+                    event: Event::UserUpdate,
+                    data,
+                })
+                .await
+            }
             Request::Join {
                 guild,
                 channel,

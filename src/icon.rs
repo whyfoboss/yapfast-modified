@@ -573,7 +573,7 @@ fn render_logo_with_badge_rgba(
     bucket: u8,
 ) -> Option<Vec<u8>> {
     let base = themed_svg_sized(size, accent, foreground);
-    let (badge, overlay) = badge_parts(bucket)?;
+    let (badge, overlay) = badge_parts(size, bucket)?;
     let start_tag_end = base.find('>')? + 1;
     let close_idx = base.rfind("</svg>")?;
     let head = &base[..start_tag_end];
@@ -596,7 +596,7 @@ pub fn compose_taskbar_badge(base_rgba: &[u8], side: u32, bucket: u8) -> Vec<u8>
     if bucket == 0 || side == 0 || out.len() != (side as usize) * (side as usize) * 4 {
         return out;
     }
-    let Some((badge, overlay_body)) = badge_parts(bucket) else {
+    let Some((badge, overlay_body)) = badge_parts(side, bucket) else {
         return out;
     };
     let cutout_svg = format!(
@@ -642,7 +642,7 @@ fn cutout_rgba(dst: &mut [u8], mask: &[u8]) {
     }
 }
 
-/// Alpha-composites a red unread indicator dot onto the bottom-right corner of
+/// Alpha-composites a red unread indicator dot onto the top-right corner of
 /// a custom `side x side` tray icon.
 pub fn compose_tray_unread_dot(base_rgba: &[u8], side: u32) -> Vec<u8> {
     let mut out = base_rgba.to_vec();
@@ -650,7 +650,7 @@ pub fn compose_tray_unread_dot(base_rgba: &[u8], side: u32) -> Vec<u8> {
         return out;
     }
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}" viewBox="0 0 100 100"><circle cx="74" cy="74" r="22" fill="#111215" /><circle cx="74" cy="74" r="16" fill="#f0545e" /></svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}" viewBox="0 0 100 100"><circle cx="74" cy="26" r="22" fill="#111215" /><circle cx="74" cy="26" r="16" fill="#f0545e" /></svg>"##
     );
     if let Some(overlay) = slint::Image::load_from_svg_data(svg.as_bytes())
         .ok()
@@ -688,57 +688,119 @@ fn blend_rgba(dst: &mut [u8], src: &[u8]) {
 }
 
 #[cfg(any(windows, test))]
-const BADGE_DIGITS: [&str; 9] = [
-    "M2 4L7 0V16M3 16H11",
-    "M1 4Q1 0 6 0Q11 0 11 5Q11 8 1 16H11",
-    "M1 2Q3 0 6 0Q11 0 11 4Q11 8 6 8Q11 8 11 12Q11 16 6 16Q2 16 1 14",
-    "M8 0L1 11H11M8 0V16",
-    "M11 0H2L1 8Q11 5 11 12Q11 16 6 16Q2 16 1 14",
-    "M10 1Q1 -2 1 10Q1 16 6 16Q11 16 11 11Q11 7 6 7Q3 7 1 10",
-    "M1 0H11L4 16",
-    "M6 8C-1 8 -1 0 6 0S13 8 6 8C-1 8 -1 16 6 16S13 8 6 8Z",
-    "M2 15Q11 19 11 6Q11 0 6 0Q1 0 1 5Q1 10 6 10Q9 10 11 7",
+// Outlines from Atkinson Hyperlegible Next Bold, centered at the origin.
+const BADGE_DIGITS: [(&str, f32); 9] = [
+    (
+        "M1.4 48.3V-18.1H-21.3V-34.2Q-13.8 -34.2 -8.6 -35.1Q-3.4 -36 0.2 -38.9Q3.8 -41.9 6.4 -48.3H21.3V48.3Z",
+        42.6,
+    ),
+    (
+        "M-36.6 48.3V31.5Q-22.3 21.2 -10.5 11.8Q1.2 2.5 8.3 -6.1Q15.4 -14.7 15.4 -22.4Q15.4 -28.5 11.3 -31.6Q7.2 -34.8 1.2 -34.8Q-3.8 -34.8 -8.4 -32.1Q-12.9 -29.3 -14.5 -22.1L-33 -28.8Q-29.4 -38.9 -20.1 -44.4Q-10.8 -50 2.1 -50Q11.8 -50 19.4 -46.7Q27 -43.5 31.4 -37.3Q35.8 -31.1 35.8 -22.1Q35.8 -12 30 -3Q24.2 5.9 13.7 14.5Q3.3 23 -10.8 31.4H36.6V48.3Z",
+        73.3,
+    ),
+    (
+        "M-0.4 50Q-13.2 50 -23 44.4Q-32.9 38.9 -37 27.7L-18.5 21.2Q-16.8 28.3 -11.6 31.6Q-6.5 34.8 0 34.8Q7.4 34.8 11.8 31.1Q16.3 27.3 16.3 20.5Q16.3 14.9 13.2 11.6Q10 8.4 4.6 7Q-0.9 5.6 -7.7 5.6H-11.3V-9H-7.7Q2.6 -9 8.7 -12.6Q14.9 -16.3 14.9 -22.8Q14.9 -28.8 10.1 -31.8Q5.3 -34.8 -0.9 -34.8Q-6.9 -34.8 -11.6 -31.9Q-16.2 -28.9 -17.6 -22.1L-35.8 -28.8Q-33.2 -36 -27.8 -40.7Q-22.4 -45.4 -15.2 -47.7Q-7.9 -50 0.1 -50Q9 -50 17 -47.3Q25 -44.7 30.1 -39Q35.1 -33.4 35.1 -24.6Q35.1 -16.3 30.6 -10.8Q26.2 -5.2 19.1 -2.5Q28.2 0.6 32.6 6.8Q37 13 37 20.2Q37 30.2 31.7 36.8Q26.4 43.5 17.8 46.7Q9.2 50 -0.4 50Z",
+        74.0,
+    ),
+    (
+        "M6.4 48.3V27.2H-40.7V12L6.4 -48.3H26.5V9.4H40.7V27.2H26.5V48.3ZM-18.9 9.4H6.4V-21.8Z",
+        81.4,
+    ),
+    (
+        "M-1 50Q-14 50 -23.5 44.2Q-32.9 38.4 -37.1 27.9L-19.4 21.5Q-17.3 28.8 -12.7 31.8Q-8.1 34.8 -2 34.8Q5.8 34.8 11.1 30.1Q16.3 25.3 16.3 16.3Q16.3 10.1 13.7 6Q11.1 1.9 7.1 -0.1Q3 -2 -1.6 -2Q-7.4 -2 -11.6 0.7Q-15.8 3.3 -18.1 7.7L-36.1 1.2L-30.1 -48.3H32.8V-31.5H-13.4L-15.9 -11.7Q-12.4 -14.5 -7 -15.8Q-1.6 -17.2 3.8 -17.2Q12.3 -17.2 19.9 -13.4Q27.6 -9.7 32.4 -2.2Q37.1 5.2 37.1 16.3Q37.1 27.5 31.8 34.9Q26.4 42.3 17.8 46.2Q9.1 50 -1 50Z",
+        74.3,
+    ),
+    (
+        "M0.7 50Q-12.3 50 -20.8 43.9Q-29.3 37.7 -33.5 27.2Q-37.6 16.6 -37.6 3.3Q-37.6 -7.5 -35.3 -17.1Q-33.1 -26.7 -28.3 -34.2Q-23.4 -41.6 -15.6 -45.8Q-7.8 -50 3.3 -50Q15.2 -50 22.3 -45.6Q29.3 -41.2 33.1 -34.2L14.9 -27.7Q13.3 -31.1 9.8 -32.9Q6.4 -34.8 2 -34.8Q-6.4 -34.8 -11.5 -27.9Q-16.6 -21 -16.8 -7.9Q-13.4 -11.7 -7.8 -14.3Q-2.2 -16.9 5.3 -16.9Q14.3 -16.9 21.6 -12.8Q28.9 -8.7 33.2 -1.3Q37.6 6.1 37.6 15.6Q37.6 25.6 32.8 33.4Q28 41.2 19.7 45.6Q11.4 50 0.7 50ZM0.6 34.7Q8.1 34.7 12.4 29.7Q16.8 24.7 16.8 16.6Q16.8 8.7 12.4 3.6Q8.1 -1.4 0.4 -1.4Q-7.1 -1.4 -11.6 3.5Q-16 8.4 -16 16.6Q-16 24.7 -11.6 29.7Q-7.1 34.7 0.6 34.7Z",
+        75.1,
+    ),
+    (
+        "M-25.4 48.3 14.2 -31.4H-35.6V-48.3H35.6V-31.4L-2.1 48.3Z",
+        71.2,
+    ),
+    (
+        "M0 50Q-11.1 50 -19.9 46.3Q-28.8 42.6 -33.9 35.8Q-39 29 -39 19.4Q-39 10.7 -34.7 4.6Q-30.3 -1.4 -22.3 -5.9Q-24.7 -9.4 -26.2 -13.6Q-27.6 -17.8 -27.6 -22.4Q-27.6 -30.1 -24.1 -36.3Q-20.5 -42.5 -14.3 -46.2Q-8.1 -50 0 -50Q8.1 -50 14.3 -46.2Q20.5 -42.5 24.1 -36.3Q27.6 -30.1 27.6 -22.4Q27.6 -17.8 26.2 -13.6Q24.7 -9.4 22.3 -5.9Q30.3 -1.6 34.7 4.6Q39 10.7 39 19.4Q39 29 33.9 35.8Q28.8 42.6 19.9 46.3Q11.1 50 0 50ZM0 -11.4Q4.5 -11.4 7.7 -14.6Q11 -17.8 11 -22.3Q11 -26.9 7.7 -30.1Q4.5 -33.2 0 -33.2Q-4.5 -33.2 -7.7 -30.1Q-11 -26.9 -11 -22.3Q-11 -17.8 -7.7 -14.6Q-4.5 -11.4 0 -11.4ZM0 33.2Q8.1 33.2 13.1 29.3Q18.1 25.3 18.1 18.9Q18.1 12.4 13.1 8.7Q8.1 5.1 0 5.1Q-8.1 5.1 -13.1 8.7Q-18.1 12.4 -18.1 18.9Q-18.1 25.3 -13.1 29.3Q-8.1 33.2 0 33.2Z",
+        78.0,
+    ),
+    (
+        "M-14.6 48.3 1.6 20.1Q-8.4 20.5 -16.7 16Q-25 11.4 -30 3.3Q-35 -4.8 -35 -14.7Q-35 -24.3 -30.3 -32.2Q-25.6 -40.2 -17.7 -44.9Q-9.8 -49.6 -0.1 -49.6Q9.5 -49.6 17.6 -44.9Q25.6 -40.2 30.3 -32.2Q35 -24.3 35 -14.7Q35 -9.1 33.2 -3.3Q31.4 2.6 26.9 11L6.6 48.3ZM0.1 2.3Q4.8 2.3 8.6 0Q12.4 -2.3 14.7 -6.1Q17.1 -10 17.1 -14.6Q17.1 -18.4 15 -22.3Q13 -26.3 9.2 -28.9Q5.3 -31.5 0 -31.5Q-5.1 -31.5 -8.8 -29.1Q-12.6 -26.7 -14.7 -22.9Q-16.8 -19.1 -16.8 -14.6Q-16.8 -9.7 -14.4 -5.9Q-12 -2 -8.1 0.1Q-4.2 2.3 0.1 2.3Z",
+        69.9,
+    ),
 ];
 
 #[cfg(any(windows, test))]
-fn badge_parts(bucket: u8) -> Option<(String, String)> {
+const BADGE_PLUS: (&str, f32) = (
+    "M-8.6 35.8V8.5H-36.8V-8.7H-8.6V-35.8H8.6V-8.7H36.8V8.5H8.6V35.8Z",
+    73.6,
+);
+
+#[cfg(any(windows, test))]
+fn badge_label(bucket: u8, x: f32, y: f32, height: f32) -> String {
+    let (digit, digit_width) = BADGE_DIGITS[usize::from(bucket.min(9) - 1)];
+    let scale = height / 100.0;
+    if bucket <= 9 {
+        // The stem of 1 puts its ink off-center even when its bounds are centered.
+        let (x, y) = if bucket == 1 {
+            (x - 7.5 * scale, y + 4.0 * scale)
+        } else {
+            (x, y)
+        };
+        return format!(
+            r##"<path transform="translate({x} {y}) scale({scale})" fill="#ffffff" d="{digit}"/>"##
+        );
+    }
+    let (plus, plus_width) = BADGE_PLUS;
+    let digit_x = -(24.0 + plus_width) / 2.0;
+    let plus_x = (24.0 + digit_width) / 2.0;
+    format!(
+        r##"<g transform="translate({x} {y}) scale({scale})" fill="#ffffff"><path transform="translate({digit_x} 0)" d="{digit}"/><path transform="translate({plus_x} 0)" d="{plus}"/></g>"##
+    )
+}
+
+#[cfg(any(windows, test))]
+fn badge_parts(side: u32, bucket: u8) -> Option<(String, String)> {
     if bucket == 0 {
         return None;
     }
-    // Stroked 12x16 digits stay sharp at 24px/32px/48px and need no system font.
-    let digit = BADGE_DIGITS[usize::from(bucket.min(9) - 1)];
-    let (left, x, plus) = if bucket > 9 {
-        (47, 52.0, "M16 8H27M21.5 2.5V13.5")
-    } else {
-        (57, 66.5, "")
+    // At small icon sizes the regular glyph can fall between pixels.
+    let (height, label_height) = match (bucket > 9, side < 24) {
+        (_, true) => (34, 26.0),
+        (true, false) => (31, 22.0),
+        (false, false) => (32, 22.0),
     };
-    let badge = format!(
-        r#"<rect x="{left}" y="12" width="{}" height="31" rx="15.5""#,
-        90 - left
-    );
-    let overlay = format!(
-        r##"{badge} fill="#d12c43"/><path transform="translate({x} 18) scale(1.18)" d="{digit}{plus}" fill="none" stroke="#fff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>"##
-    );
+    let width = if bucket > 9 { 43 } else { height };
+    let left = 90 - width;
+    let radius = height as f32 / 2.0;
+    let center_x = left as f32 + width as f32 / 2.0;
+    let center_y = 12.0 + radius;
+    let badge = if bucket > 9 {
+        format!(r#"<rect x="{left}" y="12" width="{width}" height="{height}" rx="{radius}""#)
+    } else {
+        format!(r#"<circle cx="{center_x}" cy="{center_y}" r="{radius}""#)
+    };
+    let label = badge_label(bucket, center_x, center_y, label_height);
+    let overlay = format!(r##"{badge} fill="#d12c43"/>{label}"##);
     Some((badge, overlay))
 }
 
-/// Renders a full-canvas taskbar overlay badge (`1..=9` or `10` = `9+`) sized
-/// for `ITaskbarList3::SetOverlayIcon` (typically 16–32 px via `SM_CXSMICON`).
+/// Renders a full-canvas taskbar overlay badge for ITaskbarList3::SetOverlayIcon.
 #[cfg(any(windows, test))]
 pub fn render_taskbar_overlay_rgba(size: u32, bucket: u8) -> Option<Vec<u8>> {
     if bucket == 0 || size == 0 {
         return None;
     }
-    let digit = BADGE_DIGITS[usize::from(bucket.min(9) - 1)];
-    let svg = if bucket > 9 {
-        format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 100 100"><rect x="6" y="14" width="88" height="72" rx="36" fill="#d12c43"/><path transform="translate(17.7 31.2) scale(2.35)" d="{digit}" fill="none" stroke="#fff" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"/><path transform="translate(17.7 31.2) scale(2.35)" d="M17.5 8H26.5M22 3.5V12.5" fill="none" stroke="#fff" stroke-width="3.25" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
+    let (shape, height) = if bucket > 9 {
+        (
+            r##"<rect x="6" y="14" width="88" height="72" rx="36" fill="#d12c43"/>"##,
+            47.0,
         )
     } else {
-        format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 100 100"><circle cx="50" cy="50" r="36" fill="#d12c43"/><path transform="translate(33.8 28.4) scale(2.7)" d="{digit}" fill="none" stroke="#fff" stroke-width="2.85" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
-        )
+        (r##"<circle cx="50" cy="50" r="36" fill="#d12c43"/>"##, 51.0)
     };
+    let label = badge_label(bucket, 50.0, 50.0, height);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 100 100">{shape}{label}</svg>"#
+    );
     slint::Image::load_from_svg_data(svg.as_bytes())
         .ok()?
         .to_rgba8()
@@ -1382,6 +1444,38 @@ mod tests {
     }
 
     #[test]
+    fn taskbar_badge_one_centers_its_ink_in_the_circle() {
+        let check_ink = |rgba: &[u8], side: u32, center: (f32, f32)| {
+            let mut weight = 0.0;
+            let mut sum_x = 0.0;
+            let mut sum_y = 0.0;
+            for (index, pixel) in rgba.chunks_exact(4).enumerate() {
+                let ink = f32::from(pixel[1].saturating_sub(0x2c)) * f32::from(pixel[3]);
+                let (x, y) = (index as u32 % side, index as u32 / side);
+                weight += ink;
+                sum_x += (x as f32 + 0.5) * ink;
+                sum_y += (y as f32 + 0.5) * ink;
+            }
+            assert!(weight > 0.0);
+            let (x, y) = (sum_x / weight, sum_y / weight);
+            assert!(
+                (x - center.0).abs() < 0.55 && (y - center.1).abs() < 0.55,
+                "ink center ({x}, {y}) at {side}px, expected {center:?}"
+            );
+        };
+        for side in [16_u32, 24, 32, 64] {
+            let image = super::render_taskbar_overlay_rgba(side, 1).unwrap();
+            let halfway = side as f32 / 2.0;
+            check_ink(&image, side, (halfway, halfway));
+
+            let radius = if side < 24 { 17.0 } else { 16.0 };
+            let scale = side as f32 / 78.0;
+            let image = super::compose_taskbar_badge(&vec![0; (side * side * 4) as usize], side, 1);
+            check_ink(&image, side, ((78.0 - radius) * scale, radius * scale));
+        }
+    }
+
+    #[test]
     fn taskbar_badge_renders_top_right_with_cutout_gap_and_distinct_nine_plus() {
         let px = |buf: &[u8], side: u32, x: u32, y: u32| -> [u8; 4] {
             let i = ((y * side + x) * 4) as usize;
@@ -1468,21 +1562,37 @@ mod tests {
         }
 
         // 3. Dedicated taskbar overlay icon renders a compact, readable circle/pill
-        //    at 16/20/24/32px (SM_CXSMICON across DPI scales) with distinct digits and 9/+ separation.
+        //    at 16/24/32/48px with distinct digits and 9/+ separation.
         assert!(super::render_taskbar_overlay_rgba(16, 0).is_none());
-        let mut digits_16 = Vec::with_capacity(9);
-        for bucket in 1u8..=9 {
-            let img = super::render_taskbar_overlay_rgba(16, bucket).unwrap();
-            assert_eq!(px(&img, 16, 0, 0)[3], 0, "corner must stay transparent");
-            let whites = img
-                .chunks_exact(4)
-                .filter(|c| is_white([c[0], c[1], c[2], c[3]]))
-                .count();
-            assert!(whites >= 4, "digit {bucket} too faint at 16px: {whites}");
-            assert!(!digits_16.contains(&img), "duplicate glyph for {bucket}");
-            digits_16.push(img);
-        }
-        for check_side in [16u32, 20, 24, 32] {
+        for check_side in [16u32, 24, 32, 48] {
+            let mut digits = Vec::with_capacity(9);
+            for bucket in 1u8..=9 {
+                let img = super::render_taskbar_overlay_rgba(check_side, bucket).unwrap();
+                assert_eq!(
+                    px(&img, check_side, 0, 0)[3],
+                    0,
+                    "corner must stay transparent"
+                );
+                let whites = img
+                    .chunks_exact(4)
+                    .filter(|c| is_white([c[0], c[1], c[2], c[3]]))
+                    .count();
+                assert!(
+                    whites >= 4,
+                    "digit {bucket} too faint at {check_side}px: {whites}"
+                );
+                assert!(!digits.contains(&img), "duplicate glyph for {bucket}");
+                digits.push(img);
+                let logo =
+                    super::render_source_with_badge_rgba(check_side, &themed, bucket).unwrap();
+                assert!(
+                    logo.chunks_exact(4)
+                        .filter(|c| is_white([c[0], c[1], c[2], c[3]]))
+                        .count()
+                        >= 4,
+                    "window badge digit {bucket} too faint at {check_side}px"
+                );
+            }
             let single = super::render_taskbar_overlay_rgba(check_side, 3).unwrap();
             assert_eq!(single.len(), (check_side * check_side * 4) as usize);
             let plus = super::render_taskbar_overlay_rgba(check_side, 10).unwrap();
@@ -1507,6 +1617,19 @@ mod tests {
                 saw_nine && saw_gap && saw_plus,
                 "overlay 9 and + merged at {check_side}px (nine={saw_nine}, gap={saw_gap}, plus={saw_plus})"
             );
+        }
+    }
+
+    #[test]
+    fn custom_tray_unread_dot_is_in_the_upper_right_at_windows_sizes() {
+        for size in [16, 32] {
+            let base = [40, 80, 160, 255].repeat(size * size);
+            let badged = super::compose_tray_unread_dot(&base, size as u32);
+            let x = 3 * size / 4;
+            let upper = (size / 4 * size + x) * 4;
+            let lower = ((size - 1 - size / 4) * size + x) * 4;
+            assert_eq!(badged[upper..upper + 4], [0xf0, 0x54, 0x5e, 0xff]);
+            assert_eq!(badged[lower..lower + 4], base[lower..lower + 4]);
         }
     }
 

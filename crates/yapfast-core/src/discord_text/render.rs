@@ -51,6 +51,8 @@ pub(super) fn notification(
         } else if let Some(poll) = &message.poll {
             // As Discord's client says it.
             format!("[poll] {}", poll.question)
+        } else if let Some(invite) = &message.game_invite {
+            format!("Invited you to play {}", invite.name)
         } else if let Some(title) = message.embeds.iter().find_map(|embed| embed.title.clone()) {
             title
         } else {
@@ -149,8 +151,48 @@ pub(super) fn found(
         notice: chat_notice(message),
         used: used_command(discord, guild, server, message),
         report_target: message.starter_target.clone(),
+        game_invite: chat_game_invite(discord, message),
         ..Default::default()
     }
+}
+
+/// Converts a parsed Discord `activity` + `application` invite into a core
+/// `GameInvite`, checking the author's live presence to determine whether the
+/// party is still active or the invite has expired.
+pub(super) fn chat_game_invite(
+    discord: &Discord,
+    message: &Message,
+) -> Option<Box<crate::chat::GameInvite>> {
+    let invite = message.game_invite.as_deref()?;
+    let kind = match invite.kind {
+        yapfast_discord::message::ActivityType::Join => crate::chat::GameInviteKind::Join,
+        yapfast_discord::message::ActivityType::Spectate => crate::chat::GameInviteKind::Spectate,
+        yapfast_discord::message::ActivityType::Listen => crate::chat::GameInviteKind::Listen,
+        yapfast_discord::message::ActivityType::JoinRequest => {
+            crate::chat::GameInviteKind::JoinRequest
+        }
+    };
+    let presence = discord.known_presence(&message.author_id);
+    let matched = presence.as_ref().and_then(|p| {
+        p.activities.iter().find(|act| {
+            if let Some(party_id) = invite.party_id.as_deref() {
+                act.party_id.as_deref() == Some(party_id)
+            } else {
+                !invite.application_id.is_empty()
+                    && act.application_id.as_deref() == Some(invite.application_id.as_str())
+            }
+        })
+    });
+    Some(Box::new(crate::chat::GameInvite {
+        kind,
+        application_id: invite.application_id.clone(),
+        name: invite.name.clone(),
+        party_id: invite.party_id.clone(),
+        icon_url: invite.icon_url.clone(),
+        cover_url: invite.cover_url.clone(),
+        active: matched.is_some(),
+        party_size: matched.and_then(|act| act.party),
+    }))
 }
 
 /// The line above an app's answer: who used which command, in `guild`'s

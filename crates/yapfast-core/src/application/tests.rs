@@ -2553,19 +2553,52 @@ fn preview_and_voice_switching_need_no_backend_and_voice_survives_navigation() {
         [Sound::Leave, Sound::Join]
     );
     assert_eq!(app.state.voice.room.as_deref(), Some("party-voice"));
+    // Joined muted by default -> deafen -> undeafen keeps mic muted (Discord behavior).
+    assert!(app.state.voice.muted);
     assert_eq!(
         sounds(&app.dispatch(Action::Voice(voice::Command::Deafen(true)))),
         [Sound::Deafen]
     );
+    assert!(app.state.voice.muted && app.state.voice.deafened);
     assert_eq!(
         sounds(&app.dispatch(Action::Voice(voice::Command::Deafen(false)))),
         [Sound::Undeafen]
     );
-    assert!(app.state.voice.muted);
+    assert!(
+        app.state.voice.muted && !app.state.voice.deafened,
+        "mic stays muted when it was muted before deafening"
+    );
     // Unmuting while deafened undeafens too.
     app.dispatch(Action::Voice(voice::Command::Deafen(true)));
     assert_eq!(
         sounds(&app.dispatch(Action::Voice(voice::Command::Mute(false)))),
+        [Sound::Undeafen]
+    );
+    assert!(!app.state.voice.muted && !app.state.voice.deafened);
+    // With mic live -> deafen -> undeafen automatically unmutes mic with a single Undeafen sound.
+    assert_eq!(
+        sounds(&app.dispatch(Action::Voice(voice::Command::Deafen(true)))),
+        [Sound::Deafen]
+    );
+    assert!(app.state.voice.muted && app.state.voice.deafened);
+    assert_eq!(
+        sounds(&app.dispatch(Action::Voice(voice::Command::Deafen(false)))),
+        [Sound::Undeafen]
+    );
+    assert!(
+        !app.state.voice.muted && !app.state.voice.deafened,
+        "mic unmutes automatically when it was live before deafening"
+    );
+    // DeafenOnJoinRemember { muted_before: false } undeafens into unmuted mic too.
+    assert!(
+        app.dispatch(Action::DeafenOnJoinRemember {
+            muted_before: false
+        })
+        .is_empty()
+    );
+    assert!(app.state.voice.muted && app.state.voice.deafened);
+    assert_eq!(
+        sounds(&app.dispatch(Action::Voice(voice::Command::Deafen(false)))),
         [Sound::Undeafen]
     );
     assert!(!app.state.voice.muted && !app.state.voice.deafened);
@@ -3551,6 +3584,7 @@ fn discord_mentions_search_the_server_and_name_roles() {
             has_email: true,
             nsfw_allowed: false,
             nsfw_commands_in_dms: false,
+            ..Default::default()
         }),
         servers: vec![MarkedServer::from(Server {
             id: "10".into(),
@@ -3683,7 +3717,7 @@ fn discord_mentions_search_the_server_and_name_roles() {
 
 #[test]
 #[cfg(feature = "discord")]
-fn discord_threads_open_once_listed() {
+fn discord_threads_open_once_listed_and_keep_pending_jump() {
     use yapfast_discord::{
         ready::{Channel, Server, Thread},
         service::{Snapshot, Status},
@@ -3795,6 +3829,42 @@ fn discord_threads_open_once_listed() {
     let choices = app.menu_choices("discord:10:31");
     assert!(choices.contains(&MenuChoice::LeaveThread));
     assert!(!choices.contains(&MenuChoice::JoinThread));
+
+    let jump = |room: &str, item: &str| Action::JumpInRoom {
+        room: room.into(),
+        item: item.into(),
+    };
+    let room = "discord:10:32";
+    assert!(matches!(
+        app.dispatch(jump(room, "d:1")).as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::OpenThread { room: target, beside: false }))]
+            if target == room
+    ));
+    assert!(app.dispatch(jump(room, "d:2")).is_empty());
+    assert_eq!(app.state.selected.as_deref(), Some("discord:10:30"));
+    let effects = app.apply(discord_event(snapshot(&["31", "32"], &["31"], Some("32"))));
+    let opened = effects.iter().position(
+        |effect| matches!(effect, Effect::Backend(Command::Open(target)) if target == room),
+    );
+    let around = effects.iter().position(|effect| {
+        matches!(effect, Effect::Backend(Command::Around { room: target, item }) if target == room && item == "d:2")
+    });
+    assert!(opened < around && around.is_some());
+    app.apply(window(room, chat::Direction::Around, false));
+    app.apply(Event::Timeline {
+        room: room.into(),
+        messages: timeline(vec![message("d:2", false)]),
+    });
+    assert_eq!(app.state.jump, Some(("d:2".into(), 0)));
+
+    let abandoned = "discord:10:33";
+    app.dispatch(jump(abandoned, "d:3"));
+    app.dispatch(Action::SelectRoom("discord:10:21".into()));
+    let effects = app.apply(discord_event(snapshot(&["31", "33"], &["31"], Some("33"))));
+    assert_eq!(app.state.selected.as_deref(), Some("discord:10:21"));
+    assert!(!effects.iter().any(|effect| {
+        matches!(effect, Effect::Backend(Command::Open(room) | Command::Around { room, .. }) if room == abandoned)
+    }));
 }
 
 #[test]
@@ -4375,6 +4445,7 @@ fn decorations_and_nameplates_reach_profiles_and_the_account() {
             has_email: true,
             nsfw_allowed: false,
             nsfw_commands_in_dms: false,
+            ..Default::default()
         }),
         ..Default::default()
     }));
@@ -4435,6 +4506,7 @@ fn profile_switches_that_are_off_ask_for_nothing() {
                 has_email: true,
                 nsfw_allowed: false,
                 nsfw_commands_in_dms: false,
+                ..Default::default()
             }),
             ..Default::default()
         }));
@@ -6153,6 +6225,7 @@ fn close_profile_keeps_activity_feed_pictures() {
             details: None,
             state: None,
             party: None,
+            party_id: None,
             application_id: None,
             start: None,
             end: None,
@@ -9526,6 +9599,7 @@ fn a_server_profile_is_edited_as_discords_per_server_profile_editor_does() {
         has_email: true,
         nsfw_allowed: false,
         nsfw_commands_in_dms: false,
+        ..Default::default()
     });
     app.apply(discord_event(snapshot));
     app.dispatch(Action::EditServerProfile("discord:10".into()));
@@ -9773,6 +9847,7 @@ fn the_main_profile_is_edited_as_discords_profile_editor_does() {
         has_email: true,
         nsfw_allowed: false,
         nsfw_commands_in_dms: false,
+        ..Default::default()
     });
     app.apply(discord_event(snapshot));
     app.dispatch(Action::EditProfile);
@@ -12010,27 +12085,27 @@ fn join_a_server_shows_the_invite_and_joins_on_the_click() {
         app.dispatch(Action::JoinServer).is_empty(),
         "one join at a time"
     );
-    let effects = app.apply(Event::JoinCaptcha {
+    // Captcha required: stays in JoinDialog without opening a localhost page,
+    // offers the official discord.com/invite/{code} link, and auto-opens once
+    // GUILD_CREATE arrives after finishing in the browser.
+    let effects = app.apply(Event::ServerJoined {
         code: "abc".into(),
-        page: "http://127.0.0.1:1/captcha/x".into(),
+        result: Ok(chat::JoinOutcome::CaptchaRequired),
     });
-    assert!(matches!(effects.as_slice(), [Effect::OpenPage(page)] if page.ends_with("/x")));
+    assert!(effects.is_empty(), "captcha must not auto-launch localhost");
+    let join = app.state.join.clone().unwrap();
+    assert!(!join.joining);
+    assert_eq!(
+        join.captcha.as_deref(),
+        Some("https://discord.com/invite/abc")
+    );
     assert!(matches!(
         app.dispatch(Action::OpenJoinCaptcha).as_slice(),
-        [Effect::OpenPage(_)]
+        [Effect::OpenPage(page)] if page == "https://discord.com/invite/abc"
     ));
 
-    // Joined: the dialog closes, and the invite's channel opens once
-    // Discord lists the server.
-    app.apply(Event::ServerJoined {
-        code: "abc".into(),
-        result: Ok(chat::JoinedServer {
-            server: "discord:20".into(),
-            room: "discord:20:21".into(),
-            form: false,
-        }),
-    });
-    assert!(app.state.join.is_none());
+    // Once the server arrives via GUILD_CREATE after browser completion,
+    // JoinDialog closes automatically and the invite's channel opens.
     let mut snapshot = yapfast_discord::service::Snapshot::clone(app.discord.as_ref().unwrap());
     let joined = yapfast_discord::ready::server(&serde_json::json!({
         "id": "20", "owner_id": "99",
@@ -12042,6 +12117,7 @@ fn join_a_server_shows_the_invite_and_joins_on_the_click() {
     .unwrap();
     snapshot.servers.push(MarkedServer::from(joined));
     app.apply(discord_event(snapshot));
+    assert!(app.state.join.is_none());
     assert_eq!(app.state.selected.as_deref(), Some("discord:20:21"));
     assert_eq!(
         app.state.navigation,
@@ -12086,29 +12162,181 @@ fn an_invite_link_opens_the_server_or_the_dialog() {
     ));
     app.apply(Event::ServerJoined {
         code: "new".into(),
-        result: Err("Couldn't join the server: This server is full.".into()),
+        result: Err(chat::JoinError::plain(
+            "Couldn't join the server: This server is full.",
+        )),
     });
     let join = app.state.join.clone().unwrap();
     assert!(!join.joining);
     assert!(join.error.unwrap().ends_with("full."));
+    assert!(join.browser_fallback.is_none());
 
-    // A server with a form to fill in sends it to Discord's web app.
+    // Error with browser fallback (e.g. 10008 / 40002) keeps error and exposes
+    // official discord.com/invite/{code} link.
     app.dispatch(Action::JoinServer);
     app.apply(Event::ServerJoined {
         code: "new".into(),
-        result: Ok(chat::JoinedServer {
+        result: Err(chat::JoinError::with_browser(
+            "Discord rejected this invite request (error 10008).",
+        )),
+    });
+    let join = app.state.join.clone().unwrap();
+    assert_eq!(
+        join.browser_fallback.as_deref(),
+        Some("https://discord.com/invite/new")
+    );
+    assert!(matches!(
+        app.dispatch(Action::OpenJoinCaptcha).as_slice(),
+        [Effect::OpenPage(page)] if page == "https://discord.com/invite/new"
+    ));
+
+    // A server with a membership verification form automatically loads it in-app.
+    app.dispatch(Action::JoinServer);
+    let effects = app.apply(Event::ServerJoined {
+        code: "new".into(),
+        result: Ok(chat::JoinOutcome::Joined(chat::JoinedServer {
             server: "discord:30".into(),
             room: "discord:30:31".into(),
             form: true,
-        }),
+        })),
     });
-    assert!(app.dispatch(Action::JoinServer).is_empty());
-    let effects = app.dispatch(Action::OpenJoinForm);
+    assert!(app.state.join.is_none());
+    assert!(app.state.verification.as_ref().is_some_and(|v| v.loading));
     assert!(matches!(
         effects.as_slice(),
-        [Effect::OpenPage(page)] if page == "https://discord.com/channels/30/31"
+        [Effect::Backend(Command::Discord(DiscordCommand::LoadVerificationForm {
+            guild,
+            invite_code: Some(code),
+        }))] if guild == "30" && code == "new"
     ));
-    assert!(app.state.join.is_none());
+
+    // Loaded form validates required answers before allowing submission.
+    let form = chat::VerificationForm {
+        version: "2025-05-01T00:00:00+00:00".into(),
+        description: Some("Read the rules".into()),
+        fields: vec![
+            chat::VerificationField {
+                kind: chat::VerificationFieldKind::Terms {
+                    label: "Rules".into(),
+                    values: vec!["Be polite".into()],
+                    required: true,
+                    response: false,
+                },
+                raw_json: "{}".into(),
+            },
+            chat::VerificationField {
+                kind: chat::VerificationFieldKind::TextInput {
+                    label: "Nickname".into(),
+                    required: true,
+                    response: String::new(),
+                },
+                raw_json: "{}".into(),
+            },
+            chat::VerificationField {
+                kind: chat::VerificationFieldKind::MultipleChoice {
+                    label: "Source".into(),
+                    choices: vec!["Friend".into(), "Web".into()],
+                    required: true,
+                    response: None,
+                },
+                raw_json: "{}".into(),
+            },
+        ],
+    };
+    app.apply(Event::VerificationFormLoaded {
+        guild: "30".into(),
+        result: Ok(form),
+    });
+    assert!(!app.state.verification.as_ref().unwrap().can_submit());
+    assert!(app.dispatch(Action::SubmitVerificationForm).is_empty());
+
+    app.dispatch(Action::SetVerificationTerms {
+        index: 0,
+        agreed: true,
+    });
+    app.dispatch(Action::SetVerificationText {
+        index: 1,
+        text: "Alice".into(),
+    });
+    app.dispatch(Action::SetVerificationChoice {
+        index: 2,
+        choice: 1,
+    });
+    assert!(app.state.verification.as_ref().unwrap().can_submit());
+
+    let effects = app.dispatch(Action::SubmitVerificationForm);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::SubmitVerificationForm { guild, .. }))]
+            if guild == "30"
+    ));
+
+    // SUBMITTED keeps the dialog open with pending-review status until approved.
+    app.apply(Event::VerificationSubmitted {
+        guild: "30".into(),
+        result: Ok(chat::VerificationStatus::Submitted),
+    });
+    let verification = app.state.verification.as_ref().unwrap();
+    assert!(verification.submitted && !verification.submitting);
+
+    // When GUILD_MEMBER_UPDATE flips pending to false, the dialog auto-closes
+    // and opens the target channel.
+    let mut snapshot = yapfast_discord::service::Snapshot::clone(app.discord.as_ref().unwrap());
+    let screened = yapfast_discord::ready::server(&serde_json::json!({
+        "id": "30", "owner_id": "99",
+        "properties": {"name": "Screened"},
+        "roles": [{"id": "30", "name": "@everyone", "position": 0,
+                   "permissions": yapfast_discord::ready::permission::VIEW_CHANNEL.to_string()}],
+        "channels": [{"id": "31", "type": 0, "name": "general", "position": 0}],
+    }))
+    .unwrap();
+    snapshot.servers.push(MarkedServer::from(screened));
+    app.apply(discord_event(snapshot));
+    assert!(app.state.verification.is_none());
+    assert_eq!(app.state.selected.as_deref(), Some("discord:30:31"));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn approved_verification_closes_dialog_and_clears_pending_server() {
+    let mut app = discord_server();
+    // Mark server 10 as pending, then open verification form from the pending banner.
+    Arc::make_mut(&mut app.state.servers[0]).pending = true;
+    let effects = app.dispatch(Action::OpenVerificationForm("discord:10".into()));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::LoadVerificationForm {
+            guild,
+            invite_code: None,
+        }))] if guild == "10"
+    ));
+    app.apply(Event::VerificationFormLoaded {
+        guild: "10".into(),
+        result: Ok(chat::VerificationForm {
+            version: "v1".into(),
+            description: None,
+            fields: vec![chat::VerificationField {
+                kind: chat::VerificationFieldKind::Terms {
+                    label: "Rules".into(),
+                    values: vec!["Rule 1".into()],
+                    required: true,
+                    response: false,
+                },
+                raw_json: "{}".into(),
+            }],
+        }),
+    });
+    app.dispatch(Action::SetVerificationTerms {
+        index: 0,
+        agreed: true,
+    });
+    app.dispatch(Action::SubmitVerificationForm);
+    app.apply(Event::VerificationSubmitted {
+        guild: "10".into(),
+        result: Ok(chat::VerificationStatus::Approved),
+    });
+    assert!(app.state.verification.is_none());
+    assert!(!app.state.servers[0].pending);
 }
 
 #[test]
@@ -12694,6 +12922,7 @@ fn another_servers_emoji_and_stickers_need_the_channels_leave() {
             has_email: true,
             nsfw_allowed: false,
             nsfw_commands_in_dms: false,
+            ..Default::default()
         }),
         servers: vec![
             MarkedServer::from(Server {
@@ -15157,6 +15386,7 @@ fn multi_account_switch_filters_stale_events_and_resets_to_home() {
                 has_email: false,
                 nsfw_allowed: false,
                 nsfw_commands_in_dms: false,
+                ..Default::default()
             }),
             ..Default::default()
         })),
@@ -15371,6 +15601,7 @@ fn multi_account_switch_clears_voice_and_resets_to_dm_friends() {
                 has_email: false,
                 nsfw_allowed: false,
                 nsfw_commands_in_dms: false,
+                ..Default::default()
             }),
             ..Default::default()
         })),
@@ -15913,4 +16144,174 @@ fn block_d3_view_reactions_opens_under_timeout_and_readonly_but_blocks_remove() 
         app.dispatch(Action::RemoveReactor("me".into())).is_empty(),
         "timed-out user cannot remove reaction from View Reactions"
     );
+}
+
+#[test]
+fn stream_preview_keeps_frame_across_refreshes_ignores_stale_and_cancels() {
+    let mut app = connected();
+    let effects = app.dispatch(Action::FetchStreamPreview {
+        room: "discord:10:20".into(),
+        user: "42".into(),
+        version: 1,
+    });
+    let first_request = match effects.as_slice() {
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::StreamPreview {
+                room,
+                user,
+                request,
+                version,
+            })),
+        ] => {
+            assert_eq!(room, "discord:10:20");
+            assert_eq!(user, "42");
+            assert_eq!(*version, 1);
+            *request
+        }
+        _ => panic!("expected StreamPreview command"),
+    };
+    let state = app.state.stream_preview.as_ref().expect("preview state");
+    assert!(state.loading);
+    assert!(!state.unavailable);
+    assert!(state.picture.is_none());
+
+    // Deliver first thumbnail.
+    let frame1 = Arc::new(Picture::default());
+    app.apply(Event::StreamPreview {
+        room: "discord:10:20".into(),
+        user: "42".into(),
+        request: first_request,
+        picture: Some(Arc::clone(&frame1)),
+        unavailable: false,
+    });
+    let state = app.state.stream_preview.as_ref().unwrap();
+    assert!(!state.loading);
+    assert!(!state.unavailable);
+    assert!(state.picture.is_some());
+
+    // 10s refresh for the same streamer keeps existing picture so UI doesn't flicker.
+    let effects = app.dispatch(Action::FetchStreamPreview {
+        room: "discord:10:20".into(),
+        user: "42".into(),
+        version: 2,
+    });
+    let second_request = match effects.as_slice() {
+        [Effect::Backend(Command::Discord(DiscordCommand::StreamPreview { request, .. }))] => {
+            *request
+        }
+        _ => panic!("expected refresh StreamPreview command"),
+    };
+    assert_ne!(first_request, second_request);
+    let state = app.state.stream_preview.as_ref().unwrap();
+    assert!(!state.loading, "existing frame avoids loading flash");
+    assert!(state.picture.is_some());
+
+    // Stale response for request 1 is ignored.
+    app.apply(Event::StreamPreview {
+        room: "discord:10:20".into(),
+        user: "42".into(),
+        request: first_request,
+        picture: None,
+        unavailable: true,
+    });
+    assert!(!app.state.stream_preview.as_ref().unwrap().unavailable);
+
+    // Clearing cancels in-flight fetch and drops preview state.
+    let cancel = app.dispatch(Action::ClearStreamPreview);
+    assert!(matches!(
+        cancel.as_slice(),
+        [Effect::Backend(Command::Discord(
+            DiscordCommand::CancelStreamPreview
+        ))]
+    ));
+    assert!(app.state.stream_preview.is_none());
+}
+
+#[test]
+fn full_avatar_url_upgrades_discord_static_and_animated_avatars() {
+    assert_eq!(
+        chat::full_avatar_url("https://cdn.discordapp.com/avatars/42/abc123.png?size=128"),
+        "https://cdn.discordapp.com/avatars/42/abc123.png?size=1024"
+    );
+    assert_eq!(
+        chat::full_avatar_url("https://cdn.discordapp.com/avatars/42/a_abc123.png?size=128"),
+        "https://cdn.discordapp.com/avatars/42/a_abc123.gif?size=1024"
+    );
+    assert_eq!(
+        chat::full_avatar_url(
+            "https://cdn.discordapp.com/guilds/10/users/42/avatars/a_guild.webp?size=128"
+        ),
+        "https://cdn.discordapp.com/guilds/10/users/42/avatars/a_guild.gif?size=1024"
+    );
+    assert_eq!(
+        chat::full_avatar_url("https://cdn.discordapp.com/embed/avatars/3.png"),
+        "https://cdn.discordapp.com/embed/avatars/3.png"
+    );
+    assert_eq!(
+        chat::full_avatar_url("mxc://matrix.org/avatar"),
+        "mxc://matrix.org/avatar"
+    );
+}
+
+#[test]
+fn view_profile_avatar_opens_standalone_viewer_and_handles_save_and_copy() {
+    let mut app = connected();
+    let raw_avatar = "https://cdn.discordapp.com/avatars/77/a_coolhash.png?size=128";
+    let preview = Arc::new(chat::Picture {
+        width: 128,
+        height: 128,
+        rgba: chat::Pixels::new(128, 128, vec![0; 128 * 128 * 4]),
+        animation: None,
+    });
+    app.state
+        .pictures
+        .insert(raw_avatar.into(), preview.clone());
+    app.state.profile = Some(ProfileView {
+        profile: chat::Profile {
+            id: "77".into(),
+            name: "Alice".into(),
+            avatar: Some(raw_avatar.into()),
+            ..Default::default()
+        },
+        large: true,
+        ..Default::default()
+    });
+
+    let effects = app.dispatch(Action::ViewProfileAvatar);
+    let expected_url = "https://cdn.discordapp.com/avatars/77/a_coolhash.gif?size=1024";
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Backend(Command::Discord(DiscordCommand::ViewPicture { item, url, .. }))
+            if item == "avatar:77" && url == expected_url
+    )));
+    let viewer = app.state.viewer.as_ref().expect("standalone viewer");
+    let standalone = viewer.standalone.as_ref().expect("standalone payload");
+    assert_eq!(standalone.url, expected_url);
+    assert_eq!(standalone.name, "Alice.gif");
+    assert!(standalone.preview.is_some());
+
+    let copy = app.dispatch(Action::CopyAttachment {
+        item: "avatar:77".into(),
+        index: 0,
+    });
+    assert!(matches!(
+        copy.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::CopyPicture { url, .. }))]
+            if url == expected_url
+    ));
+
+    let save = app.dispatch(Action::SaveAttachment {
+        item: "avatar:77".into(),
+        index: 0,
+        path: PathBuf::from("Alice.gif"),
+    });
+    assert!(matches!(
+        save.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::SavePicture { url, path, .. }))]
+            if url == expected_url && path == std::path::Path::new("Alice.gif")
+    ));
+
+    app.dispatch(Action::CloseImage);
+    assert!(app.state.viewer.is_none());
+    assert!(app.state.profile.is_some());
 }

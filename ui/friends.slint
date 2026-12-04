@@ -195,7 +195,7 @@ export component FriendItem inherits Rectangle {
     property <string> status: root.friend.presence == "dnd" ? I18n.t("Do Not Disturb", "Не беспокоить") : root.friend.presence == "idle" ? I18n.t("Idle", "Не активен") : root.friend.presence == "online" || root.friend.presence == "mobile" ? I18n.t("Online", "В сети") : I18n.t("Offline", "Не в сети");
     property <brush> surface: pointer.has-hover ? Theme.hover : Theme.chat;
     property <length> hover-shift: Popup.hover-shift(pointer.has-hover);
-    animate hover-shift { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out; }
+    animate hover-shift { duration: pointer.has-hover ? Popup.nudge-enter : Popup.nudge-exit; easing: ease-out; }
     height: 62px; border-radius: 8px;
     background: pointer.has-hover ? Theme.hover : transparent;
     accessible-role: button;

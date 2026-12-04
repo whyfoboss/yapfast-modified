@@ -910,12 +910,24 @@ pub(super) fn profile_data_with_role_colors(
             profile
                 .connections
                 .iter()
-                .map(|connection| ProfileConnectionRow {
-                    kind: connection.kind.as_str().into(),
-                    name: connection.name.as_str().into(),
-                    url: connection.url.as_deref().unwrap_or_default().into(),
-                    since: connection.since.as_deref().unwrap_or_default().into(),
-                    verified: connection.verified,
+                .map(|connection| {
+                    let (service_kind, service_label) = connection_service(&connection.kind);
+                    let since = connection.since.as_deref().unwrap_or_default();
+                    let tip = if since.is_empty() {
+                        service_label.clone()
+                    } else {
+                        format!("{service_label} · {since}")
+                    };
+                    ProfileConnectionRow {
+                        kind: connection.kind.as_str().into(),
+                        service_kind,
+                        service_label: service_label.into(),
+                        tip: tip.into(),
+                        name: connection.name.as_str().into(),
+                        url: connection.url.as_deref().unwrap_or_default().into(),
+                        since: since.into(),
+                        verified: connection.verified,
+                    }
                 })
                 .collect::<Vec<_>>(),
         )),
@@ -1105,4 +1117,50 @@ pub(super) fn role_color(rgb: Option<u32>) -> slint::Color {
     rgb.map_or_else(slint::Color::default, |rgb| {
         slint::Color::from_rgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
     })
+}
+
+/// Maps a Discord connected-account `type` to a compact icon id for Slint and a
+/// display label for tooltips and accessibility.
+pub(super) fn connection_service(kind: &str) -> (i32, String) {
+    let lower = kind.trim().to_ascii_lowercase();
+    let known = match lower.as_str() {
+        "steam" => Some((1, "Steam")),
+        "spotify" => Some((2, "Spotify")),
+        "youtube" => Some((3, "YouTube")),
+        "twitch" => Some((4, "Twitch")),
+        "github" => Some((5, "GitHub")),
+        "twitter" | "x" => Some((6, "X")),
+        "reddit" => Some((7, "Reddit")),
+        "tiktok" => Some((8, "TikTok")),
+        "instagram" => Some((9, "Instagram")),
+        "facebook" => Some((10, "Facebook")),
+        "xbox" => Some((11, "Xbox")),
+        "playstation" => Some((12, "PlayStation")),
+        "battlenet" => Some((13, "Battle.net")),
+        "epicgames" => Some((14, "Epic Games")),
+        "riotgames" => Some((15, "Riot Games")),
+        "leagueoflegends" => Some((16, "League of Legends")),
+        "soundcloud" => Some((17, "SoundCloud")),
+        "bluesky" => Some((18, "Bluesky")),
+        "roblox" => Some((19, "Roblox")),
+        "bungie" => Some((20, "Bungie")),
+        "crunchyroll" => Some((21, "Crunchyroll")),
+        "paypal" => Some((22, "PayPal")),
+        "ebay" => Some((23, "eBay")),
+        "domain" => Some((24, super::i18n::tr("Website", "Сайт"))),
+        _ => None,
+    };
+    if let Some((code, label)) = known {
+        return (code, label.to_owned());
+    }
+    let fallback = if lower.is_empty() {
+        super::i18n::tr("Link", "Ссылка").to_owned()
+    } else {
+        let mut chars = lower.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => lower,
+        }
+    };
+    (0, fallback)
 }

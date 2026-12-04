@@ -882,12 +882,22 @@ fn keep_lists(old: &ServerSettingsPrompt, new: &mut ServerSettingsPrompt) {
     keep!(rows);
     keep!(engagement.system_channels);
     keep!(engagement.afk_channels);
-    keep!(roles.rows);
+    new.roles.rows = same_rows(&old.roles.rows, new.roles.rows.clone(), |row| {
+        row.id.clone()
+    });
     keep!(roles.bright);
     keep!(roles.dark);
-    keep!(roles.permissions);
-    keep!(roles.members);
-    keep!(roles.candidates);
+    new.roles.permissions = same_rows(
+        &old.roles.permissions,
+        new.roles.permissions.clone(),
+        |row| (row.heading, row.bit, row.title.clone()),
+    );
+    new.roles.members = same_rows(&old.roles.members, new.roles.members.clone(), |row| {
+        row.id.clone()
+    });
+    new.roles.candidates = same_rows(&old.roles.candidates, new.roles.candidates.clone(), |row| {
+        row.id.clone()
+    });
     keep!(safety.verification_options);
     keep!(safety.filter_options);
     keep!(bans.rows);
@@ -911,30 +921,6 @@ fn keep_lists(old: &ServerSettingsPrompt, new: &mut ServerSettingsPrompt) {
         }
     }
     keep!(stickers.cards);
-}
-
-/// Keeps a list showing the same rows, by `key`, in the same order, and
-/// changes in place those that differ: Members' and Invites' times follow
-/// the clock, and a new list on every refresh would make every row again.
-fn same_rows<T: Clone + PartialEq + 'static, K: PartialEq>(
-    old: &ModelRc<T>,
-    new: ModelRc<T>,
-    key: impl Fn(&T) -> K,
-) -> ModelRc<T> {
-    let same = old.row_count() == new.row_count()
-        && old
-            .iter()
-            .zip(new.iter())
-            .all(|(old, new)| key(&old) == key(&new));
-    if !same {
-        return new;
-    }
-    for (index, row) in new.iter().enumerate() {
-        if old.row_data(index).as_ref() != Some(&row) {
-            old.set_row_data(index, row);
-        }
-    }
-    old.clone()
 }
 
 /// Discord's colours for the verification levels and content filters.

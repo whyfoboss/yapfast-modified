@@ -61,10 +61,9 @@ export component ActionButton inherits Rectangle {
         animate width { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
     }
     content := HorizontalLayout {
-        x: Popup.hover-shift(root.enabled && pointer.has-hover) * 0.35;
         y: Popup.hover-lift(root.enabled && pointer.has-hover) * 0.6;
         width: parent.width; height: parent.height;
-        animate x, y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+        animate y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
         padding-left: root.small ? (root.compact-btn ? 8px : 10px) : (root.pill-btn ? 18px : root.compact-btn ? 12px : 16px);
         padding-right: self.padding-left;
         spacing: 8px; alignment: center;
@@ -120,8 +119,10 @@ export component IconButton inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <bool> enabled: true;
+    in property <bool> context-menu-enabled;
     /// A state worth warning about, such as a muted microphone: drawn in red.
     in property <bool> alert;
+    in property <bool> borderless: false;
     in property <bool> danger;
     in property <bool> emphasis;
     in property <length> size: 32px;
@@ -142,19 +143,19 @@ export component IconButton inherits Rectangle {
     accessible-action-default => { if root.enabled { root.clicked(); } }
     forward-focus: focus;
     face := Rectangle {
-        x: (parent.width - self.width) / 2 + Popup.hover-shift(root.enabled && pointer.has-hover) * 0.35;
+        x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2 + Popup.hover-lift(root.enabled && pointer.has-hover);
         width: root.size; height: root.size;
         transform-scale: Popup.hover-scale(root.enabled && pointer.has-hover);
-        animate x, y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+        animate y { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
         animate transform-scale { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: AnimConfig.hover-style == 5 ? ease-out-back : AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo; }
         border-radius: ThemeStyle.button-style == 2 ? self.width / 2 : root.radius;
         background: !root.enabled ? root.fill
             : root.emphasis ? (pointer.has-hover ? Theme.accent-hover : Theme.accent)
-            : root.danger && pointer.has-hover ? Theme.danger.with-alpha(0.16)
+            : root.danger && pointer.has-hover ? Theme.alert-red.with-alpha(0.22)
             : pointer.has-hover ? root.fill.mix(Theme.overlay, 0.9) : root.fill;
         animate background { duration: Theme.quick; }
-        border-width: FocusRing.keyboard && focus.has-focus ? 2px : (ThemeStyle.button-style == 3 && root.fill != transparent) ? 1px : 0px;
+        border-width: FocusRing.keyboard && focus.has-focus ? 2px : (ThemeStyle.button-style == 3 && root.fill != transparent && !root.alert && !(root.danger && pointer.has-hover) && !root.borderless) ? 1px : 0px;
         border-color: FocusRing.keyboard && focus.has-focus ? Theme.accent : Theme.outline;
         if Popup.hover-accent-sweep(true): Rectangle {
             x: (parent.width - self.width) / 2; y: parent.height - 2px; height: 2px;
@@ -169,22 +170,28 @@ export component IconButton inherits Rectangle {
             transform-rotation: Popup.hover-spin(root.enabled && pointer.has-hover, root.hover-spin);
             animate transform-scale, transform-rotation { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
             colorize: !root.enabled ? Theme.faint : root.emphasis ? Theme.on-accent
-                : root.alert || (root.danger && pointer.has-hover) ? Theme.danger
+                : root.alert || (root.danger && pointer.has-hover) ? Theme.alert-red
                 : pointer.has-hover ? Theme.text : root.tint;
         }
     }
     focus := FocusScope {
-        enabled: root.enabled;
+        enabled: root.enabled || root.context-menu-enabled;
+        focus-on-click: root.context-menu-enabled;
         key-pressed(event) => {
-            if !FocusRing.suppress-activate && (event.text == "\n" || event.text == " ") {
+            if root.context-menu-enabled && (event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift)) {
+                Tip.text = "";
+                root.right-clicked(face.absolute-position.x, face.absolute-position.y);
+                return accept;
+            }
+            if root.enabled && !FocusRing.suppress-activate && (event.text == "\n" || event.text == " ") {
                 root.clicked(); return accept;
             }
             return reject;
         }
         pointer := TouchArea {
-            enabled: root.enabled;
+            enabled: root.enabled || root.context-menu-enabled;
             mouse-cursor: MouseCursor.pointer;
-            clicked => { Tip.text = ""; root.clicked(); }
+            clicked => { if root.enabled { Tip.text = ""; root.clicked(); } }
             pointer-event(event) => {
                 if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                     Tip.text = "";
@@ -205,62 +212,133 @@ export component IconButton inherits Rectangle {
     }
 }
 
-// A toggle with a caret beside it that opens its device menu. The pair shares one
-// hover ground, so the caret reads as part of the control it configures.
+// Discord-style split audio control: main mute/deafen toggle + dropdown caret
+// for quick input/output device switching (right-click also opens the menu).
 export component DeviceToggle inherits Rectangle {
     in property <image> icon;
     in property <string> label;
-    in property <string> menu-label;
+    in property <string> menu-label: I18n.t("Select device", "Выбрать устройство");
     in property <bool> alert;
-    in property <bool> enabled: true;
     in property <bool> open;
-    in property <length> glyph: 20px;
+    in property <bool> enabled: true;
     in property <color> tint: Theme.secondary;
-    out property <bool> hovered: toggle.hovered || caret.has-hover;
+    in property <length> size: 32px;
+    in property <length> glyph: 19px;
+    in property <length> radius: max(6px, min(8px, ThemeStyle.button-radius));
+    in property <int> tip-side: 0;
+    in property <bool> pill: false;
+    out property <bool> hovered: main-touch.has-hover || caret-touch.has-hover;
     callback clicked;
     callback menu;
-    width: 52px; min-height: 32px;
-    // The ground is the visible pair only, centred in the row like IconButton's face.
-    Rectangle {
-        y: (parent.height - self.height) / 2; height: 32px;
-        border-radius: 4px;
-        // Only the open pair keeps a fill; each half lights itself when hovered.
-        background: root.open ? Theme.overlay.with-alpha(0.12) : transparent;
+
+    property <length> main-w: root.pill ? 28px : 26px;
+    property <length> caret-w: root.pill ? 16px : 15px;
+    property <color> base-fill: root.open ? Theme.overlay.with-alpha(0.12)
+        : root.alert ? Theme.alert-red.with-alpha(0.22) : transparent;
+
+    width: self.main-w + self.caret-w;
+    horizontal-stretch: 0;
+    min-height: root.size;
+    background: transparent;
+
+    capsule := Rectangle {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width;
+        height: root.size;
+        border-radius: root.pill ? self.height / 2 : root.radius;
+        background: root.base-fill;
         animate background { duration: Theme.quick; }
-    }
-    HorizontalLayout {
-        toggle := IconButton {
-            icon: root.icon; label: root.label; alert: root.alert; enabled: root.enabled; radius: 4px;
-            glyph: root.glyph; tint: root.tint;
-            clicked => { root.clicked(); }
+        clip: true;
+
+        // Left zone: primary mute / deafen toggle
+        main-zone := Rectangle {
+            x: 0px; y: 0px; width: root.main-w; height: parent.height;
+            background: main-touch.has-hover && root.enabled
+                ? (root.alert ? Theme.alert-red.with-alpha(0.16) : Theme.overlay.with-alpha(0.08))
+                : transparent;
+            animate background { duration: Theme.quick; }
+            border-width: main-focus.has-focus && FocusRing.keyboard ? 2px : 0px;
+            border-color: Theme.accent;
+            border-radius: capsule.border-radius;
+            accessible-role: button;
+            accessible-label: root.label;
+            accessible-enabled: root.enabled;
+            accessible-action-default => { if root.enabled { root.clicked(); } }
+            forward-focus: main-focus;
+
+            Image {
+                source: root.icon; width: root.glyph; height: root.glyph;
+                image-fit: contain;
+                colorize: !root.enabled ? Theme.faint : root.alert ? Theme.alert-red : (main-touch.has-hover ? Theme.text : root.tint);
+                transform-scale: Popup.hover-scale(main-touch.has-hover && root.enabled);
+                animate transform-scale { duration: main-touch.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+            }
+            main-focus := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift) {
+                        Tip.text = "";
+                        root.menu();
+                        return accept;
+                    }
+                    if root.enabled && !FocusRing.suppress-activate && (event.text == "\n" || event.text == " ") {
+                        root.clicked(); return accept;
+                    }
+                    return reject;
+                }
+                main-touch := TouchArea {
+                    mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+                    clicked => { if root.enabled { Tip.text = ""; root.clicked(); } }
+                    pointer-event(event) => {
+                        if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                            Tip.text = "";
+                            root.menu();
+                        }
+                    }
+                    changed has-hover => {
+                        if self.has-hover && root.label != "" {
+                            Tip.text = root.label;
+                            Tip.side = root.tip-side;
+                            Tip.x = main-zone.absolute-position.x + main-zone.width / 2;
+                            Tip.y = root.tip-side == 2 ? main-zone.absolute-position.y + main-zone.height : main-zone.absolute-position.y;
+                        } else if Tip.text == root.label {
+                            Tip.text = "";
+                        }
+                    }
+                }
+            }
         }
-        Rectangle {
-            width: 20px;
+
+        // Subtle split divider visible on hover, alert, or open menu
+        if root.hovered || root.alert || root.open: Rectangle {
+            x: root.main-w; y: (parent.height - 16px) / 2;
+            width: 1px; height: 16px;
+            background: root.alert ? Theme.alert-red.with-alpha(0.32) : Theme.overlay.with-alpha(0.14);
+        }
+
+        // Right zone: Discord-style dropdown caret for device selection
+        caret-zone := Rectangle {
+            x: root.main-w; y: 0px; width: root.caret-w; height: parent.height;
+            background: caret-touch.has-hover || root.open
+                ? (root.alert ? Theme.alert-red.with-alpha(0.18) : Theme.overlay.with-alpha(0.10))
+                : transparent;
+            animate background { duration: Theme.quick; }
+            border-width: caret-focus.has-focus && FocusRing.keyboard ? 2px : 0px;
+            border-color: Theme.accent;
+            border-radius: capsule.border-radius;
             accessible-role: button;
             accessible-label: root.menu-label;
             accessible-action-default => { root.menu(); }
-            Rectangle {
-                x: Popup.hover-shift(root.enabled && caret.has-hover) * 0.25;
-                y: (parent.height - self.height) / 2 + Popup.hover-lift(root.enabled && caret.has-hover);
-                width: 20px; height: 32px; border-radius: 4px;
-                transform-scale: Popup.hover-scale(root.enabled && caret.has-hover);
-                background: caret.has-hover ? Theme.overlay.with-alpha(0.1) : transparent;
-                animate background { duration: Theme.quick; }
-                animate x, y { duration: caret.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
-                animate transform-scale { duration: caret.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: AnimConfig.hover-style == 5 ? ease-out-back : ease-out-expo; }
-                border-width: FocusRing.keyboard && caret-focus.has-focus ? 2px : 0px;
-                border-color: Theme.accent;
-                if Popup.hover-accent-sweep(true): Rectangle {
-                    x: (parent.width - self.width) / 2; y: parent.height - 2px; height: 2px;
-                    width: Popup.hover-accent-sweep(root.enabled && caret.has-hover) ? 14px : 0px;
-                    border-radius: 1px; background: Theme.accent;
-                    animate width { duration: caret.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
-                }
-                Image {
-                    source: @image-url("icons/chevron-down.svg"); width: 16px; height: 16px;
-                    colorize: caret.has-hover || root.open ? Theme.text : ThemeStyle.accent-headings ? Theme.link : Theme.secondary;
-                    transform-rotation: root.open ? 180deg : Popup.hover-spin(root.enabled && caret.has-hover, 14deg);
-                    animate transform-rotation { duration: Theme.quick; }
+            forward-focus: caret-focus;
+
+            Image {
+                source: @image-url("icons/chevron-down.svg");
+                width: 11px; height: 11px; image-fit: contain;
+                colorize: root.alert ? Theme.alert-red : (caret-touch.has-hover || root.open ? Theme.text : root.tint);
+                transform-rotation: root.open ? 180deg : 0deg;
+                animate transform-rotation {
+                    duration: Looks.better-animations && Looks.moving ? 160ms : 0ms;
+                    easing: ease-out-quart;
                 }
             }
             caret-focus := FocusScope {
@@ -270,15 +348,21 @@ export component DeviceToggle inherits Rectangle {
                     }
                     return reject;
                 }
-                caret := TouchArea {
+                caret-touch := TouchArea {
                     mouse-cursor: MouseCursor.pointer;
                     clicked => { Tip.text = ""; root.menu(); }
+                    pointer-event(event) => {
+                        if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                            Tip.text = "";
+                            root.menu();
+                        }
+                    }
                     changed has-hover => {
-                        if self.has-hover && !root.open {
+                        if self.has-hover && root.menu-label != "" {
                             Tip.text = root.menu-label;
-                            Tip.side = 0;
-                            Tip.x = self.absolute-position.x + self.width / 2;
-                            Tip.y = self.absolute-position.y + (self.height - 32px) / 2;
+                            Tip.side = root.tip-side;
+                            Tip.x = caret-zone.absolute-position.x + caret-zone.width / 2;
+                            Tip.y = root.tip-side == 2 ? caret-zone.absolute-position.y + caret-zone.height : caret-zone.absolute-position.y;
                         } else if Tip.text == root.menu-label {
                             Tip.text = "";
                         }
@@ -288,7 +372,6 @@ export component DeviceToggle inherits Rectangle {
         }
     }
 }
-
 // What the account wears from Discord's shop, for the account card and its
 // settings page, which show it without passing it down through each.
 export global AccountLook {
@@ -324,8 +407,13 @@ export global Motion {
     in property <bool> surface-paused: false;
 }
 
+// Vertical bounds for pictures inside a scrolling list, in window coordinates.
+export struct PictureViewport { limited: bool, top: length, bottom: length }
+
 // A picture, or an animation's frames in turn while it shows.
 export component Picture inherits Image {
+    in property <PictureViewport> animation-viewport;
+    in property <bool> animate-picture: true;
     in property <image> still;
     in property <[image]> frames;
     in property <[int]> delays;
@@ -350,8 +438,13 @@ export component Picture inherits Image {
         }
     }
     source: root.frames.length > 1 ? root.frames[root.frame] : root.still;
+    // Delegates can stay alive just outside the clip of a scroll view.
     Timer {
-        running: root.frames.length > 1 && Motion.playing && !root.held;
+        running: root.frames.length > 1 && Motion.playing && !Motion.surface-paused && !root.held
+            && root.animate-picture && root.visible && root.opacity > 0 && root.width > 0px && root.height > 0px
+            && (!root.animation-viewport.limited
+                || (root.absolute-position.y < root.animation-viewport.bottom
+                    && root.absolute-position.y + root.height > root.animation-viewport.top));
         interval: max(AnimConfig.picture-min-delay-ms, root.delays[root.frame]) * 1ms;
         triggered => {
             if root.frame + 1 < root.frames.length {
@@ -443,7 +536,10 @@ export component Avatar inherits Rectangle {
     in property <length> size: 40px;
     /// A corner radius for a rounded square; negative follows `ThemeStyle.avatar-radius-ratio`.
     in property <length> corner: -1px;
-    property <length> shape: root.corner >= 0px ? root.corner : root.size * ThemeStyle.avatar-radius-ratio;
+    property <bool> has-decoration: root.decoration-url != "";
+    property <length> shape: root.corner >= 0px ? root.corner
+        : root.has-decoration ? root.size / 2
+        : root.size * ThemeStyle.avatar-radius-ratio;
     /// Corners that differ from `corner`, as Discord's folder previews have a
     /// large outer corner and small others; negative follows `corner`.
     in property <length> corner-tl: -1px;
@@ -505,7 +601,9 @@ export component Avatar inherits Rectangle {
     }
     if root.speaking: Rectangle {
         x: -3px; y: -3px; width: root.size + 6px; height: root.size + 6px;
-        border-radius: root.corner >= 0px ? root.shape + 3px : (self.width * ThemeStyle.avatar-radius-ratio);
+        border-radius: root.corner >= 0px ? root.shape + 3px
+            : root.has-decoration ? self.width / 2
+            : (self.width * ThemeStyle.avatar-radius-ratio);
         border-width: 2px; border-color: Theme.live;
     }
 }
@@ -617,6 +715,7 @@ export component StyledName inherits Rectangle {
     in property <[NameStyleRow]> styles;
     in property <length> font-size: 16px;
     in property <int> font-weight: 500;
+    in property <length> letter-spacing: 0px;
     in property <color> ink: Theme.text;
     in property <TextOverflow> overflow: TextOverflow.elide;
     property <NameStyleRow> style: root.styles[Theme.dark ? 0 : 1];
@@ -631,6 +730,7 @@ export component StyledName inherits Rectangle {
     min-width: 0px;
     sizer := Text {
         text: root.text; font-size: root.font-size; font-family: root.family; font-weight: root.weight;
+        letter-spacing: root.family == "" ? root.letter-spacing : 0px;
         overflow: root.overflow; color: transparent; width: 100%; height: 100%;
         horizontal-alignment: left; vertical-alignment: center;
     }
@@ -638,6 +738,7 @@ export component StyledName inherits Rectangle {
     // name too long to show whole, as letters of their own don't elide.
     if root.effect == 0 || root.effect == 1 || root.style.count == 0 || (root.effect == 8 && !root.gummy-fits): Text {
         text: root.text; font-size: root.font-size; font-family: root.family; font-weight: root.weight;
+        letter-spacing: root.family == "" ? root.letter-spacing : 0px;
         overflow: root.overflow; width: 100%; height: 100%; vertical-alignment: center;
         color: root.effect == 0 || root.style.count == 0 ? root.ink : root.style.colors[0];
     }
@@ -750,7 +851,8 @@ export component ProfileEffect inherits Rectangle {
     in property <bool> loops;
     property <int> time;
     property <bool> finished: !root.loops && root.time > root.end;
-    property <bool> playing: root.play && Motion.playing && !root.finished;
+    property <bool> playing: root.play && Motion.playing && !Motion.surface-paused && !root.finished
+        && root.visible && root.opacity > 0 && root.width > 0px && root.height > 0px;
     property <image> still: root.still-url != "" ? PictureStore.picture(root.still-url, PictureStore.revision) : @image-url("");
     changed play => { root.time = 0; }
     clip: true;
@@ -777,6 +879,7 @@ export component StatusText inherits HorizontalLayout {
     in property <color> color: Theme.muted;
     in property <length> font-size: 13px;
     in property <int> font-weight: 400;
+    in property <length> letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
     in property <TextWrap> wrap: no-wrap;
     in property <bool> selectable: false;
     /// What they're doing, as a small icon before the words: 1 a controller,
@@ -819,6 +922,7 @@ export component StatusText inherits HorizontalLayout {
     }
     if root.text != "" && !root.selectable: Text {
         text: root.text; color: root.color; font-size: root.font-size; font-weight: root.font-weight;
+        letter-spacing: root.letter-spacing;
         wrap: root.wrap; overflow: elide; horizontal-stretch: 1;
     }
     if root.text != "" && root.selectable: TextInput {
@@ -899,12 +1003,12 @@ export component SmoothCaret inherits Rectangle {
 
     Timer {
         interval: 380ms;
-        running: root.active && Looks.moving && !Motion.surface-paused && root.typing;
+        running: root.visible && root.active && Looks.moving && !Motion.surface-paused && root.typing;
         triggered => { root.typing = false; }
     }
     Timer {
         interval: 525ms;
-        running: root.active && Looks.moving && !Motion.surface-paused && !root.typing;
+        running: root.visible && root.active && Looks.moving && !Motion.surface-paused && !root.typing;
         triggered => { root.blink-on = !root.blink-on; }
     }
 
@@ -1049,6 +1153,8 @@ export component CallButton inherits VerticalLayout {
     /// Said under the button, so its meaning doesn't rest on the icon.
     in property <string> label;
     in property <color> fill;
+    in property <color> hover-fill: root.fill.darker(0.15);
+    in property <color> ink: Theme.on-danger;
     in property <bool> enabled: true;
     callback clicked;
     spacing: 6px;
@@ -1057,10 +1163,10 @@ export component CallButton inherits VerticalLayout {
         alignment: center;
         Rectangle {
             width: 64px; height: 48px; border-radius: 24px;
-            background: touch.has-hover ? root.fill.darker(0.15) : root.fill;
+            background: touch.has-hover ? root.hover-fill : root.fill;
             accessible-role: button; accessible-label: root.label; accessible-enabled: root.enabled;
             accessible-action-default => { if root.enabled { root.clicked(); } }
-            Image { source: root.icon; width: 22px; height: 22px; colorize: Theme.on-danger; }
+            Image { source: root.icon; width: 22px; height: 22px; colorize: root.ink; }
             touch := TouchArea { enabled: root.enabled; mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
         }
     }
@@ -1080,7 +1186,7 @@ export component Skeleton inherits Rectangle {
     accessible-label: I18n.t("Loading", "Загрузка");
     Rectangle {
         width: max(120px, parent.width * 0.5); height: parent.height;
-        x: Motion.playing ? Math.mod(animation-tick() / 1ms, 1500) / 1500 * (parent.width + self.width) - self.width : -self.width;
+        x: root.visible && Motion.playing && !Motion.surface-paused ? Math.mod(animation-tick() / 1ms, 1500) / 1500 * (parent.width + self.width) - self.width : -self.width;
         background: @linear-gradient(90deg, Theme.shimmer.with-alpha(0) 0%, Theme.shimmer 50%, Theme.shimmer.with-alpha(0) 100%);
     }
 }
@@ -1172,10 +1278,9 @@ export component MenuItem inherits Rectangle {
         animate height { duration: root.highlighted ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
     }
     HorizontalLayout {
-        x: Popup.hover-shift(root.highlighted && !root.disabled);
         y: Popup.hover-lift(root.highlighted && !root.disabled) * 0.5;
         width: parent.width; height: parent.height;
-        animate x, y { duration: root.highlighted ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
+        animate y { duration: root.highlighted ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-expo; }
         padding-left: 8px; padding-right: 8px; spacing: 8px;
         opacity: root.disabled ? 0.45 : 1;
         if !root.plain || root.current || root.icon.width > 0: Image {
@@ -1187,16 +1292,24 @@ export component MenuItem inherits Rectangle {
             animate transform-scale, transform-rotation { duration: root.highlighted ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
             colorize: root.current ? Theme.accent : root.danger ? (root.highlighted ? Theme.on-danger : Theme.danger-text) : root.highlighted ? Theme.text : Theme.secondary;
         }
-        VerticalLayout {
-            opacity: Popup.chunk-opacity(root.text-phase);
-            alignment: center; horizontal-stretch: 1;
-            Text {
-                text: root.text; color: root.danger ? (root.highlighted ? Theme.on-danger : Theme.danger-text) : Theme.text;
-                font-size: 14px; font-weight: root.current ? 700 : 500;
-                overflow: elide;
-            }
-            if root.subtitle != "": Text {
-                text: root.subtitle; color: Theme.muted; font-size: 12px; overflow: elide;
+        Rectangle {
+            horizontal-stretch: 1; clip: true;
+            property <length> text-shift: Popup.hover-shift(root.highlighted && !root.disabled);
+            animate text-shift { duration: root.highlighted ? Popup.nudge-enter : Popup.nudge-exit; easing: ease-out-expo; }
+            VerticalLayout {
+                x: parent.text-shift;
+                width: max(0px, parent.width - parent.text-shift);
+                height: parent.height;
+                opacity: Popup.chunk-opacity(root.text-phase);
+                alignment: center;
+                Text {
+                    text: root.text; color: root.danger ? (root.highlighted ? Theme.on-danger : Theme.danger-text) : Theme.text;
+                    font-size: 14px; font-weight: root.current ? 700 : 500;
+                    overflow: elide;
+                }
+                if root.subtitle != "": Text {
+                    text: root.subtitle; color: Theme.muted; font-size: 12px; overflow: elide;
+                }
             }
         }
         if root.checkbox: VerticalLayout {

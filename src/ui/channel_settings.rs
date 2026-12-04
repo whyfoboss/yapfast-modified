@@ -147,8 +147,10 @@ impl Adapter {
         } else {
             old.rows.clone()
         };
-        prompt.overwrites = same_list(&old.overwrites, prompt.overwrites);
-        prompt.permissions = same_list(&old.permissions, prompt.permissions);
+        prompt.overwrites = same_rows(&old.overwrites, prompt.overwrites, |row| row.id.clone());
+        prompt.permissions = same_rows(&old.permissions, prompt.permissions, |row| {
+            (row.heading, row.bit, row.title.clone())
+        });
         prompt.roles_to_add = same_list(&old.roles_to_add, prompt.roles_to_add);
         prompt.members_found = same_list(&old.members_found, prompt.members_found);
         window.set_channel_settings_prompt(prompt);

@@ -17,6 +17,8 @@ use crate::{
     voice::{self, JoinSound, Phase},
 };
 
+#[cfg(feature = "discord")]
+pub mod account_settings;
 mod activity_panel;
 mod arrange;
 mod aside;
@@ -68,7 +70,7 @@ pub use forum::{ForumInfo, ForumPost, ForumPosts, ForumView};
 pub use gifs::{AskedPicture, GifPicker, GifPicture, GifView};
 pub use gift::GiftDialog;
 pub use interactions::{InteractionModal, Interactions, ModalField, SelectChoice, SelectMenu};
-pub use join::JoinDialog;
+pub use join::{JoinDialog, VerificationDialog};
 pub use members::{BAN_HISTORY, RoleChoice, TIMEOUT_TIMES};
 #[cfg(all(feature = "discord", any(test, feature = "test-fixtures")))]
 pub use members::{member_server, with_clubs};
@@ -284,6 +286,16 @@ pub struct PeekPreview {
     pub messages: Vec<ChatMessage>,
 }
 
+/// Active hover preview of a live Go Live stream in the voice channel list.
+#[derive(Clone, Debug, Default)]
+pub struct StreamPreview {
+    pub room: String,
+    pub user: String,
+    pub loading: bool,
+    pub unavailable: bool,
+    pub picture: Option<Arc<Picture>>,
+}
+
 /// Bounded LRU cache capacity for Alt-hover channel peeks.
 pub const PEEK_CACHE_CAP: usize = 8;
 
@@ -473,6 +485,15 @@ struct ForwardSent {
     notes_unsent: Vec<(String, String)>,
 }
 
+/// A standalone picture shown in [`Viewer`] (not tied to a chat message
+/// attachment, e.g. a full-resolution profile avatar).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StandaloneViewer {
+    pub url: String,
+    pub name: String,
+    pub preview: Option<Arc<Picture>>,
+}
+
 /// An image attachment shown large, and the message's other images to step to.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Viewer {
@@ -483,6 +504,9 @@ pub struct Viewer {
     /// Images at viewing size by attachment: `None` while one downloads,
     /// else the image or why it can't show.
     pub pictures: HashMap<usize, Option<Result<Arc<Picture>, &'static str>>>,
+    /// Present when viewing a standalone image (such as a profile avatar)
+    /// instead of a chat message attachment.
+    pub standalone: Option<StandaloneViewer>,
 }
 
 /// A person's profile card: beside the member list, or large over the window.
@@ -588,6 +612,8 @@ pub struct AppState {
     pub invite: Option<InviteDialog>,
     /// Join a Server, while it's open.
     pub join: Option<JoinDialog>,
+    /// Membership verification (rules screening / application) dialog.
+    pub verification: Option<VerificationDialog>,
     /// The application a clicked authorization link opened, while its
     /// dialog is open.
     pub oauth: Option<OAuthDialog>,
@@ -711,6 +737,8 @@ pub struct AppState {
     /// The account's Discord username, shown in place of its status while
     /// the pointer is on the account card.
     pub account_username: Option<String>,
+    #[cfg(feature = "discord")]
+    pub account_settings: account_settings::AccountSettings,
     pub account_avatar: Option<String>,
     /// The decoration around the account's avatar and its nameplate, which
     /// the account card at the bottom of the sidebar shows; Discord's.
@@ -784,6 +812,8 @@ pub struct AppState {
     pub locked_roles: Vec<String>,
     /// Active Alt-hover read-only preview of a channel in the sidebar.
     pub peek: Option<PeekPreview>,
+    /// Active hover preview of a live Go Live stream in the voice channel list.
+    pub stream_preview: Option<StreamPreview>,
     /// A page of earlier history is on its way.
     pub loading_history: bool,
     /// The selected room's first message is loaded, so there's no earlier
@@ -1803,6 +1833,8 @@ pub enum Relation {
 }
 
 pub enum Action {
+    #[cfg(feature = "discord")]
+    AccountSettings(account_settings::AccountSettingsAction),
     UseButton {
         item: String,
         custom_id: String,
@@ -2032,6 +2064,8 @@ pub enum Action {
         item: String,
         index: usize,
     },
+    /// Show the currently open profile's avatar large in the image viewer.
+    ViewProfileAvatar,
     /// Play an item's video attachment where it shows, at most `width` by
     /// `height` pixels.
     PlayVideo {
@@ -2304,6 +2338,14 @@ pub enum Action {
     PeekChannel(String),
     /// Dismiss any active Alt-hover channel preview.
     ClosePeek,
+    /// Fetch or refresh the hover preview thumbnail of a live Go Live stream.
+    FetchStreamPreview {
+        room: String,
+        user: String,
+        version: u64,
+    },
+    /// Clear the active hover stream preview and cancel any in-flight fetch.
+    ClearStreamPreview,
     /// Open the picker that adds friends to the selected DM, look among
     /// them, choose a friend or unchoose them, add those chosen, or close it.
     OpenAddPeople,
@@ -2377,15 +2419,32 @@ pub enum Action {
     /// Open Join a Server; look up the invite in what was typed or pasted
     /// into it; open it for a clicked invite link, by its code; join by
     /// the invite it shows, or open the server for a member; open the
-    /// captcha Discord asked for again; open the server's form in the
-    /// browser; or close it.
+    /// official invite page in browser (captcha / fallback); or close it.
     OpenJoinServer,
     FindInvite(String),
     OpenInviteLink(String),
     JoinServer,
     OpenJoinCaptcha,
-    OpenJoinForm,
     CloseJoin,
+    /// Open, edit, submit, open in browser, or close a server's membership
+    /// verification (rules screening / application) form.
+    OpenVerificationForm(String),
+    ReloadVerificationForm,
+    SetVerificationTerms {
+        index: usize,
+        agreed: bool,
+    },
+    SetVerificationText {
+        index: usize,
+        text: String,
+    },
+    SetVerificationChoice {
+        index: usize,
+        choice: usize,
+    },
+    SubmitVerificationForm,
+    OpenVerificationInBrowser,
+    CloseVerificationForm,
     /// Open a clicked authorization link, by its query; pick the
     /// server it installs to, by its Discord id; authorize it; or
     /// close its dialog.
@@ -2621,6 +2680,10 @@ pub enum Action {
     UnmuteOnJoin,
     /// Deafen as a call connects, as a preference asks; quietly too.
     DeafenOnJoin,
+    /// Deafen on join while remembering whether the mic should stay muted on undeafen.
+    DeafenOnJoinRemember {
+        muted_before: bool,
+    },
     /// Enable or disable the experimental Fake Deafen plugin, clearing active or pending state when disabled.
     SetFakeDeafenPlugin(bool),
     /// Toggle Fake Deafen based on the latest desired target rather than a stale voice snapshot.
@@ -2759,6 +2822,7 @@ pub struct Application {
     next_discord_generation: DiscordSessionGen,
     search_request: u64,
     peek_request: u64,
+    stream_preview_request: u64,
     peek_cache: std::collections::VecDeque<(String, u64, Vec<ChatMessage>)>,
     next_report_request: u64,
     feed_asks: activity_panel::FeedAsks,
@@ -2821,6 +2885,8 @@ pub struct Application {
     searched: HashSet<String>,
     /// A conversation to open once it's listed, such as a DM just started.
     pending_open: Option<String>,
+    /// The message to show once its unlisted thread opens.
+    pending_jump: Option<(String, String)>,
     /// A thread to show beside the selected channel once it's listed.
     pending_aside: Option<String>,
     /// A thread just started, whose first message, its draft, goes once
@@ -3430,7 +3496,15 @@ impl Application {
             .pending_open
             .take_if(|room| self.state.rooms.iter().any(|listed| &listed.id == room))
         {
-            effects.extend(self.dispatch(Action::Open(room.clone())));
+            if let Some((_, item)) = self
+                .pending_jump
+                .take()
+                .filter(|(target, _)| target == &room)
+            {
+                effects.extend(self.jump_in_room(room.clone(), item));
+            } else {
+                effects.extend(self.dispatch(Action::Open(room.clone())));
+            }
             if std::mem::take(&mut self.pending_call) {
                 effects.extend(self.dispatch(Action::RequestJoinVoice(room)));
             }
@@ -4148,6 +4222,7 @@ impl Application {
             Action::ViewImageInRoom { room, item, index } => {
                 self.view_image(Some(room), item, index)
             }
+            Action::ViewProfileAvatar => self.view_profile_avatar(),
             Action::PlayVideo {
                 item,
                 index,
@@ -4349,6 +4424,12 @@ impl Application {
             Action::SearchStartAt(position) => self.search_start_at(position),
             Action::PeekChannel(room) => self.peek_channel(room),
             Action::ClosePeek => self.close_peek(),
+            Action::FetchStreamPreview {
+                room,
+                user,
+                version,
+            } => self.fetch_stream_preview(room, user, version),
+            Action::ClearStreamPreview => self.clear_stream_preview(),
             Action::OpenAddPeople => self.open_add_people(),
             Action::AddPeopleQuery(query) => {
                 if let Some(picker) = &mut self.state.add_people {
@@ -4388,9 +4469,23 @@ impl Application {
             Action::OpenInviteLink(code) => self.open_invite_link(code),
             Action::JoinServer => self.join_server(),
             Action::OpenJoinCaptcha => self.open_join_captcha(),
-            Action::OpenJoinForm => self.open_join_form(),
             Action::CloseJoin => {
                 self.state.join = None;
+                vec![]
+            }
+            Action::OpenVerificationForm(server) => self.open_verification_form(server),
+            Action::ReloadVerificationForm => self.reload_verification_form(),
+            Action::SetVerificationTerms { index, agreed } => {
+                self.set_verification_terms(index, agreed)
+            }
+            Action::SetVerificationText { index, text } => self.set_verification_text(index, text),
+            Action::SetVerificationChoice { index, choice } => {
+                self.set_verification_choice(index, choice)
+            }
+            Action::SubmitVerificationForm => self.submit_verification_form(),
+            Action::OpenVerificationInBrowser => self.open_verification_in_browser(),
+            Action::CloseVerificationForm => {
+                self.state.verification = None;
                 vec![]
             }
             Action::OpenEventLink { guild, event } => self.open_event_link(guild, event),
@@ -4456,6 +4551,8 @@ impl Application {
                 vec![]
             }
             Action::SaveProfile => self.save_profile(),
+            #[cfg(feature = "discord")]
+            Action::AccountSettings(action) => self.account_settings_action(action),
             Action::UnlockNitro => self.unlock_nitro(),
             Action::CloseProfileEditor => {
                 self.state.profile_editor = None;
@@ -4806,6 +4903,9 @@ impl Application {
             Action::Voice(command) => self.voice_command(command),
             Action::UnmuteOnJoin => self.voice_command_quietly(voice::Command::Mute(false)),
             Action::DeafenOnJoin => self.voice_command_quietly(voice::Command::Deafen(true)),
+            Action::DeafenOnJoinRemember { muted_before } => {
+                self.voice_command_quietly(voice::Command::DeafenOnJoin { muted_before })
+            }
             Action::SetFakeDeafenPlugin(on) => self.set_fake_deafen_plugin(on),
             Action::ToggleFakeDeafen => self.toggle_fake_deafen(),
         }
@@ -4917,6 +5017,16 @@ impl Application {
                     && self.state.voice.error.is_none()
                 {
                     state.error = None;
+                } else if state.error.is_none()
+                    && state.active()
+                    && state.phase != Phase::Leaving
+                    && self.state.voice.error.is_some()
+                    && self.state.voice.error_id > state.error_id
+                {
+                    // Preserve active UI-reported notices (e.g. moderator mute/deafen alert)
+                    // until the UI timeout or DismissVoiceError clears them.
+                    state.error = self.state.voice.error.clone();
+                    state.error_id = self.state.voice.error_id;
                 }
                 let sounds = call_sounds(&self.state.voice, &state);
                 // Someone moved the call to another channel, as a bot does
@@ -5117,6 +5227,13 @@ impl Application {
                 request,
                 result,
             } => self.peek_history_came(room, request, result),
+            Event::StreamPreview {
+                room,
+                user,
+                request,
+                picture,
+                unavailable,
+            } => self.stream_preview_came(room, user, request, picture, unavailable),
             Event::GifCategories(result) => self.gif_categories_came(result),
             Event::Gifs { query, result } => self.gifs_came(query, result),
             Event::GifSuggestions { query, terms } => self.gif_suggestions_came(query, terms),
@@ -5184,8 +5301,13 @@ impl Application {
             }
             Event::InviteSent { result, .. } => self.invite_sent(result),
             Event::InviteResolved { code, result } => return self.invite_resolved(code, result),
-            Event::JoinCaptcha { code, page } => return self.join_captcha(code, page),
             Event::ServerJoined { code, result } => return self.server_joined(code, result),
+            Event::VerificationFormLoaded { guild, result } => {
+                return self.verification_form_loaded(guild, result);
+            }
+            Event::VerificationSubmitted { guild, result } => {
+                return self.verification_submitted(guild, result);
+            }
             Event::OAuthResolved { query, result } => return self.oauth_resolved(query, result),
             Event::OAuthAuthorized { query, result } => {
                 return self.oauth_authorized(query, result);
@@ -5215,6 +5337,16 @@ impl Application {
                 self.profile_picture_read(kind, path, result);
             }
             Event::ProfileSaved { server, result } => return self.profile_saved(server, result),
+            #[cfg(feature = "discord")]
+            Event::AccountEdited { id, result } => return self.account_edited(id, result),
+            #[cfg(feature = "discord")]
+            Event::AccountMfaRequired {
+                request,
+                id,
+                methods,
+            } => {
+                return self.account_mfa_required(request, id, methods);
+            }
             Event::MfaRequired { id, methods } => return self.mfa_required(id, methods),
             Event::MfaFinished { id, result } => return self.mfa_finished(id, result),
             Event::MfaTexted { id, result } => self.mfa_texted(id, result),

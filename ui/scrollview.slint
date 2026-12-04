@@ -13,7 +13,7 @@
 // that has `content-y`, `content-height`, `content-width`, `visible-height` and
 // `visible-width` lengths, so this ListView is virtualized as the std-widgets
 // one is.
-import { Theme, ThemeStyle } from "theme.slint";
+import { Theme, ThemeStyle, Tip } from "theme.slint";
 
 component ScrollBar inherits Rectangle {
     in-out property <bool> horizontal;
@@ -137,7 +137,7 @@ export component ScrollView {
     in property <ScrollBarPolicy> horizontal-scrollbar-policy <=> horizontal-bar.policy;
     in property <bool> mouse-drag-pan-enabled <=> flickable.mouse-drag-pan-enabled;
 
-    callback scrolled <=> flickable.flicked;
+    callback scrolled;
 
     min-height: 50px;
     min-width: 50px;
@@ -147,6 +147,17 @@ export component ScrollView {
     preferred-width: 100%;
 
     flickable := Flickable {
+        flicked => { root.scrolled(); }
+        changed content-y => {
+            if self.content-height > self.height {
+                Tip.viewport-scrolled();
+            }
+        }
+        changed content-x => {
+            if self.content-width > self.width {
+                Tip.viewport-scrolled();
+            }
+        }
         mouse-drag-pan-enabled: false;
         content-y <=> vertical-bar.value;
         content-x <=> horizontal-bar.value;
@@ -188,6 +199,8 @@ export component ScrollView {
 }
 
 export component ListView inherits ScrollView {
+    // For a virtualized row, Slint replaces this body with the repeater's scroll operation.
+    public function ensure-row-visible(row: int, behavior: ScrollBehavior) {}
     @children
     accessible-role: list;
     accessible-orientation: Orientation.vertical;

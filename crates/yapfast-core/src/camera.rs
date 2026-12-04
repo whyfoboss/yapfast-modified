@@ -1,7 +1,7 @@
 //! Cameras: listing them, and capturing one for a call or a Go Live stream.
 //! Linux and Windows capture with libwebrtc's capture module
 //! (`native/camera.cc`), through V4L2 and DirectShow, which converts each
-//! frame into the same two I420 buffers.
+//! frame into reusable I420 buffers on a worker, off the device callback.
 //!
 //! `YAPFAST_CAMERA_TEST_PATTERN=1` adds a camera that films moving colour bars,
 //! for tests and screenshots on machines without a camera, and
@@ -32,7 +32,7 @@ pub const FPS: u32 = 30;
 const TEST_PATTERN: &str = "test-pattern";
 const TEST_PATTERN_SIZE: (u32, u32) = (640, 360);
 
-/// What a camera's pictures go to, on the camera's own thread. The planes
+/// What a camera's pictures go to, on its frame worker. The planes
 /// last until it returns.
 pub type Sink = Box<dyn FnMut(&I420<'_>) + Send>;
 
@@ -135,12 +135,12 @@ mod native {
     }
 
     // SAFETY: the camera is only opened and closed through this handle, from
-    // whichever thread holds it; pictures arrive on the module's own thread.
+    // whichever thread holds it; the native sink owns the frame worker.
     unsafe impl Send for Camera {}
 
     extern "C" fn deliver(user: *mut c_void, picture: *const RawPicture) {
         // SAFETY: `user` is the camera's boxed sink, alive until the camera
-        // closes, which waits for its thread; the planes last for this call.
+        // closes, which joins its single frame worker; the planes last for this call.
         let sink = unsafe { &mut *user.cast::<Sink>() };
         if let Some(picture) = unsafe { picture.as_ref().and_then(|raw| I420::from_raw(raw)) } {
             sink(&picture);

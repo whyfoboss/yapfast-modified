@@ -577,7 +577,8 @@ fn take(shared: &Shared, progress: &Progress, control: Control) {
         | Control::Switch(_)
         | Control::Hear(_)
         | Control::IncludeAudioPid(_)
-        | Control::StreamPaused(_) => {}
+        | Control::StreamPaused(_)
+        | Control::HidePreview(_) => {}
     }
     shared.changed.notify_all();
 }

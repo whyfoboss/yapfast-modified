@@ -4,7 +4,7 @@ use chrono::Local;
 use slint::SharedString;
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "discord")]
-use yapfast_core::yapfast_discord::ready::PRIVATE;
+use yapfast_core::yapfast_discord::ready::{self, PRIVATE};
 use yapfast_core::{
     application::AppState,
     chat::{SearchUserBinding, SearchUserFilter},
@@ -187,6 +187,53 @@ pub(super) fn normalized_binding_token(token: &str, label: &str) -> String {
     raw.to_lowercase()
 }
 
+fn fallback_avatar(state: &AppState, guild: Option<&str>, uid: &str) -> Option<String> {
+    #[cfg(not(feature = "discord"))]
+    let cached_avatar = {
+        let _ = guild;
+        None
+    };
+    #[cfg(feature = "discord")]
+    let cached_avatar = state
+        .discord_names
+        .as_ref()
+        .map(|names| names.read().avatar(guild, uid));
+    #[cfg(feature = "discord")]
+    if cached_avatar
+        .as_ref()
+        .is_some_and(|url| *url != ready::avatar(uid, None))
+    {
+        return cached_avatar;
+    }
+    if let Some(avatar) = state
+        .friends
+        .iter()
+        .find(|f| f.id == uid)
+        .and_then(|f| f.avatar.clone())
+        .filter(|u| !u.is_empty())
+    {
+        return Some(avatar);
+    }
+    if let Some(avatar) = state
+        .voice
+        .participants
+        .iter()
+        .find(|p| p.id == uid || p.person == uid)
+        .and_then(|p| p.avatar.clone())
+        .filter(|u| !u.is_empty())
+    {
+        return Some(avatar);
+    }
+    state
+        .messages
+        .iter()
+        .rev()
+        .filter(|m| discord::sender_user(&m.sender) == Some(uid) || m.sender == uid)
+        .find_map(|m| m.avatar.as_ref().filter(|url| !url.is_empty()))
+        .cloned()
+        .or(cached_avatar)
+}
+
 fn resolve_discord_user(
     state: &AppState,
     guild: Option<&str>,
@@ -218,6 +265,7 @@ fn resolve_discord_user(
                 .discord_names
                 .as_ref()
                 .map(|names| names.read().avatar(guild, uid))
+                .filter(|u| !u.is_empty())
                 .or_else(|| state.account_avatar.clone()),
         );
         #[cfg(not(feature = "discord"))]
@@ -247,10 +295,15 @@ fn resolve_discord_user(
         .chain(&state.found_members)
         .find(|m| m.id == uid)
     {
+        let avatar = member
+            .avatar
+            .clone()
+            .filter(|u| !u.is_empty())
+            .or_else(|| fallback_avatar(state, guild, uid));
         return (
             member.name.clone(),
             member.username.clone(),
-            member.avatar.clone(),
+            avatar,
             member.color,
         );
     }
@@ -265,16 +318,27 @@ fn resolve_discord_user(
         let username = names.username(uid).map(str::to_owned);
         if display.is_some() || username.is_some() {
             let name = display.unwrap_or_else(|| username.clone().unwrap_or_default());
-            let avatar = Some(names.avatar(guild, uid));
+            drop(names);
+            let avatar = fallback_avatar(state, guild, uid);
             return (name, username, avatar, None);
         }
     }
 
     if let Some(friend) = state.friends.iter().find(|f| f.id == uid) {
-        return (friend.name.clone(), None, friend.avatar.clone(), None);
+        let avatar = friend
+            .avatar
+            .clone()
+            .filter(|u| !u.is_empty())
+            .or_else(|| fallback_avatar(state, guild, uid));
+        return (friend.name.clone(), None, avatar, None);
     }
 
-    (uid.to_owned(), None, None, None)
+    (
+        uid.to_owned(),
+        None,
+        fallback_avatar(state, guild, uid),
+        None,
+    )
 }
 
 fn collect_person_candidates(state: &AppState, filter_value: &str) -> Vec<UserCandidate> {
@@ -392,13 +456,18 @@ fn collect_person_candidates(state: &AppState, filter_value: &str) -> Vec<UserCa
                 {
                     username = names.read().username(&m.id).map(str::to_owned);
                 }
+                let avatar = m
+                    .avatar
+                    .clone()
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| fallback_avatar(state, Some(guild_id), &m.id));
                 push_unique(
                     &mut local,
                     &mut seen_ids,
                     m.id.clone(),
                     m.name.clone(),
                     username,
-                    m.avatar.clone(),
+                    avatar,
                     m.color,
                     false,
                 );
@@ -467,11 +536,57 @@ fn collect_person_candidates(state: &AppState, filter_value: &str) -> Vec<UserCa
                 .is_some_and(|un| un.to_lowercase().contains(&val_lower))
     };
 
+    let mut recent_rank: HashMap<&str, usize> = HashMap::new();
+    for msg in state.messages.iter().rev() {
+        let uid = discord::sender_user(&msg.sender)
+            .or_else(|| (!msg.sender.is_empty()).then_some(msg.sender.as_str()));
+        if let Some(uid) = uid {
+            let rank = recent_rank.len();
+            recent_rank.entry(uid).or_insert(rank);
+        }
+    }
+    let in_voice: HashSet<&str> = state
+        .voice
+        .participants
+        .iter()
+        .flat_map(|p| [p.id.as_str(), p.person.as_str()])
+        .filter(|id| !id.is_empty())
+        .collect();
+    let online_ids: HashSet<&str> = state
+        .members
+        .iter()
+        .flatten()
+        .flatten()
+        .filter(|m| {
+            matches!(
+                m.presence,
+                Some(
+                    yapfast_core::chat::Presence::Online
+                        | yapfast_core::chat::Presence::Mobile
+                        | yapfast_core::chat::Presence::Idle
+                        | yapfast_core::chat::Presence::DoNotDisturb
+                )
+            )
+        })
+        .map(|m| m.id.as_str())
+        .collect();
+    let priority = |u: &UserCandidate| -> (u8, usize) {
+        if let Some(&rank) = recent_rank.get(u.id.as_str()) {
+            (0, rank)
+        } else if in_voice.contains(u.id.as_str()) {
+            (1, 0)
+        } else if online_ids.contains(u.id.as_str()) {
+            (2, 0)
+        } else {
+            (3, 0)
+        }
+    };
+
     local.retain(matches_query);
     local.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
+        priority(a)
+            .cmp(&priority(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.username.cmp(&b.username))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -536,6 +651,78 @@ fn collect_person_candidates(state: &AppState, filter_value: &str) -> Vec<UserCa
     local
 }
 
+fn person_filter_item(
+    state: &AppState,
+    pictures: &mut HashMap<String, slint::Image>,
+    role_colors: bool,
+    key_lower: &str,
+    external_tag: &str,
+    heading: SharedString,
+    u: UserCandidate,
+) -> SearchFilterItem {
+    let token = if let Some(un) = &u.username {
+        if un.contains(' ') {
+            format!("{key_lower}:@\"{un}\" ")
+        } else {
+            format!("{key_lower}:@{un} ")
+        }
+    } else if u.name.contains(' ') {
+        format!("{key_lower}:\"{}\" ", u.name)
+    } else {
+        format!("{key_lower}:{} ", u.name)
+    };
+    let friend_word = super::i18n::tr("Friend", "Друг");
+    let detail = match (u.username.as_deref(), u.external, u.friend) {
+        (Some(un), false, _) => format!("@{un}"),
+        (None, false, _) => String::new(),
+        (Some(un), true, true) => format!("@{un} · {friend_word} · {external_tag}"),
+        (Some(un), true, false) => format!("@{un} · {external_tag}"),
+        (None, true, true) => format!("{friend_word} · {external_tag}"),
+        (None, true, false) => external_tag.to_owned(),
+    };
+    SearchFilterItem {
+        kind: 1,
+        token: token.into(),
+        label: u.name.as_str().into(),
+        detail: detail.into(),
+        avatar: cached_picture(pictures, state, u.avatar.as_deref()),
+        picture_url: u.avatar.as_deref().unwrap_or_default().into(),
+        initial: initial(&u.name),
+        tint: tint(&u.name),
+        color: if role_colors {
+            role_color(u.color)
+        } else {
+            Default::default()
+        },
+        has_color: role_colors && u.color.is_some(),
+        heading,
+        user_id: u.id.into(),
+        external: u.external,
+    }
+}
+
+/// Collects uncached avatar URLs shown in user suggestions, capped to avoid burst fetches.
+pub(super) fn missing_suggestion_avatars(
+    state: &AppState,
+    items: &[SearchFilterItem],
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut urls = Vec::new();
+    for item in items {
+        if item.kind != 1 || item.picture_url.is_empty() {
+            continue;
+        }
+        let url = item.picture_url.as_str();
+        if !state.pictures.contains_key(url) && seen.insert(url.to_owned()) {
+            urls.push(url.to_owned());
+            if urls.len() >= 20 {
+                break;
+            }
+        }
+    }
+    urls
+}
+
 /// Computes the search filter suggestions based on the current search text.
 pub(super) fn compute_search_suggestions(
     state: &AppState,
@@ -565,6 +752,7 @@ pub(super) fn compute_search_suggestions(
         label: (*cat).into(),
         detail: (*desc).into(),
         avatar: Default::default(),
+        picture_url: SharedString::default(),
         initial: Default::default(),
         tint: Default::default(),
         color: Default::default(),
@@ -579,12 +767,32 @@ pub(super) fn compute_search_suggestions(
     };
 
     if last_token.is_empty() {
-        return categories()
+        let mut items: Vec<SearchFilterItem> = categories()
             .into_iter()
             .filter(|(cat, _)| in_server || *cat != "in:")
             .enumerate()
             .map(|(idx, pair)| make_category_item(idx, &pair))
             .collect();
+        if !text.to_ascii_lowercase().contains("from:") {
+            let recent_users = collect_person_candidates(state, "");
+            for (idx, u) in recent_users.into_iter().take(6).enumerate() {
+                let heading = if idx == 0 {
+                    super::i18n::tr("RECENTLY ACTIVE", "НЕДАВНО АКТИВНЫЕ").into()
+                } else {
+                    SharedString::default()
+                };
+                items.push(person_filter_item(
+                    state,
+                    pictures,
+                    role_colors,
+                    "from",
+                    "",
+                    heading,
+                    u,
+                ));
+            }
+        }
+        return items;
     }
 
     if let Some((key, value)) = last_token.split_once(':') {
@@ -609,28 +817,6 @@ pub(super) fn compute_search_suggestions(
                     .into_iter()
                     .enumerate()
                     .map(|(idx, u)| {
-                        let token = if let Some(un) = &u.username {
-                            if un.contains(' ') {
-                                format!("{key_lower}:@\"{un}\" ")
-                            } else {
-                                format!("{key_lower}:@{un} ")
-                            }
-                        } else if u.name.contains(' ') {
-                            format!("{key_lower}:\"{}\" ", u.name)
-                        } else {
-                            format!("{key_lower}:{} ", u.name)
-                        };
-                        let friend_word = super::i18n::tr("Friend", "Друг");
-                        let detail = match (u.username.as_deref(), u.external, u.friend) {
-                            (Some(un), false, _) => format!("@{un}"),
-                            (None, false, _) => String::new(),
-                            (Some(un), true, true) => {
-                                format!("@{un} · {friend_word} · {external_tag}")
-                            }
-                            (Some(un), true, false) => format!("@{un} · {external_tag}"),
-                            (None, true, true) => format!("{friend_word} · {external_tag}"),
-                            (None, true, false) => external_tag.to_owned(),
-                        };
                         let heading = if idx == 0 {
                             if key_lower == "from" {
                                 super::i18n::tr("FROM USERS", "ОТ ПОЛЬЗОВАТЕЛЕЙ").into()
@@ -643,24 +829,15 @@ pub(super) fn compute_search_suggestions(
                         } else {
                             SharedString::default()
                         };
-                        SearchFilterItem {
-                            kind: 1,
-                            token: token.into(),
-                            label: u.name.as_str().into(),
-                            detail: detail.into(),
-                            avatar: cached_picture(pictures, state, u.avatar.as_deref()),
-                            initial: initial(&u.name),
-                            tint: tint(&u.name),
-                            color: if role_colors {
-                                role_color(u.color)
-                            } else {
-                                Default::default()
-                            },
-                            has_color: role_colors && u.color.is_some(),
+                        person_filter_item(
+                            state,
+                            pictures,
+                            role_colors,
+                            &key_lower,
+                            external_tag,
                             heading,
-                            user_id: u.id.into(),
-                            external: u.external,
-                        }
+                            u,
+                        )
                     })
                     .collect();
             }
@@ -683,6 +860,7 @@ pub(super) fn compute_search_suggestions(
                             label: c.name.as_str().into(),
                             detail: "channel".into(),
                             avatar: Default::default(),
+                            picture_url: SharedString::default(),
                             initial: Default::default(),
                             tint: Default::default(),
                             color: Default::default(),
@@ -713,6 +891,7 @@ pub(super) fn compute_search_suggestions(
                             label: name.into(),
                             detail: desc.into(),
                             avatar: Default::default(),
+                            picture_url: SharedString::default(),
                             initial: Default::default(),
                             tint: Default::default(),
                             color: Default::default(),
@@ -759,6 +938,7 @@ pub(super) fn compute_search_suggestions(
                         label: lbl.into(),
                         detail: det.into(),
                         avatar: Default::default(),
+                        picture_url: SharedString::default(),
                         initial: Default::default(),
                         tint: Default::default(),
                         color: Default::default(),
@@ -799,6 +979,7 @@ pub(super) fn compute_search_suggestions(
                         label: lbl.into(),
                         detail: det.into(),
                         avatar: Default::default(),
+                        picture_url: SharedString::default(),
                         initial: Default::default(),
                         tint: Default::default(),
                         color: Default::default(),
@@ -861,11 +1042,29 @@ pub(super) fn apply_search_suggestion(
         }
         1 => {
             // Member for from: or mentions:
-            let op = ["mentions:", "from:"]
-                .into_iter()
-                .filter_map(|op| current_query.rfind(op).map(|index| (index, op)))
-                .max_by_key(|(index, _)| *index);
-            if let Some((idx, op_str)) = op {
+            // Only replace an open trailing `from:` / `mentions:` token, never a finished one.
+            let active_op = if !current_query.ends_with(char::is_whitespace) {
+                ["mentions:", "from:"]
+                    .into_iter()
+                    .filter_map(|op| current_query.rfind(op).map(|index| (index, op)))
+                    .max_by_key(|(index, _)| *index)
+                    .filter(|(idx, op)| {
+                        let tail = &current_query[idx + op.len()..];
+                        let quoted = tail.starts_with('"') || tail.starts_with("@\"");
+                        if quoted {
+                            let after_open = tail
+                                .strip_prefix("@\"")
+                                .or_else(|| tail.strip_prefix('"'))
+                                .unwrap_or(tail);
+                            !after_open.contains('"')
+                        } else {
+                            !tail.contains(char::is_whitespace)
+                        }
+                    })
+            } else {
+                None
+            };
+            if let Some((idx, op_str)) = active_op {
                 if token.to_ascii_lowercase().starts_with(op_str) {
                     format!("{}{token}", &current_query[..idx])
                 } else {
@@ -876,8 +1075,10 @@ pub(super) fn apply_search_suggestion(
                     };
                     format!("{}{op_str}{val}", &current_query[..idx])
                 }
-            } else {
+            } else if current_query.is_empty() || current_query.ends_with(char::is_whitespace) {
                 format!("{current_query}{token}")
+            } else {
+                format!("{current_query} {token}")
             }
         }
         2 => {

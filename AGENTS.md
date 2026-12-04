@@ -39,46 +39,40 @@ single doc matching an unfamiliar subsystem:
   `docs/chat-ui.md`) only when changing unfamiliar Discord behaviour.
 - `docs/fork/CODEMAP.md` — fast symbol/path lookup for the 13 fork areas.
 
-## Verified commands (this host, 2026-11-09)
+## Verified commands (Windows host default)
 
-Run cargo only in the dev shell, with the `fast` profile:
+**Build and test natively on Windows ONLY by default.** Do NOT run Linux/WSL
+Cargo builds (`nix develop`, `scripts/check`, `scripts/test-fake-discord`, Linux
+`cargo build`/`cargo test`/`cargo clippy`) or WSL `Xvfb` unless the user
+explicitly asks for Linux/WSL verification. Use WSL for `git` only.
 
-```sh
-nix develop path:./nix --command cargo build --profile fast
-nix develop path:./nix --command cargo test --profile fast -p yapfast-core history
+Always export the local prepared Skia archive before Windows `cargo` commands
+(use two slashes `file://C:/...`):
+
+```powershell
+$env:SKIA_BINARIES_URL = "file://C:/Dev/yapfast/.local/windows/skia-static-production/prepared/skia-binaries-30669978c3f39a73e8a7-x86_64-pc-windows-msvc-d3d-ganesh-gl-jpegd-jpege-pdf-static.tar.gz"
+cargo check -p yapfast-core
+cargo test --profile fast -p yapfast-core history
+cargo build --locked --profile release --bin yapfast
+.\target\release\yapfast.exe --smoke-test
 ```
 
-- `scripts/check --fast` — fmt, doc links, clippy, tests, build, smoke;
-  about 40 s after a Rust edit, 4 min after a `.slint` edit. Run at most once
-  at the end of multi-crate Rust changes, never during iteration and not for
-  small UI/single-crate edits where `cargo fmt --check`, targeted `clippy`,
-  and targeted tests suffice. **Skip `--matrix` and headless Matrix builds by
-  default** (only run `--matrix` if `crates/yapfast-matrix/` changed or the
-  user explicitly requests Matrix verification).
-- `scripts/test-fake-discord [FILTER]` — service tests against
-  `testing/fake_discord.ts`. Skip completely unless `crates/yapfast-discord`,
-  `discord_text`, or `testing/fake_discord.ts` changed. When those change,
-  run **only** the matching filter (`scripts/test-fake-discord <area>`); run
-  the full suite (with `ffmpeg`/`ffprobe`) only on broad Discord protocol
-  changes or when explicitly requested.
-- `scripts/test-stack up` — Matrix/LiveKit stack (UNVERIFIED this session).
-- `scripts/ui-session` — private display, input and screenshots. It does not
-  start on this WSL2 host (Weston GL "EGL surfaceless" failure; Slint forces
-  X11 under WSL). Use the Xvfb recipe in `docs/fork/CODEMAP.md`, or ask the
-  user to run a GUI check.
-- `nix develop path:./nix --command cargo run --locked -- --preview` — live
-  `.slint` preview; works without a logged-in account.
-- New worktree: run `scripts/warm-worktree` first; it copies the main
-  checkout's build.
-- `scripts/check --fast` and `scripts/test-fake-discord` already enter the
-  dev shell. Do not nest `nix develop` around them unless adding packages.
+- **Skip `--matrix` and headless Matrix builds by default** (only run `--matrix`
+  if `crates/yapfast-matrix/` changed or the user explicitly requests Matrix
+  verification).
+- **UI verification:** Do NOT build a Linux binary for `Xvfb` and do NOT pop up
+  GUI windows over the user's desktop. Rely on Windows `--smoke-test` + targeted
+  unit tests and let the user verify the live Windows `yapfast.exe`.
+- **Opt-in WSL/Linux commands (ONLY when the user explicitly requests Linux/WSL
+  checks or fake-Discord service integration):**
+  - `scripts/check --fast` — Linux dev-shell check (skip by default).
+  - `scripts/test-fake-discord [FILTER]` — runs `testing/fake_discord.ts` inside
+    WSL; skip unless explicitly requested (otherwise run targeted Windows
+    `cargo test --profile fast -p yapfast-discord <filter>`).
+  - `scripts/test-stack up` — Matrix/LiveKit stack (UNVERIFIED).
 
-Limit memory: one Rust compile at a time. The UI crate needs 6–8 GiB and this
-machine has 11 GiB. Never set `CARGO_BUILD_JOBS=1` or `CARGO_INCREMENTAL=0`
-globally across the whole workspace — restrict single-job/non-incremental flags
-only to `yapfast-ui` if WSL actually hits OOM. Run long jobs detached
-(`setsid ... &`) and poll a log. `rg` is not installed outside the dev shell;
-use the grep tool or `grep`.
+Limit memory: one Rust compile at a time. Never set `CARGO_BUILD_JOBS=1` or
+`CARGO_INCREMENTAL=0` globally across the whole workspace.
 
 ## How a change flows
 
@@ -114,18 +108,18 @@ service against it.
   `user.email`, ask for them.
 - Never claim a command passed without showing or having observed its output.
   Mark anything you did not run as UNVERIFIED.
-- Before the final answer, verify the touched scope with minimal sufficient
-  checks (`cargo fmt --check`, targeted `clippy`/tests, plus `--smoke-test` when
-  producing a Windows binary), or state why skipped. Do not run `--matrix`,
-  duplicate WSL+Windows full test suites, or unrequested `--profile measure`
-  benchmarks.
+- Before the final answer, verify the touched scope natively on Windows with
+  minimal sufficient checks (`cargo fmt --check`, targeted `clippy`/tests, plus
+  `cargo build --locked --profile release --bin yapfast` + `--smoke-test` when
+  producing a Windows binary), or state why skipped. Do not run Linux/WSL Cargo
+  builds, `Xvfb`, `--matrix`, or unrequested `--profile measure` benchmarks
+  unless explicitly requested.
 
 ## Working agreement
 
 1. Inspect only the relevant code/docs; skip broad exploration when files are given.
 2. Batch all `.slint` edits into a single pass before compiling `yapfast-ui`;
    make the smallest clean change that fits the architecture.
-3. Iterate with `cargo check` and targeted module tests (`cargo test --profile fast -p <crate> <filter>`); zero full-workspace runs mid-task.
-4. Run one scoped final verification (no `--matrix`, no double-OS full test
-   duplication); update docs only when architecture/workflows changed.
+3. Iterate natively on Windows with `cargo check` and targeted module tests (`cargo test --profile fast -p <crate> <filter>`); zero full-workspace or Linux/WSL runs mid-task.
+4. Run one scoped native Windows final verification (no Linux/WSL builds, no `Xvfb`, no `--matrix`); update docs only when architecture/workflows changed.
 5. Report in Russian: what changed, what was verified, what is UNVERIFIED.

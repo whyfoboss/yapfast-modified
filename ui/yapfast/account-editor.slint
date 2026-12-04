@@ -1,0 +1,245 @@
+import { Theme, ThemeStyle, Label, I18n, Popup } from "../theme.slint";
+import { ActionButton, IconButton, TextField } from "../controls.slint";
+import { ScrollView } from "../scrollview.slint";
+
+export enum AccountEditStep {
+    closed, display-name, username, send-email-code, email-code, email,
+    resend-email-verification, phone, phone-code, phone-password, remove-phone,
+    password, enable-totp, disable-totp, backup-password, backup-codes,
+    enable-sms, disable-sms, disable-account, delete-account
+}
+
+export struct AccountSettingsDetails {
+    name: string, display-name: string, email: string, phone: string,
+    email-verified: bool, email-revealed: bool, phone-revealed: bool,
+    mfa-enabled: bool, sms-mfa-enabled: bool, busy: bool, error: string,
+}
+
+export struct AccountEditorView {
+    step: AccountEditStep, revision: int, initial-value: string, busy: bool,
+    error: string, captcha: bool, resent: bool, regenerate: bool,
+}
+
+export struct RecoveryCode { code: string, consumed: bool }
+
+export component AccountEditorDialog inherits Rectangle {
+    in property <AccountEditorView> editor;
+    in property <image> qr;
+    in property <string> secret;
+    in property <[RecoveryCode]> codes;
+    in property <bool> mfa-open;
+    in property <bool> open: true;
+    in property <float> motion: 1;
+    callback close;
+    callback submit(string, string, string);
+    callback other;
+    callback copy(string);
+    callback copy-codes;
+    callback open-browser;
+
+    private property <AccountEditorView> shown-editor;
+    private property <AccountEditStep> step: root.shown-editor.step;
+    private property <bool> busy: root.shown-editor.busy;
+    private property <string> first;
+    private property <string> second;
+    private property <string> third;
+    private property <bool> acknowledged;
+    private property <bool> danger: root.step == AccountEditStep.delete-account || root.step == AccountEditStep.disable-account;
+    private property <bool> sent: root.step == AccountEditStep.resend-email-verification && root.shown-editor.resent;
+    private property <bool> can-submit: root.open && !root.busy && !root.shown-editor.captcha && !root.sent && root.step != AccountEditStep.backup-codes && (!root.danger || root.acknowledged);
+    private property <string> current-password: I18n.t("Current password", "Текущий пароль");
+    private property <string> verification-code: I18n.t("Verification code", "Код подтверждения");
+    private property <bool> first-masked: root.step == AccountEditStep.phone-password || root.step == AccountEditStep.remove-phone
+        || root.step == AccountEditStep.password || root.step == AccountEditStep.backup-password || root.danger
+        || root.step == AccountEditStep.enable-sms || root.step == AccountEditStep.disable-sms
+        || root.step == AccountEditStep.email-code || root.step == AccountEditStep.phone-code
+        || root.step == AccountEditStep.enable-totp || root.step == AccountEditStep.disable-totp;
+    private property <string> first-label: root.step == AccountEditStep.display-name ? I18n.t("Display name", "Отображаемое имя")
+        : root.step == AccountEditStep.username ? I18n.t("Username", "Имя пользователя")
+        : root.step == AccountEditStep.email ? I18n.t("New email address", "Новая электронная почта")
+        : root.step == AccountEditStep.phone ? I18n.t("Phone number", "Номер телефона")
+        : root.step == AccountEditStep.disable-totp ? I18n.t("Authentication or backup code", "Код из приложения или резервный код")
+        : root.step == AccountEditStep.email-code || root.step == AccountEditStep.phone-code || root.step == AccountEditStep.enable-totp ? root.verification-code
+        : root.first-masked ? root.current-password : "";
+    private property <string> second-label: root.step == AccountEditStep.password ? I18n.t("New password", "Новый пароль")
+        : root.step == AccountEditStep.username || root.step == AccountEditStep.email || root.step == AccountEditStep.enable-totp ? root.current-password : "";
+    private property <string> title: root.step == AccountEditStep.display-name ? I18n.t("Edit display name", "Изменить отображаемое имя")
+        : root.step == AccountEditStep.username ? I18n.t("Edit username", "Изменить имя пользователя")
+        : root.step == AccountEditStep.send-email-code || root.step == AccountEditStep.email-code ? I18n.t("Confirm your current email", "Подтвердить текущую почту")
+        : root.step == AccountEditStep.email ? I18n.t("Change email address", "Изменить электронную почту")
+        : root.step == AccountEditStep.resend-email-verification ? I18n.t("Verify email address", "Подтвердить электронную почту")
+        : root.step == AccountEditStep.phone || root.step == AccountEditStep.phone-code || root.step == AccountEditStep.phone-password ? I18n.t("Set phone number", "Привязать номер телефона")
+        : root.step == AccountEditStep.remove-phone ? I18n.t("Remove phone number", "Удалить номер телефона")
+        : root.step == AccountEditStep.password ? I18n.t("Change password", "Изменить пароль")
+        : root.step == AccountEditStep.enable-totp ? I18n.t("Set up an authenticator app", "Настроить приложение-аутентификатор")
+        : root.step == AccountEditStep.disable-totp ? I18n.t("Remove authenticator app", "Отключить приложение-аутентификатор")
+        : root.step == AccountEditStep.backup-password || root.step == AccountEditStep.backup-codes ? I18n.t("Backup codes", "Резервные коды")
+        : root.step == AccountEditStep.enable-sms ? I18n.t("Enable SMS authentication", "Включить SMS-аутентификацию")
+        : root.step == AccountEditStep.disable-sms ? I18n.t("Disable SMS authentication", "Отключить SMS-аутентификацию")
+        : root.step == AccountEditStep.disable-account ? I18n.t("Disable account", "Отключить учётную запись")
+        : I18n.t("Delete account", "Удалить учётную запись");
+    private property <string> note: root.step == AccountEditStep.display-name ? I18n.t("Leave this blank to use your username.", "Оставьте поле пустым, чтобы использовать имя пользователя.")
+        : root.step == AccountEditStep.username ? I18n.t("Use 2–32 characters: a–z, 0–9, _ or . with no consecutive dots.", "От 2 до 32 символов: a–z, 0–9, _ или . без двух точек подряд.")
+        : root.step == AccountEditStep.send-email-code ? I18n.t("Discord will send a code to the email address you currently use.", "Discord отправит код на текущий адрес почты.")
+        : root.step == AccountEditStep.email-code ? I18n.t("Enter the code from the message Discord sent to your current email.", "Введите код, который Discord отправил на ваш текущий адрес.")
+        : root.step == AccountEditStep.resend-email-verification ? I18n.t("Discord will send a link to verify your email address.", "Discord отправит ссылку для подтверждения почты.")
+        : root.step == AccountEditStep.phone ? I18n.t("Include the country code, for example +12025550101.", "Укажите код страны, например +12025550101.")
+        : root.step == AccountEditStep.phone-code ? I18n.t("Enter the code from the text message.", "Введите код из SMS.")
+        : root.step == AccountEditStep.password ? I18n.t("Use at least 8 characters.", "Используйте не менее 8 символов.")
+        : root.step == AccountEditStep.enable-totp ? I18n.t("Scan this QR code in your authenticator app, then enter its 6-digit code.", "Отсканируйте QR-код в приложении-аутентификаторе и введите 6-значный код.")
+        : root.step == AccountEditStep.backup-password && root.shown-editor.regenerate ? I18n.t("Generating new codes invalidates your previous backup codes.", "При создании новых кодов старые резервные коды перестанут действовать.")
+        : root.step == AccountEditStep.backup-codes ? I18n.t("Keep these one-time codes in a safe place.", "Храните одноразовые коды в безопасном месте.")
+        : root.step == AccountEditStep.disable-account ? I18n.t("This will sign you out and disable your Discord account.", "Вы выйдете из Discord, а учётная запись будет отключена.")
+        : root.step == AccountEditStep.delete-account ? I18n.t("Your Discord account will be scheduled for permanent deletion. First transfer ownership of or delete servers you own.", "Учётная запись Discord будет удалена безвозвратно. Сначала передайте права владельца своих серверов или удалите их.")
+        : "";
+
+    function reset-fields() {
+        root.first = root.shown-editor.initial-value;
+        root.second = "";
+        root.third = "";
+        root.acknowledged = false;
+        scroll.content-y = 0px;
+        keys.focus();
+    }
+    function sync-editor() {
+        if root.editor.step != AccountEditStep.closed {
+            let reset = root.shown-editor.step != root.editor.step || root.shown-editor.revision != root.editor.revision;
+            root.shown-editor = root.editor;
+            if reset { root.reset-fields(); }
+        } else {
+            root.first = "";
+            root.second = "";
+            root.third = "";
+        }
+    }
+    init => { root.sync-editor(); }
+    changed editor => { root.sync-editor(); }
+    changed mfa-open => { if root.open && !root.mfa-open { keys.focus(); } }
+    function send() {
+        if root.can-submit {
+            let a = root.first;
+            let b = root.second;
+            let c = root.third;
+            if root.first-masked { root.first = ""; }
+            root.second = "";
+            root.third = "";
+            root.submit(a, b, c);
+        }
+    }
+
+    background: rgba(0, 0, 0, 0.6 * root.motion);
+    TouchArea { }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 + Popup.lift(root.motion);
+        opacity: Popup.opacity(root.motion);
+        transform-scale-x: Popup.modal-scale-x(root.motion);
+        transform-scale-y: Popup.modal-scale-y(root.motion);
+        transform-rotation: Popup.modal-rotation(root.motion);
+        drop-shadow-blur: Popup.shadow-blur(32px, root.motion >= 0.999);
+        drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+        drop-shadow-offset-y: 12px;
+        width: min(480px, parent.width - 32px);
+        height: min(parent.height - 32px, panel.preferred-height);
+        background: Theme.raised;
+        border-radius: ThemeStyle.panel-radius; border-width: 1px; border-color: Theme.edge;
+        accessible-role: groupbox; accessible-label: root.title;
+        TouchArea { }
+        keys := FocusScope {
+            capture-key-pressed(event) => {
+                if event.text == Key.Escape {
+                    if root.open { root.close(); }
+                    return accept;
+                }
+                return reject;
+            }
+            panel := VerticalLayout {
+                padding: 20px; spacing: 12px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.title; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                    IconButton { icon: @image-url("../icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 18px; enabled: root.open; clicked => { root.close(); } }
+                }
+                scroll := ScrollView {
+                    min-height: 34px;
+                    preferred-height: fields.preferred-height;
+                    content-height: fields.preferred-height;
+                    horizontal-scrollbar-policy: always-off;
+                    fields := VerticalLayout {
+                        width: scroll.visible-width;
+                        spacing: 10px;
+                        if root.note != "": Label { text: root.note; }
+                        if root.step == AccountEditStep.enable-totp: VerticalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                height: 148px;
+                                Image { width: 148px; height: 148px; source: root.qr; image-rendering: pixelated; }
+                            }
+                            Label { text: root.secret; color: Theme.text; }
+                            ActionButton { text: I18n.t("Copy setup key", "Копировать ключ настройки"); enabled: root.open; clicked => { root.copy(root.secret); } }
+                        }
+                        if root.step == AccountEditStep.backup-codes: VerticalLayout {
+                            spacing: 4px;
+                            for item in root.codes: HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: item.code; color: item.consumed ? Theme.muted : Theme.text; horizontal-stretch: 1; }
+                                Text { text: item.consumed ? I18n.t("Used", "Использован") : ""; color: Theme.muted; }
+                            }
+                        }
+                        if root.first-label != "": TextField {
+                            label: root.first-label; placeholder: root.first-label; enabled: root.open && !root.busy && !root.shown-editor.captcha;
+                            password: root.first-masked; text <=> root.first; accepted => { root.send(); }
+                        }
+                        if root.second-label != "": TextField {
+                            label: root.second-label; placeholder: root.second-label; enabled: root.open && !root.busy && !root.shown-editor.captcha;
+                            password: true; text <=> root.second; accepted => { root.send(); }
+                        }
+                        if root.step == AccountEditStep.password: TextField {
+                            label: I18n.t("Confirm new password", "Подтвердите новый пароль"); placeholder: self.label;
+                            enabled: root.open && !root.busy && !root.shown-editor.captcha; password: true; text <=> root.third; accepted => { root.send(); }
+                        }
+                        if root.danger: ActionButton {
+                            text: root.acknowledged ? I18n.t("✓ I understand the consequences", "✓ Я понимаю последствия") : I18n.t("I understand the consequences", "Я понимаю последствия");
+                            enabled: root.open && !root.busy;
+                            clicked => { root.acknowledged = !root.acknowledged; }
+                        }
+                        if root.shown-editor.error != "": Label { text: root.shown-editor.error; color: Theme.danger; }
+                        if root.shown-editor.resent: Label {
+                            text: root.sent ? I18n.t("Verification email sent.", "Письмо для подтверждения отправлено.")
+                                : I18n.t("A new code was sent.", "Новый код отправлен.");
+                        }
+                    }
+                }
+                if (root.step == AccountEditStep.email-code || root.step == AccountEditStep.phone-code) && !root.shown-editor.captcha: ActionButton {
+                    text: I18n.t("Resend code", "Отправить код повторно"); enabled: root.open && !root.busy; clicked => { root.other(); }
+                }
+                if root.step == AccountEditStep.backup-codes: HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton { text: I18n.t("Generate new codes", "Создать новые коды"); enabled: root.open; clicked => { root.other(); } }
+                    ActionButton {
+                        text: I18n.t("Copy codes", "Копировать коды"); primary: true; enabled: root.open;
+                        clicked => { root.copy-codes(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { horizontal-stretch: 1; }
+                    ActionButton {
+                        text: root.shown-editor.captcha || root.sent || root.step == AccountEditStep.backup-codes ? I18n.t("Close", "Закрыть") : I18n.t("Cancel", "Отмена");
+                        ghost: true; enabled: root.open; clicked => { root.close(); }
+                    }
+                    if root.shown-editor.captcha: ActionButton {
+                        text: I18n.t("Open in browser", "Открыть в браузере"); primary: true; enabled: root.open; clicked => { root.open-browser(); }
+                    }
+                    if !root.shown-editor.captcha && !root.sent && root.step != AccountEditStep.backup-codes: ActionButton {
+                        text: root.busy ? I18n.t("Please wait…", "Подождите…")
+                            : root.step == AccountEditStep.send-email-code || root.step == AccountEditStep.resend-email-verification ? I18n.t("Send email", "Отправить письмо")
+                            : root.step == AccountEditStep.phone ? I18n.t("Send text", "Отправить SMS")
+                            : root.danger ? root.title : I18n.t("Continue", "Продолжить");
+                        danger: root.danger; primary: !root.danger; enabled: root.can-submit; clicked => { root.send(); }
+                    }
+                }
+            }
+        }
+    }
+}

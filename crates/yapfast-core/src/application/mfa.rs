@@ -8,7 +8,7 @@ use super::*;
 use crate::chat::MfaMethod;
 
 /// A prompt for a request Discord holds back.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MfaPrompt {
     /// The prompt's id, as the Discord service knows it.
     pub id: u64,
@@ -27,6 +27,17 @@ pub struct MfaPrompt {
     /// A backup code was chosen past Discord's warning, "Slow down! Are you
     /// sure?", which shows first each time it's chosen.
     pub warned: bool,
+}
+
+impl std::fmt::Debug for MfaPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaPrompt")
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .field("code", &"[REDACTED]")
+            .field("phone", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl MfaPrompt {
@@ -176,14 +187,23 @@ impl Application {
     /// Closes the prompt; the request waiting on it fails, and the next
     /// prompt shows.
     pub(super) fn cancel_mfa(&mut self) -> Vec<Effect> {
-        if self.state.mfa.is_empty() {
+        let Some(prompt) = self.state.mfa.first() else {
             return vec![];
-        }
-        let prompt = self.state.mfa.remove(0);
+        };
+        self.cancel_mfa_id(prompt.id)
+    }
+
+    pub(super) fn cancel_mfa_id(&mut self, id: u64) -> Vec<Effect> {
+        let Some(index) = self.state.mfa.iter().position(|prompt| prompt.id == id) else {
+            return vec![];
+        };
+        self.state.mfa.remove(index);
         let mut effects = vec![Effect::Backend(Command::Discord(
-            DiscordCommand::CancelMfa(prompt.id),
+            DiscordCommand::CancelMfa(id),
         ))];
-        effects.extend(self.next_mfa());
+        if index == 0 {
+            effects.extend(self.next_mfa());
+        }
         effects
     }
 

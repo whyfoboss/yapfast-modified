@@ -158,8 +158,7 @@ unsafe extern "C" {
 /// RTP's video clock.
 pub const CLOCK: u64 = 90_000;
 
-/// How much work the H264 encoder puts into each frame: x264's superfast
-/// preset, or its faster one, for a sharper picture at about twice the CPU.
+/// How much work the H264 encoder puts into each frame.
 /// VP8 takes no effort.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,6 +166,8 @@ pub enum Effort {
     #[default]
     Light,
     High,
+    /// x264's ultrafast preset for live camera frames.
+    Fastest,
 }
 
 pub struct Encoder {
@@ -754,7 +755,7 @@ mod tests {
 
     #[test]
     fn encodes_main_profile_h264_that_decodes() {
-        for effort in [Effort::Light, Effort::High] {
+        for effort in [Effort::Light, Effort::High, Effort::Fastest] {
             assert_eq!(check_h264(effort, (64, 36), false), "x264");
         }
     }
