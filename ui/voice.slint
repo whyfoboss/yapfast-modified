@@ -34,6 +34,11 @@ export struct PersonRow {
     stream-ready: bool,
 }
 
+export struct WatchedStreamRow {
+    id: string,
+    name: string,
+}
+
 // Marks someone sharing their screen, as Discord's red LIVE tag does.
 // Clickable when it opens the stream.
 export component LivePill inherits Rectangle {
@@ -151,7 +156,7 @@ export component LinkTouch inherits TouchArea {
     in property <bool> show-ping-tip: false;
     in property <length> tip-x-offset: 0px;
     callback open(length, length, length, length);
-    property <string> ping-tip-text: CallLink.ping != "" ? I18n.t("Ping: ", "Пинг: ") + CallLink.ping : "";
+    property <string> ping-tip-text: CallLink.ping;
     property <string> last-ping-tip;
     function sync-ping-tip() {
         if !root.show-ping-tip { return; }
@@ -459,7 +464,11 @@ export component VoiceDock inherits Rectangle {
                 if CallLink.measured && root.voice-ready: SignalIcon {
                     x: 24px; width: 24px; height: 24px; quality: CallLink.quality;
                 }
-                LinkTouch { show-ping-tip: root.voice-ready; tip-side: 0; tip-x-offset: 32px; open(x, y, width, height) => { root.open-call-link(x, y, width, height); } }
+                LinkTouch {
+                    x: 20px; y: (parent.height - 32px) / 2; width: 32px; height: 32px;
+                    show-ping-tip: root.voice-ready; tip-side: 0;
+                    open(x, y, width, height) => { root.open-call-link(x, y, width, height); }
+                }
             }
             Rectangle {
                 horizontal-stretch: 1;
@@ -1636,6 +1645,7 @@ export component CallControls inherits HorizontalLayout {
     in property <bool> voice-leaving;
     in property <bool> can-share;
     in property <bool> sharing;
+    in property <bool> watching;
     /// The call carries camera video, and this account's camera is on.
     in property <bool> can-film;
     in property <bool> camera-on;
@@ -1646,6 +1656,8 @@ export component CallControls inherits HorizontalLayout {
     callback toggle-deafen;
     callback toggle-camera;
     callback toggle-share;
+    callback stop-watching(string);
+    callback open-watch-menu(length, length);
     /// The call has Discord's soundboard.
     in property <bool> can-soundboard;
     /// Sharing starts from a menu, opened at this point in the window.
@@ -1715,7 +1727,62 @@ export component CallControls inherits HorizontalLayout {
             }
         }
     }
-    Rectangle {
+    if root.watching: stop-watch-pill := Rectangle {
+        width: 96px; height: 52px; border-radius: 26px; clip: true;
+        background: stop-watch-touch.has-hover ? Theme.call-danger-hover : Theme.call-danger;
+        animate background { duration: Looks.better-animations ? 100ms : 0ms; }
+        stop-watch-btn := Rectangle {
+            x: 0px; y: 0px; width: 60px; height: 52px;
+            accessible-role: button;
+            accessible-label: I18n.t("Stop watching", "Прекратить просмотр");
+            accessible-action-default => { root.stop-watching(""); }
+            Image {
+                x: (parent.width - 22px) / 2; y: (parent.height - 22px) / 2;
+                width: 22px; height: 22px; image-fit: contain;
+                source: @image-url("icons/monitor-x.svg"); colorize: #ffffff;
+            }
+            stop-watch-touch := TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                changed has-hover => {
+                    if self.has-hover {
+                        Tip.text = I18n.t("Stop watching", "Прекратить просмотр");
+                        Tip.side = 0;
+                        Tip.x = stop-watch-btn.absolute-position.x + stop-watch-btn.width / 2;
+                        Tip.y = stop-watch-btn.absolute-position.y;
+                    } else if Tip.text == I18n.t("Stop watching", "Прекратить просмотр") {
+                        Tip.text = "";
+                    }
+                }
+                clicked => {
+                    Tip.text = "";
+                    root.stop-watching("");
+                }
+            }
+        }
+        watch-menu-btn := Rectangle {
+            x: parent.width - 34px; y: 5px; width: 28px; height: 42px; border-radius: 14px;
+            background: watch-menu-touch.has-hover ? #00000044 : #00000026;
+            animate background { duration: Looks.better-animations ? 100ms : 0ms; }
+            accessible-role: button;
+            accessible-label: I18n.t("Choose stream to stop watching", "Выбрать стрим для выхода");
+            accessible-action-default => {
+                root.open-watch-menu(stop-watch-pill.absolute-position.x + stop-watch-pill.width, stop-watch-pill.absolute-position.y);
+            }
+            Image {
+                x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
+                width: 16px; height: 16px; image-fit: contain;
+                source: @image-url("icons/chevron-up.svg"); colorize: #ffffff;
+            }
+            watch-menu-touch := TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                clicked => {
+                    Tip.text = "";
+                    root.open-watch-menu(stop-watch-pill.absolute-position.x + stop-watch-pill.width, stop-watch-pill.absolute-position.y);
+                }
+            }
+        }
+    }
+    if !root.watching: Rectangle {
         width: 76px; height: 52px; border-radius: 26px;
         background: leave-touch.has-hover ? Theme.call-danger-hover : Theme.call-danger;
         opacity: root.voice-leaving ? 0.5 : 1;

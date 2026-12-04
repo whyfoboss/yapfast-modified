@@ -2449,9 +2449,8 @@ export component UnreadBar inherits Rectangle {
         Text {
             text: root.label; color: Theme.on-accent;
             font-family: ThemeStyle.font-family;
-            font-size: ThemeStyle.tui-chrome ? 12px : 14px;
+            font-size: ThemeStyle.tui-chrome ? 13px : 14px;
             font-weight: ThemeStyle.tui-chrome ? 500 : 700;
-            letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
             vertical-alignment: center; overflow: elide;
             horizontal-stretch: ThemeStyle.tui-chrome ? 1 : 0;
         }
@@ -2990,8 +2989,7 @@ export component MessageContent inherits VerticalLayout {
             // further left, into the padding.
             if !message.first && root.active-item == message.item: Text {
                 width: max(40px, self.preferred-width); x: 40px - self.width; y: 4px;
-                text: message.short-time; color: Theme.muted; font-size: 12px; font-weight: ThemeStyle.tui-chrome ? 400 : 500;
-                letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
+                text: message.short-time; color: Theme.muted; font-size: ThemeStyle.tui-chrome ? 12.5px : 12px; font-weight: ThemeStyle.tui-chrome ? 400 : 500;
                 horizontal-alignment: right; overflow: elide;
             }
         }
@@ -3011,7 +3009,7 @@ export component MessageContent inherits VerticalLayout {
                         // Discord quotes "@Name" in the author's role colour, regular weight.
                         text: ClientStyle.enabled ? "@" + message.reply-author : message.reply-author;
                         color: message.reply-has-color ? message.reply-color : Theme.secondary;
-                        font-size: ThemeStyle.tui-chrome ? 13px : 14px; font-weight: ThemeStyle.tui-chrome ? 500 : ClientStyle.enabled ? 400 : 700; letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px; vertical-alignment: center;
+                        font-size: 14px; font-weight: ThemeStyle.tui-chrome ? 500 : ClientStyle.enabled ? 400 : 700; vertical-alignment: center;
                     }
                     if message.reply-attachment != "": Middle {
                         Image {
@@ -3025,7 +3023,7 @@ export component MessageContent inherits VerticalLayout {
                         }
                     }
                     Text {
-                        text: message.reply-body; font-size: ThemeStyle.tui-chrome ? 12.5px : ClientStyle.enabled ? 13px : 14px; letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                        text: message.reply-body; font-size: ThemeStyle.tui-chrome ? 13.5px : ClientStyle.enabled ? 13px : 14px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                         color: reply-touch.has-hover ? Theme.text : ClientStyle.enabled ? Theme.secondary : Theme.muted;
                     }
                 }
@@ -3104,7 +3102,6 @@ export component MessageContent inherits VerticalLayout {
                         // A styled name measures in its own font.
                         font-family: message.name-style[0].family;
                         font-weight: message.name-style[0].family != "" ? message.name-style[0].weight : 500;
-                        letter-spacing: ThemeStyle.tui-chrome && message.name-style.length == 0 ? -0.4px : 0px;
                     }
                     author-name := StyledText {
                         width: parent.width; height: parent.height; visible: !ClientStyle.enabled && message.name-style.length == 0;
@@ -3113,7 +3110,6 @@ export component MessageContent inherits VerticalLayout {
                     if message.name-style.length > 0: StyledName {
                         width: parent.width; height: parent.height;
                         text: message.author; styles: message.name-style; ink: message.has-color ? message.color : Theme.text; font-size: root.message-font-size; font-weight: 500;
-                        letter-spacing: ThemeStyle.tui-chrome ? -0.4px : 0px;
                     }
                     // Underlined while pointed at, as a link is.
                     if author-touch.has-hover: Rectangle {
@@ -3133,7 +3129,7 @@ export component MessageContent inherits VerticalLayout {
                 }
                 if message.tag != "": Middle { ServerTagChip { text: message.tag; badge: message.tag-badge; font-size: root.message-font-size * 0.72; } }
                 if message.bot: Middle { BotTag { } }
-                StyledText { text: message.time-styled; link-color: Theme.link; default-color: Theme.muted; default-font-size: ThemeStyle.tui-chrome ? max(12px, root.message-font-size - 2.5px) : root.message-font-size - (ClientStyle.enabled ? 4px : 3px); max-lines: 1; vertical-alignment: center; }
+                StyledText { text: message.time-styled; link-color: Theme.link; default-color: Theme.muted; default-font-size: ThemeStyle.tui-chrome ? max(12.5px, root.message-font-size - 3px) : root.message-font-size - (ClientStyle.enabled ? 4px : 3px); max-lines: 1; vertical-alignment: center; }
                 Rectangle { horizontal-stretch: 1; }
             }
             // As Discord's client marks a forward, above what it carries.

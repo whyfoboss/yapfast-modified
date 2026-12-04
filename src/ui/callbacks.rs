@@ -4822,6 +4822,28 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             if is_already_watching {
                 return;
             }
+            // Clear any stale frame for this participant before starting the watch.
+            if let Some(pos) = adapter
+                .app
+                .state
+                .voice
+                .participants
+                .iter()
+                .position(|p| p.id == id.as_str())
+            {
+                if pos < adapter.models.stream_frames.row_count() {
+                    adapter
+                        .models
+                        .stream_frames
+                        .set_row_data(pos, slint::Image::default());
+                }
+                if let Some(mut row) = adapter.models.participants.row_data(pos)
+                    && row.stream_ready
+                {
+                    row.stream_ready = false;
+                    adapter.models.participants.set_row_data(pos, row);
+                }
+            }
             // Ensure currently focused stream stays firmly focused so adding does not visually interrupt it
             if adapter.call_focus.is_none() {
                 let current_first = adapter
@@ -4845,7 +4867,17 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             let mut adapter = state.borrow_mut();
             let target_user = if id.is_empty() {
                 match &adapter.call_focus {
-                    Some(super::tiles::Focus::Stream(u)) => Some(u.clone()),
+                    Some(super::tiles::Focus::Stream(u))
+                        if adapter
+                            .app
+                            .state
+                            .voice
+                            .watching
+                            .iter()
+                            .any(|w| &w.user == u) =>
+                    {
+                        Some(u.clone())
+                    }
                     _ => adapter
                         .app
                         .state
@@ -5136,10 +5168,11 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         any_scaled_target = true;
                     }
                     if let Some(frames) = watching.frames.as_ref() {
+                        let can_store = index < stream_frames.row_count();
                         #[cfg(test)]
                         let needs_current = force_refresh
                             || (is_focused && window.get_watch_frame().size().width == 0)
-                            || (index < stream_frames.row_count()
+                            || (can_store
                                 && stream_frames
                                     .row_data(index)
                                     .is_none_or(|img| img.size().width == 0));
@@ -5160,12 +5193,16 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                             } else if let Some(converter) = watch_converters.get(&person.id) {
                                 converter.update_target(target, force_refresh);
                             }
-                            watch_converters
-                                .get(&person.id)
-                                .and_then(AsyncStreamConverter::take_ready)
+                            if can_store || is_focused {
+                                watch_converters
+                                    .get(&person.id)
+                                    .and_then(AsyncStreamConverter::take_ready)
+                            } else {
+                                None
+                            }
                         };
                         #[cfg(test)]
-                        let frame = {
+                        let frame = if can_store || is_focused {
                             let pool = watch_pools.entry(person.id.clone()).or_default();
                             fill_stream_frame(
                                 frames,
@@ -5175,13 +5212,15 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                                 needs_current,
                             )
                             .map(|(img, _)| img)
+                        } else {
+                            None
                         };
                         if let Some(frame) = frame {
-                            let is_first_frame = index < stream_frames.row_count()
+                            let is_first_frame = can_store
                                 && stream_frames
                                     .row_data(index)
                                     .is_none_or(|img| img.size().width == 0);
-                            if index < stream_frames.row_count() {
+                            if can_store {
                                 stream_frames.set_row_data(index, frame.clone());
                             }
                             if is_focused {
@@ -5205,7 +5244,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                                     }
                                 });
                             }
-                            if is_first_frame
+                            if can_store
                                 && let Some(mut row) = adapter.models.participants.row_data(index)
                                 && !row.stream_ready
                             {

@@ -82,14 +82,14 @@ export component CompactMediaPlayer inherits VerticalLayout {
         }
         VerticalLayout {
             horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 1px;
-            Text { text: MediaPlayer.title; color: Theme.text; font-size: 14px; font-weight: 700; overflow: elide; }
+            Text { text: MediaPlayer.title; color: Theme.text; font-size: root.terminal ? 15px : 14px; font-weight: root.terminal ? 500 : 700; overflow: elide; }
             if MediaPlayer.artist != "": Text {
                 text: (root.terminal ? I18n.t("by ", "от ") : "") + MediaPlayer.artist;
-                color: Theme.secondary; font-size: 12px; overflow: elide;
+                color: Theme.secondary; font-size: root.terminal ? 13px : 12px; overflow: elide;
             }
             if root.album-or-source != "": Text {
                 text: (root.terminal ? I18n.t("on ", "из ") : "") + root.album-or-source;
-                color: Theme.muted; font-size: 12px; overflow: elide;
+                color: Theme.muted; font-size: root.terminal ? 12.5px : 12px; overflow: elide;
             }
         }
     }

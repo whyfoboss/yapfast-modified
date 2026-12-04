@@ -49,10 +49,12 @@ Their Cyrillic outlines come from the corresponding
 [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono/tree/19371302b95d218af43299bce79ddbddd0bc364d)
 faces, scaled to the 700-unit cap height and centered on the 600-unit advance.
 The lowercase body is aligned to DM Mono's 496-unit x-height while keeping
-ascenders, descenders and accents. Cyrillic outlines were widened by up to 12%
-and slightly emboldened with fontTools and Skia PathOps. The bundled Bold
-(700) uses emboldened Medium outlines for both scripts and the same family name
-and advances. All five faces omit TrueType grid-fitting instructions so
+ascenders, descenders and accents. Cyrillic weights are matched to DM Mono's
+Latin stem widths (`Regular` uses the lighter Cyrillic cut and `Medium` uses
+the regular cut) with horizontal width capped to keep sidebearings open inside
+the 600-unit advance cell. The bundled Bold (700) uses emboldened Medium
+outlines for both scripts with the same family name, advances, and capped
+sidebearings. All five faces omit TrueType grid-fitting instructions so
 Skia rasterizes the two scripts consistently at small sizes.
 [DM Mono](LICENSE-OFL-DMMono.txt) and [JetBrains Mono](LICENSE-OFL-JetBrainsMono.txt)
 are both under the SIL Open Font License 1.1.

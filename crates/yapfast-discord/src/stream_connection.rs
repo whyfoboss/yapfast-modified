@@ -73,6 +73,10 @@ const STATIC_KEEPALIVE: Duration = Duration::from_secs(5);
 const VIEWER_UDP_KEEPALIVE: Duration = Duration::from_secs(5);
 /// Unsuccessful `op 15` + PLI/FIR cycles while audio flows without video before reconnecting.
 const MAX_SINK_REASSERTS: u32 = 3;
+/// Interval between startup `op 15` + PLI/FIR pokes before the first video packet arrives.
+const STARTUP_SINK_REASSERT_INTERVAL: Duration = Duration::from_secs(3);
+/// Unsuccessful startup sink-want cycles with zero video before requesting a fresh `rewatch`.
+const MAX_STARTUP_SINK_REASSERTS: u32 = 3;
 /// Sustained DAVE video decryption failures before trying an in-place MLS reinit.
 const DAVE_REINIT_AFTER: Duration = Duration::from_secs(4);
 /// Sustained DAVE video decryption failures before forcing a stream reconnect.
@@ -667,13 +671,34 @@ async fn send(
     }
 }
 
+#[derive(Debug)]
+struct StartupVideoTimeout;
+
+impl std::fmt::Display for StartupVideoTimeout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("stream video never started arriving after connect")
+    }
+}
+
+impl std::error::Error for StartupVideoTimeout {}
+
+fn should_reassert_startup_sink(
+    paused: bool,
+    decoded_picture: bool,
+    has_video: bool,
+    since_sink_wants: Duration,
+) -> bool {
+    !paused && !decoded_picture && !has_video && since_sink_wants >= STARTUP_SINK_REASSERT_INTERVAL
+}
+
 fn stream_session_ended(error: &anyhow::Error) -> bool {
-    matches!(
-        error
-            .downcast_ref::<Closed>()
-            .and_then(|closed| closed.code),
-        Some(4006 | 4009 | 4014 | 4022)
-    )
+    error.is::<StartupVideoTimeout>()
+        || matches!(
+            error
+                .downcast_ref::<Closed>()
+                .and_then(|closed| closed.code),
+            Some(4006 | 4009 | 4014 | 4022)
+        )
 }
 
 async fn send_once(
@@ -1448,6 +1473,12 @@ async fn receive_stream_once(
     // Media sink wants: the server forwards video at the quality a client
     // asks for, here everything and the streamer's selected SSRC at full quality.
     send_json(&mut connection.ws, 15, streamer.media_sink_wants()).await?;
+    // Punch our UDP 5-tuple immediately so the SFU forwards initial packets even before op 12.
+    {
+        let mut keepalive = [0u8; 8];
+        keepalive[..4].copy_from_slice(&connection.ssrc.to_be_bytes());
+        connection.udp.send(&keepalive).await?;
+    }
     *lock(&shared.link) = Link::Connected;
 
     let mut incoming: HashMap<u32, Video> = HashMap::new();
@@ -1465,7 +1496,7 @@ async fn receive_stream_once(
     let mut last_decoded = shared.decoded.load(Ordering::Relaxed);
     let interval = connection.interval;
     let mut heartbeat = tokio::time::interval_at(Instant::now() + interval, interval);
-    let mut recovering = connection.dave.take_keyframe_needed();
+    let mut recovering = connection.dave.take_keyframe_needed() || streamer.video.is_some();
     let mut hard_keyframe = recovering;
     // Gives up on missing packets and asks for them again even while
     // nothing arrives.
@@ -1611,6 +1642,50 @@ async fn receive_stream_once(
                             KeyframeRequestKind::PliAndFir,
                         )
                         .await?;
+                    }
+                } else if should_reassert_startup_sink(
+                    false,
+                    decoded_picture,
+                    last_video.is_some(),
+                    last_sink_wants.elapsed(),
+                ) {
+                    sink_reasserts += 1;
+                    if sink_reasserts >= MAX_STARTUP_SINK_REASSERTS {
+                        tracing::warn!(
+                            target: "yapfast_stream",
+                            cycles = sink_reasserts,
+                            video_ssrc = ?streamer.video,
+                            codec = ?streamer.codec,
+                            "stream video never arrived after connect; escalating to rewatch"
+                        );
+                        return Err(anyhow::Error::new(StartupVideoTimeout));
+                    }
+                    last_sink_wants = Instant::now();
+                    recovering = true;
+                    hard_keyframe = true;
+                    tracing::info!(
+                        target: "yapfast_stream",
+                        cycle = sink_reasserts,
+                        video_ssrc = ?streamer.video,
+                        codec = ?streamer.codec,
+                        "no initial stream video yet; reasserting media sink wants"
+                    );
+                    send_json(&mut connection.ws, 15, streamer.media_sink_wants()).await?;
+                    if let Some(media) = streamer.video {
+                        asked = Instant::now();
+                        received.keyframe_requests += 1;
+                        send_keyframe_request(
+                            &mut connection,
+                            shared,
+                            media,
+                            KeyframeRequestKind::PliAndFir,
+                        )
+                        .await?;
+                    } else {
+                        last_udp_keepalive = Instant::now();
+                        let mut packet = [0u8; 8];
+                        packet[..4].copy_from_slice(&connection.ssrc.to_be_bytes());
+                        connection.udp.send(&packet).await?;
                     }
                 } else if decoded_picture
                     && last_video.is_some_and(|at| at.elapsed() >= Duration::from_secs(10))
@@ -2473,5 +2548,43 @@ mod tests {
             SIMULCAST_SWITCH_GAP
         ));
         assert!(should_switch_video_ssrc(true, false, false, Duration::ZERO));
+    }
+
+    #[test]
+    fn startup_video_timeout_reasserts_without_audio_and_escalates_to_rewatch() {
+        assert!(!should_reassert_startup_sink(
+            true,
+            false,
+            false,
+            STARTUP_SINK_REASSERT_INTERVAL
+        ));
+        assert!(!should_reassert_startup_sink(
+            false,
+            true,
+            false,
+            STARTUP_SINK_REASSERT_INTERVAL
+        ));
+        assert!(!should_reassert_startup_sink(
+            false,
+            false,
+            true,
+            STARTUP_SINK_REASSERT_INTERVAL
+        ));
+        assert!(!should_reassert_startup_sink(
+            false,
+            false,
+            false,
+            STARTUP_SINK_REASSERT_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(should_reassert_startup_sink(
+            false,
+            false,
+            false,
+            STARTUP_SINK_REASSERT_INTERVAL
+        ));
+        assert!(
+            stream_session_ended(&anyhow::Error::new(StartupVideoTimeout)),
+            "startup video timeout must escalate to rewatch instead of reusing a stale StreamServer"
+        );
     }
 }

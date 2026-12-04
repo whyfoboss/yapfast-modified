@@ -27806,13 +27806,14 @@ fn voice_dock_ping_tooltip_stays_aligned_inside_dock() {
     window.set_voice_visible(true);
     window.set_voice_active(true);
     window.set_voice_ready(true);
+    window.set_voice_here(true);
     window.set_voice_status("Голос подключён".into());
     window.set_voice_name("1".into());
     window.global::<CallLink>().set_measured(true);
-    window.global::<CallLink>().set_ping("107 мс".into());
+    window.global::<CallLink>().set_ping("107 ms".into());
     settle(&window);
 
-    // Find the VoiceDock header status text ("Голос подключён") to compute dock left edge and icon position.
+    // 1. VoiceDock signal icon: tooltip shows plain "107 ms" centered on the signal icon.
     let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
     let status_item = root
         .visit_descendants(|item| {
@@ -27824,22 +27825,132 @@ fn voice_dock_ping_tooltip_stays_aligned_inside_dock() {
         })
         .expect("VoiceDock status text");
     let status_pos = status_item.map_to_window(i_slint_core::lengths::LogicalPoint::default());
-    // Signal icon's LinkTouch sits in the 64px column just left of status_text (`status_pos.x - 64..status_pos.x`).
+    // SignalIcon sits at x=24..48 (center +36px) in the 64px column left of status_text.
     let dock_left_x = status_pos.x - 64.0;
-    let signal_pos = slint::LogicalPosition::new(dock_left_x + 36.0, status_pos.y + 8.0);
+    let dock_icon_center_x = dock_left_x + 36.0;
+    let signal_pos = slint::LogicalPosition::new(dock_icon_center_x, status_pos.y + 8.0);
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: signal_pos,
     });
     settle(&window);
 
     let tip = window.global::<Tip>();
-    assert_eq!(tip.get_text(), "Пинг: 107 мс");
+    assert_eq!(tip.get_text(), "107 ms");
     assert!(
-        tip.get_x() >= dock_left_x + 56.0,
-        "Ping tooltip anchor ({}) should sit rightward inside dock (>= {}) instead of overhanging the rail",
+        (tip.get_x() - dock_icon_center_x).abs() <= 1.5,
+        "VoiceDock ping tooltip anchor ({}) should be centered on the signal icon ({})",
         tip.get_x(),
-        dock_left_x + 56.0
+        dock_icon_center_x
     );
+
+    // 2. Top header signal icon: tooltip also shows plain "107 ms" centered below the icon.
+    let header_signal =
+        find_accessible_item(&window, "Сведения о подключении").expect("header signal icon");
+    let header_center = header_signal.map_to_window(header_signal.geometry().center());
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(header_center.x, header_center.y),
+    });
+    settle(&window);
+
+    assert_eq!(tip.get_text(), "107 ms");
+    assert_eq!(tip.get_side(), 2);
+    assert!(
+        (tip.get_x() - header_center.x).abs() <= 1.5,
+        "Header ping tooltip anchor ({}) should be centered on the signal icon ({})",
+        tip.get_x(),
+        header_center.x
+    );
+    window.hide().unwrap();
+}
+
+#[test]
+fn call_controls_split_stop_watching_button_and_dropdown_menu() {
+    use i_slint_core::window::WindowInner;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let window = showing(vec![]);
+    window.global::<I18n>().set_ru(true);
+    window.set_workspace(true);
+    window.set_voice_room(true);
+    window.set_voice_visible(true);
+    window.set_voice_active(true);
+    window.set_voice_ready(true);
+    window.set_voice_here(true);
+    window.set_watching(true);
+    window.set_watched_streams(ModelRc::new(VecModel::from(vec![
+        WatchedStreamRow {
+            id: "u1".into(),
+            name: "земледел".into(),
+        },
+        WatchedStreamRow {
+            id: "u2".into(),
+            name: "громовержец".into(),
+        },
+    ])));
+
+    let stopped: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let stopped_cb = stopped.clone();
+    window.on_stop_watching(move |id| {
+        stopped_cb.borrow_mut().push(id.to_string());
+    });
+    settle(&window);
+
+    // Clicking the main monitor-X half stops the currently focused stream ("").
+    let main_stop =
+        find_accessible_item(&window, "Прекратить просмотр").expect("main stop-watching button");
+    let main_center = main_stop.map_to_window(main_stop.geometry().center());
+    for event in [
+        WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(main_center.x, main_center.y),
+        },
+        WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(main_center.x, main_center.y),
+            button: PointerEventButton::Left,
+        },
+        WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(main_center.x, main_center.y),
+            button: PointerEventButton::Left,
+        },
+    ] {
+        window.window().dispatch_event(event);
+    }
+    settle(&window);
+    assert_eq!(*stopped.borrow(), vec![String::new()]);
+
+    // Clicking the right chevron segment opens the dropdown menu above the button.
+    let chevron = find_accessible_item(&window, "Выбрать стрим для выхода")
+        .expect("stop-watching chevron button");
+    let chev_center = chevron.map_to_window(chevron.geometry().center());
+    for event in [
+        WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(chev_center.x, chev_center.y),
+        },
+        WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(chev_center.x, chev_center.y),
+            button: PointerEventButton::Left,
+        },
+        WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(chev_center.x, chev_center.y),
+            button: PointerEventButton::Left,
+        },
+    ] {
+        window.window().dispatch_event(event);
+    }
+    settle(&window);
+
+    let inner = WindowInner::from_pub(window.window());
+    assert!(
+        !inner.active_popups().is_empty(),
+        "clicking chevron must open the watched-streams stop menu"
+    );
+
+    // Reverting `watching` back to false restores the CallControls Leave voice button.
+    window.set_watching(false);
+    window.set_watched_streams(ModelRc::new(VecModel::from(Vec::<WatchedStreamRow>::new())));
+    settle(&window);
+    assert!(find_accessible_item(&window, "Прекратить просмотр").is_none());
     window.hide().unwrap();
 }
 
@@ -28475,33 +28586,38 @@ fn system24_unread_divider_timestamp_and_sidebar_typography() {
         "system24 NEW unread divider must use the rose-pink #e082a1 fill"
     );
     assert!(
-        found_time_size.is_some_and(|sz| sz >= 12.0),
-        "system24 message timestamp should be >= 12px, got {found_time_size:?}"
+        found_time_size.is_some_and(|sz| sz >= 12.5),
+        "system24 message timestamp should be >= 12.5px, got {found_time_size:?}"
     );
     assert_eq!(
         found_body_size,
         Some(window.get_message_font_size()),
-        "message body text font size must stay unchanged"
+        "message body text font size must match message-font-size"
+    );
+    assert_eq!(
+        found_body_size,
+        Some(16.0),
+        "system24 default message body should be 16px to match DM Mono x-height"
     );
     assert_eq!(
         found_member_size,
-        Some(14.0),
-        "system24 member names should be 14px"
+        Some(15.0),
+        "system24 member names should be 15px"
     );
     assert_eq!(
         found_member_heading,
-        Some((13.0, 400)),
-        "system24 member group headings should be 13px regular (weight 400)"
+        Some((13.5, 400)),
+        "system24 member group headings should be 13.5px regular (weight 400)"
     );
     assert_eq!(
         found_category_heading,
-        Some((12.5, 400)),
-        "system24 category headings should be 12.5px regular (weight 400)"
+        Some((13.5, 400)),
+        "system24 category headings should be 13.5px regular (weight 400)"
     );
     assert_eq!(
         found_voice_person_size,
-        Some(13.0),
-        "system24 voice participant names should be 13px"
+        Some(14.0),
+        "system24 voice participant names should be 14px"
     );
     window.hide().unwrap();
 }

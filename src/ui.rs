@@ -3370,6 +3370,8 @@ struct Models {
     stream_frames: Rc<VecModel<slint::Image>>,
     /// The streams in tiles of their own, as indexes of their participants.
     stream_tiles: Rc<VecModel<i32>>,
+    /// Actively watched remote streams, for the CallControls stop-watching menu.
+    watched_streams: Rc<VecModel<WatchedStreamRow>>,
     /// Who is in the open DM's call, shown above its messages.
     call_people: Rc<VecModel<PersonRow>>,
     /// The call's soundboard: headings and rows of sounds.
@@ -3447,6 +3449,7 @@ impl Models {
         window.set_participant_frames(ModelRc::from(self.participant_frames.clone()));
         window.set_stream_frames(ModelRc::from(self.stream_frames.clone()));
         window.set_stream_tiles(ModelRc::from(self.stream_tiles.clone()));
+        window.set_watched_streams(ModelRc::from(self.watched_streams.clone()));
         window.set_call_people(ModelRc::from(self.call_people.clone()));
         window.set_soundboard_rows(ModelRc::from(self.soundboard_rows.clone()));
         window.set_entrance_rows(ModelRc::from(self.entrance_rows.clone()));

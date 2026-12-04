@@ -1137,7 +1137,7 @@ impl WatchStallMonitor {
         let audio_delta = telemetry.1.saturating_sub(self.baseline.1);
         let errors_delta = telemetry.2.saturating_sub(self.baseline.2);
         let stalled_video = frames_fed_since_picture > 0 || video_delta > 0;
-        if !(stalled_video || errors_delta > 0 || shown && audio_delta > 0) {
+        if !(stalled_video || errors_delta > 0 || audio_delta > 0) {
             self.stall = None;
             return None;
         }
@@ -3652,6 +3652,24 @@ mod tests {
                 (95, 660, 6)
             ),
             Some(StallAction::RequestKeyframe)
+        );
+
+        // Before the first decoded picture (`shown == false`), incoming audio without video
+        // must also escalate instead of staying stuck on the loading spinner forever.
+        let t5 = t4 + Duration::from_secs(20);
+        let mut startup = WatchStallMonitor::new(t5, (0, 0, 0));
+        assert_eq!(startup.poll(t5, false, 0, (0, 10, 0)), None);
+        assert_eq!(
+            startup.poll(t5 + Duration::from_millis(1500), false, 0, (0, 50, 0)),
+            Some(StallAction::RequestKeyframe)
+        );
+        assert_eq!(
+            startup.poll(t5 + Duration::from_secs(4), false, 0, (0, 120, 0)),
+            Some(StallAction::ResetPipeline)
+        );
+        assert_eq!(
+            startup.poll(t5 + Duration::from_secs(10), false, 0, (0, 250, 0)),
+            Some(StallAction::ReconnectWatch)
         );
     }
 

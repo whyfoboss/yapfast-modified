@@ -8,9 +8,8 @@ export component DmHeading inherits HorizontalLayout {
     height: 40px; padding-left: 8px; spacing: 4px;
     Text {
         text: I18n.t("Direct Messages", "Личные сообщения");
-        font-size: ThemeStyle.tui-chrome ? 12.5px : 12px;
+        font-size: ThemeStyle.tui-chrome ? 13.5px : 12px;
         font-weight: ThemeStyle.tui-chrome ? 400 : 600;
-        letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
         color: Theme.muted; vertical-alignment: center; horizontal-stretch: 1;
     }
     if root.discord-linked: IconButton {

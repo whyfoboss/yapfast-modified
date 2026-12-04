@@ -198,13 +198,13 @@ export component MemberPanel inherits Rectangle {
                     Middle { Rectangle { width: 7px; height: 7px; border-radius: ThemeStyle.tui-chrome ? 0px : 3.5px; background: Theme.live; } }
                     Text {
                         text: root.member-online + I18n.t(" online", " в сети");
-                        color: Theme.text; font-family: ThemeStyle.font-family; font-size: 12px; font-weight: ThemeStyle.tui-chrome ? 500 : 600; letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px; vertical-alignment: center;
+                        color: Theme.text; font-family: ThemeStyle.font-family; font-size: ThemeStyle.tui-chrome ? 12.5px : 12px; font-weight: ThemeStyle.tui-chrome ? 500 : 600; vertical-alignment: center;
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Text {
                         text: root.member-total + " " + I18n.plural(root.member-total, "member", "members", "участник", "участника", "участников");
                         accessible-role: text; accessible-label: self.text;
-                        color: Theme.muted; font-family: ThemeStyle.font-family; font-size: 12px; font-weight: ThemeStyle.tui-chrome ? 500 : 600; letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px; vertical-alignment: center;
+                        color: Theme.muted; font-family: ThemeStyle.font-family; font-size: ThemeStyle.tui-chrome ? 12.5px : 12px; font-weight: ThemeStyle.tui-chrome ? 500 : 600; vertical-alignment: center;
                     }
                 }
             }
@@ -292,7 +292,7 @@ export component MemberPanel inherits Rectangle {
                                 Middle { Avatar { size: 16px; initial: row.initial; tint: row.tint; picture-url: row.picture-url; } }
                                 Text { text: row.name; color: row.has-color ? row.color : Theme.secondary; font-size: 14px; font-weight: 500; overflow: elide; vertical-alignment: center; }
                             }
-                            Text { text: row.game; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                            Text { text: row.game; color: Theme.text; font-size: ThemeStyle.tui-chrome ? 14.5px : 14px; font-weight: ThemeStyle.tui-chrome ? 500 : 600; overflow: elide; }
                             HorizontalLayout {
                                 spacing: 4px; alignment: start;
                                 Middle {
@@ -301,7 +301,7 @@ export component MemberPanel inherits Rectangle {
                                         width: 16px; height: 16px; image-fit: contain; colorize: row.live ? Theme.live : Theme.muted;
                                     }
                                 }
-                                Text { text: row.since; color: row.live ? Theme.live : Theme.muted; font-size: 12px; overflow: elide; vertical-alignment: center; }
+                                Text { text: row.since; color: row.live ? Theme.live : Theme.muted; font-size: ThemeStyle.tui-chrome ? 12.5px : 12px; overflow: elide; vertical-alignment: center; }
                             }
                         }
                         if row.thumb-url != "": Middle { ActivityPicture { size: 48px; url: row.thumb-url; label: row.game; } }
@@ -365,9 +365,8 @@ export component MemberPanel inherits Rectangle {
                         accessible-label: member.heading;
                         color: ThemeStyle.accent-headings ? Theme.link : Theme.muted;
                         font-family: ThemeStyle.font-family;
-                        font-size: ThemeStyle.tui-chrome ? 13px : 12px;
+                        font-size: ThemeStyle.tui-chrome ? 13.5px : 12px;
                         font-weight: ThemeStyle.tui-chrome ? 400 : 600;
-                        letter-spacing: ThemeStyle.tui-chrome ? -0.3px : 0px;
                         vertical-alignment: center;
                     }
                 }
@@ -419,11 +418,11 @@ export component MemberPanel inherits Rectangle {
                             padding-left: member-row.hover-shift;
                             alignment: start; spacing: 4px;
                             if member.name-style.length == 0: Text {
-                                text: member.name; color: member.has-color ? member.color : Theme.secondary; font-size: ThemeStyle.tui-chrome ? 14px : 16px; font-weight: 500; letter-spacing: ThemeStyle.tui-chrome ? -0.4px : 0px; overflow: elide;
+                                text: member.name; color: member.has-color ? member.color : Theme.secondary; font-size: ThemeStyle.tui-chrome ? 15px : 16px; font-weight: 500; overflow: elide;
                                 opacity: member.presence == "offline" ? 0.5 : 1;
                             }
                             if member.name-style.length > 0: StyledName {
-                                text: member.name; styles: member.name-style; ink: member.has-color ? member.color : Theme.secondary; font-size: ThemeStyle.tui-chrome ? 14px : 16px; font-weight: 500; letter-spacing: ThemeStyle.tui-chrome ? -0.4px : 0px;
+                                text: member.name; styles: member.name-style; ink: member.has-color ? member.color : Theme.secondary; font-size: ThemeStyle.tui-chrome ? 15px : 16px; font-weight: 500;
                                 opacity: member.presence == "offline" ? 0.5 : 1;
                             }
                             if member.role-icon != "": Middle {
@@ -455,7 +454,7 @@ export component MemberPanel inherits Rectangle {
                             }
                         }
                         if member.activity != "" || member.activity-emoji != "": StatusText {
-                            text: member.activity; emoji-url: member.activity-emoji; font-size: ThemeStyle.tui-chrome ? 11.5px : 12px;
+                            text: member.activity; emoji-url: member.activity-emoji; font-size: ThemeStyle.tui-chrome ? 12.5px : 12px;
                             icon: member.activity-icon; accent-music-icon: true; bullet: member.activity-bullet;
                             opacity: member.presence == "offline" ? 0.5 : 1;
                         }

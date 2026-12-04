@@ -41,8 +41,7 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
 /// Shows `stats`, with the privacy code only while `others` are in the call
 /// to compare it with, as Discord's client does.
 fn show(link: &CallLink<'_>, stats: &LinkStats, others: bool) {
-    let ms_unit = super::i18n::tr("ms", "мс");
-    let milliseconds = |ping: u32| format!("{ping} {ms_unit}");
+    let milliseconds = |ping: u32| format!("{ping} ms");
     let last = stats.pings.last().map(|&ping| milliseconds(ping.into()));
     link.set_ping(last.unwrap_or_default().into());
     let average = average(&stats.pings).map(milliseconds);

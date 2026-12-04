@@ -5677,6 +5677,17 @@ impl Adapter {
             &self.models.stream_tiles,
             stage.streams().map(|person| person as i32).collect(),
         );
+        update_model(
+            &self.models.watched_streams,
+            voice
+                .watching
+                .iter()
+                .map(|w| WatchedStreamRow {
+                    id: w.user.clone().into(),
+                    name: w.name.clone().into(),
+                })
+                .collect(),
+        );
         window.set_has_active_streams(!voice.watching.is_empty() || voice.sharing.is_some());
         let active_focus_user = focused_user.or(primary_watching);
         if window.get_watch_user().as_str() != active_focus_user.unwrap_or_default() {
@@ -5898,8 +5909,7 @@ impl Adapter {
         {
             let stats = measured.read();
             if let Some(&last_ping) = stats.pings.last() {
-                let ms_unit = super::i18n::tr("ms", "мс");
-                link.set_ping(format!("{last_ping} {ms_unit}").into());
+                link.set_ping(format!("{last_ping} ms").into());
             }
         } else if !voice.active() {
             link.set_ping(SharedString::default());
@@ -6111,7 +6121,67 @@ impl Adapter {
             }
         }
         window.set_voice_warning(voice.warning.as_deref().unwrap_or_default().into());
+        // Keep per-participant camera and stream frame slots aligned with
+        // `voice.participants` before computing `PersonRow.stream_ready`.
+        let frames = &self.models.participant_frames;
         let stream_frames = &self.models.stream_frames;
+        let count = if voice.active() {
+            voice.participants.len()
+        } else {
+            0
+        };
+        let mut refresh_moved_streams = false;
+        for (index, person) in voice.participants.iter().take(count).enumerate() {
+            let moved = self.frame_ids.get(index) != Some(&person.id);
+            if (person.video.is_none() || moved)
+                && index < frames.row_count()
+                && frames
+                    .row_data(index)
+                    .as_ref()
+                    .is_some_and(|img| img.size().width > 0)
+            {
+                frames.set_row_data(index, slint::Image::default());
+            }
+            let is_watched = voice.watching.iter().any(|w| w.user == person.id);
+            if (!is_watched || moved)
+                && index < stream_frames.row_count()
+                && stream_frames
+                    .row_data(index)
+                    .as_ref()
+                    .is_some_and(|img| img.size().width > 0)
+            {
+                stream_frames.set_row_data(index, slint::Image::default());
+                if is_watched && moved {
+                    refresh_moved_streams = true;
+                }
+            } else if is_watched && moved {
+                refresh_moved_streams = true;
+            }
+        }
+        self.frame_ids = voice
+            .participants
+            .iter()
+            .take(count)
+            .map(|person| person.id.clone())
+            .collect();
+        while frames.row_count() > count {
+            frames.remove(frames.row_count() - 1);
+        }
+        while frames.row_count() < count {
+            frames.push(slint::Image::default());
+        }
+        while stream_frames.row_count() > count {
+            stream_frames.remove(stream_frames.row_count() - 1);
+        }
+        while stream_frames.row_count() < count {
+            stream_frames.push(slint::Image::default());
+        }
+        if refresh_moved_streams {
+            self.stream_refresh_needed.set(true);
+            if let Some(wake) = &self.stream_wake {
+                wake();
+            }
+        }
         update_model(
             &self.models.participants,
             if voice.active() {
@@ -6290,55 +6360,6 @@ impl Adapter {
         };
         window.set_share_viewer_names(names(&self.models.share_viewers));
         window.set_watch_viewer_names(names(&self.models.watch_viewers));
-        // A picture per participant, kept while their camera stays on and
-        // they stay in that place.
-        let frames = &self.models.participant_frames;
-        let stream_frames = &self.models.stream_frames;
-        let count = if voice.active() {
-            voice.participants.len()
-        } else {
-            0
-        };
-        for (index, person) in voice.participants.iter().take(count).enumerate() {
-            let moved = self.frame_ids.get(index) != Some(&person.id);
-            if (person.video.is_none() || moved)
-                && index < frames.row_count()
-                && frames
-                    .row_data(index)
-                    .as_ref()
-                    .is_some_and(|img| img.size().width > 0)
-            {
-                frames.set_row_data(index, slint::Image::default());
-            }
-            let is_watched = voice.watching.iter().any(|w| w.user == person.id);
-            if (!is_watched || moved)
-                && index < stream_frames.row_count()
-                && stream_frames
-                    .row_data(index)
-                    .as_ref()
-                    .is_some_and(|img| img.size().width > 0)
-            {
-                stream_frames.set_row_data(index, slint::Image::default());
-            }
-        }
-        self.frame_ids = voice
-            .participants
-            .iter()
-            .take(count)
-            .map(|person| person.id.clone())
-            .collect();
-        while frames.row_count() > count {
-            frames.remove(frames.row_count() - 1);
-        }
-        while frames.row_count() < count {
-            frames.push(slint::Image::default());
-        }
-        while stream_frames.row_count() > count {
-            stream_frames.remove(stream_frames.row_count() - 1);
-        }
-        while stream_frames.row_count() < count {
-            stream_frames.push(slint::Image::default());
-        }
         self.show_soundboard(window);
         self.show_soundboard_settings(window);
         let state = &self.app.state;
