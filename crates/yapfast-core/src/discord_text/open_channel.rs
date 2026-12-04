@@ -1796,6 +1796,7 @@ impl OpenChannel {
         let me_name = name(&me, "You");
         let me_avatar = discord.avatar(Some(&self.guild), &me);
         let me_color = server.and_then(|server| discord.color(server, &me));
+        let me_color_gradient = server.and_then(|server| discord.color_gradient(server, &me));
         for pending in pending {
             let (body, mentions) = rendered(discord, server.map(|server| &**server), &pending.body);
             rows.push(Arc::new(ChatMessage {
@@ -1806,6 +1807,7 @@ impl OpenChannel {
                 spoilers: true,
                 avatar: Some(me_avatar.clone()),
                 color: me_color,
+                color_gradient: me_color_gradient,
                 // Sent with its mentions in Discord's form, shown with their names.
                 body,
                 mentions,
@@ -1834,6 +1836,8 @@ impl OpenChannel {
                         )),
                         item: Some(format!("d:{id}")),
                         color: server.and_then(|server| discord.color(server, &original.author_id)),
+                        color_gradient: server
+                            .and_then(|server| discord.color_gradient(server, &original.author_id)),
                         attachment,
                     })
                 }),
@@ -1973,6 +1977,7 @@ impl OpenChannel {
                 body: plain_snippet(&crate::spoiler::hide(&discord.render(server, content))),
                 item: Some(format!("d:{id}")),
                 color: server.and_then(|server| discord.color(server, author_id)),
+                color_gradient: server.and_then(|server| discord.color_gradient(server, author_id)),
                 attachment: map_reply_attachment(*attachment),
             },
             DiscordReply::Deleted => Reply {
@@ -1981,6 +1986,7 @@ impl OpenChannel {
                 body: "The original message was deleted.".into(),
                 item: None,
                 color: None,
+                color_gradient: None,
                 attachment: crate::chat::ReplyAttachment::None,
             },
             DiscordReply::Unknown { id } => Reply {
@@ -1994,6 +2000,7 @@ impl OpenChannel {
                 .into(),
                 item: (!id.is_empty()).then(|| format!("d:{id}")),
                 color: None,
+                color_gradient: None,
                 attachment: crate::chat::ReplyAttachment::None,
             },
         });
@@ -2022,6 +2029,8 @@ impl OpenChannel {
                 .style(Some(&self.guild), &message.author_id)
                 .map(|style| Arc::new(style.into())),
             color: server.and_then(|server| discord.color(server, &message.author_id)),
+            color_gradient: server
+                .and_then(|server| discord.color_gradient(server, &message.author_id)),
             bot: message.bot,
             tag: discord::server_tag(discord.server_tag(&message.author_id)),
             forwarded: message.forwarded,
@@ -2249,6 +2258,7 @@ impl Rendering {
                 (Arc::ptr_eq(&one.server, &other.server)
                     || (one.role_names == other.role_names
                         && one.role_colors == other.role_colors
+                        && one.role_gradients == other.role_gradients
                         && channels(one).eq(channels(other))))
                     && (Arc::ptr_eq(&one.server, &other.server)
                         || (one.role_positions == other.role_positions

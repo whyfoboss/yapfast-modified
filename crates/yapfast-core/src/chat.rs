@@ -1168,6 +1168,8 @@ pub struct ChatMember {
     pub presence: Option<Presence>,
     /// The RGB colour of their name, from their highest coloured Discord role.
     pub color: Option<u32>,
+    /// Optional secondary and tertiary stops for enhanced role colour styles.
+    pub color_gradient: Option<(u32, Option<u32>)>,
     /// Their custom status, else what they're doing, from Discord, and
     /// what they're doing in full.
     pub activity: Option<String>,
@@ -1310,6 +1312,8 @@ pub struct Reply {
     pub item: Option<String>,
     /// The author's role colour, where the network gives one.
     pub color: Option<u32>,
+    /// Optional secondary and tertiary stops for enhanced role colour styles.
+    pub color_gradient: Option<(u32, Option<u32>)>,
     /// Media/attachment kind carried by the original message.
     pub attachment: ReplyAttachment,
 }
@@ -2099,6 +2103,8 @@ pub struct ChatMessage {
     /// The RGB colour of the author's name, from their highest coloured
     /// Discord role.
     pub color: Option<u32>,
+    /// Optional secondary and tertiary stops for enhanced role colour styles.
+    pub color_gradient: Option<(u32, Option<u32>)>,
     /// The author is a Discord bot or webhook.
     pub bot: bool,
     /// The server tag the author wears by their name, on Discord.

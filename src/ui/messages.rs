@@ -999,13 +999,20 @@ pub(super) fn message_row_within_with_role_colors(
         body: message.body.clone().into(),
         time: message.time.clone().into(),
         // The gutter beside a grouped message shows only the clock time.
-        short_time: message
+        short_time: {
+            message
+                .time
+                .split_whitespace()
+                .next()
+                .filter(|time| time.contains(':'))
+                .unwrap_or_default()
+                .into()
+        },
+        short_time_seconds: message
             .time
             .split_whitespace()
             .next()
-            .filter(|time| time.contains(':'))
-            .unwrap_or_default()
-            .into(),
+            .is_some_and(|time| time.matches(':').count() >= 2),
         own: message.own,
         // Grouping depends on the neighbouring messages; refresh sets both.
         first: true,
@@ -1037,6 +1044,15 @@ pub(super) fn message_row_within_with_role_colors(
                 .reply
                 .as_ref()
                 .is_some_and(|reply| reply.color.is_some()),
+        reply_name_style: name_style::role_gradient_row(
+            role_colors,
+            message.reply.as_ref().and_then(|reply| reply.color),
+            message
+                .reply
+                .as_ref()
+                .and_then(|reply| reply.color_gradient),
+            11,
+        ),
         // Virtualized avatars resolve their URLs when their components are built.
         reply_picture: slint::Image::default(),
         reply_body: message

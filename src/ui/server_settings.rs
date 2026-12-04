@@ -356,7 +356,7 @@ impl Adapter {
                     page,
                     &roles,
                     join_method,
-                    self.layout.role_colors_everywhere,
+                    self.layout.role_colors_everywhere(),
                 );
             }
             Some(SettingsPage::Invites(page)) => {

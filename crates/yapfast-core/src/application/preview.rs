@@ -259,6 +259,7 @@ pub(super) fn preview_members(room: &str) -> Vec<ChatMember> {
             group: None,
             presence: None,
             color: None,
+            color_gradient: None,
             activity: None,
             activities: Default::default(),
             roles: Default::default(),

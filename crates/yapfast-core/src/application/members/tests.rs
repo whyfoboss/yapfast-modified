@@ -638,6 +638,7 @@ fn member_counts_never_mix_channels_or_override_confirmed_zero_online() {
         role_icon: None,
         presence: Some(crate::chat::Presence::Online),
         color: None,
+        color_gradient: None,
         activity: None,
         activities: Default::default(),
         roles: Default::default(),

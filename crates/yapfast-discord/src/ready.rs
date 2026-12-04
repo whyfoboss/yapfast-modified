@@ -154,6 +154,10 @@ pub struct Server {
     pub role_names: Arc<HashMap<String, String>>,
     /// The position and RGB colour of each coloured role, by id.
     pub role_colors: Arc<HashMap<String, (i64, u32)>>,
+    /// Extra gradient (`secondary_color`) and holographic (`tertiary_color`)
+    /// stops for roles that use Discord's enhanced role styles, by role id.
+    #[serde(default)]
+    pub role_gradients: Arc<HashMap<String, (u32, Option<u32>)>>,
     /// The address of the picture of each role that has one, which a member
     /// list draws by the role's name.
     #[serde(default)]
@@ -1247,14 +1251,31 @@ impl Server {
             }
             Arc::make_mut(&mut self.role_positions)
                 .insert(id.clone(), value["position"].as_i64().unwrap_or_default());
-            match value["color"].as_u64().filter(|color| *color != 0) {
+            let colors = &value["colors"];
+            let secondary = colors["secondary_color"].as_u64().map(|color| color as u32);
+            let tertiary = colors["tertiary_color"].as_u64().map(|color| color as u32);
+            let primary = colors["primary_color"]
+                .as_u64()
+                .or_else(|| value["color"].as_u64())
+                .filter(|&color| color != 0 || secondary.is_some())
+                .map(|color| color as u32);
+            match primary {
                 Some(color) => {
                     let position = value["position"].as_i64().unwrap_or_default();
-                    Arc::make_mut(&mut self.role_colors)
-                        .insert(id.clone(), (position, color as u32));
+                    Arc::make_mut(&mut self.role_colors).insert(id.clone(), (position, color));
+                    match secondary {
+                        Some(secondary) => {
+                            Arc::make_mut(&mut self.role_gradients)
+                                .insert(id.clone(), (secondary, tertiary));
+                        }
+                        None => {
+                            Arc::make_mut(&mut self.role_gradients).remove(&id);
+                        }
+                    }
                 }
                 None => {
                     Arc::make_mut(&mut self.role_colors).remove(&id);
+                    Arc::make_mut(&mut self.role_gradients).remove(&id);
                 }
             }
             Arc::make_mut(&mut self.roles).insert(id, permissions);
@@ -1266,6 +1287,7 @@ impl Server {
         Arc::make_mut(&mut self.roles).remove(id);
         Arc::make_mut(&mut self.role_names).remove(id);
         Arc::make_mut(&mut self.role_colors).remove(id);
+        Arc::make_mut(&mut self.role_gradients).remove(id);
         Arc::make_mut(&mut self.role_icons).remove(id);
         Arc::make_mut(&mut self.role_positions).remove(id);
         Arc::make_mut(&mut self.mentionable_roles).remove(id);
@@ -1346,6 +1368,16 @@ impl Server {
             .filter_map(|role| self.role_colors.get(role))
             .max_by_key(|(position, _)| *position)
             .map(|(_, color)| *color)
+    }
+
+    /// Extra gradient/holographic stops for a member's highest coloured role,
+    /// when that role uses Discord's enhanced role colours.
+    pub fn color_gradient(&self, roles: &[String]) -> Option<(u32, Option<u32>)> {
+        let (role, _) = roles
+            .iter()
+            .filter_map(|role| Some((role, self.role_colors.get(role)?)))
+            .max_by_key(|(_, (position, _))| *position)?;
+        self.role_gradients.get(role).copied()
     }
 }
 
@@ -1492,6 +1524,7 @@ pub fn server(guild: &Value) -> Option<Server> {
     Arc::make_mut(&mut server.roles).shrink_to_fit();
     Arc::make_mut(&mut server.role_names).shrink_to_fit();
     Arc::make_mut(&mut server.role_colors).shrink_to_fit();
+    Arc::make_mut(&mut server.role_gradients).shrink_to_fit();
     Arc::make_mut(&mut server.role_icons).shrink_to_fit();
     Arc::make_mut(&mut server.role_positions).shrink_to_fit();
     Arc::make_mut(&mut server.mentionable_roles).shrink_to_fit();
@@ -2539,5 +2572,62 @@ mod tests {
         // Without a duration, never.
         later.archive_after = 0;
         assert_eq!(later.quiet_at(&thread.id), u64::MAX);
+    }
+
+    #[test]
+    fn parses_enhanced_role_gradients_and_respects_highest_role() {
+        let mut server = Server::default();
+        server.put_role(&json!({
+            "id": "1",
+            "name": "Gradient",
+            "position": 5,
+            "color": 0x9b59b6,
+            "colors": {
+                "primary_color": 0x9b59b6,
+                "secondary_color": 0xff66cc,
+                "tertiary_color": null
+            },
+            "permissions": "0"
+        }));
+        server.put_role(&json!({
+            "id": "2",
+            "name": "Holo",
+            "position": 10,
+            "color": 0,
+            "colors": {
+                "primary_color": 0xa9c9ff,
+                "secondary_color": 0xffbbec,
+                "tertiary_color": 0xffc3a0
+            },
+            "permissions": "0"
+        }));
+        server.put_role(&json!({
+            "id": "3",
+            "name": "SolidTop",
+            "position": 20,
+            "color": 0xe74c3c,
+            "colors": {
+                "primary_color": 0xe74c3c,
+                "secondary_color": null,
+                "tertiary_color": null
+            },
+            "permissions": "0"
+        }));
+
+        let grad_only = vec!["1".into()];
+        assert_eq!(server.color(&grad_only), Some(0x9b59b6));
+        assert_eq!(server.color_gradient(&grad_only), Some((0xff66cc, None)));
+
+        let holo = vec!["1".into(), "2".into()];
+        assert_eq!(server.color(&holo), Some(0xa9c9ff));
+        assert_eq!(
+            server.color_gradient(&holo),
+            Some((0xffbbec, Some(0xffc3a0)))
+        );
+
+        // Higher solid role overrides a lower gradient role cleanly.
+        let top_solid = vec!["1".into(), "2".into(), "3".into()];
+        assert_eq!(server.color(&top_solid), Some(0xe74c3c));
+        assert_eq!(server.color_gradient(&top_solid), None);
     }
 }

@@ -865,7 +865,7 @@ component GameInviteView inherits HorizontalLayout {
 }
 
 export struct MessageRow {
-    id: string, item: string, author: string, initial: string, tint: color, picture: image, body: string, time: string, short-time: string, own: bool,
+    id: string, item: string, author: string, initial: string, tint: color, picture: image, body: string, time: string, short-time: string, short-time-seconds: bool, own: bool,
     picture-url: string, reply-picture-url: string,
     /// The address of the decoration around the author's avatar.
     decoration-url: string,
@@ -905,7 +905,7 @@ export struct MessageRow {
     notice: string,
     /// Forwarded on Discord: the body, files and embeds are the original's.
     forwarded: bool,
-    reply-author: string, reply-body: string, reply-attachment: string, reply-initial: string, reply-tint: color, reply-color: color, reply-has-color: bool, reply-picture: image, has-reply: bool,
+    reply-author: string, reply-body: string, reply-attachment: string, reply-initial: string, reply-tint: color, reply-color: color, reply-has-color: bool, reply-name-style: [NameStyleRow], reply-picture: image, has-reply: bool,
     /// The original message's item; clicking the reply jumps to it.
     reply-item: string,
     /// An app's answer, without a reply: the line above it says who used
@@ -2985,11 +2985,18 @@ export component MessageContent inherits VerticalLayout {
                     }
                 }
             }
-            // Right-aligned to the avatar's edge; a time with seconds runs
-            // further left, into the padding.
+            // Right-aligned beside the grouped message; uses up to 8px of the
+            // avatar-to-text gap and tightens when seconds are shown so HH:MM:SS
+            // never clips past the left border (even in monospace themes).
             if !message.first && root.active-item == message.item: Text {
-                width: max(40px, self.preferred-width); x: 40px - self.width; y: 4px;
-                text: message.short-time; color: Theme.muted; font-size: ThemeStyle.tui-chrome ? 12.5px : 12px; font-weight: ThemeStyle.tui-chrome ? 400 : 500;
+                property <bool> with-seconds: message.short-time-seconds;
+                property <length> max-gutter: root.start-padding + 44px;
+                width: min(self.preferred-width, self.max-gutter);
+                x: max(-root.start-padding + 4px, (self.with-seconds ? 48px : 40px) - self.width);
+                y: self.with-seconds ? 5px : 4px;
+                text: message.short-time; color: Theme.muted;
+                font-size: self.with-seconds ? 11px : (ThemeStyle.tui-chrome ? 12.5px : 12px);
+                font-weight: ThemeStyle.tui-chrome ? 400 : 500;
                 horizontal-alignment: right; overflow: elide;
             }
         }
@@ -3005,11 +3012,17 @@ export component MessageContent inherits VerticalLayout {
                 HorizontalLayout {
                     spacing: 6px;
                     if message.reply-author != "": Middle { Avatar { size: 16px; initial: message.reply-initial; tint: message.reply-tint; picture: message.reply-picture; picture-url: message.reply-picture-url; } }
-                    if message.reply-author != "": Text {
+                    if message.reply-author != "" && message.reply-name-style.length == 0: Text {
                         // Discord quotes "@Name" in the author's role colour, regular weight.
                         text: ClientStyle.enabled ? "@" + message.reply-author : message.reply-author;
                         color: message.reply-has-color ? message.reply-color : Theme.secondary;
                         font-size: 14px; font-weight: ThemeStyle.tui-chrome ? 500 : ClientStyle.enabled ? 400 : 700; vertical-alignment: center;
+                    }
+                    if message.reply-author != "" && message.reply-name-style.length > 0: StyledName {
+                        text: ClientStyle.enabled ? "@" + message.reply-author : message.reply-author;
+                        styles: message.reply-name-style;
+                        ink: message.reply-has-color ? message.reply-color : Theme.secondary;
+                        font-size: 14px; font-weight: ThemeStyle.tui-chrome ? 500 : ClientStyle.enabled ? 400 : 700;
                     }
                     if message.reply-attachment != "": Middle {
                         Image {

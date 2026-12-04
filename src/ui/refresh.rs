@@ -641,7 +641,7 @@ impl Adapter {
             ""
         };
         window.set_peek_note(note.into());
-        let role_colors = self.layout.role_colors_everywhere;
+        let role_colors = self.layout.role_colors_everywhere();
         let rows: Vec<PeekMessageRow> = peek
             .messages
             .iter()
@@ -1475,7 +1475,7 @@ impl Adapter {
         }
         self.sidebar = Some(SidebarShown::of(&self.app.state, window));
         let state = &self.app.state;
-        let role_colors = self.layout.role_colors_everywhere;
+        let role_colors = self.layout.role_colors_everywhere();
         let cosmetics = state.cosmetics;
         let query = window.get_filter().to_lowercase();
         window.set_sidebar_title(match &state.navigation {
@@ -2092,7 +2092,7 @@ impl Adapter {
                     &mut self.pictures,
                     state,
                     &view,
-                    self.layout.role_colors_everywhere,
+                    self.layout.role_colors_everywhere(),
                 )
             });
             window.set_account_profile(data);
@@ -2366,7 +2366,7 @@ impl Adapter {
             window.set_new_thread_starter(super::messages::found_row_with_role_colors(
                 starter,
                 self.layout.twelve_hour_clock,
-                self.layout.role_colors_everywhere,
+                self.layout.role_colors_everywhere(),
             ));
         }
         window.set_new_thread_can_private(form.can_private);
@@ -2511,7 +2511,7 @@ impl Adapter {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |now| now.as_millis() as u64);
-        let role_colors = self.layout.role_colors_everywhere;
+        let role_colors = self.layout.role_colors_everywhere();
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
         (&sections, found, now / 60_000, role_colors).hash(&mut hasher);
@@ -2608,7 +2608,7 @@ impl Adapter {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |now| now.as_millis() as u64);
-        let role_colors = self.layout.role_colors_everywhere;
+        let role_colors = self.layout.role_colors_everywhere();
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
         (&posts, room, now / 60_000, role_colors).hash(&mut hasher);
@@ -2674,7 +2674,7 @@ impl Adapter {
                 super::messages::topic_text_with_role_colors(
                     topic,
                     false,
-                    self.layout.role_colors_everywhere,
+                    self.layout.role_colors_everywhere(),
                 )
             }));
         }
@@ -2874,7 +2874,11 @@ impl Adapter {
             self.topic_shown = topic.cloned();
             let styled = |one_line| {
                 topic.map_or_else(slint::StyledText::default, |topic| {
-                    topic_text_with_role_colors(topic, one_line, self.layout.role_colors_everywhere)
+                    topic_text_with_role_colors(
+                        topic,
+                        one_line,
+                        self.layout.role_colors_everywhere(),
+                    )
                 })
             };
             window.set_room_topic(styled(true));
@@ -2942,7 +2946,7 @@ impl Adapter {
             &mut self.pins_row_sigs,
             pinned,
             twelve_hour,
-            self.layout.role_colors_everywhere,
+            self.layout.role_colors_everywhere(),
             &self.revealed,
             self.restyle,
         );
@@ -2971,7 +2975,7 @@ impl Adapter {
             &self.models.history_entries,
             history,
             twelve_hour,
-            self.layout.role_colors_everywhere,
+            self.layout.role_colors_everywhere(),
         );
 
         let picker = state
@@ -3026,7 +3030,7 @@ impl Adapter {
     /// The member list, the reactions offered on messages, and a role's card.
     pub(super) fn show_members(&mut self, window: &YapfastWindow) {
         let state = &self.app.state;
-        let role_colors = self.layout.role_colors_everywhere;
+        let role_colors = self.layout.role_colors_everywhere();
         let cosmetics = state.cosmetics;
         let now = yapfast_core::clock::now_ms();
         let key = MembersShown::of(state, role_colors, now / 60_000);
@@ -3123,12 +3127,16 @@ impl Adapter {
                                 .decoration(member.decoration.as_deref())
                                 .unwrap_or_default()
                                 .into(),
-                            name_style: name_style::font_only_in(
+                            name_style: name_style::server_row(
                                 in_server,
                                 name_style::row(
                                     cosmetics.style(member.style.as_deref()),
                                     &member.name,
                                 ),
+                                cosmetics.style(member.style.as_deref()),
+                                role_colors,
+                                member.color,
+                                member.color_gradient,
                             ),
                             nameplate_url: member
                                 .nameplate
@@ -4144,7 +4152,7 @@ impl Adapter {
             &mut self.pictures,
             &self.app.state,
             &view,
-            self.layout.role_colors_everywhere,
+            self.layout.role_colors_everywhere(),
         );
         // Someone's own card offers them nothing.
         preview.friend = 0;
@@ -5024,7 +5032,7 @@ impl Adapter {
             restyle: std::mem::take(&mut self.aside_restyle),
             decorations: self.layout.cosmetics().decorations,
         };
-        let role_colors = self.layout.role_colors_everywhere;
+        let role_colors = self.layout.role_colors_everywhere();
         let layout = &self.layout;
         let in_server = name_style::in_server(Some(room));
         show_timeline(
@@ -5043,8 +5051,15 @@ impl Adapter {
                         role_colors,
                     ),
                 );
-                // In a server, an author's name shows its style's font alone.
-                row.name_style = name_style::font_only_in(in_server, row.name_style);
+                // In a server, keep display name font and apply enhanced role gradients.
+                row.name_style = name_style::server_row(
+                    in_server,
+                    row.name_style,
+                    layout.cosmetics().style(message.style.as_deref()),
+                    role_colors,
+                    message.color,
+                    message.color_gradient,
+                );
                 messages::mark_reportable(&mut row, Some(room), message, marks.revealed);
                 row
             },
@@ -5075,7 +5090,7 @@ impl Adapter {
             found: state.found_members.len(),
             groups: state.mention_groups.len(),
             color: theme::mention_color(),
-            role_colors: self.layout.role_colors_everywhere,
+            role_colors: self.layout.role_colors_everywhere(),
         };
         if self.mentions_marked[slot]
             .as_ref()
@@ -5197,7 +5212,7 @@ impl Adapter {
         window.set_sending(state.sending.is_some());
         window.set_typing(state.typing_line().into());
         let suggestions = state.mention_suggestions();
-        let role_colors = self.layout.role_colors_everywhere;
+        let role_colors = self.layout.role_colors_everywhere();
         let mentions: Vec<MentionRow> = suggestions
             .iter()
             .enumerate()
@@ -5507,7 +5522,7 @@ impl Adapter {
             {
                 window.set_message_entrance_item(last.item.as_str().into());
             }
-            let role_colors = self.layout.role_colors_everywhere;
+            let role_colors = self.layout.role_colors_everywhere();
             let layout = &self.layout;
             let in_server = name_style::in_server(state.selected.as_deref());
             show_timeline(
@@ -5521,8 +5536,15 @@ impl Adapter {
                         message,
                         message_row_with_role_colors(message, marks.revealed, role_colors),
                     );
-                    // In a server, an author's name shows its style's font alone.
-                    row.name_style = name_style::font_only_in(in_server, row.name_style);
+                    // In a server, keep display name font and apply enhanced role gradients.
+                    row.name_style = name_style::server_row(
+                        in_server,
+                        row.name_style,
+                        layout.cosmetics().style(message.style.as_deref()),
+                        role_colors,
+                        message.color,
+                        message.color_gradient,
+                    );
                     messages::mark_reportable(
                         &mut row,
                         state.selected.as_deref(),
@@ -5734,7 +5756,7 @@ impl Adapter {
         self.sync_high_res_timer();
         self.show_stage(window);
         self.ring();
-        let role_colors = self.layout.role_colors_everywhere;
+        let role_colors = self.layout.role_colors_everywhere();
         // The server of a call shows it on the rail, so the rail follows a
         // call that starts, ends or moves; other voice events leave it be.
         let state = &self.app.state;
@@ -6605,7 +6627,7 @@ impl Adapter {
                 &mut self.pictures,
                 state,
                 view,
-                self.layout.role_colors_everywhere,
+                self.layout.role_colors_everywhere(),
             );
             // The DM list keeps up with whether they're around; the profile
             // was as it was when it opened.
@@ -6645,7 +6667,7 @@ impl Adapter {
             &mut self.pictures,
             state,
             view,
-            self.layout.role_colors_everywhere,
+            self.layout.role_colors_everywhere(),
         );
         #[cfg(feature = "discord")]
         if state.relation(&view.profile.id) == Relation::Me {
@@ -7983,7 +8005,7 @@ impl Adapter {
                     &self.app.state,
                     &window.get_search_text(),
                     &mut self.pictures,
-                    self.layout.role_colors_everywhere,
+                    self.layout.role_colors_everywhere(),
                 );
                 let missing_avatars =
                     super::search::missing_suggestion_avatars(&self.app.state, &suggestions);
@@ -8005,7 +8027,7 @@ impl Adapter {
         }
         let state = &self.app.state;
         let twelve_hour = self.layout.twelve_hour_clock;
-        let role_colors = self.layout.role_colors_everywhere;
+        let role_colors = self.layout.role_colors_everywhere();
         let search = state.search_shown();
         let server = search.is_some_and(|search| discord::parse_server(&search.place).is_some());
         let place = state.search_place();

@@ -1093,6 +1093,7 @@ fn load_members(open: &mut OpenRoom, events: &UnboundedSender<Event>) {
                         role_icon: None,
                         presence: None,
                         color: None,
+                        color_gradient: None,
                         activity: None,
                         activities: Default::default(),
                         roles: Default::default(),
@@ -2075,6 +2076,7 @@ async fn publish_timeline(
                         body: summary(&embedded.content),
                         item,
                         color: None,
+                        color_gradient: None,
                         attachment,
                     }
                 }
@@ -2084,6 +2086,7 @@ async fn publish_timeline(
                     body: "The original message could not be loaded.".into(),
                     item,
                     color: None,
+                    color_gradient: None,
                     attachment: crate::chat::ReplyAttachment::None,
                 },
                 _ => {
@@ -2101,6 +2104,7 @@ async fn publish_timeline(
                         body: "Loading the original message...".into(),
                         item,
                         color: None,
+                        color_gradient: None,
                         attachment: crate::chat::ReplyAttachment::None,
                     }
                 }

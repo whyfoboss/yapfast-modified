@@ -372,6 +372,53 @@ thread_local! {
     static PLAIN_ROWS: RefCell<HashMap<(String, i32), ModelRc<NameStyleRow>>> = RefCell::default();
 }
 
+/// A role's enhanced gradient/holographic colour stops (`primary`, `secondary`,
+/// optional `tertiary`) drawn via `StyledName` effect `2` (`90deg` horizontal
+/// gradient), optionally keeping `font_id` from a personal display name style.
+pub(super) fn role_gradient_row(
+    role_colors: bool,
+    color: Option<u32>,
+    gradient: Option<(u32, Option<u32>)>,
+    font_id: u8,
+) -> ModelRc<NameStyleRow> {
+    if !role_colors {
+        return ModelRc::default();
+    }
+    let (Some(primary), Some((secondary, tertiary))) = (color, gradient) else {
+        return ModelRc::default();
+    };
+    let style = match tertiary {
+        Some(tertiary) => NameStyle::new(font_id, 2, &[primary, secondary, tertiary]),
+        None => NameStyle::new(font_id, 2, &[primary, secondary]),
+    };
+    row(Some(&style), "")
+}
+
+/// Combines a member/author's display name style with an enhanced server role
+/// gradient when inside a server. Outside a server (DMs), keeps the full
+/// personal style intact.
+pub(super) fn server_row(
+    in_server: bool,
+    base: ModelRc<NameStyleRow>,
+    style: Option<&NameStyle>,
+    role_colors: bool,
+    color: Option<u32>,
+    gradient: Option<(u32, Option<u32>)>,
+) -> ModelRc<NameStyleRow> {
+    if !in_server {
+        return base;
+    }
+    if role_colors && color.is_some() && gradient.is_some() {
+        let font_id = if base.row_count() > 0 {
+            style.map_or(11, |style| style.font)
+        } else {
+            11
+        };
+        return role_gradient_row(true, color, gradient, font_id);
+    }
+    font_only_in(true, base)
+}
+
 /// Whether a place, a room's id, is in a Discord server rather than a DM,
 /// where names show as [`font_only_in`] says.
 pub(super) fn in_server(place: Option<&str>) -> bool {
@@ -498,5 +545,51 @@ mod tests {
         assert_eq!(family(11), "");
         assert_eq!(family(7), "Néo-castel");
         assert_eq!((family(10), weight(10)), ("Sinistre", 548));
+    }
+
+    #[test]
+    fn server_row_applies_role_gradient_while_preserving_display_name_font() {
+        let personal = NameStyle::new(14, 3, &[0x00ff00]);
+        let base = row(Some(&personal), "NEXVYR");
+        let combined = server_row(
+            true,
+            base.clone(),
+            Some(&personal),
+            true,
+            Some(0x9b59b6),
+            Some((0xff66cc, None)),
+        );
+        let dark = combined.row_data(0).unwrap();
+        assert_eq!(dark.effect, 2);
+        assert_eq!(dark.count, 2);
+        assert_eq!(dark.family.as_str(), "Mainframe");
+        assert_eq!(dark.weight, 700);
+
+        // When personal display name styles are disabled (`base` empty), role gradients still apply in default font.
+        let grad_only = server_row(
+            true,
+            ModelRc::default(),
+            Some(&personal),
+            true,
+            Some(0xa9c9ff),
+            Some((0xffbbec, Some(0xffc3a0))),
+        );
+        let holo = grad_only.row_data(0).unwrap();
+        assert_eq!(holo.effect, 2);
+        assert_eq!(holo.count, 3);
+        assert_eq!(holo.family.as_str(), "");
+
+        // When role_colors is turned off, falls back to font-only.
+        let off = server_row(
+            true,
+            base,
+            Some(&personal),
+            false,
+            Some(0x9b59b6),
+            Some((0xff66cc, None)),
+        );
+        let off_dark = off.row_data(0).unwrap();
+        assert_eq!((off_dark.effect, off_dark.count), (1, 0));
+        assert_eq!(off_dark.family.as_str(), "Mainframe");
     }
 }

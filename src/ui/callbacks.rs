@@ -2182,7 +2182,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     let mut adapter = adapter.borrow_mut();
                     let adapter = &mut *adapter;
                     super::search::prune_search_bindings(&text, &mut adapter.search_bindings);
-                    let role_colors = adapter.layout.role_colors_everywhere;
+                    let role_colors = adapter.layout.role_colors_everywhere();
                     let suggestions = super::search::compute_search_suggestions(
                         &adapter.app.state,
                         &text,
@@ -2281,7 +2281,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         window.set_search_suggestion_edit(
                             window.get_search_suggestion_edit().wrapping_add(1),
                         );
-                        let role_colors = adapter.layout.role_colors_everywhere;
+                        let role_colors = adapter.layout.role_colors_everywhere();
                         let next_suggestions = super::search::compute_search_suggestions(
                             &adapter.app.state,
                             &new_query,
@@ -3734,7 +3734,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let weak = window.as_weak();
     window.on_role_colors_everywhere_toggled(move |on| {
         let mut adapter = state.borrow_mut();
-        adapter.layout.role_colors_everywhere = on;
+        adapter.layout.set_role_colors_everywhere(on);
         adapter.layout.write(&adapter.root);
         if let Some(window) = weak.upgrade() {
             window.set_role_colors_everywhere(on);

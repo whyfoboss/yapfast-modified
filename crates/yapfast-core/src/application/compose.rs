@@ -320,6 +320,10 @@ impl Application {
                                     .state
                                     .message(&item)
                                     .and_then(|original| original.color),
+                                color_gradient: self
+                                    .state
+                                    .message(&item)
+                                    .and_then(|original| original.color_gradient),
                                 body,
                                 item: Some(item),
                                 attachment,

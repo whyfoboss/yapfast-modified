@@ -52,6 +52,8 @@ pub struct ListedMember {
     pub presence: Presence,
     /// The RGB colour of their highest coloured role.
     pub color: Option<u32>,
+    /// Optional secondary and tertiary stops for enhanced role colour styles.
+    pub color_gradient: Option<(u32, Option<u32>)>,
     /// Their custom status, else what they're doing, as Discord shows it.
     pub activity: Option<String>,
     /// What they're doing, in full, as their profile shows it.
@@ -427,6 +429,8 @@ impl MemberList {
                         tag: names.server_tag(user).cloned(),
                         presence: person.presence,
                         color: server.and_then(|server| server.color(&person.roles)),
+                        color_gradient: server
+                            .and_then(|server| server.color_gradient(&person.roles)),
                         activity: person.activity,
                         activities: person.activities,
                         roles: person.roles,

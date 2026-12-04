@@ -1260,10 +1260,18 @@ impl Discord {
             let mut names = self.write_names();
             for value in values {
                 names.learn_message(server, value);
-                if let (Some(guild), Some(author)) = (server, value["author"]["id"].as_str())
-                    && !names.knows_member(guild, author)
-                {
-                    unknown.insert(author.to_owned());
+                if let Some(guild) = server {
+                    for author in [
+                        value["author"]["id"].as_str(),
+                        value["referenced_message"]["author"]["id"].as_str(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if !names.knows_member(guild, author) {
+                            unknown.insert(author.to_owned());
+                        }
+                    }
                 }
             }
         }
@@ -4429,6 +4437,12 @@ impl Discord {
     /// role's, once their roles are known.
     pub fn color(&self, server: &Server, user: &str) -> Option<u32> {
         server.color(self.read_names().roles(&server.id, user))
+    }
+
+    /// Extra gradient/holographic stops for a member's highest coloured role,
+    /// once their roles are known.
+    pub fn color_gradient(&self, server: &Server, user: &str) -> Option<(u32, Option<u32>)> {
+        server.color_gradient(self.read_names().roles(&server.id, user))
     }
 
     /// [`Discord::render`], with the users and roles the message mentions and

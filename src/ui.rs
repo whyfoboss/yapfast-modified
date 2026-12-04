@@ -2058,9 +2058,9 @@ struct Layout {
     /// Hide friends' server voice channel activity from the DM list and Friends screen.
     #[serde(default)]
     hide_voice_activity: bool,
-    /// Server usernames take their highest role's colour, rather than the
-    /// theme's text colour.
-    role_colors_everywhere: bool,
+    /// Server usernames take their highest role's colour (including enhanced
+    /// role gradients); on unless turned off.
+    role_colors: Option<bool>,
     /// Retain deleted messages and previous versions of edited messages in memory.
     message_logger: bool,
     /// A call from someone's menu starts without asking first.
@@ -2546,6 +2546,14 @@ fn chosen<T: Copy>(choices: &[T], index: i32) -> T {
 }
 
 impl Layout {
+    fn role_colors_everywhere(&self) -> bool {
+        self.role_colors.unwrap_or(true)
+    }
+
+    fn set_role_colors_everywhere(&mut self, on: bool) {
+        self.role_colors = Some(on);
+    }
+
     /// Hands the date format to what formats times.
     fn apply_date_format(&self) {
         clock::set_date_format(self.date_format.and_then(|index| {
@@ -3061,7 +3069,7 @@ impl Layout {
         window.set_show_idle(self.show_idle.unwrap_or(true));
         window.set_hide_blocked(self.hide_blocked);
         window.set_hide_voice_activity(self.hide_voice_activity);
-        window.set_role_colors_everywhere(self.role_colors_everywhere);
+        window.set_role_colors_everywhere(self.role_colors_everywhere());
         window.set_message_logger(self.message_logger);
         window.set_skip_call_prompt(self.skip_call_prompt);
         window.set_activity_cards_hidden(self.activity_cards_hidden);
@@ -3234,11 +3242,13 @@ impl Layout {
             // The gutter beside a grouped message is narrow, so it shows only the clock time,
             // without AM and PM.
             let time = yapfast_core::clock::time_with(message.timestamp, twelve_hour, with_seconds);
-            row.short_time = time.split_whitespace().next().unwrap_or_default().into();
+            let short_time = time.split_whitespace().next().unwrap_or_default();
+            row.short_time_seconds = short_time.matches(':').count() >= 2;
+            row.short_time = short_time.into();
             if let Some(notice) = &message.notice
                 && !message.blocked
             {
-                row.styled = notice_text(message, notice, &sent, self.role_colors_everywhere);
+                row.styled = notice_text(message, notice, &sent, self.role_colors_everywhere());
             }
             row.time_styled = slint::StyledText::from_plain_text(&sent);
             row.time = sent.into();

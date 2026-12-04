@@ -1294,6 +1294,7 @@ impl Tracker {
                     tag: names.server_tag(user).cloned(),
                     presence: known.presence,
                     color: None,
+                    color_gradient: None,
                     activity: known.activity,
                     activities: known.activities,
                     roles: Arc::default(),

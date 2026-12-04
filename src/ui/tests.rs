@@ -871,6 +871,7 @@ fn the_thread_beside_suggests_mentions_and_emoji_above_its_composer() {
                 group: None,
                 presence: None,
                 color: None,
+                color_gradient: None,
                 activity: None,
                 activities: Default::default(),
                 roles: Default::default(),
@@ -3354,6 +3355,7 @@ fn the_activity_panel_shows_discords_feed_in_its_order_for_those_the_channel_may
         group: None,
         presence: Some(presence),
         color: None,
+        color_gradient: None,
         activity: None,
         activities: yapfast_core::yapfast_discord::activity::activities(&activities),
         roles: Default::default(),
@@ -3484,6 +3486,7 @@ fn decorations_and_nameplates_reach_the_member_list_and_the_account_card() {
         group: Some("Online — 2".into()),
         presence: None,
         color: None,
+        color_gradient: None,
         activity: None,
         activities: Default::default(),
         roles: Default::default(),
@@ -3593,12 +3596,17 @@ fn role_colors_everywhere_is_remembered() {
     )
     .unwrap();
     bind_callbacks(&window, &adapter);
+    assert!(window.get_role_colors_everywhere());
+    assert!(adapter.borrow().layout.role_colors_everywhere());
+    window.set_role_colors_everywhere(false);
+    window.invoke_role_colors_everywhere_toggled(false);
+    assert!(!adapter.borrow().layout.role_colors_everywhere());
+    assert!(!Layout::read(directory.path()).role_colors_everywhere());
     assert!(!window.get_role_colors_everywhere());
-    assert!(!adapter.borrow().layout.role_colors_everywhere);
     window.set_role_colors_everywhere(true);
     window.invoke_role_colors_everywhere_toggled(true);
-    assert!(adapter.borrow().layout.role_colors_everywhere);
-    assert!(Layout::read(directory.path()).role_colors_everywhere);
+    assert!(adapter.borrow().layout.role_colors_everywhere());
+    assert!(Layout::read(directory.path()).role_colors_everywhere());
     assert!(window.get_role_colors_everywhere());
 }
 
@@ -8190,7 +8198,7 @@ fn members_and_invites_list_as_discords_pages_do() {
     mod_.timed_out_until = now + 3_660_000;
     {
         let mut adapter = adapter.borrow_mut();
-        adapter.layout.role_colors_everywhere = true;
+        adapter.layout.set_role_colors_everywhere(true);
         adapter.app.apply(Event::ServerSettingsLoaded {
             server: "discord:10".into(),
             section: SettingsSection::Members,
@@ -10723,6 +10731,7 @@ fn role_colors_everywhere_switches_message_and_reply_colours() {
             body: String::new(),
             item: None,
             color: Some(0x3498db),
+            color_gradient: None,
             attachment: yapfast_core::chat::ReplyAttachment::None,
         }),
         ..Default::default()
@@ -10787,6 +10796,7 @@ fn role_colors_everywhere_switches_mention_suggestions_and_voice() {
         nameplate: None,
         style: None,
         color: None,
+        color_gradient: None,
         roles: std::sync::Arc::from([]),
         group: None,
         group_icon: None,
@@ -10813,8 +10823,9 @@ fn role_colors_everywhere_switches_mention_suggestions_and_voice() {
         .app
         .dispatch(Action::MentionQuery(Some(('@', "".into()))));
 
-    // Default is role_colors_everywhere == false
-    assert!(!adapter_mut.layout.role_colors_everywhere);
+    // Default is role_colors_everywhere == true
+    assert!(adapter_mut.layout.role_colors_everywhere());
+    adapter_mut.layout.set_role_colors_everywhere(false);
     adapter_mut.show_composer(&window);
     let mentions: Vec<_> = adapter_mut.models.mentions.iter().collect();
     let bob = mentions.iter().find(|m| m.name == "Bob").unwrap();
@@ -10832,7 +10843,7 @@ fn role_colors_everywhere_switches_mention_suggestions_and_voice() {
     assert_eq!(mods.color, slint::Color::from_rgb_u8(0xe7, 0x4c, 0x3c));
 
     // Turn ON
-    adapter_mut.layout.role_colors_everywhere = true;
+    adapter_mut.layout.set_role_colors_everywhere(true);
     adapter_mut.show_composer(&window);
     let mentions_on: Vec<_> = adapter_mut.models.mentions.iter().collect();
     let bob_on = mentions_on.iter().find(|m| m.name == "Bob").unwrap();
@@ -10882,7 +10893,7 @@ fn role_colors_everywhere_switches_mention_suggestions_and_voice() {
     );
 
     // Turn OFF and check voice participant
-    adapter_mut.layout.role_colors_everywhere = false;
+    adapter_mut.layout.set_role_colors_everywhere(false);
     adapter_mut.refresh(&window);
     let participants_off: Vec<_> = adapter_mut.models.participants.iter().collect();
     assert_eq!(participants_off.len(), 1);
@@ -20219,6 +20230,7 @@ fn wallpaper_rule_filters_cached_activity_and_late_rpc_after_reload() {
             group: None,
             presence: None,
             color: None,
+            color_gradient: None,
             activity: wallpaper.line(),
             activities: vec![wallpaper.clone()].into(),
             roles: Default::default(),
@@ -21646,6 +21658,7 @@ fn group_dm_participant_suggestions_strict_scope_dedup_and_user_id_bindings() {
             role_icon: None,
             presence: None,
             color: None,
+            color_gradient: None,
             activity: None,
             activities: Default::default(),
             roles: Default::default(),
@@ -25145,6 +25158,7 @@ fn reply_attachment_icon_and_fallback_render_for_media_only_and_captioned_replie
             body: String::new(),
             item: Some("d:10".into()),
             color: None,
+            color_gradient: None,
             attachment: yapfast_core::chat::ReplyAttachment::Image,
         }),
         ..Default::default()
@@ -25161,6 +25175,7 @@ fn reply_attachment_icon_and_fallback_render_for_media_only_and_captioned_replie
             body: String::new(),
             item: Some("d:11".into()),
             color: None,
+            color_gradient: None,
             attachment: yapfast_core::chat::ReplyAttachment::Sticker,
         }),
         ..Default::default()
@@ -25177,6 +25192,7 @@ fn reply_attachment_icon_and_fallback_render_for_media_only_and_captioned_replie
             body: "Check this out".into(),
             item: Some("d:12".into()),
             color: None,
+            color_gradient: None,
             attachment: yapfast_core::chat::ReplyAttachment::Image,
         }),
         ..Default::default()
@@ -25232,6 +25248,7 @@ fn chat_perf_large_server_benchmark() {
             style: None,
             tag: None,
             color: (i % 4 == 0).then_some(0x57f287),
+            color_gradient: None,
             presence: Some(match i % 4 {
                 0 => Presence::Online,
                 1 => Presence::Idle,
@@ -25819,6 +25836,7 @@ fn block_d3_miniprofile_message_field_keeps_focus_and_text_across_async_profile_
             username: Some("alice".into()),
             role: Role::Member,
             color: None,
+            color_gradient: None,
             avatar: None,
             decoration: None,
             nameplate: None,
@@ -26991,6 +27009,7 @@ fn search_suggestions_rank_recent_voice_online_and_append_recently_active() {
                 nameplate: None,
                 style: None,
                 color: None,
+                color_gradient: None,
                 roles: std::sync::Arc::from([]),
                 group: None,
                 group_icon: None,
@@ -27951,6 +27970,190 @@ fn call_controls_split_stop_watching_button_and_dropdown_menu() {
     window.set_watched_streams(ModelRc::new(VecModel::from(Vec::<WatchedStreamRow>::new())));
     settle(&window);
     assert!(find_accessible_item(&window, "Прекратить просмотр").is_none());
+    window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn server_chat_and_member_list_show_role_colors_and_gradients_by_default() {
+    use yapfast_core::chat::{ChatMember, Presence, Role};
+
+    let (window, adapter, _folder) = discord_server_window();
+    {
+        let mut ad = adapter.borrow_mut();
+        assert!(
+            ad.layout.role_colors_everywhere(),
+            "role colors should be enabled by default"
+        );
+        ad.app
+            .dispatch(Action::Navigate(Navigation::Server("discord:10".into())));
+        ad.action(&window, Action::SelectRoom("discord:10:11".into()));
+
+        ad.app.state.members = Some(Ok(vec![ChatMember {
+            bot: false,
+            id: "2".into(),
+            name: "hashy143 | BK".into(),
+            username: Some("hashy143".into()),
+            role: Role::Member,
+            avatar: None,
+            decoration: None,
+            nameplate: None,
+            style: None,
+            group: Some("Support — 1".into()),
+            group_icon: None,
+            role_icon: None,
+            presence: Some(Presence::Online),
+            color: Some(0xa9c9ff),
+            color_gradient: Some((0xffbbec, Some(0xffc3a0))),
+            activity: None,
+            activities: Default::default(),
+            roles: Arc::from([]),
+            timed_out_until: None,
+            tag: None,
+            boosting_since: None,
+        }]));
+        ad.app.state.messages = Arc::new(vec![Arc::new(ChatMessage {
+            id: "d:100".into(),
+            item: "d:100".into(),
+            author: "gives#Femboy".into(),
+            sender: "d:3".into(),
+            body: "hello".into(),
+            time: "01:47:29".into(),
+            color: Some(0x9b59b6),
+            color_gradient: Some((0xff66cc, None)),
+            reply: Some(yapfast_core::chat::Reply {
+                author: "riholka986".into(),
+                avatar: None,
+                body: "original".into(),
+                item: Some("d:99".into()),
+                color: Some(0x9b59b6),
+                color_gradient: Some((0xff66cc, None)),
+                attachment: yapfast_core::chat::ReplyAttachment::None,
+            }),
+            ..Default::default()
+        })]);
+        ad.refresh(&window);
+
+        let roster_row = ad.models.roster.row_data(0).expect("member row");
+        assert!(roster_row.has_color);
+        assert_eq!(roster_row.name_style.row_count(), 2);
+        let roster_style = roster_row.name_style.row_data(0).unwrap();
+        assert_eq!((roster_style.effect, roster_style.count), (2, 3));
+
+        let msg_row = ad.models.messages.row_data(0).expect("message row");
+        assert!(msg_row.has_color);
+        assert_eq!(msg_row.name_style.row_count(), 2);
+        let msg_style = msg_row.name_style.row_data(0).unwrap();
+        assert_eq!((msg_style.effect, msg_style.count), (2, 2));
+        assert!(msg_row.reply_has_color);
+        assert_eq!(msg_row.reply_name_style.row_count(), 2);
+        let reply_style = msg_row.reply_name_style.row_data(0).unwrap();
+        assert_eq!((reply_style.effect, reply_style.count), (2, 2));
+    }
+    window.hide().unwrap();
+}
+
+#[test]
+fn grouped_message_hover_timestamp_with_seconds_fits_in_gutter_in_system24() {
+    use i_slint_core::item_tree::ItemRc;
+    use i_slint_core::items::StyledTextItem;
+    use i_slint_core::window::WindowInner;
+    use slint::platform::WindowEvent;
+    use std::ops::ControlFlow;
+
+    init_backend();
+    let window = YapfastWindow::new().unwrap();
+    window.global::<I18n>().set_ru(false);
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    theme::find("system24").unwrap().theme.apply(&window);
+    window.set_workspace(true);
+    window.set_room_selected(true);
+    window.set_room_ready(true);
+    window.set_room_name("general".into());
+    window.set_messages(ModelRc::new(VecModel::from(vec![
+        MessageRow {
+            id: "1".into(),
+            item: "1".into(),
+            author: "suffo:cated".into(),
+            initial: "S".into(),
+            body: "first-msg".into(),
+            time: "01:47:20".into(),
+            short_time: "01:47:20".into(),
+            short_time_seconds: true,
+            styled: slint::StyledText::from_plain_text("first-msg"),
+            author_styled: slint::StyledText::from_plain_text("suffo:cated"),
+            time_styled: slint::StyledText::from_plain_text("01:47:20"),
+            first: true,
+            ..Default::default()
+        },
+        MessageRow {
+            id: "2".into(),
+            item: "2".into(),
+            author: "suffo:cated".into(),
+            initial: "S".into(),
+            body: "grouped-msg-body".into(),
+            time: "01:47:29".into(),
+            short_time: "01:47:29".into(),
+            short_time_seconds: true,
+            styled: slint::StyledText::from_plain_text("grouped-msg-body"),
+            author_styled: slint::StyledText::from_plain_text("suffo:cated"),
+            time_styled: slint::StyledText::from_plain_text("01:47:29"),
+            first: false,
+            ..Default::default()
+        },
+    ])));
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    settle(&window);
+
+    let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+    let body_item = root
+        .visit_descendants(|item| {
+            if let Some(st) = item.clone().downcast::<StyledTextItem>()
+                && item.is_visible()
+                && format!("{:?}", st.as_pin_ref().text()).contains("grouped-msg-body")
+            {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("grouped message body visible");
+    let body_bounds = body_item.geometry();
+    let body_pos = body_item.map_to_window(body_bounds.origin);
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(body_pos.x + 8.0, body_pos.y + 8.0),
+    });
+    settle(&window);
+
+    let time_item = root
+        .visit_descendants(|item| {
+            if item.is_visible() && item_text_is(item, "01:47:29") {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .expect("grouped hover timestamp with seconds visible");
+    let time_bounds = time_item.geometry();
+    let time_pos = time_item.map_to_window(time_bounds.origin);
+    let time_width = time_bounds.width();
+    // Body starts at `chat_left + 16 (start-padding) + 40 (avatar) + 16 (spacing) = chat_left + 72`.
+    let chat_left = body_pos.x - 72.0;
+    assert!(
+        time_pos.x >= chat_left + 4.0,
+        "HH:MM:SS hover timestamp left ({}) must stay inside chat border ({})",
+        time_pos.x,
+        chat_left + 4.0,
+    );
+    assert!(
+        time_pos.x + time_width <= body_pos.x - 4.0,
+        "HH:MM:SS hover timestamp right ({}) must not overlap message body ({})",
+        time_pos.x + time_width,
+        body_pos.x,
+    );
     window.hide().unwrap();
 }
 

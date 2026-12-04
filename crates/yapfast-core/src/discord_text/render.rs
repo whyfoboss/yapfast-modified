@@ -110,6 +110,8 @@ pub(super) fn found(
             .style(guild, &message.author_id)
             .map(|style| Arc::new(style.into())),
         color: server.and_then(|server| discord.color(server, &message.author_id)),
+        color_gradient: server
+            .and_then(|server| discord.color_gradient(server, &message.author_id)),
         bot: message.bot,
         body,
         author,
@@ -938,6 +940,7 @@ pub(super) fn chat_member(member: ListedMember) -> ChatMember {
         role_icon: member.role_icon,
         presence: Some(discord::presence(member.presence)),
         color: member.color,
+        color_gradient: member.color_gradient,
         activity: member.activity,
         activities: member.activities,
         roles: member.roles,

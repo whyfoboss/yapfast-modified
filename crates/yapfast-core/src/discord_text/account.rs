@@ -102,6 +102,7 @@ pub(super) fn command(
                     nameplate: None,
                     style: None,
                     color: server.and_then(|server| discord.color(server, &user)),
+                    color_gradient: server.and_then(|server| discord.color_gradient(server, &user)),
                     role: Role::Member,
                     group: None,
                     presence: None,
@@ -165,6 +166,8 @@ pub(super) fn command(
                         nameplate: None,
                         style: None,
                         color: server.and_then(|server| discord.color(server, &user)),
+                        color_gradient: server
+                            .and_then(|server| discord.color_gradient(server, &user)),
                         role: Role::Member,
                         group: None,
                         presence: None,
