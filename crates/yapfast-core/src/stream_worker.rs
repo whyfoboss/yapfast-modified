@@ -97,9 +97,12 @@ pub const SHARE_HEIGHT: u32 = 1080;
 pub const PREVIEW_WIDTH: u32 = 1280;
 pub const PREVIEW_HEIGHT: u32 = 720;
 /// The largest picture shown of someone else's stream; larger ones are
-/// scaled down to it. Up to 1440p (2560x1440) fits directly without scaling.
-pub const WATCH_WIDTH: u32 = 2560;
-pub const WATCH_HEIGHT: u32 = 1440;
+/// scaled down to it. Up to 4K (3840x2160) fits directly without CPU scaling.
+pub const WATCH_WIDTH: u32 = 3840;
+pub const WATCH_HEIGHT: u32 = 2160;
+/// Standalone chat video attachment playback bounds (RGBA shared frames).
+const PLAY_WIDTH: u32 = 2560;
+const PLAY_HEIGHT: u32 = 1440;
 /// The largest preview Discord shows of a stream, and how often Yapfast
 /// refreshes it while streaming (with adaptive 429 backoff in `discord_voice`).
 const THUMBNAIL_WIDTH: u32 = 512;
@@ -1178,6 +1181,190 @@ impl WatchStallMonitor {
     }
 }
 
+struct WatchState {
+    max_width: u32,
+    max_height: u32,
+    decoder_has_picture: bool,
+    decoder_needs_h264_params: bool,
+    decoder_needs_hevc_params: bool,
+    consecutive_failures: u32,
+    frames_fed_since_picture: u32,
+    recovered_count: u64,
+    soft_pli_count: u64,
+    hard_pli_count: u64,
+    failures: u64,
+    corrupt_count: u64,
+    flush_count: u64,
+    shown: bool,
+    reconnecting_reported: bool,
+    started: Instant,
+    last_picture: Instant,
+    last_rtp_timestamp: Option<u32>,
+    last_taken_frames: u64,
+    last_taken_at: Instant,
+    published: u64,
+    stats_at: Instant,
+    stats_frames: u32,
+    stats_bytes: u64,
+    stats_taken_base: u64,
+    scratch: Vec<u8>,
+}
+
+impl WatchState {
+    #[allow(clippy::too_many_arguments)]
+    fn publish(
+        &mut self,
+        picture: crate::decode::Picture<'_>,
+        codec: Codec,
+        keyframe: bool,
+        rtp_timestamp: Option<u32>,
+        wait_rx_us: u64,
+        decode_us: u32,
+        receiver: &mut StreamReceiver,
+        writer: &mut Writer,
+        stall: &mut WatchStallMonitor,
+        stop: &AtomicBool,
+        report: &mut dyn FnMut(Report),
+    ) {
+        self.decoder_has_picture = true;
+        self.decoder_needs_h264_params = false;
+        self.decoder_needs_hevc_params = false;
+        self.consecutive_failures = 0;
+        self.frames_fed_since_picture = 0;
+        receiver.note_decoded();
+        if picture.recovered {
+            self.recovered_count += 1;
+            self.soft_pli_count += 1;
+            receiver.request_soft_keyframe();
+        }
+
+        // Smooth out burst releases (from reorder recovery or frame-threaded drain)
+        // when the UI converter is actively consuming frames, without adding latency
+        // in steady-state playback where `has_fresh()` is already false.
+        let pace_started = Instant::now();
+        let taken_now = writer.taken_frames();
+        if taken_now != self.last_taken_frames {
+            self.last_taken_frames = taken_now;
+            self.last_taken_at = pace_started;
+        }
+        if self.published > 0
+            && writer.has_fresh()
+            && self.last_taken_at.elapsed() < Duration::from_millis(100)
+        {
+            let target_ms = match (self.last_rtp_timestamp, rtp_timestamp) {
+                (Some(prev), Some(curr)) => {
+                    let ticks = curr.wrapping_sub(prev);
+                    if ticks > 0 && ticks <= 90_000 {
+                        u64::from((ticks / 90).clamp(4, 33))
+                    } else {
+                        16
+                    }
+                }
+                _ => 16,
+            };
+            let elapsed = pace_started.saturating_duration_since(self.last_picture);
+            let target = Duration::from_millis(target_ms);
+            if elapsed < target {
+                let cap = (target - elapsed).min(Duration::from_millis(12));
+                let deadline = pace_started + cap;
+                while writer.has_fresh() && !stop.load(Ordering::Relaxed) {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    std::thread::sleep((deadline - now).min(Duration::from_millis(2)));
+                }
+            }
+        }
+        let pace_us = pace_started.elapsed().as_micros() as u64;
+        if let Some(ts) = rtp_timestamp {
+            self.last_rtp_timestamp = Some(ts);
+        }
+
+        let (width, height) = (picture.width, picture.height);
+        let write_started = Instant::now();
+        if writer.fits(width, height) && width <= self.max_width && height <= self.max_height {
+            writer.write_video(picture.i420(), width, height, &mut self.scratch);
+        } else {
+            let (width, height) = fit(width, height, self.max_width, self.max_height);
+            writer.write_video(picture.i420(), width, height, &mut self.scratch);
+        }
+        let write_us = write_started.elapsed().as_micros() as u64;
+        let now_picture = Instant::now();
+        let gap = now_picture.saturating_duration_since(self.last_picture);
+        self.last_picture = now_picture;
+        stall.note_picture(now_picture, receiver.telemetry());
+        if !self.shown {
+            self.shown = true;
+            self.reconnecting_reported = false;
+            tracing::info!(width, height, ?codec, "showing the stream");
+            report(Report::Streaming);
+            tracing::info!(
+                target: "yapfast_stream",
+                elapsed_ms = self.started.elapsed().as_millis() as u64,
+                width,
+                height,
+                ?codec,
+                "stream first frame"
+            );
+        }
+        self.published += 1;
+        self.stats_frames = self.stats_frames.saturating_add(1);
+        let stats_elapsed = now_picture.saturating_duration_since(self.stats_at);
+        if stats_elapsed >= Duration::from_secs(1) {
+            let elapsed_ms = stats_elapsed.as_millis().max(1) as u64;
+            let taken_now = writer.taken_frames();
+            let taken_delta = taken_now.saturating_sub(self.stats_taken_base);
+            self.stats_taken_base = taken_now;
+            let measured_frames = if taken_delta > 0 {
+                taken_delta.min(u64::from(self.stats_frames))
+            } else {
+                u64::from(self.stats_frames)
+            };
+            let fps = ((measured_frames * 1000 + elapsed_ms / 2) / elapsed_ms) as u32;
+            let kbps = (self.stats_bytes.saturating_mul(8) / elapsed_ms) as u32;
+            let codec_name = match codec {
+                Codec::H264 => "H264",
+                Codec::H265 => "H265",
+                Codec::Vp8 => "VP8",
+                Codec::Av1 => "AV1",
+            };
+            report(Report::Watching(crate::voice::WatchStats {
+                codec: codec_name.into(),
+                width,
+                height,
+                fps,
+                kbps,
+            }));
+            self.stats_at = now_picture;
+            self.stats_frames = 0;
+            self.stats_bytes = 0;
+        }
+        if gap >= Duration::from_millis(100) && self.published > 1 {
+            tracing::info!(
+                target: "yapfast_stream",
+                gap_ms = gap.as_millis() as u64,
+                wait_rx_ms = wait_rx_us / 1000,
+                decode_us,
+                write_us,
+                pace_us,
+                elapsed_ms = self.started.elapsed().as_millis() as u64,
+                published = self.published,
+                overwritten = writer.overwritten_frames(),
+                ?codec,
+                keyframe,
+                recovered = picture.recovered,
+                failures = self.failures,
+                corrupt = self.corrupt_count,
+                flushes = self.flush_count,
+                soft_plis = self.soft_pli_count,
+                hard_plis = self.hard_pli_count,
+                "stream worker video gap >= 100ms"
+            );
+        }
+    }
+}
+
 /// Shows someone's stream: whole frames from the connection, decoded, then
 /// scaled down if they don't fit, and plays its sound.
 fn watch(
@@ -1203,41 +1390,53 @@ fn watch(
         .ok()
     });
     let mut decoder: Option<Decoder> = None;
-    let mut decoder_has_picture = false;
-    let mut decoder_needs_h264_params = false;
-    let mut decoder_needs_hevc_params = false;
     let mut needs_flush = false;
+    let mut in_flight = 0u32;
+    let mut last_feed_at = Instant::now();
     let mut last_params: Option<Vec<u8>> = None;
     let mut h264_params = crate::decode::H264ParamCache::default();
     let mut h264_param_buf: Vec<u8> = Vec::new();
     let mut hevc_params = crate::decode::HevcParamCache::default();
     let mut hevc_param_buf: Vec<u8> = Vec::new();
     let mut waiting = true;
-    // A frame that doesn't fit scales through this, a picture of the size
-    // shown; one that does goes straight into the shared frame.
-    let mut scratch = vec![];
-    let mut shown = false;
-    let mut reconnecting_reported = false;
-    let mut failures = 0u64;
-    let mut consecutive_failures = 0u32;
     let mut eagain_count = 0u64;
-    let mut corrupt_count = 0u64;
     let mut rasl_skipped = 0u64;
-    let mut flush_count = 0u64;
-    let mut soft_pli_count = 0u64;
-    let mut hard_pli_count = 0u64;
     let mut decode_us_samples: Vec<u32> = Vec::with_capacity(300);
     let started = Instant::now();
     let mut measured = started;
-    let mut last_picture = Instant::now();
-    let mut stall = WatchStallMonitor::new(last_picture, receiver.telemetry());
+    let mut stall = WatchStallMonitor::new(started, receiver.telemetry());
     stall.set_paused(paused, receiver.telemetry());
-    let (mut input, mut published) = (0u64, 0u64);
-    let mut frames_fed_since_picture = 0u32;
-    let mut stats_at = started;
-    let mut stats_frames = 0u32;
-    let mut stats_bytes = 0u64;
-    let mut stats_taken_base = writer.taken_frames();
+    let mut input = 0u64;
+    let mut last_codec = Codec::H264;
+    let initial_taken = writer.taken_frames();
+    let mut state = WatchState {
+        max_width,
+        max_height,
+        decoder_has_picture: false,
+        decoder_needs_h264_params: false,
+        decoder_needs_hevc_params: false,
+        consecutive_failures: 0,
+        frames_fed_since_picture: 0,
+        recovered_count: 0,
+        soft_pli_count: 0,
+        hard_pli_count: 0,
+        failures: 0,
+        corrupt_count: 0,
+        flush_count: 0,
+        shown: false,
+        reconnecting_reported: false,
+        started,
+        last_picture: started,
+        last_rtp_timestamp: None,
+        last_taken_frames: initial_taken,
+        last_taken_at: started,
+        published: 0,
+        stats_at: started,
+        stats_frames: 0,
+        stats_bytes: 0,
+        stats_taken_base: initial_taken,
+        scratch: Vec::new(),
+    };
     while !stop.load(Ordering::Relaxed) {
         while let Ok(control) = sound.controls.try_recv() {
             match control {
@@ -1252,11 +1451,11 @@ fn watch(
         }
         let now = Instant::now();
         let telemetry = receiver.telemetry();
-        match stall.poll(now, shown, frames_fed_since_picture, telemetry) {
+        match stall.poll(now, state.shown, state.frames_fed_since_picture, telemetry) {
             Some(StallAction::RequestKeyframe) => {
                 tracing::info!(
                     target: "yapfast_stream",
-                    frames_fed = frames_fed_since_picture,
+                    frames_fed = state.frames_fed_since_picture,
                     video_pkts = telemetry.0,
                     audio_pkts = telemetry.1,
                     errors = telemetry.2,
@@ -1267,27 +1466,28 @@ fn watch(
             Some(StallAction::ResetPipeline) => {
                 tracing::warn!(
                     target: "yapfast_stream",
-                    frames_fed = frames_fed_since_picture,
+                    frames_fed = state.frames_fed_since_picture,
                     codec = ?decoder.as_ref().map(|d| d.codec()),
                     "watched stream video stalled (stage 2); resetting RTP pipeline"
                 );
                 // Preserve parameter sets when the decoder was starved of input,
                 // otherwise recreate it cleanly.
-                if frames_fed_since_picture > 0 {
+                if state.frames_fed_since_picture > 0 {
                     decoder = None;
-                    decoder_needs_h264_params = true;
-                    decoder_needs_hevc_params = true;
+                    state.decoder_needs_h264_params = true;
+                    state.decoder_needs_hevc_params = true;
                     last_params = None;
                     needs_flush = false;
                 } else if let Some(dec) = decoder.as_mut() {
                     dec.flush();
-                    flush_count += 1;
+                    state.flush_count += 1;
                     needs_flush = false;
                 }
-                decoder_has_picture = false;
+                in_flight = 0;
+                state.decoder_has_picture = false;
                 waiting = true;
-                frames_fed_since_picture = 0;
-                hard_pli_count += 1;
+                state.frames_fed_since_picture = 0;
+                state.hard_pli_count += 1;
                 receiver.reset_video_pipeline();
             }
             Some(StallAction::ReconnectWatch) => {
@@ -1318,18 +1518,20 @@ fn watch(
                 (avg, p95)
             };
             tracing::info!(
-                elapsed_ms = started.elapsed().as_millis() as u64,
+                elapsed_ms = state.started.elapsed().as_millis() as u64,
                 input,
-                published,
+                published = state.published,
                 taken = writer.taken_frames(),
                 overwritten = writer.overwritten_frames(),
-                failures,
+                failures = state.failures,
                 eagain = eagain_count,
-                corrupt = corrupt_count,
+                corrupt = state.corrupt_count,
+                recovered = state.recovered_count,
                 rasl_skipped,
-                flushes = flush_count,
-                soft_plis = soft_pli_count,
-                hard_plis = hard_pli_count,
+                flushes = state.flush_count,
+                soft_plis = state.soft_pli_count,
+                hard_plis = state.hard_pli_count,
+                in_flight,
                 avg_decode_ms = format_args!("{avg_decode_ms:.2}"),
                 p95_decode_ms = format_args!("{p95_decode_ms:.2}"),
                 waiting,
@@ -1339,13 +1541,13 @@ fn watch(
             measured = Instant::now();
         }
         match receiver.link() {
-            Link::Connecting if shown && !reconnecting_reported => {
-                reconnecting_reported = true;
+            Link::Connecting if state.shown && !state.reconnecting_reported => {
+                state.reconnecting_reported = true;
                 report(Report::WatchReconnecting);
             }
-            Link::Connected if reconnecting_reported => {
-                reconnecting_reported = false;
-                if shown {
+            Link::Connected if state.reconnecting_reported => {
+                state.reconnecting_reported = false;
+                if state.shown {
                     report(Report::Streaming);
                 }
             }
@@ -1355,10 +1557,64 @@ fn watch(
             }
             _ => {}
         }
-        let Some(frame) = receiver.next(Duration::from_millis(50)) else {
+        let rx_timeout =
+            if in_flight > 0 && decoder.as_ref().is_some_and(Decoder::is_frame_threaded) {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(50)
+            };
+        let rx_started = Instant::now();
+        let Some(frame) = receiver.next(rx_timeout) else {
+            // When a static screen pauses new packets, synchronously drain any
+            // in-flight frame-threaded pictures without flushing DPB references.
+            if in_flight > 0
+                && last_feed_at.elapsed() >= Duration::from_millis(20)
+                && let Some(dec) = decoder.as_mut()
+                && dec.is_frame_threaded()
+            {
+                let mut drained = false;
+                loop {
+                    let drain_started = Instant::now();
+                    match dec.receive_sync() {
+                        Ok(Some(picture)) => {
+                            let drain_us = drain_started
+                                .elapsed()
+                                .as_micros()
+                                .min(u128::from(u32::MAX))
+                                as u32;
+                            in_flight = in_flight.saturating_sub(1);
+                            drained = true;
+                            state.publish(
+                                picture,
+                                last_codec,
+                                false,
+                                None,
+                                rx_started.elapsed().as_micros() as u64,
+                                drain_us,
+                                &mut receiver,
+                                &mut writer,
+                                &mut stall,
+                                stop,
+                                report,
+                            );
+                        }
+                        Ok(None) => {
+                            if !drained {
+                                in_flight = 0;
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            in_flight = 0;
+                            break;
+                        }
+                    }
+                }
+            }
             continue;
         };
-        stats_bytes = stats_bytes.saturating_add(frame.data.len() as u64);
+        let wait_rx_us = rx_started.elapsed().as_micros() as u64;
+        state.stats_bytes = state.stats_bytes.saturating_add(frame.data.len() as u64);
         let codec_changed = decoder
             .as_ref()
             .is_none_or(|decoder| decoder.codec() != frame.codec);
@@ -1367,19 +1623,22 @@ fn watch(
         }
         if codec_changed {
             let switched_kind = decoder.as_ref().is_some_and(|d| d.codec() != frame.codec);
-            decoder = Some(Decoder::new(frame.codec)?);
-            decoder_has_picture = false;
+            decoder = Some(Decoder::for_stream(frame.codec)?);
+            in_flight = 0;
+            state.decoder_has_picture = false;
             needs_flush = false;
             last_params = None;
+            state.last_rtp_timestamp = None;
             if switched_kind || frame.codec != Codec::H264 {
                 h264_params.clear();
-                decoder_needs_h264_params = false;
+                state.decoder_needs_h264_params = false;
             }
             if switched_kind || frame.codec != Codec::H265 {
                 hevc_params.clear();
-                decoder_needs_hevc_params = false;
+                state.decoder_needs_hevc_params = false;
             }
         }
+        last_codec = frame.codec;
         if frame.keyframe {
             if frame.codec == Codec::H264 {
                 if h264_params.update(&frame.data) {
@@ -1401,24 +1660,29 @@ fn watch(
             if needs_flush {
                 if let Some(dec) = decoder.as_mut() {
                     dec.flush();
-                    flush_count += 1;
+                    state.flush_count += 1;
                 }
+                in_flight = 0;
                 needs_flush = false;
             }
         }
         waiting = false;
         input += 1;
-        frames_fed_since_picture = frames_fed_since_picture.saturating_add(1);
-        let decode_input =
-            if frame.codec == Codec::H264 && frame.keyframe && decoder_needs_h264_params {
-                h264_params.prepend_missing(&frame.data, &mut h264_param_buf)
-            } else if frame.codec == Codec::H265 && frame.keyframe && decoder_needs_hevc_params {
-                hevc_params.prepend_missing(&frame.data, &mut hevc_param_buf)
-            } else {
-                frame.data.as_slice()
-            };
+        last_feed_at = Instant::now();
+        state.frames_fed_since_picture = state.frames_fed_since_picture.saturating_add(1);
+        let decode_input = if frame.codec == Codec::H264
+            && frame.keyframe
+            && state.decoder_needs_h264_params
+        {
+            h264_params.prepend_missing(&frame.data, &mut h264_param_buf)
+        } else if frame.codec == Codec::H265 && frame.keyframe && state.decoder_needs_hevc_params {
+            hevc_params.prepend_missing(&frame.data, &mut hevc_param_buf)
+        } else {
+            frame.data.as_slice()
+        };
         let decode_started = Instant::now();
-        let decode_result = decoder.as_mut().unwrap().decode(decode_input);
+        let dec = decoder.as_mut().unwrap();
+        let decode_result = dec.decode(decode_input);
         let decode_us = decode_started
             .elapsed()
             .as_micros()
@@ -1426,31 +1690,79 @@ fn watch(
         if decode_us_samples.len() < 300 {
             decode_us_samples.push(decode_us);
         }
-        let picture = match decode_result {
+        match decode_result {
             Ok(Some(picture)) => {
-                decoder_has_picture = true;
-                decoder_needs_h264_params = false;
-                decoder_needs_hevc_params = false;
-                consecutive_failures = 0;
-                frames_fed_since_picture = 0;
-                receiver.note_decoded();
-                picture
+                state.publish(
+                    picture,
+                    frame.codec,
+                    frame.keyframe,
+                    Some(frame.timestamp),
+                    wait_rx_us,
+                    decode_us,
+                    &mut receiver,
+                    &mut writer,
+                    &mut stall,
+                    stop,
+                    report,
+                );
+                // Drain any additional buffered frames without discarding them.
+                while let Ok(Some(extra)) = dec.receive() {
+                    in_flight = in_flight.saturating_sub(1);
+                    state.publish(
+                        extra,
+                        frame.codec,
+                        false,
+                        None,
+                        0,
+                        0,
+                        &mut receiver,
+                        &mut writer,
+                        &mut stall,
+                        stop,
+                        report,
+                    );
+                }
             }
             Ok(None) => {
                 eagain_count += 1;
+                in_flight = in_flight.saturating_add(1);
+                // On the very first keyframe of a frame-threaded decoder, drain
+                // synchronously so the picture displays immediately with DPB intact.
+                if !state.shown && dec.is_frame_threaded() {
+                    let sync_started = Instant::now();
+                    while let Ok(Some(picture)) = dec.receive_sync() {
+                        let sync_us =
+                            sync_started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                        in_flight = in_flight.saturating_sub(1);
+                        state.publish(
+                            picture,
+                            frame.codec,
+                            frame.keyframe,
+                            Some(frame.timestamp),
+                            wait_rx_us,
+                            decode_us.saturating_add(sync_us),
+                            &mut receiver,
+                            &mut writer,
+                            &mut stall,
+                            stop,
+                            report,
+                        );
+                    }
+                }
                 continue;
             }
             Err(error) => {
                 let is_corrupt = crate::decode::is_corrupt_frame(&error);
                 if is_corrupt {
-                    corrupt_count += 1;
+                    state.corrupt_count += 1;
                 }
                 if crate::decode::is_unsupported_format(&error) {
-                    failures += 1;
+                    state.failures += 1;
                     decoder = None;
-                    decoder_has_picture = false;
-                    decoder_needs_h264_params = false;
-                    decoder_needs_hevc_params = false;
+                    in_flight = 0;
+                    state.decoder_has_picture = false;
+                    state.decoder_needs_h264_params = false;
+                    state.decoder_needs_hevc_params = false;
                     last_params = None;
                     h264_params.clear();
                     hevc_params.clear();
@@ -1462,7 +1774,7 @@ fn watch(
                 // Non-reference H264 temporal slices (nal_ref_idc == 0) and
                 // open-GOP H265 RASL/non-ref slices cannot damage future
                 // reference pictures; skip cleanly without flushing or stalling.
-                if decoder_has_picture
+                if state.decoder_has_picture
                     && !frame.keyframe
                     && ((frame.codec == Codec::H264
                         && yapfast_discord::rtp::h264_non_ref_slice(&frame.data))
@@ -1472,26 +1784,26 @@ fn watch(
                     rasl_skipped += 1;
                     continue;
                 }
-                failures += 1;
-                consecutive_failures += 1;
+                state.failures += 1;
+                state.consecutive_failures += 1;
                 // The first of a run, and then now and again.
-                if failures == 1 || failures.is_multiple_of(100) {
+                if state.failures == 1 || state.failures.is_multiple_of(100) {
                     tracing::warn!(
                         error = format!("{error:#}"),
-                        failures,
+                        failures = state.failures,
                         corrupt = is_corrupt,
                         keyframe = frame.keyframe,
                         size = frame.data.len(),
                         "a stream frame didn't decode"
                     );
                 }
-                // On an isolated H264/H265 glitch during live playback, request a soft PLI
+                // On isolated H264/H265 glitches during live playback, request a soft PLI
                 // without flushing or freezing playback so intact follow-up frames continue.
                 if matches!(frame.codec, Codec::H264 | Codec::H265)
-                    && decoder_has_picture
-                    && consecutive_failures == 1
+                    && state.decoder_has_picture
+                    && state.consecutive_failures <= 2
                 {
-                    soft_pli_count += 1;
+                    state.soft_pli_count += 1;
                     receiver.request_soft_keyframe();
                     continue;
                 }
@@ -1499,78 +1811,25 @@ fn watch(
                 // until a fresh keyframe arrives via immediate PLI+FIR.
                 waiting = true;
                 needs_flush = true;
-                if consecutive_failures >= 3 || (!decoder_has_picture && frame.codec != Codec::H264)
+                if state.consecutive_failures >= 4
+                    || (!state.decoder_has_picture && frame.codec != Codec::H264)
                 {
                     decoder = None;
-                    decoder_has_picture = false;
-                    decoder_needs_h264_params = frame.codec == Codec::H264;
-                    decoder_needs_hevc_params = frame.codec == Codec::H265;
+                    in_flight = 0;
+                    state.decoder_has_picture = false;
+                    state.decoder_needs_h264_params = frame.codec == Codec::H264;
+                    state.decoder_needs_hevc_params = frame.codec == Codec::H265;
                     last_params = None;
                     needs_flush = false;
                 } else if let Some(dec) = decoder.as_mut() {
                     dec.flush();
-                    flush_count += 1;
+                    in_flight = 0;
+                    state.flush_count += 1;
                 }
-                hard_pli_count += 1;
+                state.hard_pli_count += 1;
                 receiver.request_keyframe();
                 continue;
             }
-        };
-        let (width, height) = (picture.width, picture.height);
-        let now_picture = Instant::now();
-        let gap = now_picture.saturating_duration_since(last_picture);
-        last_picture = now_picture;
-        stall.note_picture(now_picture, receiver.telemetry());
-        if writer.fits(width, height) && width <= max_width && height <= max_height {
-            writer.write_video(picture.i420(), width, height, &mut scratch);
-        } else {
-            let (width, height) = fit(width, height, max_width, max_height);
-            writer.write_video(picture.i420(), width, height, &mut scratch);
-        }
-        if !shown {
-            shown = true;
-            reconnecting_reported = false;
-            tracing::info!(width, height, codec = ?frame.codec, "showing the stream");
-            report(Report::Streaming);
-            tracing::info!(target: "yapfast_stream", elapsed_ms = started.elapsed().as_millis() as u64,
-                width, height, codec = ?frame.codec, "stream first frame");
-        }
-        published += 1;
-        stats_frames = stats_frames.saturating_add(1);
-        let stats_elapsed = now_picture.saturating_duration_since(stats_at);
-        if stats_elapsed >= Duration::from_secs(1) {
-            let elapsed_ms = stats_elapsed.as_millis().max(1) as u64;
-            let taken_now = writer.taken_frames();
-            let taken_delta = taken_now.saturating_sub(stats_taken_base);
-            stats_taken_base = taken_now;
-            let measured_frames = if taken_delta > 0 {
-                taken_delta.min(u64::from(stats_frames))
-            } else {
-                u64::from(stats_frames)
-            };
-            let fps = ((measured_frames * 1000 + elapsed_ms / 2) / elapsed_ms) as u32;
-            let kbps = (stats_bytes.saturating_mul(8) / elapsed_ms) as u32;
-            let codec = match frame.codec {
-                Codec::H264 => "H264",
-                Codec::H265 => "H265",
-                Codec::Vp8 => "VP8",
-                Codec::Av1 => "AV1",
-            };
-            report(Report::Watching(crate::voice::WatchStats {
-                codec: codec.into(),
-                width,
-                height,
-                fps,
-                kbps,
-            }));
-            stats_at = now_picture;
-            stats_frames = 0;
-            stats_bytes = 0;
-        }
-        if gap >= Duration::from_secs(1) && published > 1 {
-            tracing::info!(target: "yapfast_stream", gap_ms = gap.as_millis() as u64,
-                elapsed_ms = started.elapsed().as_millis() as u64, published,
-                codec = ?frame.codec, keyframe = frame.keyframe, "stream worker published after a video gap");
         }
     }
     Ok(())
@@ -2208,7 +2467,7 @@ mod base64_pixels {
 static HARDWARE: AtomicBool = AtomicBool::new(true);
 
 /// Whether streams started from now on publish local previews at full stream resolution.
-static ENHANCED_PREVIEW: AtomicBool = AtomicBool::new(false);
+static ENHANCED_PREVIEW: AtomicBool = AtomicBool::new(true);
 
 /// Whether outgoing Go Live stream preview thumbnails are suppressed for privacy.
 static HIDE_STREAM_PREVIEW: AtomicBool = AtomicBool::new(false);
@@ -2406,14 +2665,14 @@ impl Worker {
         let frames = if (width, height) == (0, 0) {
             Frames::create(2, 2)?
         } else {
-            Frames::create(WATCH_WIDTH, WATCH_HEIGHT)?
+            Frames::create(PLAY_WIDTH, PLAY_HEIGHT)?
         };
         let job = Job::Play {
             file,
             size,
             frames: frames.path().context("the video frames file has no name")?,
-            width: width.min(WATCH_WIDTH),
-            height: height.min(WATCH_HEIGHT),
+            width: width.min(PLAY_WIDTH),
+            height: height.min(PLAY_HEIGHT),
             speakers,
             volume,
         };

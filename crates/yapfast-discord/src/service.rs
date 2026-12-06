@@ -794,6 +794,11 @@ enum Request {
         channel: String,
         sync: bool,
     },
+    MarkUnread {
+        channel: String,
+        before_message: String,
+        sync: bool,
+    },
     GoLive {
         guild: String,
         channel: String,
@@ -1195,6 +1200,22 @@ impl Discord {
             channel: channel.into(),
             sync,
         });
+    }
+
+    pub fn mark_unread(&self, channel: &str, before_message: &str, sync: bool) {
+        let _ = self.requests.send(Request::MarkUnread {
+            channel: channel.into(),
+            before_message: before_message.into(),
+            sync,
+        });
+    }
+
+    pub async fn set_voice_channel_status(
+        &self,
+        channel: &str,
+        status: Option<&str>,
+    ) -> Result<()> {
+        self.api.set_voice_channel_status(channel, status).await
     }
 
     /// A page of a channel's messages.
@@ -1969,6 +1990,34 @@ impl Discord {
     }
 
     /// Posts a poll in `channel`, of `guild`. The gateway shows it.
+    /// Uploads and sends a Discord voice message (`voice-message.ogg`).
+    pub async fn send_voice_message(
+        &self,
+        guild: &str,
+        channel: &str,
+        ogg: Vec<u8>,
+        duration_secs: f64,
+        waveform: &str,
+    ) -> Result<Message> {
+        let upload = self.api.upload(channel, "voice-message.ogg", ogg).await?;
+        let nonce = crate::message::nonce();
+        let sent = self
+            .api
+            .send_voice_message(channel, &upload, duration_secs, waveform, &nonce)
+            .await;
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(error) => {
+                let _ = self.api.discard(&upload).await;
+                return Err(error);
+            }
+        };
+        self.write_names().learn_message(server(guild), &sent);
+        let parsed = crate::message::parse(&sent)
+            .ok_or_else(|| anyhow!("could not understand Discord's sent voice message"))?;
+        Ok(parsed)
+    }
+
     pub async fn send_poll(
         &self,
         guild: &str,

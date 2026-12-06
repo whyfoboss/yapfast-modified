@@ -192,9 +192,24 @@ pub(super) struct Tracker {
 }
 
 impl Tracker {
+    #[cfg(test)]
     pub(super) fn from_ready(me: String, ready: &Value, names: Arc<RwLock<Names>>) -> Self {
+        Self::from_ready_with_earlier(me, ready, names, &[])
+    }
+
+    pub(super) fn from_ready_with_earlier(
+        me: String,
+        ready: &Value,
+        names: Arc<RwLock<Names>>,
+        earlier: &[MarkedServer],
+    ) -> Self {
         let mut account = Account::default();
         account.apply_user_fields(&ready["user"]);
+        let servers = if earlier.is_empty() {
+            ready::servers(ready)
+        } else {
+            ready::servers_with_earlier(ready, earlier)
+        };
         let mut tracker = Self {
             me,
             persistent_version: 1,
@@ -202,7 +217,7 @@ impl Tracker {
             account,
             nsfw_commands_in_dms: false,
             user_flags: ready["user"]["flags"].as_u64().unwrap_or_default(),
-            servers: ready::servers(ready).into_iter().map(Arc::new).collect(),
+            servers: servers.into_iter().map(Arc::new).collect(),
             published: HashMap::new(),
             emptied: HashMap::new(),
             kept: Kept::default(),
@@ -736,6 +751,21 @@ impl Tracker {
                             }
                         }
                     }
+                }
+                changed
+            }
+            Event::VoiceChannelStatusUpdate => {
+                let (Some(guild), Some(id)) = (data["guild_id"].as_str(), data["id"].as_str())
+                else {
+                    return false;
+                };
+                let status = data["status"].as_str().map(str::to_owned);
+                let Some(server) = self.server_mut(guild) else {
+                    return false;
+                };
+                let changed = server.set_voice_channel_status(id, status);
+                if changed {
+                    self.mark_persistent();
                 }
                 changed
             }

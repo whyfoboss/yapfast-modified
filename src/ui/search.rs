@@ -122,14 +122,35 @@ fn active_scope(state: &AppState) -> SearchScope<'_> {
     }
 }
 
-/// Resolves the active trailing `from:` or `mentions:` query prefix while typing.
+fn canonical_key(key: &str) -> Option<&'static str> {
+    #[cfg(feature = "discord")]
+    {
+        yapfast_core::yapfast_discord::search::canonical_filter_key(key)
+    }
+    #[cfg(not(feature = "discord"))]
+    {
+        match key.to_ascii_lowercase().as_str() {
+            "from" => Some("from"),
+            "mentions" => Some("mentions"),
+            "has" => Some("has"),
+            "before" => Some("before"),
+            "during" => Some("during"),
+            "after" => Some("after"),
+            "in" => Some("in"),
+            "pinned" => Some("pinned"),
+            _ => None,
+        }
+    }
+}
+
+/// Resolves the active trailing `from:` / `от:` or `mentions:` / `упоминает:` query prefix while typing.
 pub(super) fn active_person_filter_query(text: &str) -> Option<(SearchUserFilter, &str)> {
     if text.is_empty() || text.ends_with(char::is_whitespace) {
         return None;
     }
     let last_token = text.split_whitespace().last()?;
     let (key, value) = last_token.split_once(':')?;
-    let filter = match key.to_ascii_lowercase().as_str() {
+    let filter = match canonical_key(key)? {
         "from" => SearchUserFilter::From,
         "mentions" => SearchUserFilter::Mentions,
         _ => return None,
@@ -796,14 +817,14 @@ pub(super) fn compute_search_suggestions(
     }
 
     if let Some((key, value)) = last_token.split_once(':') {
-        let key_lower = key.to_ascii_lowercase();
+        let key_canon = canonical_key(key).unwrap_or("");
         let val_filter = value
             .trim_matches('"')
             .trim_start_matches('@')
             .trim_start_matches('#');
         let val_lower = val_filter.to_lowercase();
 
-        match key_lower.as_str() {
+        match key_canon {
             "from" | "mentions" => {
                 let external_tag = match active_scope(state) {
                     SearchScope::Server(_) => super::i18n::tr("Not in server", "Не на сервере"),
@@ -818,7 +839,7 @@ pub(super) fn compute_search_suggestions(
                     .enumerate()
                     .map(|(idx, u)| {
                         let heading = if idx == 0 {
-                            if key_lower == "from" {
+                            if key_canon == "from" {
                                 super::i18n::tr("FROM USERS", "ОТ ПОЛЬЗОВАТЕЛЕЙ").into()
                             } else {
                                 super::i18n::tr("MENTIONS", "УПОМИНАНИЯ").into()
@@ -833,7 +854,7 @@ pub(super) fn compute_search_suggestions(
                             state,
                             pictures,
                             role_colors,
-                            &key_lower,
+                            key_canon,
                             external_tag,
                             heading,
                             u,
@@ -914,17 +935,17 @@ pub(super) fn compute_search_suggestions(
                     .to_string();
                 let options = [
                     (
-                        format!("{key_lower}:{today} "),
+                        format!("{key_canon}:{today} "),
                         super::i18n::tr("Today", "Сегодня"),
                         today.as_str(),
                     ),
                     (
-                        format!("{key_lower}:{yesterday} "),
+                        format!("{key_canon}:{yesterday} "),
                         super::i18n::tr("Yesterday", "Вчера"),
                         yesterday.as_str(),
                     ),
                     (
-                        format!("{key_lower}:YYYY-MM-DD"),
+                        format!("{key_canon}:YYYY-MM-DD"),
                         super::i18n::tr("Format", "Формат"),
                         super::i18n::tr("YYYY-MM-DD", "ГГГГ-ММ-ДД"),
                     ),
@@ -1041,31 +1062,56 @@ pub(super) fn apply_search_suggestion(
             }
         }
         1 => {
-            // Member for from: or mentions:
-            // Only replace an open trailing `from:` / `mentions:` token, never a finished one.
+            // Member for from:/от: or mentions:/упоминает:
+            // Only replace an open trailing operator token, never a finished one.
             let active_op = if !current_query.ends_with(char::is_whitespace) {
-                ["mentions:", "from:"]
-                    .into_iter()
-                    .filter_map(|op| current_query.rfind(op).map(|index| (index, op)))
-                    .max_by_key(|(index, _)| *index)
-                    .filter(|(idx, op)| {
-                        let tail = &current_query[idx + op.len()..];
-                        let quoted = tail.starts_with('"') || tail.starts_with("@\"");
-                        if quoted {
-                            let after_open = tail
-                                .strip_prefix("@\"")
-                                .or_else(|| tail.strip_prefix('"'))
-                                .unwrap_or(tail);
-                            !after_open.contains('"')
-                        } else {
-                            !tail.contains(char::is_whitespace)
-                        }
-                    })
+                [
+                    "mentions:",
+                    "from:",
+                    "от:",
+                    "упоминает:",
+                    "упоминания:",
+                    "упоминание:",
+                ]
+                .into_iter()
+                .filter_map(|op| {
+                    current_query
+                        .to_lowercase()
+                        .rfind(op)
+                        .and_then(|_| current_query.rfind(':'))
+                        .and_then(|colon| {
+                            let start = current_query[..colon]
+                                .rfind(char::is_whitespace)
+                                .map_or(0, |ws| ws + 1);
+                            let raw_op = &current_query[start..=colon];
+                            (canonical_key(raw_op.trim_end_matches(':'))
+                                .is_some_and(|k| k == "from" || k == "mentions"))
+                            .then_some((start, raw_op))
+                        })
+                })
+                .max_by_key(|(index, _)| *index)
+                .filter(|(idx, op)| {
+                    let tail = &current_query[idx + op.len()..];
+                    let quoted = tail.starts_with('"') || tail.starts_with("@\"");
+                    if quoted {
+                        let after_open = tail
+                            .strip_prefix("@\"")
+                            .or_else(|| tail.strip_prefix('"'))
+                            .unwrap_or(tail);
+                        !after_open.contains('"')
+                    } else {
+                        !tail.contains(char::is_whitespace)
+                    }
+                })
             } else {
                 None
             };
             if let Some((idx, op_str)) = active_op {
-                if token.to_ascii_lowercase().starts_with(op_str) {
+                let canon_op = match canonical_key(op_str.trim_end_matches(':')) {
+                    Some("mentions") => "mentions:",
+                    _ => "from:",
+                };
+                if token.to_ascii_lowercase().starts_with(canon_op) {
                     format!("{}{token}", &current_query[..idx])
                 } else {
                     let val = if label.contains(' ') {
@@ -1073,7 +1119,7 @@ pub(super) fn apply_search_suggestion(
                     } else {
                         format!("{label} ")
                     };
-                    format!("{}{op_str}{val}", &current_query[..idx])
+                    format!("{}{canon_op}{val}", &current_query[..idx])
                 }
             } else if current_query.is_empty() || current_query.ends_with(char::is_whitespace) {
                 format!("{current_query}{token}")
@@ -1082,29 +1128,47 @@ pub(super) fn apply_search_suggestion(
             }
         }
         2 => {
-            // Channel for in:
+            // Channel for in: / в:
             let val = format!("{label} ");
-            if let Some(idx) = current_query.rfind("in:") {
+            if let Some(idx) = current_query
+                .rfind("in:")
+                .or_else(|| current_query.rfind("в:"))
+                .or_else(|| current_query.rfind("В:"))
+            {
                 format!("{}in:{val}", &current_query[..idx])
             } else {
                 format!("{current_query}in:{val}")
             }
         }
         3 => {
-            // Content type for has:
+            // Content type for has: / имеет:
             let val = format!("{label} ");
-            if let Some(idx) = current_query.rfind("has:") {
+            if let Some(idx) = current_query
+                .rfind("has:")
+                .or_else(|| current_query.rfind("имеет:"))
+                .or_else(|| current_query.rfind("содержит:"))
+            {
                 format!("{}has:{val}", &current_query[..idx])
             } else {
                 format!("{current_query}has:{val}")
             }
         }
         _ => {
-            // Date / pinned / other
-            let last_op = ["before:", "after:", "during:", "pinned:"]
-                .iter()
-                .filter_map(|op| current_query.rfind(op).map(|idx| (idx, *op)))
-                .max_by_key(|(idx, _)| *idx);
+            // Date / pinned / other (EN + RU aliases)
+            let last_op = [
+                "before:",
+                "after:",
+                "during:",
+                "pinned:",
+                "до:",
+                "после:",
+                "дата:",
+                "закреплено:",
+                "закреп:",
+            ]
+            .iter()
+            .filter_map(|op| current_query.rfind(op).map(|idx| (idx, *op)))
+            .max_by_key(|(idx, _)| *idx);
             if let Some((idx, _)) = last_op {
                 format!("{}{token}", &current_query[..idx])
             } else if current_query.ends_with(' ') || current_query.is_empty() {

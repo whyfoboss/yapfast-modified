@@ -35,6 +35,12 @@ impl ReadAcks {
         self.waiting.insert(channel, message);
     }
 
+    /// Cancels any pending automatic read acknowledgement for `channel`,
+    /// e.g. when the user explicitly marks a message unread.
+    pub(super) fn cancel(&mut self, channel: &str) {
+        self.waiting.remove(channel);
+    }
+
     pub(super) fn waiting(&self) -> bool {
         !self.waiting.is_empty()
     }

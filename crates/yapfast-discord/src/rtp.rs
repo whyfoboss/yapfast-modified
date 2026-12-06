@@ -736,17 +736,22 @@ impl Assembler {
             self.fu_open = false;
             self.timestamp = Some(packet.timestamp);
             // A preceding gap only damaged older frames when this packet
-            // cleanly starts a recovery/keyframe boundary for its codec.
+            // cleanly starts a recovery/keyframe boundary, or (during live
+            // playback) the intact first slice of a new picture.
             let starts_sequence = starts_clean_keyframe(self.codec, packet.payload);
+            let starts_live =
+                continue_playback && starts_clean_live_picture(self.codec, packet.payload);
             self.awaiting_key_after_prefix =
                 gap && !starts_sequence && is_prefix_only_access_unit(self.codec, packet.payload);
-            self.damaged = gap && !starts_sequence;
+            self.damaged = gap && !starts_sequence && !starts_live;
             self.keyframe = false;
         } else if gap {
             self.damaged = true;
             self.awaiting_key_after_prefix = false;
         } else if self.awaiting_key_after_prefix {
-            if starts_clean_keyframe(self.codec, packet.payload) {
+            if starts_clean_keyframe(self.codec, packet.payload)
+                || (continue_playback && starts_clean_live_picture(self.codec, packet.payload))
+            {
                 self.damaged = false;
                 self.awaiting_key_after_prefix = false;
             } else if !is_prefix_only_access_unit(self.codec, packet.payload) {
@@ -951,6 +956,10 @@ impl Assembler {
                 let mut rest = &payload[2..];
                 while rest.len() >= 2 {
                     let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+                    if size == 0 {
+                        self.damaged = true;
+                        return;
+                    }
                     let Some(nal) = rest.get(2..2 + size) else {
                         self.damaged = true;
                         return;
@@ -1018,6 +1027,10 @@ impl Assembler {
                 let mut rest = &payload[1..];
                 while rest.len() >= 2 {
                     let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+                    if size == 0 {
+                        self.damaged = true;
+                        return;
+                    }
                     let Some(nal) = rest.get(2..2 + size) else {
                         self.damaged = true;
                         return;
@@ -1237,6 +1250,106 @@ fn is_prefix_only_access_unit(codec: Codec, payload: &[u8]) -> bool {
             }
         }
         Codec::Av1 | Codec::Vp8 => false,
+    }
+}
+
+/// Whether `payload` cleanly starts a new picture (first VCL slice of the
+/// picture, or a keyframe/parameter set boundary), so a preceding gap after a
+/// finished frame (e.g. lost padding probe or dropped non-ref frame) does not
+/// needlessly discard this intact frame during live playback.
+fn starts_clean_live_picture(codec: Codec, payload: &[u8]) -> bool {
+    if starts_clean_keyframe(codec, payload) {
+        return true;
+    }
+    match codec {
+        Codec::H265 => {
+            let Some(&[first, _]) = payload.first_chunk::<2>() else {
+                return false;
+            };
+            match (first >> 1) & 0x3f {
+                0..=31 => payload.get(2).is_some_and(|&b| b & 0x80 != 0),
+                48 => {
+                    let mut rest = &payload[2..];
+                    while rest.len() >= 2 {
+                        let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+                        let Some(nal) = rest.get(2..2 + size) else {
+                            return false;
+                        };
+                        if nal.len() < 2 {
+                            return false;
+                        }
+                        let kind = (nal[0] >> 1) & 0x3f;
+                        if h265_is_key_nal(kind) {
+                            return true;
+                        }
+                        if kind <= 31 {
+                            return nal.get(2).is_some_and(|&b| b & 0x80 != 0);
+                        }
+                        if !h265_is_prefix_nal(kind) {
+                            return false;
+                        }
+                        rest = &rest[2 + size..];
+                    }
+                    false
+                }
+                49 => {
+                    let Some(&fu) = payload.get(2) else {
+                        return false;
+                    };
+                    let start = fu & 0x80 != 0;
+                    let kind = fu & 0x3f;
+                    start && kind <= 31 && payload.get(3).is_some_and(|&b| b & 0x80 != 0)
+                }
+                _ => false,
+            }
+        }
+        Codec::H264 => {
+            let Some(&indicator) = payload.first() else {
+                return false;
+            };
+            match indicator & 0x1f {
+                1..=5 => payload.get(1).is_some_and(|&b| b & 0x80 != 0),
+                24 => {
+                    let mut rest = &payload[1..];
+                    while rest.len() >= 2 {
+                        let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+                        let Some(nal) = rest.get(2..2 + size) else {
+                            return false;
+                        };
+                        let Some(&header) = nal.first() else {
+                            return false;
+                        };
+                        let kind = header & 0x1f;
+                        if h264_is_key_nal(kind) {
+                            return true;
+                        }
+                        if (1..=5).contains(&kind) {
+                            return nal.get(1).is_some_and(|&b| b & 0x80 != 0);
+                        }
+                        if !h264_is_prefix_nal(kind) {
+                            return false;
+                        }
+                        rest = &rest[2 + size..];
+                    }
+                    false
+                }
+                28 => {
+                    let Some(&fu) = payload.get(1) else {
+                        return false;
+                    };
+                    let start = fu & 0x80 != 0;
+                    let kind = fu & 0x1f;
+                    start
+                        && (1..=5).contains(&kind)
+                        && payload.get(2).is_some_and(|&b| b & 0x80 != 0)
+                }
+                _ => false,
+            }
+        }
+        Codec::Vp8 => payload
+            .first()
+            .is_some_and(|&descriptor| descriptor & 0x10 != 0 && descriptor & 0x07 == 0),
+        Codec::Av1 => false,
     }
 }
 
@@ -1985,10 +2098,11 @@ impl Held {
 /// and how many times, before the frames after it go to the assembler
 /// without it. Discord's servers are a few tens of milliseconds away.
 const GIVE_UP: std::time::Duration = std::time::Duration::from_millis(200);
-/// Repair window during live playback: leaves room for NACK + RTX on 50–120 ms
-/// RTT links without freezing indefinitely when a packet is unrecoverable.
-const LIVE_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(150);
-const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(30);
+/// Repair window during live playback: leaves room for NACK + RTX on typical
+/// links without holding subsequent frames long enough to cause ~0.3 s freezes
+/// when a packet is unrecoverable.
+const LIVE_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(100);
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(25);
 const ASKS: u32 = 4;
 /// Packets held at most while one is missing, about a second at 9 Mbit/s.
 const HELD: usize = 1000;

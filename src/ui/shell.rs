@@ -466,7 +466,10 @@ impl Adapter {
         #[cfg(feature = "discord")]
         {
             let state = &self.app.state;
-            if ringing(state).next().is_none() || state.do_not_disturb() {
+            if ringing(state).next().is_none()
+                || state.do_not_disturb()
+                || self.streamer_mode_active()
+            {
                 self.ringer = None;
             } else if self.ringer.is_none() {
                 self.ringer = yapfast_core::ring::Ringer::start(

@@ -1,5 +1,5 @@
 import { ScrollView, ListView } from "scrollview.slint";
-import { Theme, ThemeStyle, Middle, Label, Tip, Popup, Looks, MenuSurface, I18n } from "theme.slint";
+import { Theme, ThemeStyle, RoleColorConfig, Middle, Label, Tip, Popup, Looks, MenuSurface, I18n } from "theme.slint";
 import { ActionButton, IconButton, Avatar, CallButton, VolumeSlider, MenuItem, Motion } from "controls.slint";
 import { EmojiCell, EmojiFace } from "messages.slint";
 
@@ -32,6 +32,9 @@ export struct PersonRow {
     stream-stats: string,
     /// Whether this participant's stream has decoded its first valid video frame.
     stream-ready: bool,
+    /// Voice stage tile background colour (profile theme/accent/banner or avatar dominant colour).
+    tile-color: color,
+    has-tile-color: bool,
 }
 
 export struct WatchedStreamRow {
@@ -789,6 +792,8 @@ component StageTile inherits Rectangle {
     in property <string> stop-label;
     /// Whether this tile is broadcasting and unwatched (can show stream action buttons on hover)
     in property <bool> can-watch: false;
+    /// Whether this tile can pop out into a standalone stream window.
+    in property <bool> can-popout: false;
     in property <bool> show-live-pill;
     in property <bool> loading;
     in property <bool> is-strip: false;
@@ -801,11 +806,12 @@ component StageTile inherits Rectangle {
     callback full-screen(bool);
     callback watch-stream;
     callback add-stream;
+    callback popout;
     out property <bool> has-hover: root.tile-hovered;
     border-radius: root.full ? 0px : (root.is-strip ? 8px : 12px);
     accessible-role: button; accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
-    property <bool> tile-hovered: touch.has-hover || (root.stop-label != "" && stop-btn.hovered) || ((root.full || (root.focused && !root.is-multi-grid)) && fs-btn.hovered) || (root.viewers.length > 0 && stack.hovered) || (root.can-watch && (eye-touch.has-hover || watch-touch.has-hover));
+    property <bool> tile-hovered: touch.has-hover || (root.stop-label != "" && stop-btn.hovered) || ((root.full || (root.focused && !root.is-multi-grid)) && fs-btn.hovered) || (root.can-popout && popout-btn.hovered) || (root.viewers.length > 0 && stack.hovered) || (root.can-watch && (eye-touch.has-hover || watch-touch.has-hover));
 
     if root.speaking-video && !root.full && root.video-frame.width > 0: Rectangle {
         property <float> aspect: root.video-frame.width / max(1, root.video-frame.height);
@@ -873,6 +879,19 @@ component StageTile inherits Rectangle {
                 x: root.stop-label != "" ? (stop-btn.x - self.width - 6px) : (parent.width - self.width - root.top-right-inset);
                 y: stop-btn.y + (stop-btn.height - self.height) / 2;
                 viewers: root.viewers; names: root.viewer-names;
+            }
+            popout-btn := IconButton {
+                visible: root.can-popout && !root.is-strip;
+                enabled: root.can-popout && !root.is-strip;
+                x: (root.full || (root.focused && !root.is-multi-grid)) ? (fs-btn.x - self.width - 6px) : (parent.width - self.width - 10px);
+                y: parent.height - self.size - 10px;
+                height: self.size;
+                icon: @image-url("icons/external-link.svg");
+                label: I18n.t("Pop out stream", "Вынести стрим в отдельное окно");
+                tint: #ffffff;
+                fill: #000000a6;
+                radius: 16px;
+                clicked => { root.popout(); }
             }
             fs-btn := IconButton {
                 visible: root.full || (root.focused && !root.is-multi-grid);
@@ -1062,6 +1081,7 @@ export component ParticipantGrid inherits Flickable {
     callback show-voice-person(string, string);
     callback stop-watching(string);
     callback stop-watching-all;
+    callback popout-stream(string);
     callback set-layout-mode(bool);
     /// A right click on someone, with where it was in the window.
     callback open-volume(PersonRow, length, length);
@@ -1326,6 +1346,8 @@ export component ParticipantGrid inherits Flickable {
         background: #000000;
         label: I18n.t("Your screen, ", "Ваш экран, ") + root.share-status;
         viewers: root.share-viewers; viewer-names: root.share-viewer-names;
+        can-popout: root.share-frame.width > 0;
+        popout => { root.popout-stream("__local__"); }
         clicked => {
             if root.compact { root.compact = false; root.focus-tile(self.slot); } else if root.is-focus-mode {
                 if !self.is-large { root.focus-tile(0); }
@@ -1386,10 +1408,12 @@ export component ParticipantGrid inherits Flickable {
         viewer-names: self.video-ready ? root.watch-viewer-names : "";
         stop-label: self.watched ? I18n.t("Stop watching", "Прекратить просмотр") : "";
         can-watch: !self.watched;
+        can-popout: self.video-ready;
         show-live-pill: !self.video-ready;
         loading: self.watched && !self.video-ready;
         watch-stream => { root.watch-stream(self.person.id); }
         add-stream => { root.add-stream(self.person.id); }
+        popout => { root.popout-stream(self.person.id); }
         clicked => {
             if !self.watched {
                 root.watch-stream(self.person.id);
@@ -1433,7 +1457,7 @@ export component ParticipantGrid inherits Flickable {
         }
         TileChip {
             tile-width: parent.width; tile-height: parent.height; name: stream.person.name; live: stream.is-large;
-            name-color: stream.person.has-color ? stream.person.color : #ffffff;
+            name-color: RoleColorConfig.voice-stage && stream.person.has-color ? stream.person.color : #ffffff;
             note: "";
             hover-only: stream.video-ready;
             hovered: stream.has-hover;
@@ -1473,7 +1497,7 @@ export component ParticipantGrid inherits Flickable {
         accept-wheel: !root.interactive;
         top-right-inset: 10px;
         video-frame: self.video-ready ? self.stream-pic : @image-url(""); speaking-video: self.video-ready && tile.person.speaking;
-        background: self.filmed || self.video-ready ? #000000 : Theme.raised;
+        background: self.filmed || self.video-ready ? #000000 : (tile.person.has-tile-color ? tile.person.tile-color : Theme.raised);
         label: self.watched && (self.is-large || self.loading) ? I18n.t(tile.person.name + "'s screen", "Экран " + tile.person.name) : tile.person.name + ", " + tile.person.status + (tile.person.video ? I18n.t(", camera on", ", камера включена") : "");
         viewers: self.video-ready ? root.watch-viewers : [];
         viewer-names: self.video-ready ? root.watch-viewer-names : "";
@@ -1555,9 +1579,11 @@ export component ParticipantGrid inherits Flickable {
             decoration-url: self.on-stage ? tile.person.decoration-url : ""; animate: self.on-stage && tile.has-hover;
             opacity: tile.person.connected ? 1 : 0.5;
         }
-        // Speaking ring border
+        // Speaking ring border (with subtle framing for custom tile backgrounds like pure black)
         Rectangle {
-            border-radius: tile.border-radius; border-width: tile.person.speaking && !tile.video-ready ? 2px : 0px; border-color: Theme.live;
+            border-radius: tile.border-radius;
+            border-width: tile.person.speaking && !tile.video-ready ? 2px : (tile.person.has-tile-color && !tile.filmed && !tile.video-ready ? 1px : 0px);
+            border-color: tile.person.speaking && !tile.video-ready ? Theme.live : #ffffff1a;
         }
         if tile.person.local && root.camera-starting: Rectangle {
             x: 10px; y: 10px; height: 26px;
@@ -1569,7 +1595,7 @@ export component ParticipantGrid inherits Flickable {
             tile-width: parent.width; tile-height: parent.height;
             avatar-clearance: !tile.filmed && !tile.video-ready;
             name: tile.person.name; live: tile.is-large && tile.person.live && (tile.person.local || !tile.person.video);
-            name-color: tile.person.has-color ? tile.person.color : #ffffff;
+            name-color: RoleColorConfig.voice-stage && tile.person.has-color ? tile.person.color : #ffffff;
             note: tile.person.status != I18n.t("Muted", "Микрофон отключён") && tile.person.status != I18n.t("Deafened", "Звук отключён") && tile.person.status != I18n.t("Speaking", "Говорит") && tile.person.status != I18n.t("Listening", "Слушает") ? tile.person.status : "";
             larger-compact-name: (root.is-focus-mode || root.focusing) && tile.in-strip;
             hover-only: tile.video-ready || ((root.is-focus-mode || root.focusing) && tile.in-strip);

@@ -270,6 +270,7 @@ impl Application {
         });
         if let Ok(profile) = &result {
             self.keep_own_profile(&user, profile);
+            self.remember_tile_color(&user, profile);
         }
         for view in self.loading_profiles(&user) {
             view.loading = false;
@@ -290,6 +291,7 @@ impl Application {
     pub(super) fn show_kept_profile(&mut self, user: String, mut profile: Profile) -> Vec<Effect> {
         self.sync_own_handle(&mut profile);
         self.keep_own_profile(&user, &profile);
+        self.remember_tile_color(&user, &profile);
         for view in self.loading_profiles(&user) {
             fill_profile(view, &profile);
             view.kept = true;
@@ -331,6 +333,21 @@ impl Application {
     fn keep_own_profile(&mut self, user: &str, profile: &Profile) {
         if self.state.discord_user.as_deref() == Some(user) && profile.joined.is_none() {
             self.state.account_profile = Some(Arc::new(profile.clone()));
+        }
+    }
+
+    /// Remembers a fetched profile's primary theme or banner accent colour for
+    /// voice call tiles without making extra profile requests.
+    fn remember_tile_color(&mut self, user: &str, profile: &Profile) {
+        if let Some(color) = profile.theme.map(|theme| theme[0]).or(profile.accent) {
+            if self.state.profile_tile_colors.len() >= 256
+                && !self.state.profile_tile_colors.contains_key(user)
+            {
+                self.state.profile_tile_colors.clear();
+            }
+            self.state
+                .profile_tile_colors
+                .insert(user.to_owned(), color);
         }
     }
 

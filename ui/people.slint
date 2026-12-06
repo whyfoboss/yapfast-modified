@@ -647,6 +647,8 @@ export struct ProfileData {
     board-tab: bool, wishlist-tab: bool,
     /// It's this account's own profile.
     own: bool,
+    /// This account has blocked this person on Discord.
+    blocked: bool,
     /// The layers of the frame around their card, the back ones first; none
     /// without one, or with frames switched off.
     frame: [ProfileFrameRow],
@@ -1296,6 +1298,8 @@ export component ProfileCard inherits Rectangle {
     callback befriend;
     /// The card's message button: open their DM.
     callback message-person(string);
+    callback block-person(string);
+    callback unblock-person(string);
     /// The card's "..." was clicked, at this place in the window: it opens
     /// the person's menu.
     callback more(length, length);
@@ -1750,7 +1754,7 @@ export component ProfileCard inherits Rectangle {
                             spacing: 6px;
                             alignment: root.night-card ? LayoutAlignment.center : LayoutAlignment.start;
                             height: root.night-card ? 26px : 32px;
-                            if root.data.friend > 0: Rectangle {
+                            if !root.data.blocked && root.data.friend > 0: Rectangle {
                                 height: root.night-card ? 26px : 32px; width: friend-row.preferred-width;
                                 border-radius: root.night-card ? 3px : 16px;
                                 border-width: root.night-card ? 1px : 0px;
@@ -1787,6 +1791,41 @@ export component ProfileCard inherits Rectangle {
                                 accessible-action-default => { root.message-person(root.data.id); }
                                 Image { source: @image-url("icons/message-circle.svg"); width: root.night-card ? 14px : 18px; height: self.width; x: (parent.width - self.width) / 2; y: self.x; colorize: Theme.text; }
                                 action-message := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.message-person(root.data.id); } }
+                            }
+                            if root.data.id != "": Rectangle {
+                                height: root.night-card ? 26px : 32px;
+                                width: root.data.blocked ? unblock-row.preferred-width : self.height;
+                                border-radius: root.night-card ? 3px : 16px;
+                                border-width: root.night-card ? 1px : 0px;
+                                border-color: Theme.line;
+                                background: root.data.blocked
+                                    ? (action-block.has-hover ? Theme.danger.with-alpha(0.32) : Theme.danger.with-alpha(0.20))
+                                    : root.night-card ? (action-block.has-hover ? Theme.hover : Theme.panel) : action-block.has-hover ? Theme.danger.with-alpha(0.24) : Theme.text.transparentize(0.88);
+                                accessible-role: button;
+                                accessible-label: root.data.blocked ? I18n.t("Unblock", "Разблокировать") : I18n.t("Block", "Заблокировать");
+                                accessible-action-default => {
+                                    if root.data.blocked { root.unblock-person(root.data.id); } else { root.block-person(root.data.id); }
+                                }
+                                if !root.data.blocked: Image {
+                                    source: @image-url("icons/ban.svg");
+                                    width: root.night-card ? 14px : 16px;
+                                    height: self.width;
+                                    x: (parent.width - self.width) / 2;
+                                    y: self.x;
+                                    colorize: action-block.has-hover ? Theme.danger : Theme.text;
+                                }
+                                unblock-row := HorizontalLayout {
+                                    visible: root.data.blocked;
+                                    padding-left: 10px; padding-right: 10px; spacing: 5px; alignment: center;
+                                    Middle { Image { source: @image-url("icons/ban.svg"); width: 14px; height: 14px; colorize: Theme.danger; } }
+                                    Text { text: I18n.t("Unblock", "Разблокировать"); color: Theme.danger; font-size: root.night-card ? 12px : 13px; font-weight: 600; vertical-alignment: center; }
+                                }
+                                action-block := TouchArea {
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => {
+                                        if root.data.blocked { root.unblock-person(root.data.id); } else { root.block-person(root.data.id); }
+                                    }
+                                }
                             }
                             if root.data.id != "": Rectangle {
                                 width: root.night-card ? 26px : 32px; height: self.width;

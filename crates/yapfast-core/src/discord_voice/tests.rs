@@ -551,3 +551,51 @@ fn concurrent_watches_survive_gateway_blip_network_degradation_and_voice_state_f
         WatchRecovery::Stop
     );
 }
+
+#[test]
+fn watch_stop_suppresses_errors_when_broadcaster_ends_or_leaves() {
+    // Broadcaster stopped streaming or left voice: never surface an error banner.
+    assert_eq!(
+        watch_stop_error(Some("Lost the stream: connection closed".into()), false),
+        None
+    );
+    assert_eq!(
+        watch_stop_error(Some("The stream ended before it started.".into()), false),
+        None
+    );
+    assert_eq!(
+        watch_stop_error(Some("The stream is full.".into()), false),
+        None
+    );
+
+    // Even if voice_state hasn't cleared yet, normal stream-ended/lost-stream notices are silent.
+    assert_eq!(
+        watch_stop_error(Some("Lost the stream: ice disconnected".into()), true),
+        None
+    );
+    assert_eq!(
+        watch_stop_error(Some("The stream ended before it started.".into()), true),
+        None
+    );
+    assert_eq!(
+        watch_stop_error(
+            Some("The stream was stopped before it started.".into()),
+            true
+        ),
+        None
+    );
+
+    // Real access/capacity refusals while the broadcaster is still live are preserved.
+    assert_eq!(
+        watch_stop_error(Some("The stream is full.".into()), true).as_deref(),
+        Some("The stream is full.")
+    );
+    assert_eq!(
+        watch_stop_error(
+            Some("You aren't allowed to stream or watch here.".into()),
+            true
+        )
+        .as_deref(),
+        Some("You aren't allowed to stream or watch here.")
+    );
+}

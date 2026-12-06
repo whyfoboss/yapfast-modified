@@ -110,14 +110,16 @@ impl Hearing {
 impl Listener for Hearing {
     fn tick(&self, voices: &[(u64, &[i16])]) {
         let now = Instant::now();
-        {
+        let someone_speaking = {
             let mut heard = self.heard.lock().unwrap();
             for (user, samples) in voices {
                 if decibels(samples) > SPEAKING_FLOOR {
                     heard.insert(*user, now);
                 }
             }
-        }
+            heard.retain(|_, at| now.duration_since(*at) < SPEAKING_HOLD);
+            !heard.is_empty()
+        };
         if self.deafened.load(Ordering::Relaxed) {
             return;
         }
@@ -127,13 +129,14 @@ impl Listener for Hearing {
         };
         let volume =
             |user: u64| crate::volume::heard(crate::volume::Kind::Voice, &user.to_string());
+        let sound_duck = crate::push_to_talk::attenuation_gain(someone_speaking);
         let mut frame = spare_frame();
         let mut sounds = self.sounds.lock().unwrap();
         mix(
             voices,
             volume,
             &mut sounds,
-            crate::volume::speakers(),
+            crate::volume::speakers() * sound_duck,
             &mut frame,
         );
         drop(sounds);

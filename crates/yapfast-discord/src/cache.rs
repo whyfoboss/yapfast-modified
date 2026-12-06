@@ -289,6 +289,12 @@ pub(crate) fn games_file() -> Option<PathBuf> {
     Some(root_file()?.with_file_name("discord-games.json"))
 }
 
+/// Public, account-independent cache of resolved Discord RPC `mp:external/...`
+/// cover proxy keys so familiar tracks skip `/external-assets` after restarts.
+pub(crate) fn rpc_assets_file() -> Option<PathBuf> {
+    Some(root_file()?.with_file_name("discord-rpc-assets.json"))
+}
+
 /// The web client's build number as its page last gave it, public and the
 /// same for every account, kept beside the account cache. It reads the
 /// disk, so the async side calls it off its threads.

@@ -45,6 +45,8 @@ pub(super) struct Reach {
     peek: bool,
     /// A hover stream preview thumbnail response arrived.
     stream_preview: bool,
+    /// An open profile card's live presence/activity updated.
+    profile: bool,
     pub(super) everything: bool,
 }
 
@@ -60,15 +62,59 @@ impl Reach {
         search_preview: true,
         peek: true,
         stream_preview: true,
+        profile: true,
         everything: true,
     };
+
+    pub(super) fn of_for_state(event: &Event, state: &AppState) -> Self {
+        match event {
+            #[cfg(feature = "discord")]
+            Event::DiscordScoped { event, .. } => Self::of_for_state(event, state),
+            // Presence events only mutate an open profile / panel_profile for that user;
+            // ignore all other guild presence chatter without refreshing the window.
+            Event::Presence { user, .. } => {
+                let open = state
+                    .profile
+                    .as_ref()
+                    .is_some_and(|view| view.profile.id == *user)
+                    || state
+                        .panel_profile
+                        .as_ref()
+                        .is_some_and(|view| view.profile.id == *user);
+                if open {
+                    Self {
+                        profile: true,
+                        ..Self::default()
+                    }
+                } else {
+                    Self::default()
+                }
+            }
+            // Skip typing churn for unrelated background channels.
+            Event::Typing { room, .. } | Event::TypingColors { room, .. } => {
+                let relevant = state.selected.as_ref() == Some(room)
+                    || state.aside.as_ref().is_some_and(|a| a.room == *room)
+                    || (state.navigation == Navigation::DirectMessages
+                        && state.rooms.iter().any(|r| r.direct && r.id == *room));
+                if relevant {
+                    Self {
+                        composer: true,
+                        ..Self::default()
+                    }
+                } else {
+                    Self::default()
+                }
+            }
+            other => Self::of(other),
+        }
+    }
 
     pub(super) fn of(event: &Event) -> Self {
         match event {
             #[cfg(feature = "discord")]
             Event::DiscordScoped { event, .. } => Self::of(event),
             // Who's typing shows above the composer (and in DM sidebar rows while DM list is open).
-            Event::Typing { .. } => Self {
+            Event::Typing { .. } | Event::TypingColors { .. } => Self {
                 composer: true,
                 ..Self::default()
             },
@@ -128,6 +174,7 @@ impl Reach {
             search_preview: self.search_preview || other.search_preview,
             peek: self.peek || other.peek,
             stream_preview: self.stream_preview || other.stream_preview,
+            profile: self.profile || other.profile,
             everything: self.everything || other.everything,
         }
     }
@@ -342,7 +389,7 @@ impl SidebarShown {
         h.finish()
     }
 
-    fn of(state: &AppState, window: &YapfastWindow) -> Self {
+    fn of(state: &AppState, window: &YapfastWindow, voice_sidebar_role_colors: bool) -> Self {
         Self {
             lists: Self::lists(state),
             navigation: state.navigation.clone(),
@@ -357,7 +404,7 @@ impl SidebarShown {
             list_changes: state.list_changes,
             discord_online: state.discord_online,
             cosmetics: state.cosmetics,
-            role_colors: window.get_role_colors_everywhere(),
+            role_colors: voice_sidebar_role_colors,
             hide_voice_activity: window.get_hide_voice_activity(),
         }
     }
@@ -375,11 +422,24 @@ impl SidebarShown {
             &state.browse,
         )
             .hash(&mut hasher);
+        let mut voice_status_hash = state.voice_statuses.len() as u64;
+        for (room, status) in &state.voice_statuses {
+            let mut h = std::hash::DefaultHasher::new();
+            room.hash(&mut h);
+            status.hash(&mut h);
+            voice_status_hash = voice_status_hash.wrapping_add(h.finish());
+        }
+        voice_status_hash.hash(&mut hasher);
         hasher.finish()
     }
 
     /// Whether the sidebar would show the same.
-    fn shows(&self, state: &AppState, window: &YapfastWindow) -> bool {
+    fn shows(
+        &self,
+        state: &AppState,
+        window: &YapfastWindow,
+        voice_sidebar_role_colors: bool,
+    ) -> bool {
         self.navigation == state.navigation
             && self.selected == state.selected
             && self.dm_screen == state.dm_screen
@@ -392,7 +452,7 @@ impl SidebarShown {
             && self.list_changes == state.list_changes
             && self.discord_online == state.discord_online
             && self.cosmetics == state.cosmetics
-            && self.role_colors == window.get_role_colors_everywhere()
+            && self.role_colors == voice_sidebar_role_colors
             && self.hide_voice_activity == window.get_hide_voice_activity()
             && self.lists == Self::lists(state)
     }
@@ -405,7 +465,7 @@ pub(super) struct MembersShown {
     members_version: u64,
     identity: (u8, usize, usize),
     selected: Option<String>,
-    role_colors: bool,
+    role_colors: (bool, bool, bool),
     cosmetics: yapfast_core::application::Cosmetics,
     hide_nameplates: bool,
     discord_show_game: bool,
@@ -424,7 +484,7 @@ impl MembersShown {
         }
     }
 
-    fn of(state: &AppState, role_colors: bool, minute: u64) -> Self {
+    fn of(state: &AppState, role_colors: (bool, bool, bool), minute: u64) -> Self {
         Self {
             members_version: state.members_version,
             identity: Self::identity(&state.members),
@@ -581,6 +641,9 @@ impl Adapter {
         if reach.stream_preview {
             self.show_stream_preview(window);
         }
+        if reach.profile {
+            self.show_profile(window);
+        }
     }
 
     pub(super) fn show_stream_preview(&self, window: &YapfastWindow) {
@@ -641,7 +704,7 @@ impl Adapter {
             ""
         };
         window.set_peek_note(note.into());
-        let role_colors = self.layout.role_colors_everywhere();
+        let role_colors = self.layout.role_colors().search_pins_peek();
         let rows: Vec<PeekMessageRow> = peek
             .messages
             .iter()
@@ -728,10 +791,11 @@ impl Adapter {
         if self.app.state.voice.active() || self.soundboard_shown.is_some() {
             self.show_voice(window);
         }
+        let voice_sidebar_colors = self.layout.role_colors().voice_sidebar();
         if self
             .sidebar
             .as_ref()
-            .is_some_and(|shown| !shown.shows(&self.app.state, window))
+            .is_some_and(|shown| !shown.shows(&self.app.state, window, voice_sidebar_colors))
         {
             self.show_sidebar(window);
         }
@@ -1466,16 +1530,16 @@ impl Adapter {
     /// The rail, the channel or DM list, and the friends and requests screens,
     /// built again only when what they show changed.
     pub(super) fn show_sidebar(&mut self, window: &YapfastWindow) {
+        let role_colors = self.layout.role_colors().voice_sidebar();
         if self
             .sidebar
             .as_ref()
-            .is_some_and(|shown| shown.shows(&self.app.state, window))
+            .is_some_and(|shown| shown.shows(&self.app.state, window, role_colors))
         {
             return;
         }
-        self.sidebar = Some(SidebarShown::of(&self.app.state, window));
+        self.sidebar = Some(SidebarShown::of(&self.app.state, window, role_colors));
         let state = &self.app.state;
-        let role_colors = self.layout.role_colors_everywhere();
         let cosmetics = state.cosmetics;
         let query = window.get_filter().to_lowercase();
         window.set_sidebar_title(match &state.navigation {
@@ -1860,6 +1924,16 @@ impl Adapter {
                         ModelRc::new(VecModel::from(people))
                     },
                     user_limit: i32::from(room.user_limit),
+                    voice_status: if room.voice {
+                        state
+                            .voice_statuses
+                            .get(&room.id)
+                            .map(String::as_str)
+                            .unwrap_or_default()
+                            .into()
+                    } else {
+                        SharedString::default()
+                    },
                     call: room.direct && !room.people.is_empty(),
                     // Discord sends the presence of friends and of those
                     // sharing a server; anyone else in a one-to-one DM shows
@@ -2092,7 +2166,7 @@ impl Adapter {
                     &mut self.pictures,
                     state,
                     &view,
-                    self.layout.role_colors_everywhere(),
+                    self.layout.role_colors().profiles(),
                 )
             });
             window.set_account_profile(data);
@@ -2327,6 +2401,20 @@ impl Adapter {
             })
             .collect();
         update_model(&self.models.inbox, rows);
+        let bookmarks: Vec<BookmarkRow> = self
+            .layout
+            .bookmarks
+            .iter()
+            .map(|b| BookmarkRow {
+                id: b.id.as_str().into(),
+                room: b.room.as_str().into(),
+                room_name: b.room_name.as_str().into(),
+                author: b.author.as_str().into(),
+                body: b.body.as_str().into(),
+                time: b.time.as_str().into(),
+            })
+            .collect();
+        update_model(&self.models.inbox_bookmarks, bookmarks);
     }
 
     /// Starting a thread: what the open channel offers, and the "New
@@ -2363,10 +2451,14 @@ impl Adapter {
         let starter = form.message.as_deref().and_then(|item| state.message(item));
         window.set_new_thread_from_message(starter.is_some());
         if let Some(starter) = starter {
-            window.set_new_thread_starter(super::messages::found_row_with_role_colors(
+            let rc = self.layout.role_colors();
+            window.set_new_thread_starter(super::messages::found_row_styled(
                 starter,
                 self.layout.twelve_hour_clock,
-                self.layout.role_colors_everywhere(),
+                rc.search_pins_peek(),
+                rc.mentions(),
+                None,
+                &HashSet::new(),
             ));
         }
         window.set_new_thread_can_private(form.can_private);
@@ -2511,7 +2603,7 @@ impl Adapter {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |now| now.as_millis() as u64);
-        let role_colors = self.layout.role_colors_everywhere();
+        let role_colors = self.layout.role_colors().threads_forums();
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
         (&sections, found, now / 60_000, role_colors).hash(&mut hasher);
@@ -2576,6 +2668,25 @@ impl Adapter {
             return;
         };
         let room = &forum.list.room;
+        let is_media = state
+            .selected_room()
+            .is_some_and(|r| r.mark.kind == yapfast_core::chat::MarkKind::Media);
+        let gallery_mode = forum.is_gallery(is_media);
+        let sort_by_creation = forum.sort_by_creation.unwrap_or(false);
+        let selected_tags = forum.selected_tags.clone();
+        window.set_forum_sort_by_creation(sort_by_creation);
+        window.set_forum_gallery_mode(gallery_mode);
+        let filter_tags: Vec<PostTagChoice> = self
+            .app
+            .post_tags(room)
+            .iter()
+            .map(|tag| PostTagChoice {
+                id: tag.id.as_str().into(),
+                tag: post_tag(&tag.name, tag.emoji.as_ref()),
+                chosen: selected_tags.contains(&tag.id),
+            })
+            .collect();
+        update_model(&self.models.forum_filter_tags, filter_tags);
         window.set_posts_searchable(
             self.app
                 .may(room, yapfast_core::chat::Permission::ReadHistory),
@@ -2608,10 +2719,19 @@ impl Adapter {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |now| now.as_millis() as u64);
-        let role_colors = self.layout.role_colors_everywhere();
+        let role_colors = self.layout.role_colors().threads_forums();
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
-        (&posts, room, now / 60_000, role_colors).hash(&mut hasher);
+        (
+            &posts,
+            room,
+            now / 60_000,
+            role_colors,
+            &selected_tags,
+            sort_by_creation,
+            gallery_mode,
+        )
+            .hash(&mut hasher);
         let shown = hasher.finish();
         if self.forum_shown == Some(shown) {
             return;
@@ -2674,7 +2794,7 @@ impl Adapter {
                 super::messages::topic_text_with_role_colors(
                     topic,
                     false,
-                    self.layout.role_colors_everywhere(),
+                    self.layout.role_colors().mentions(),
                 )
             }));
         }
@@ -2709,6 +2829,13 @@ impl Adapter {
         let room = state.selected_room();
         window.set_room_selected(room.is_some());
         window.set_room_name(room.map_or("", |room| room.name.as_str()).into());
+        window.set_room_voice_status(
+            room.filter(|r| r.voice)
+                .and_then(|r| state.voice_statuses.get(&r.id))
+                .map(String::as_str)
+                .unwrap_or_default()
+                .into(),
+        );
         window.set_room_direct(room.is_some_and(|room| room.direct));
         window.set_room_presence(presence_name(room.and_then(|room| room.presence)).into());
         let (activity, activity_emoji) =
@@ -2877,7 +3004,7 @@ impl Adapter {
                     topic_text_with_role_colors(
                         topic,
                         one_line,
-                        self.layout.role_colors_everywhere(),
+                        self.layout.role_colors().mentions(),
                     )
                 })
             };
@@ -2941,12 +3068,14 @@ impl Adapter {
             Some(Ok(pinned)) => pinned.as_slice(),
             _ => &[],
         };
+        let rc = self.layout.role_colors();
         show_found(
             &self.models.pins,
             &mut self.pins_row_sigs,
             pinned,
             twelve_hour,
-            self.layout.role_colors_everywhere(),
+            rc.search_pins_peek(),
+            rc.mentions(),
             &self.revealed,
             self.restyle,
         );
@@ -2975,7 +3104,7 @@ impl Adapter {
             &self.models.history_entries,
             history,
             twelve_hour,
-            self.layout.role_colors_everywhere(),
+            self.layout.role_colors().messages(),
         );
 
         let picker = state
@@ -3030,10 +3159,17 @@ impl Adapter {
     /// The member list, the reactions offered on messages, and a role's card.
     pub(super) fn show_members(&mut self, window: &YapfastWindow) {
         let state = &self.app.state;
-        let role_colors = self.layout.role_colors_everywhere();
+        let rc = self.layout.role_colors();
+        let member_colors = rc.member_list();
+        let activity_colors = rc.activity_panel();
+        let member_gradients = member_colors && rc.gradients();
         let cosmetics = state.cosmetics;
         let now = yapfast_core::clock::now_ms();
-        let key = MembersShown::of(state, role_colors, now / 60_000);
+        let key = MembersShown::of(
+            state,
+            (member_colors, activity_colors, member_gradients),
+            now / 60_000,
+        );
         if self.members_shown.as_ref() != Some(&key) {
             self.members_shown = Some(key);
             // In a server, names show their style's font alone.
@@ -3049,7 +3185,7 @@ impl Adapter {
             update_model(
                 &self.models.roster_activity,
                 match in_channel {
-                    Some(room) => activity_panel(state, &room.id, members, now, role_colors),
+                    Some(room) => activity_panel(state, &room.id, members, now, activity_colors),
                     None => Vec::new(),
                 },
             );
@@ -3134,7 +3270,7 @@ impl Adapter {
                                     &member.name,
                                 ),
                                 cosmetics.style(member.style.as_deref()),
-                                role_colors,
+                                member_gradients,
                                 member.color,
                                 member.color_gradient,
                             ),
@@ -3172,12 +3308,12 @@ impl Adapter {
                                 .unwrap_or_default()
                                 .into(),
                             presence: presence_name(member.presence).into(),
-                            color: if role_colors {
+                            color: if member_colors {
                                 role_color(member.color)
                             } else {
                                 Default::default()
                             },
-                            has_color: role_colors && member.color.is_some(),
+                            has_color: member_colors && member.color.is_some(),
                             // One line under the name, as Discord shows it.
                             activity,
                             activity_emoji,
@@ -3260,12 +3396,12 @@ impl Adapter {
                 tint: tint(&member.name),
                 picture: slint::Image::default(),
                 picture_url: member.avatar.as_deref().unwrap_or_default().into(),
-                color: if role_colors {
+                color: if member_colors {
                     role_color(member.color)
                 } else {
                     Default::default()
                 },
-                has_color: role_colors && member.color.is_some(),
+                has_color: member_colors && member.color.is_some(),
                 ..Default::default()
             })
             .collect();
@@ -4152,7 +4288,7 @@ impl Adapter {
             &mut self.pictures,
             &self.app.state,
             &view,
-            self.layout.role_colors_everywhere(),
+            self.layout.role_colors().profiles(),
         );
         // Someone's own card offers them nothing.
         preview.friend = 0;
@@ -5032,7 +5168,8 @@ impl Adapter {
             restyle: std::mem::take(&mut self.aside_restyle),
             decorations: self.layout.cosmetics().decorations,
         };
-        let role_colors = self.layout.role_colors_everywhere();
+        let rc = self.layout.role_colors();
+        let message_colors = rc.message_zones();
         let layout = &self.layout;
         let in_server = name_style::in_server(Some(room));
         show_timeline(
@@ -5044,11 +5181,11 @@ impl Adapter {
             |message| {
                 let mut row = layout.restyle(
                     message,
-                    message_row_within_with_role_colors(
+                    message_row_within_with_granular_role_colors(
                         message,
                         marks.revealed,
                         Some(fit),
-                        role_colors,
+                        message_colors,
                     ),
                 );
                 // In a server, keep display name font and apply enhanced role gradients.
@@ -5056,7 +5193,7 @@ impl Adapter {
                     in_server,
                     row.name_style,
                     layout.cosmetics().style(message.style.as_deref()),
-                    role_colors,
+                    message_colors.messages && message_colors.gradients,
                     message.color,
                     message.color_gradient,
                 );
@@ -5090,7 +5227,7 @@ impl Adapter {
             found: state.found_members.len(),
             groups: state.mention_groups.len(),
             color: theme::mention_color(),
-            role_colors: self.layout.role_colors_everywhere(),
+            role_colors: self.layout.role_colors().mentions(),
         };
         if self.mentions_marked[slot]
             .as_ref()
@@ -5156,6 +5293,9 @@ impl Adapter {
                     }
                 }),
         );
+        window.set_can_voice_message(
+            discord_room && window.get_composer_enabled() && state.compose().is_none(),
+        );
         // A Discord channel may take reactions where it takes no messages.
         let reacts = room
             .filter(|_| state.shows_text())
@@ -5211,8 +5351,14 @@ impl Adapter {
         });
         window.set_sending(state.sending.is_some());
         window.set_typing(state.typing_line().into());
+        let rc = self.layout.role_colors();
+        let in_server = name_style::in_server(state.selected.as_deref());
+        window.set_typing_styled(messages::typing_styled(
+            &state.typing_people(),
+            in_server && rc.typing(),
+        ));
         let suggestions = state.mention_suggestions();
-        let role_colors = self.layout.role_colors_everywhere();
+        let role_colors = rc.mention_suggestions();
         let mentions: Vec<MentionRow> = suggestions
             .iter()
             .enumerate()
@@ -5477,6 +5623,26 @@ impl Adapter {
             self.clock_minute = minute;
             self.restyle |= polls::open_poll(&state.messages, minute * 60) | new_day;
         }
+        let invite_sig = {
+            use std::hash::{Hash, Hasher};
+            let mut acc = state.invite_cards.len() as u64;
+            for (code, card) in &state.invite_cards {
+                let mut h = std::hash::DefaultHasher::new();
+                code.hash(&mut h);
+                let tag: u8 = match card {
+                    yapfast_core::application::InviteCardState::Loading => 0,
+                    yapfast_core::application::InviteCardState::Ready(_) => 1,
+                    yapfast_core::application::InviteCardState::Invalid => 2,
+                };
+                tag.hash(&mut h);
+                acc = acc.wrapping_add(h.finish());
+            }
+            acc
+        };
+        if self.invite_cards_sig != invite_sig {
+            self.invite_cards_sig = invite_sig;
+            self.restyle = true;
+        }
         let restyle = std::mem::take(&mut self.restyle);
         // The thread beside builds its rows again with the timeline's.
         self.aside_restyle |= restyle;
@@ -5522,7 +5688,8 @@ impl Adapter {
             {
                 window.set_message_entrance_item(last.item.as_str().into());
             }
-            let role_colors = self.layout.role_colors_everywhere();
+            let rc = self.layout.role_colors();
+            let message_colors = rc.message_zones();
             let layout = &self.layout;
             let in_server = name_style::in_server(state.selected.as_deref());
             show_timeline(
@@ -5534,14 +5701,18 @@ impl Adapter {
                 |message| {
                     let mut row = layout.restyle(
                         message,
-                        message_row_with_role_colors(message, marks.revealed, role_colors),
+                        message_row_with_granular_role_colors(
+                            message,
+                            marks.revealed,
+                            message_colors,
+                        ),
                     );
                     // In a server, keep display name font and apply enhanced role gradients.
                     row.name_style = name_style::server_row(
                         in_server,
                         row.name_style,
                         layout.cosmetics().style(message.style.as_deref()),
-                        role_colors,
+                        message_colors.messages && message_colors.gradients,
                         message.color,
                         message.color_gradient,
                     );
@@ -5551,9 +5722,35 @@ impl Adapter {
                         message,
                         marks.revealed,
                     );
+                    row.bookmarked = layout.bookmarks.iter().any(|b| b.id == message.item);
+                    let invite_codes = messages::extract_invite_codes(&message.body);
+                    if !invite_codes.is_empty() {
+                        row.server_invites = messages::server_invite_cards(state, &invite_codes);
+                    }
                     row
                 },
             );
+            let mut missing_invites = Vec::new();
+            for message in state.messages.iter().rev().take(25) {
+                for code in messages::extract_invite_codes(&message.body) {
+                    if !state.invite_cards.contains_key(&code) && !missing_invites.contains(&code) {
+                        missing_invites.push(code);
+                        if missing_invites.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+                if missing_invites.len() >= 6 {
+                    break;
+                }
+            }
+            if !missing_invites.is_empty() {
+                let effects = self
+                    .app
+                    .dispatch(Action::ResolveMessageInvites(missing_invites));
+                self.execute(effects);
+            }
+            let state = &self.app.state;
             if selection_changed || reset {
                 self.latest_due = false;
             } else if messages_changed && !state.detached && std::mem::take(&mut self.latest_due) {
@@ -5581,6 +5778,7 @@ impl Adapter {
                 });
             }
         }
+        let state = &self.app.state;
         let unread = state.first_unread.as_ref().and_then(|item| {
             let index = state
                 .messages
@@ -5632,6 +5830,9 @@ impl Adapter {
         if let Some(Focus::Stream(user)) = &self.call_focus {
             if !watching_users.contains(user) && self.watched_streams.contains(user) {
                 self.call_focus = watching_users.first().map(|u| Focus::Stream(u.clone()));
+                if self.call_focus.is_none() && window.get_stage_full() {
+                    window.set_stage_full(false);
+                }
             }
         } else if let Some(Focus::Person(user)) = &self.call_focus {
             if let Some(person) = voice.participants.iter().find(|person| person.id == *user) {
@@ -5640,6 +5841,9 @@ impl Adapter {
                 }
             } else {
                 self.call_focus = watching_users.first().map(|u| Focus::Stream(u.clone()));
+                if self.call_focus.is_none() && window.get_stage_full() {
+                    window.set_stage_full(false);
+                }
             }
         } else if self.call_focus.is_none() && !watching_users.is_empty() && self.watched.is_none()
         {
@@ -5685,15 +5889,10 @@ impl Adapter {
         window.set_focused_active(focused_active);
         let watched_stream_count = (voice.watching.len() + sharing_offset) as i32;
         window.set_watched_stream_count(watched_stream_count);
-        let single_watched_slot = if voice.sharing.is_some() {
-            0
-        } else if let Some(u) = primary_watching {
-            stage
-                .slot(&Focus::Stream(u.to_string()))
-                .map_or(-1, |s| s as i32)
-        } else {
-            -1
-        };
+        let single_watched_slot = stage
+            .large_focus(None, primary_watching)
+            .and_then(|focus| stage.slot(&focus))
+            .map_or(-1, |s| s as i32);
         window.set_single_watched_slot(single_watched_slot);
         update_model(
             &self.models.stream_tiles,
@@ -5754,9 +5953,20 @@ impl Adapter {
     /// ringing, and the devices.
     pub(super) fn show_voice(&mut self, window: &YapfastWindow) {
         self.sync_high_res_timer();
+        self.popout.sync_call(window, &self.app.state.voice);
+        self.sync_streamer_mode(window);
+        self.overlay.sync(
+            window,
+            &self.app.state.voice,
+            self.layout.voice_overlay_enabled,
+            self.layout.voice_overlay_corner,
+            self.layout.voice_overlay_speaking_only,
+        );
         self.show_stage(window);
         self.ring();
-        let role_colors = self.layout.role_colors_everywhere();
+        let rc = self.layout.role_colors();
+        let call_role_colors = rc.voice_call();
+        let role_colors = rc.voice_call() || rc.voice_stage();
         // The server of a call shows it on the rail, so the rail follows a
         // call that starts, ends or moves; other voice events leave it be.
         let state = &self.app.state;
@@ -6037,12 +6247,12 @@ impl Adapter {
                 name: person.name.as_str().into(),
                 initial: initial(&person.name),
                 tint: tint(&person.id),
-                color: if role_colors {
+                color: if call_role_colors {
                     role_color(person.color)
                 } else {
                     Default::default()
                 },
-                has_color: role_colors && person.color.is_some(),
+                has_color: call_role_colors && person.color.is_some(),
                 picture: cached_picture(&mut self.pictures, state, person.avatar.as_deref()),
                 connected: true,
                 ..Default::default()
@@ -6267,6 +6477,10 @@ impl Adapter {
                                 names.read().decoration(Some(guild), &person.id)
                             })
                         };
+                        let picture =
+                            cached_picture(&mut self.pictures, state, person.avatar.as_deref());
+                        let tile_bg =
+                            profile::voice_tile_color(state, &mut self.pictures, person, &picture);
                         PersonRow {
                             #[cfg(feature = "discord")]
                             decoration_url: state
@@ -6315,11 +6529,7 @@ impl Adapter {
                             server_muted: person.server_muted,
                             server_deafened: person.server_deafened,
                             person: person.person.clone().into(),
-                            picture: cached_picture(
-                                &mut self.pictures,
-                                state,
-                                person.avatar.as_deref(),
-                            ),
+                            picture,
                             watched,
                             watched_index,
                             unwatched_index,
@@ -6335,6 +6545,8 @@ impl Adapter {
                                 SharedString::default()
                             },
                             stream_ready,
+                            tile_color: role_color(tile_bg),
+                            has_tile_color: tile_bg.is_some(),
                         }
                     })
                     .collect()
@@ -6627,7 +6839,7 @@ impl Adapter {
                 &mut self.pictures,
                 state,
                 view,
-                self.layout.role_colors_everywhere(),
+                self.layout.role_colors().profiles(),
             );
             // The DM list keeps up with whether they're around; the profile
             // was as it was when it opened.
@@ -6667,7 +6879,7 @@ impl Adapter {
             &mut self.pictures,
             state,
             view,
-            self.layout.role_colors_everywhere(),
+            self.layout.role_colors().profiles(),
         );
         #[cfg(feature = "discord")]
         if state.relation(&view.profile.id) == Relation::Me {
@@ -7993,6 +8205,7 @@ impl Adapter {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 self.app.state.selected.hash(&mut h);
+                self.layout.role_colors().search_pins_peek().hash(&mut h);
                 for member in &self.app.state.found_members {
                     member.id.hash(&mut h);
                     member.name.hash(&mut h);
@@ -8005,7 +8218,7 @@ impl Adapter {
                     &self.app.state,
                     &window.get_search_text(),
                     &mut self.pictures,
-                    self.layout.role_colors_everywhere(),
+                    self.layout.role_colors().search_pins_peek(),
                 );
                 let missing_avatars =
                     super::search::missing_suggestion_avatars(&self.app.state, &suggestions);
@@ -8027,7 +8240,9 @@ impl Adapter {
         }
         let state = &self.app.state;
         let twelve_hour = self.layout.twelve_hour_clock;
-        let role_colors = self.layout.role_colors_everywhere();
+        let rc = self.layout.role_colors();
+        let author_role_colors = rc.search_pins_peek();
+        let mention_role_colors = rc.mentions();
         let search = state.search_shown();
         let server = search.is_some_and(|search| discord::parse_server(&search.place).is_some());
         let place = state.search_place();
@@ -8059,6 +8274,26 @@ impl Adapter {
         window.set_search_scope_label(search.map_or("", |s| s.place_label.as_str()).into());
         window.set_search_scope_differs(search.is_some() && !in_current);
         window.set_search_current_place_label(current_place_label.into());
+        window.set_search_highlight_index(
+            search
+                .and_then(|s| s.highlight_index)
+                .map_or(-1, |idx| i32::try_from(idx).unwrap_or(-1)),
+        );
+        #[cfg(feature = "discord")]
+        {
+            let chips: Vec<SearchChip> = search
+                .map(|s| {
+                    yapfast_core::yapfast_discord::search::filter_chips(&s.query)
+                        .into_iter()
+                        .map(|(raw_key, _, value)| SearchChip {
+                            key: raw_key.into(),
+                            value: value.into(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            update_model(&self.models.search_filter_chips, chips);
+        }
         let page_buttons: Vec<SearchPageButton> = search
             .map(|search| {
                 search
@@ -8151,7 +8386,8 @@ impl Adapter {
             search,
             server,
             twelve_hour,
-            role_colors,
+            author_role_colors,
+            mention_role_colors,
             &self.revealed,
             self.restyle,
         );
@@ -8194,12 +8430,14 @@ impl Adapter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn found_row_signature(
     message: &ChatMessage,
     room: &str,
     heading: &str,
     twelve_hour: bool,
-    role_colors: bool,
+    author_role_colors: bool,
+    mention_role_colors: bool,
     query: Option<&str>,
     revealed: &HashSet<String>,
 ) -> u64 {
@@ -8209,7 +8447,8 @@ fn found_row_signature(
     room.hash(&mut h);
     heading.hash(&mut h);
     twelve_hour.hash(&mut h);
-    role_colors.hash(&mut h);
+    author_role_colors.hash(&mut h);
+    mention_role_colors.hash(&mut h);
     query.hash(&mut h);
     message.author.hash(&mut h);
     message.avatar.hash(&mut h);
@@ -8237,12 +8476,14 @@ fn found_row_signature(
 }
 
 /// Shows found messages, updating only changed rows and appending new ones.
+#[allow(clippy::too_many_arguments)]
 fn show_found(
     model: &VecModel<FoundRow>,
     row_sigs: &mut Vec<(String, u64)>,
     messages: &[ChatMessage],
     twelve_hour: bool,
-    role_colors: bool,
+    author_role_colors: bool,
+    mention_role_colors: bool,
     revealed: &HashSet<String>,
     restyle: bool,
 ) {
@@ -8261,14 +8502,30 @@ fn show_found(
     }
     row_sigs.truncate(messages.len());
     for (index, message) in messages.iter().enumerate() {
-        let sig = found_row_signature(message, "", "", twelve_hour, role_colors, None, revealed);
+        let sig = found_row_signature(
+            message,
+            "",
+            "",
+            twelve_hour,
+            author_role_colors,
+            mention_role_colors,
+            None,
+            revealed,
+        );
         if row_sigs
             .get(index)
             .is_some_and(|(id, prev)| id == &message.item && *prev == sig)
         {
             continue;
         }
-        let row = messages::found_row_styled(message, twelve_hour, role_colors, None, revealed);
+        let row = messages::found_row_styled(
+            message,
+            twelve_hour,
+            author_role_colors,
+            mention_role_colors,
+            None,
+            revealed,
+        );
         if index < model.row_count() {
             model.set_row_data(index, row);
             if let Some(slot) = row_sigs.get_mut(index) {
@@ -8326,7 +8583,8 @@ fn show_hits(
     search: Option<&Search>,
     server: bool,
     twelve_hour: bool,
-    role_colors: bool,
+    author_role_colors: bool,
+    mention_role_colors: bool,
     revealed: &HashSet<String>,
     restyle: bool,
 ) {
@@ -8371,7 +8629,8 @@ fn show_hits(
             &hit.room,
             heading,
             twelve_hour,
-            role_colors,
+            author_role_colors,
+            mention_role_colors,
             query,
             revealed,
         );
@@ -8384,7 +8643,14 @@ fn show_hits(
         let row = FoundRow {
             room: hit.room.as_str().into(),
             heading: heading.into(),
-            ..messages::found_row_styled(&hit.message, twelve_hour, role_colors, query, revealed)
+            ..messages::found_row_styled(
+                &hit.message,
+                twelve_hour,
+                author_role_colors,
+                mention_role_colors,
+                query,
+                revealed,
+            )
         };
         if index < model.row_count() {
             model.set_row_data(index, row);

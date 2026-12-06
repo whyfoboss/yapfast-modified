@@ -34,6 +34,7 @@ unsafe extern "C" {
         size: usize,
         picture: *mut RawPicture,
     ) -> c_int;
+    fn yapfast_decoder_receive(decoder: *mut Raw, picture: *mut RawPicture) -> c_int;
     fn yapfast_decoder_flush(decoder: *mut Raw);
     fn yapfast_decoder_free(decoder: *mut Raw);
     fn yapfast_av1_new(threads: c_uint) -> *mut Raw;
@@ -43,26 +44,51 @@ unsafe extern "C" {
         size: usize,
         picture: *mut RawPicture,
     ) -> c_int;
+    fn yapfast_av1_receive(decoder: *mut Raw, picture: *mut RawPicture) -> c_int;
     fn yapfast_av1_flush(decoder: *mut Raw);
     fn yapfast_av1_free(decoder: *mut Raw);
 }
 
 #[cfg(hevcdec)]
 unsafe extern "C" {
-    fn yapfast_hevc_new(threads: c_uint) -> *mut Raw;
+    fn yapfast_hevc_new_ex(threads: c_uint, frame_threading: c_int) -> *mut Raw;
     fn yapfast_hevc_decode(
         decoder: *mut Raw,
         data: *const c_uchar,
         size: usize,
         picture: *mut RawPicture,
     ) -> c_int;
+    fn yapfast_hevc_receive(
+        decoder: *mut Raw,
+        picture: *mut RawPicture,
+        synchronous: c_int,
+    ) -> c_int;
     fn yapfast_hevc_flush(decoder: *mut Raw);
     fn yapfast_hevc_free(decoder: *mut Raw);
 }
 
 type DecodeFn = unsafe extern "C" fn(*mut Raw, *const c_uchar, usize, *mut RawPicture) -> c_int;
+type ReceiveFn = unsafe extern "C" fn(*mut Raw, *mut RawPicture, c_int) -> c_int;
 type FlushFn = unsafe extern "C" fn(*mut Raw);
 type FreeFn = unsafe extern "C" fn(*mut Raw);
+
+unsafe extern "C" fn receive_h264_or_vp8(
+    decoder: *mut Raw,
+    picture: *mut RawPicture,
+    _synchronous: c_int,
+) -> c_int {
+    // SAFETY: forwarded to `yapfast_decoder_receive` on a matching handle.
+    unsafe { yapfast_decoder_receive(decoder, picture) }
+}
+
+unsafe extern "C" fn receive_av1(
+    decoder: *mut Raw,
+    picture: *mut RawPicture,
+    _synchronous: c_int,
+) -> c_int {
+    // SAFETY: forwarded to `yapfast_av1_receive` on a matching handle.
+    unsafe { yapfast_av1_receive(decoder, picture) }
+}
 
 #[derive(Debug)]
 pub struct UnsupportedFormat {
@@ -118,7 +144,9 @@ pub const DECODES: &[Codec] = if cfg!(hevcdec) {
 pub struct Decoder {
     raw: *mut Raw,
     codec: Codec,
+    frame_threaded: bool,
     decode: DecodeFn,
+    receive: ReceiveFn,
     flush: FlushFn,
     free: FreeFn,
 }
@@ -130,6 +158,9 @@ unsafe impl Send for Decoder {}
 pub struct Picture<'a> {
     pub width: u32,
     pub height: u32,
+    /// True when the decoder substituted a nearby reference picture after RTP
+    /// packet loss so playback keeps flowing while PLI fetches a clean IDR.
+    pub recovered: bool,
     y: &'a [u8],
     u: &'a [u8],
     v: &'a [u8],
@@ -137,53 +168,79 @@ pub struct Picture<'a> {
 }
 
 impl Decoder {
-    /// A decoder on up to four threads, for a stream shown large.
+    /// A zero-delay decoder on up to four threads (cameras, single-frame tests).
     pub fn new(codec: Codec) -> Result<Self> {
         let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().min(4));
         Self::with_threads(codec, threads as u32)
     }
 
-    /// A decoder on `threads` threads; each keeps frames of its own.
-    pub fn with_threads(codec: Codec, threads: u32) -> Result<Self> {
-        let threads = threads.max(1) as c_uint;
-        // SAFETY: plain values; null means the codec couldn't start.
-        let (raw, decode, flush, free): (_, DecodeFn, FlushFn, FreeFn) = match codec {
-            Codec::Vp8 => (
-                unsafe { yapfast_decoder_new(0, threads) },
-                yapfast_decoder_decode,
-                yapfast_decoder_flush,
-                yapfast_decoder_free,
-            ),
-            Codec::H264 => (
-                unsafe { yapfast_decoder_new(1, threads) },
-                yapfast_decoder_decode,
-                yapfast_decoder_flush,
-                yapfast_decoder_free,
-            ),
-            #[cfg(hevcdec)]
-            Codec::H265 => (
-                unsafe { yapfast_hevc_new(threads) },
-                yapfast_hevc_decode,
-                yapfast_hevc_flush,
-                yapfast_hevc_free,
-            ),
-            // Not in DECODES, so Discord sends this viewer H264.
-            #[cfg(not(hevcdec))]
-            Codec::H265 => bail!("this build of Yapfast can't decode H265"),
-            Codec::Av1 => (
-                unsafe { yapfast_av1_new(threads) },
-                yapfast_av1_decode,
-                yapfast_av1_flush,
-                yapfast_av1_free,
-            ),
+    /// A high-throughput Go Live watch decoder: enables multi-core frame
+    /// threading on HEVC (eliminating single-slice CPU spikes on 1080p60/1440p60/4K60)
+    /// and scales AV1 worker threads cleanly. Callers drain queued pictures with
+    /// [`Self::receive`] and flush static-screen frames with [`Self::receive_sync`].
+    pub fn for_stream(codec: Codec) -> Result<Self> {
+        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        let (threads, frame_threading) = match codec {
+            Codec::H265 => (cores.min(4) as u32, cores > 1),
+            Codec::Av1 => (cores.min(8) as u32, false),
+            Codec::H264 | Codec::Vp8 => (cores.min(4) as u32, false),
         };
+        Self::open(codec, threads, frame_threading)
+    }
+
+    /// A zero-delay decoder on `threads` threads; each keeps frames of its own.
+    pub fn with_threads(codec: Codec, threads: u32) -> Result<Self> {
+        Self::open(codec, threads, false)
+    }
+
+    fn open(codec: Codec, threads: u32, frame_threading: bool) -> Result<Self> {
+        let threads = threads.max(1) as c_uint;
+        let frame_threaded = frame_threading && codec == Codec::H265 && threads > 1;
+        // SAFETY: plain values; null means the codec couldn't start.
+        let (raw, decode, receive, flush, free): (_, DecodeFn, ReceiveFn, FlushFn, FreeFn) =
+            match codec {
+                Codec::Vp8 => (
+                    unsafe { yapfast_decoder_new(0, threads) },
+                    yapfast_decoder_decode,
+                    receive_h264_or_vp8,
+                    yapfast_decoder_flush,
+                    yapfast_decoder_free,
+                ),
+                Codec::H264 => (
+                    unsafe { yapfast_decoder_new(1, threads) },
+                    yapfast_decoder_decode,
+                    receive_h264_or_vp8,
+                    yapfast_decoder_flush,
+                    yapfast_decoder_free,
+                ),
+                #[cfg(hevcdec)]
+                Codec::H265 => (
+                    unsafe { yapfast_hevc_new_ex(threads, c_int::from(frame_threaded)) },
+                    yapfast_hevc_decode,
+                    yapfast_hevc_receive,
+                    yapfast_hevc_flush,
+                    yapfast_hevc_free,
+                ),
+                // Not in DECODES, so Discord sends this viewer H264.
+                #[cfg(not(hevcdec))]
+                Codec::H265 => bail!("this build of Yapfast can't decode H265"),
+                Codec::Av1 => (
+                    unsafe { yapfast_av1_new(threads) },
+                    yapfast_av1_decode,
+                    receive_av1,
+                    yapfast_av1_flush,
+                    yapfast_av1_free,
+                ),
+            };
         if raw.is_null() {
             bail!("could not start the {codec:?} decoder");
         }
         Ok(Self {
             raw,
             codec,
+            frame_threaded,
             decode,
+            receive,
             flush,
             free,
         })
@@ -191,6 +248,10 @@ impl Decoder {
 
     pub fn codec(&self) -> Codec {
         self.codec
+    }
+
+    pub fn is_frame_threaded(&self) -> bool {
+        self.frame_threaded
     }
 
     /// Discards queued/reference decoder state before decoding a fresh
@@ -201,21 +262,35 @@ impl Decoder {
         unsafe { (self.flush)(self.raw) };
     }
 
-    /// Decodes a whole frame. None while the decoder holds it back.
+    /// Decodes a whole frame. Returns at most one picture; call [`Self::receive`]
+    /// to drain any additional frames buffered inside the decoder.
     pub fn decode(&mut self, frame: &[u8]) -> Result<Option<Picture<'_>>> {
-        let mut raw = RawPicture {
-            width: 0,
-            height: 0,
-            y: std::ptr::null(),
-            u: std::ptr::null(),
-            v: std::ptr::null(),
-            y_stride: 0,
-            u_stride: 0,
-            v_stride: 0,
-        };
+        let mut raw = empty_raw_picture();
         // SAFETY: the frame outlives the call; the picture points into the
         // decoder, which `Picture` borrows.
         let decoded = unsafe { (self.decode)(self.raw, frame.as_ptr(), frame.len(), &mut raw) };
+        self.finish_picture(decoded, raw)
+    }
+
+    /// Drains the next already-decoded picture queued inside the decoder
+    /// without sending new input.
+    pub fn receive(&mut self) -> Result<Option<Picture<'_>>> {
+        let mut raw = empty_raw_picture();
+        // SAFETY: `self.raw` is a live decoder matching `self.receive`.
+        let decoded = unsafe { (self.receive)(self.raw, &mut raw, 0) };
+        self.finish_picture(decoded, raw)
+    }
+
+    /// Synchronously drains one in-flight frame-threaded picture without
+    /// flushing reference frames (used on first keyframe or static screens).
+    pub fn receive_sync(&mut self) -> Result<Option<Picture<'_>>> {
+        let mut raw = empty_raw_picture();
+        // SAFETY: `self.raw` is a live decoder matching `self.receive`.
+        let decoded = unsafe { (self.receive)(self.raw, &mut raw, 1) };
+        self.finish_picture(decoded, raw)
+    }
+
+    fn finish_picture(&self, decoded: c_int, raw: RawPicture) -> Result<Option<Picture<'_>>> {
         match decoded {
             -4 => bail!(CorruptFrame { codec: self.codec }),
             -2 => bail!(UnsupportedFormat {
@@ -224,7 +299,7 @@ impl Decoder {
             }),
             ..0 => bail!("could not decode a {:?} frame ({decoded})", self.codec),
             0 => Ok(None),
-            _ => {
+            code => {
                 if raw.width <= 0
                     || raw.height <= 0
                     || raw.y_stride <= 0
@@ -243,6 +318,7 @@ impl Decoder {
                 Ok(Some(Picture {
                     width,
                     height,
+                    recovered: code == 2,
                     y: plane(raw.y, raw.y_stride, height as usize),
                     u: plane(raw.u, raw.u_stride, chroma),
                     v: plane(raw.v, raw.v_stride, chroma),
@@ -254,6 +330,19 @@ impl Decoder {
                 }))
             }
         }
+    }
+}
+
+fn empty_raw_picture() -> RawPicture {
+    RawPicture {
+        width: 0,
+        height: 0,
+        y: std::ptr::null(),
+        u: std::ptr::null(),
+        v: std::ptr::null(),
+        y_stride: 0,
+        u_stride: 0,
+        v_stride: 0,
     }
 }
 
@@ -925,5 +1014,105 @@ mod tests {
             decoded += 1;
         }
         assert_eq!(decoded, 10);
+    }
+
+    #[cfg(hevcdec)]
+    #[test]
+    fn hevc_frame_threaded_stream_decoder_drains_all_frames_and_recovers_missing_ref() {
+        let raw = fixture("stream-h265.h265");
+        let mut delimiters = vec![0usize];
+        for at in 1..raw.len().saturating_sub(5) {
+            if raw[at..at + 5] == [0, 0, 0, 1, 35 << 1] {
+                delimiters.push(at);
+            }
+        }
+        delimiters.push(raw.len());
+        let units: Vec<&[u8]> = delimiters
+            .windows(2)
+            .map(|pair| &raw[pair[0]..pair[1]])
+            .collect();
+        assert!(units.len() >= 12);
+
+        let mut decoder = Decoder::for_stream(Codec::H265).unwrap();
+        // Feed first keyframe and drain synchronously so startup shows immediately
+        // without flushing the DPB.
+        let mut produced = 0usize;
+        if let Some(pic) = decoder.decode(units[0]).unwrap() {
+            assert_eq!((pic.width, pic.height), (320, 180));
+            assert!(!pic.recovered);
+            produced += 1;
+        } else {
+            while let Some(pic) = decoder.receive_sync().unwrap() {
+                assert_eq!((pic.width, pic.height), (320, 180));
+                assert!(!pic.recovered);
+                produced += 1;
+            }
+        }
+        assert_eq!(produced, 1, "first IDR must be producible immediately");
+
+        // Feed frames 1..6 sequentially; collect both direct and drained pictures.
+        for unit in &units[1..6] {
+            if let Some(pic) = decoder.decode(unit).unwrap() {
+                assert_eq!((pic.width, pic.height), (320, 180));
+                produced += 1;
+            }
+            while let Some(pic) = decoder.receive().unwrap() {
+                assert_eq!((pic.width, pic.height), (320, 180));
+                produced += 1;
+            }
+        }
+        // Static-screen pause: synchronous drain outputs remaining in-flight frames
+        // while keeping DPB references alive for subsequent P-frames.
+        while let Some(pic) = decoder.receive_sync().unwrap() {
+            assert_eq!((pic.width, pic.height), (320, 180));
+            produced += 1;
+        }
+        assert_eq!(
+            produced, 6,
+            "every submitted frame must be output without discarding intermediate frames"
+        );
+
+        // Drop frame 6 (simulate unrepaired single-frame packet loss) and feed frames 7..11:
+        // continuity reference reuse must keep producing pictures without freezing.
+        let before_loss = produced;
+        for unit in &units[7..11] {
+            match decoder.decode(unit) {
+                Ok(Some(pic)) => {
+                    assert_eq!((pic.width, pic.height), (320, 180));
+                    produced += 1;
+                }
+                Ok(None) => {}
+                Err(err) => panic!("expected continuity decode across 1 dropped frame: {err:#}"),
+            }
+            while let Ok(Some(pic)) = decoder.receive() {
+                assert_eq!((pic.width, pic.height), (320, 180));
+                produced += 1;
+            }
+        }
+        while let Ok(Some(pic)) = decoder.receive_sync() {
+            assert_eq!((pic.width, pic.height), (320, 180));
+            produced += 1;
+        }
+        assert!(
+            produced >= before_loss + 3,
+            "frame-threaded HEVC must continue producing pictures across single-frame loss (got {} after loss)",
+            produced - before_loss
+        );
+    }
+
+    #[cfg(hevcdec)]
+    #[test]
+    fn hevc_decoder_decodes_10bit_main10_natively() {
+        let raw = fixture("stream-h265-10bit.h265");
+        let idr = first_unit(&raw, 35 << 1);
+        let mut decoder = Decoder::new(Codec::H265).unwrap();
+        let picture = decoder
+            .decode(idr)
+            .expect("10-bit HEVC Main 10 must decode natively into 8-bit I420")
+            .expect("first 10-bit IDR must output a picture");
+        assert!(picture.width >= 160 && picture.height >= 90);
+        let mut rgba = vec![0u8; (picture.width * picture.height * 4) as usize];
+        picture.to_rgba(&mut rgba);
+        assert!(rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
     }
 }

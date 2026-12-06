@@ -4,7 +4,7 @@
 //! Provides event-driven media session tracking for desktop music players
 //! (Spotify, SoundCloud, Apple Music) and browsers (Chrome, Edge).
 
-use super::MediaTrack;
+use super::{MediaTrack, RepeatMode};
 
 /// Playback transport command dispatched to the active Windows SMTC media session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +13,8 @@ pub enum SmtcCommand {
     Next,
     Previous,
     SeekMs(u64),
+    SetShuffle(bool),
+    SetRepeat(RepeatMode),
 }
 
 #[cfg(windows)]
@@ -139,6 +141,10 @@ pub struct MediaSessionState {
     pub artist: String,
     pub album: String,
     pub is_playing: bool,
+    pub shuffle: bool,
+    pub repeat_mode: RepeatMode,
+    pub can_shuffle: bool,
+    pub can_repeat: bool,
     pub duration_ms: u64,
     pub position_ms: u64,
     pub position_updated_ms: Option<u64>,
@@ -220,6 +226,10 @@ impl MediaSessionState {
     pub fn on_session_closed(&mut self) {
         self.has_session = false;
         self.is_playing = false;
+        self.shuffle = false;
+        self.repeat_mode = RepeatMode::Off;
+        self.can_shuffle = false;
+        self.can_repeat = false;
         self.title.clear();
         self.artist.clear();
         self.album.clear();
@@ -272,6 +282,10 @@ impl MediaSessionState {
             position_ms: self.position_ms,
             position_updated_ms: self.position_updated_ms,
             is_playing: self.is_playing,
+            shuffle: self.shuffle,
+            repeat_mode: self.repeat_mode,
+            can_shuffle: self.can_shuffle,
+            can_repeat: self.can_repeat,
             thumbnail_url: None,
             thumbnail: self.thumbnail.clone(),
             url: None,
@@ -395,7 +409,7 @@ pub(crate) fn resolve_webview_host_from_processes(
 #[cfg(windows)]
 pub mod winrt {
     use super::*;
-    use windows::Media::MediaPlaybackType;
+    use windows::Media::{MediaPlaybackAutoRepeatMode, MediaPlaybackType};
 
     struct ComApartment(bool);
 
@@ -552,6 +566,276 @@ pub mod winrt {
     const ASYNC: u8 = 16;
     const COMMAND: u8 = 32;
 
+    const SOUNDCLOUD_CONTROL_PIPE: &str = r"\\.\pipe\soundcloud-rs-control";
+    const MODE_CMD_GRACE: std::time::Duration = std::time::Duration::from_millis(800);
+    const MAX_BRIDGE_LINE_BYTES: usize = 4096;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct BridgeSnapshot {
+        connected: bool,
+        has_state: bool,
+        repeat: RepeatMode,
+        shuffle: bool,
+    }
+
+    pub(super) fn parse_bridge_state_line(line: &[u8]) -> Option<(RepeatMode, bool)> {
+        let value: serde_json::Value = serde_json::from_slice(line).ok()?;
+        let repeat = match value.get("repeat").and_then(|v| v.as_str())? {
+            "all" => RepeatMode::All,
+            "one" => RepeatMode::One,
+            "off" => RepeatMode::Off,
+            _ => return None,
+        };
+        let shuffle = value.get("shuffle").and_then(|v| v.as_bool())?;
+        Some((repeat, shuffle))
+    }
+
+    pub(super) fn encode_bridge_command(command: SmtcCommand) -> Option<Vec<u8>> {
+        let payload = match command {
+            SmtcCommand::SetRepeat(mode) => {
+                let mode = match mode {
+                    RepeatMode::Off => "off",
+                    RepeatMode::All => "all",
+                    RepeatMode::One => "one",
+                };
+                serde_json::json!({ "cmd": "set_repeat", "mode": mode })
+            }
+            SmtcCommand::SetShuffle(active) => {
+                serde_json::json!({ "cmd": "set_shuffle", "active": active })
+            }
+            _ => return None,
+        };
+        let mut bytes = serde_json::to_vec(&payload).ok()?;
+        bytes.push(b'\n');
+        Some(bytes)
+    }
+
+    pub(super) fn resolve_mode_with_grace<T: Copy + Eq>(
+        authoritative: Option<T>,
+        local: &mut T,
+        grace: &mut Option<(T, Instant)>,
+        now: Instant,
+    ) -> T {
+        if let Some((target, deadline)) = *grace {
+            if authoritative == Some(target) {
+                *grace = None;
+                *local = target;
+                return target;
+            }
+            if now < deadline {
+                *local = target;
+                return target;
+            }
+            *grace = None;
+        }
+        if let Some(auth) = authoritative {
+            *local = auth;
+            return auth;
+        }
+        *local
+    }
+
+    struct SoundCloudBridgeClient {
+        state: Arc<std::sync::Mutex<BridgeSnapshot>>,
+        cmd_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        shutdown_tx: watch::Sender<bool>,
+    }
+
+    impl SoundCloudBridgeClient {
+        fn start(pipe_name: String, wake: Wake) -> Self {
+            let state = Arc::new(std::sync::Mutex::new(BridgeSnapshot::default()));
+            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let shared = Arc::clone(&state);
+            let _ = thread::Builder::new()
+                .name("sc-bridge-client".into())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_io()
+                        .enable_time()
+                        .build()
+                    else {
+                        return;
+                    };
+                    rt.block_on(Self::run(pipe_name, shared, cmd_rx, shutdown_rx, wake));
+                });
+            Self {
+                state,
+                cmd_tx,
+                shutdown_tx,
+            }
+        }
+
+        fn snapshot(&self) -> BridgeSnapshot {
+            self.state.lock().map(|guard| *guard).unwrap_or_default()
+        }
+
+        fn send(&self, payload: Vec<u8>) -> bool {
+            self.cmd_tx.send(payload).is_ok()
+        }
+
+        async fn write_all(
+            pipe: &tokio::net::windows::named_pipe::NamedPipeClient,
+            mut data: &[u8],
+        ) -> std::io::Result<()> {
+            use std::io::ErrorKind;
+            while !data.is_empty() {
+                pipe.writable().await?;
+                match pipe.try_write(data) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            ErrorKind::WriteZero,
+                            "soundcloud control pipe closed",
+                        ));
+                    }
+                    Ok(n) => data = &data[n..],
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+
+        async fn run(
+            pipe_name: String,
+            state: Arc<std::sync::Mutex<BridgeSnapshot>>,
+            mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+            mut shutdown_rx: watch::Receiver<bool>,
+            wake: Wake,
+        ) {
+            use std::io::ErrorKind;
+            use std::time::Duration;
+            use tokio::net::windows::named_pipe::ClientOptions;
+
+            let mut pending_cmd: Option<Vec<u8>> = None;
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let client = match ClientOptions::new().open(&pipe_name) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        let changed = state.lock().is_ok_and(|mut s| {
+                            if s.connected || s.has_state {
+                                s.connected = false;
+                                s.has_state = false;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if changed {
+                            wake.notify(PLAYBACK);
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                            _ = shutdown_rx.changed() => break,
+                            cmd = cmd_rx.recv() => {
+                                match cmd {
+                                    Some(bytes) => pending_cmd = Some(bytes),
+                                    None => break,
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                };
+
+                if let Ok(mut s) = state.lock() {
+                    s.connected = true;
+                }
+                wake.notify(PLAYBACK);
+
+                if let Some(bytes) = pending_cmd.take()
+                    && Self::write_all(&client, &bytes).await.is_err()
+                {
+                    continue;
+                }
+
+                let mut buf = [0u8; 1024];
+                let mut line = Vec::with_capacity(256);
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        cmd = cmd_rx.recv() => {
+                            let Some(bytes) = cmd else {
+                                return;
+                            };
+                            if Self::write_all(&client, &bytes).await.is_err() {
+                                pending_cmd = Some(bytes);
+                                break;
+                            }
+                        }
+                        ready = client.readable() => {
+                            if ready.is_err() {
+                                break;
+                            }
+                            match client.try_read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    for &byte in &buf[..n] {
+                                        if byte == b'\n' {
+                                            if let Some((repeat, shuffle)) = parse_bridge_state_line(&line) {
+                                                let changed = state.lock().is_ok_and(|mut s| {
+                                                    let next = BridgeSnapshot {
+                                                        connected: true,
+                                                        has_state: true,
+                                                        repeat,
+                                                        shuffle,
+                                                    };
+                                                    if *s != next {
+                                                        *s = next;
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                });
+                                                if changed {
+                                                    wake.notify(PLAYBACK);
+                                                }
+                                            }
+                                            line.clear();
+                                        } else if line.len() < MAX_BRIDGE_LINE_BYTES {
+                                            line.push(byte);
+                                        }
+                                    }
+                                }
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+
+                let changed = state.lock().is_ok_and(|mut s| {
+                    if s.connected || s.has_state {
+                        s.connected = false;
+                        s.has_state = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    wake.notify(PLAYBACK);
+                }
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+                    _ = shutdown_rx.changed() => break,
+                }
+            }
+        }
+    }
+
+    impl Drop for SoundCloudBridgeClient {
+        fn drop(&mut self) {
+            let _ = self.shutdown_tx.send(true);
+        }
+    }
+
     #[derive(Clone, Debug)]
     pub(super) struct CommandWake(Wake);
 
@@ -707,6 +991,22 @@ pub mod winrt {
         }
     }
 
+    fn from_winrt_repeat(mode: MediaPlaybackAutoRepeatMode) -> RepeatMode {
+        match mode {
+            MediaPlaybackAutoRepeatMode::List => RepeatMode::All,
+            MediaPlaybackAutoRepeatMode::Track => RepeatMode::One,
+            _ => RepeatMode::Off,
+        }
+    }
+
+    fn to_winrt_repeat(mode: RepeatMode) -> MediaPlaybackAutoRepeatMode {
+        match mode {
+            RepeatMode::Off => MediaPlaybackAutoRepeatMode::None,
+            RepeatMode::All => MediaPlaybackAutoRepeatMode::List,
+            RepeatMode::One => MediaPlaybackAutoRepeatMode::Track,
+        }
+    }
+
     fn dispatch_command(session: &Session, command: SmtcCommand) {
         let outcome = match command {
             SmtcCommand::TogglePlayPause => session.TryTogglePlayPauseAsync().map(|_| ()),
@@ -721,6 +1021,12 @@ pub mod winrt {
                 let ticks = start.saturating_add(ticks);
                 session.TryChangePlaybackPositionAsync(ticks).map(|_| ())
             }
+            SmtcCommand::SetShuffle(active) => {
+                session.TryChangeShuffleActiveAsync(active).map(|_| ())
+            }
+            SmtcCommand::SetRepeat(mode) => session
+                .TryChangeAutoRepeatModeAsync(to_winrt_repeat(mode))
+                .map(|_| ()),
         };
         if let Err(error) = outcome {
             tracing::debug!(target: "yapfast_media", ?command, %error, "SMTC transport command ignored");
@@ -745,6 +1051,13 @@ pub mod winrt {
             let mut track_identity = None;
             let mut stale_timeline = None;
             let mut soundcloud_gap: Option<Instant> = None;
+            let mut local_shuffle = false;
+            let mut local_repeat = RepeatMode::Off;
+            let mut shuffle_grace: Option<(bool, Instant)> = None;
+            let mut repeat_grace: Option<(RepeatMode, Instant)> = None;
+            let mut sc_bridge: Option<SoundCloudBridgeClient> = None;
+            let mut last_repeat_seek: Option<Instant> = None;
+            let mut repeat_deadline: Option<Instant> = None;
             let mut was_paused = false;
             let mut metadata: Option<Metadata> = None;
             let mut artwork: Option<Artwork> = None;
@@ -754,11 +1067,20 @@ pub mod winrt {
                 if soundcloud_gap.is_some_and(|deadline| Instant::now() >= deadline) {
                     events |= SESSION;
                 }
+                if repeat_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    events |= PLAYBACK;
+                    repeat_deadline = None;
+                }
                 if events & STOP != 0 {
                     break;
                 }
                 if events == 0 {
-                    if let Some(deadline) = soundcloud_gap {
+                    let wake_at = match (soundcloud_gap, repeat_deadline) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                    if let Some(deadline) = wake_at {
                         thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
                     } else {
                         thread::park();
@@ -850,17 +1172,34 @@ pub mod winrt {
                         track_identity = None;
                         stale_timeline = None;
                         was_paused = false;
+                        last_repeat_seek = None;
+                        repeat_deadline = None;
                         if !retain_soundcloud {
+                            local_shuffle = false;
+                            local_repeat = RepeatMode::Off;
+                            shuffle_grace = None;
+                            repeat_grace = None;
+                            sc_bridge = None;
                             sender.send_if_modified(|track| track.take().is_some());
                         }
                         if let Some((session, id)) = current.zip(source) {
+                            let use_sc_bridge = is_soundcloud_family(&id);
                             match Subscription::new(session, &wake) {
                                 Ok(sub) => {
                                     tracing::debug!(target: "yapfast_media", "SMTC handlers attached");
                                     subscription = Some(sub);
                                     state.on_session_changed(id);
+                                    if use_sc_bridge && sc_bridge.is_none() {
+                                        sc_bridge = Some(SoundCloudBridgeClient::start(
+                                            SOUNDCLOUD_CONTROL_PIPE.to_owned(),
+                                            wake.clone(),
+                                        ));
+                                    } else if !use_sc_bridge {
+                                        sc_bridge = None;
+                                    }
                                 }
                                 Err(error) => {
+                                    sc_bridge = None;
                                     sender.send_if_modified(|track| track.take().is_some());
                                     tracing::debug!(%error, "could not subscribe to the Windows media session")
                                 }
@@ -879,19 +1218,42 @@ pub mod winrt {
                 };
                 if events & COMMAND != 0 {
                     while let Ok(command) = cmd_rx.try_recv() {
-                        dispatch_command(&sub.session, command);
+                        match command {
+                            SmtcCommand::SetShuffle(active) => {
+                                local_shuffle = active;
+                                shuffle_grace = Some((active, received + MODE_CMD_GRACE));
+                            }
+                            SmtcCommand::SetRepeat(mode) => {
+                                local_repeat = mode;
+                                repeat_grace = Some((mode, received + MODE_CMD_GRACE));
+                                last_repeat_seek = None;
+                            }
+                            SmtcCommand::Next | SmtcCommand::Previous => {
+                                last_repeat_seek = None;
+                            }
+                            _ => {}
+                        }
+                        let mut bridged = false;
+                        if let Some(bridge) = sc_bridge.as_ref()
+                            && bridge.snapshot().connected
+                            && let Some(encoded) = encode_bridge_command(command)
+                        {
+                            bridged = bridge.send(encoded);
+                        }
+                        if !bridged {
+                            dispatch_command(&sub.session, command);
+                        }
                     }
                 }
                 metadata_dirty |= events & METADATA != 0;
                 let session = &sub.session;
-                let info = session.GetPlaybackInfo();
+                let info = session.GetPlaybackInfo().ok();
                 let playback_type = classify(
                     info.as_ref()
-                        .ok()
                         .and_then(|info| info.PlaybackType().ok()?.Value().ok()),
                 );
-                let status = info.and_then(|info| info.PlaybackStatus());
-                if !matches!(status, Ok(Status::Playing | Status::Paused)) {
+                let status = info.as_ref().and_then(|info| info.PlaybackStatus().ok());
+                if !matches!(status, Some(Status::Playing | Status::Paused)) {
                     tracing::debug!(target: "yapfast_media", "SMTC playback inactive");
                     metadata_dirty = true;
                     metadata = None;
@@ -900,6 +1262,8 @@ pub mod winrt {
                     last_timeline = None;
                     track_identity = None;
                     stale_timeline = None;
+                    last_repeat_seek = None;
+                    repeat_deadline = None;
                     let source = std::mem::take(&mut state.source_id);
                     state.on_session_closed();
                     state.on_session_changed(source);
@@ -914,11 +1278,63 @@ pub mod winrt {
                     last_timeline = None;
                     track_identity = None;
                     stale_timeline = None;
+                    last_repeat_seek = None;
+                    repeat_deadline = None;
                     sender.send_if_modified(|track| track.take().is_some());
                     tracing::debug!(target: "yapfast_media", "SMTC video excluded");
                     continue;
                 }
-                state.on_playback_info_changed(matches!(status, Ok(Status::Playing)));
+                let controls = info.as_ref().and_then(|info| info.Controls().ok());
+                let can_shuffle = controls
+                    .as_ref()
+                    .and_then(|c| c.IsShuffleEnabled().ok())
+                    .unwrap_or(false);
+                let can_repeat = controls
+                    .as_ref()
+                    .and_then(|c| c.IsRepeatEnabled().ok())
+                    .unwrap_or(false);
+                let native_shuffle = info
+                    .as_ref()
+                    .and_then(|info| info.IsShuffleActive().ok()?.Value().ok());
+                let native_repeat = info
+                    .as_ref()
+                    .and_then(|info| info.AutoRepeatMode().ok()?.Value().ok())
+                    .map(from_winrt_repeat);
+                let bridge_snap = sc_bridge
+                    .as_ref()
+                    .map(SoundCloudBridgeClient::snapshot)
+                    .unwrap_or_default();
+                let effective_can_shuffle = can_shuffle || bridge_snap.connected;
+                let effective_can_repeat = can_repeat || bridge_snap.connected;
+                let auth_shuffle = if bridge_snap.has_state {
+                    Some(bridge_snap.shuffle)
+                } else if can_shuffle {
+                    native_shuffle
+                } else {
+                    None
+                };
+                let auth_repeat = if bridge_snap.has_state {
+                    Some(bridge_snap.repeat)
+                } else if can_repeat {
+                    native_repeat
+                } else {
+                    None
+                };
+                state.can_shuffle = effective_can_shuffle;
+                state.can_repeat = effective_can_repeat;
+                state.shuffle = resolve_mode_with_grace(
+                    auth_shuffle,
+                    &mut local_shuffle,
+                    &mut shuffle_grace,
+                    received,
+                );
+                state.repeat_mode = resolve_mode_with_grace(
+                    auth_repeat,
+                    &mut local_repeat,
+                    &mut repeat_grace,
+                    received,
+                );
+                state.on_playback_info_changed(matches!(status, Some(Status::Playing)));
                 if metadata_dirty {
                     artwork = None;
                     metadata = session
@@ -1020,6 +1436,36 @@ pub mod winrt {
                     state.position_updated_ms = Some(super::clock_ms());
                 }
                 was_paused = !state.is_playing;
+                repeat_deadline = None;
+                if !state.can_repeat
+                    && state.repeat_mode == RepeatMode::One
+                    && state.is_playing
+                    && state.duration_ms >= 3_000
+                {
+                    let now_ms = super::clock_ms();
+                    let elapsed = state
+                        .position_updated_ms
+                        .map_or(0, |updated| now_ms.saturating_sub(updated));
+                    let est_pos = state.position_ms.saturating_add(elapsed);
+                    let trigger_ms = state.duration_ms.saturating_sub(850);
+                    let cooled_down = last_repeat_seek
+                        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(2_500));
+                    if est_pos >= trigger_ms && cooled_down {
+                        dispatch_command(session, SmtcCommand::SeekMs(0));
+                        state.position_ms = 0;
+                        state.position_updated_ms = Some(now_ms);
+                        last_timeline = None;
+                        last_repeat_seek = Some(Instant::now());
+                        repeat_deadline = Some(
+                            Instant::now()
+                                + std::time::Duration::from_millis(trigger_ms.max(2_500)),
+                        );
+                    } else if est_pos < trigger_ms {
+                        let wait_ms = trigger_ms.saturating_sub(est_pos).max(50);
+                        repeat_deadline =
+                            Some(Instant::now() + std::time::Duration::from_millis(wait_ms));
+                    }
+                }
                 let next = state.to_media_track();
                 if sender.send_if_modified(|track| {
                     if *track == next {
@@ -1358,5 +1804,86 @@ mod tests {
             assert_eq!(receiver.try_recv(), Ok(SmtcCommand::SeekMs(i)));
         }
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn soundcloud_bridge_protocol_and_grace_window_work() {
+        use std::time::{Duration, Instant};
+
+        assert_eq!(
+            winrt::parse_bridge_state_line(br#"{"type":"state","repeat":"one","shuffle":true}"#),
+            Some((RepeatMode::One, true))
+        );
+        assert_eq!(
+            winrt::parse_bridge_state_line(br#"{"type":"state","repeat":"all","shuffle":false}"#),
+            Some((RepeatMode::All, false))
+        );
+        assert_eq!(
+            winrt::parse_bridge_state_line(
+                br#"{"type":"state","repeat":"invalid","shuffle":false}"#
+            ),
+            None
+        );
+
+        let cmd = winrt::encode_bridge_command(SmtcCommand::SetRepeat(RepeatMode::One)).unwrap();
+        assert!(cmd.ends_with(b"\n"));
+        let parsed: serde_json::Value = serde_json::from_slice(&cmd).unwrap();
+        assert_eq!(parsed["cmd"], "set_repeat");
+        assert_eq!(parsed["mode"], "one");
+
+        let shuf = winrt::encode_bridge_command(SmtcCommand::SetShuffle(true)).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&shuf).unwrap();
+        assert_eq!(parsed["cmd"], "set_shuffle");
+        assert_eq!(parsed["active"], true);
+        assert!(winrt::encode_bridge_command(SmtcCommand::Next).is_none());
+
+        // Grace window prevents stale native/bridge events from reverting a freshly clicked mode,
+        // clears immediately upon confirmation, and reconciles after deadline expiry.
+        let t0 = Instant::now();
+        let mut local = RepeatMode::One;
+        let mut grace = Some((RepeatMode::One, t0 + Duration::from_millis(800)));
+        assert_eq!(
+            winrt::resolve_mode_with_grace(
+                Some(RepeatMode::Off),
+                &mut local,
+                &mut grace,
+                t0 + Duration::from_millis(50),
+            ),
+            RepeatMode::One
+        );
+        assert!(grace.is_some());
+        assert_eq!(
+            winrt::resolve_mode_with_grace(
+                Some(RepeatMode::One),
+                &mut local,
+                &mut grace,
+                t0 + Duration::from_millis(120),
+            ),
+            RepeatMode::One
+        );
+        assert!(grace.is_none());
+        // External change in SoundCloud now reflects immediately.
+        assert_eq!(
+            winrt::resolve_mode_with_grace(
+                Some(RepeatMode::All),
+                &mut local,
+                &mut grace,
+                t0 + Duration::from_millis(200),
+            ),
+            RepeatMode::All
+        );
+        // Unconfirmed target reconciles once grace expires.
+        grace = Some((RepeatMode::Off, t0 + Duration::from_millis(1_000)));
+        assert_eq!(
+            winrt::resolve_mode_with_grace(
+                Some(RepeatMode::All),
+                &mut local,
+                &mut grace,
+                t0 + Duration::from_millis(1_100),
+            ),
+            RepeatMode::All
+        );
+        assert!(grace.is_none());
     }
 }

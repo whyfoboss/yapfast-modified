@@ -106,7 +106,30 @@ pub(super) async fn run(mut requests: mpsc::UnboundedReceiver<Request>, mut shar
                 shared.custom_activity.as_ref().filter(|_| playing),
                 true,
             );
-            Gateway::connect(&token, shared.presence.clone(), &mut reconnects).await
+            let guild_versions: std::collections::HashMap<String, String> = shared
+                .snapshots
+                .borrow()
+                .servers
+                .iter()
+                .filter_map(|server| {
+                    if server.unavailable
+                        || (server.text_channels.is_empty()
+                            && server.voice_channels.is_empty()
+                            && server.roles.is_empty())
+                    {
+                        return None;
+                    }
+                    let version = server.version.as_ref()?;
+                    Some((server.id.clone(), version.clone()))
+                })
+                .collect();
+            Gateway::connect_with_versions(
+                &token,
+                shared.presence.clone(),
+                guild_versions,
+                &mut reconnects,
+            )
+            .await
         };
         let connected = tokio::select! {
             connected = connect => connected,
@@ -278,7 +301,8 @@ async fn connected_session(
         return Ended::Failed(anyhow!("Discord's READY had no user"));
     };
     let started = tokio::time::Instant::now();
-    let mut tracker = Tracker::from_ready(me, &ready, shared.names.clone());
+    let earlier = shared.snapshots.borrow().servers.clone();
+    let mut tracker = Tracker::from_ready_with_earlier(me, &ready, shared.names.clone(), &earlier);
     tracker.share_presences(shared.presences.clone());
     shared
         .notes
@@ -289,10 +313,7 @@ async fn connected_session(
     // state is needed while connected; release the payload before waiting.
     drop(ready);
     trim_startup_heap();
-    tracker.keep_unavailable(&shared.snapshots.borrow().servers);
-    // Only what's kept of the earlier servers stays: held to the end of
-    // this function, they would last as long as the session.
-    let earlier = shared.snapshots.borrow().servers.clone();
+    tracker.keep_unavailable(&earlier);
     for (guild, channel) in shared.viewing.iter().chain(&shared.beside) {
         tracker.keep_thread(&earlier, guild, channel);
     }
@@ -881,6 +902,27 @@ impl Session<'_> {
                     if sync {
                         self.acks.read(channel, message);
                     }
+                }
+                Ok(())
+            }
+            Request::MarkUnread {
+                channel,
+                before_message,
+                sync,
+            } => {
+                self.acks.cancel(&channel);
+                if let Ok(before) = before_message.parse::<u64>() {
+                    self.tracker.unreads.mark_unread(&channel, before);
+                    self.tracker.mark_persistent();
+                    self.publisher.changed();
+                }
+                if sync {
+                    let api = self.shared.api.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = api.ack_manual(&channel, &before_message, 0).await {
+                            tracing::warn!(%error, "could not mark a Discord channel unread");
+                        }
+                    });
                 }
                 Ok(())
             }

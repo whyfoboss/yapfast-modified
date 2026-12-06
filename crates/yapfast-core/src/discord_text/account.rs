@@ -1302,6 +1302,80 @@ pub(super) fn command(
         }
         return None;
     }
+    if let Command::Discord(DiscordCommand::ResolveMessageInvite { code }) = command {
+        match discord {
+            Ok(discord) => {
+                let (discord, events) = (discord.clone(), events.clone());
+                tokio::spawn(async move {
+                    let result = discord
+                        .invite(&code, None)
+                        .await
+                        .map(|preview| invite_preview(&preview))
+                        .map_err(|error| resolve_invite_error(&error));
+                    let _ = events.send(Event::MessageInviteResolved { code, result });
+                });
+            }
+            Err(error) => {
+                let _ = events.send(Event::MessageInviteResolved {
+                    code,
+                    result: Err(error.into()),
+                });
+            }
+        }
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::SetVoiceChannelStatus { room, status }) = command {
+        if let (Ok(discord), Some((_, channel))) = (discord, discord::parse_room(&room)) {
+            let (discord, events, channel) = (discord.clone(), events.clone(), channel.to_owned());
+            tokio::spawn(async move {
+                if let Err(error) = discord
+                    .set_voice_channel_status(&channel, status.as_deref())
+                    .await
+                {
+                    tracing::warn!(%error, "could not update Discord voice channel status");
+                    let _ = events.send(Event::Error(format!(
+                        "Could not update voice channel status: {error}"
+                    )));
+                }
+            });
+        }
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::SendVoiceMessage {
+        room,
+        ogg,
+        duration_secs,
+        waveform,
+    }) = command
+    {
+        if let (Ok(discord), Some((guild, channel))) = (discord, discord::parse_room(&room)) {
+            let (discord, events) = (discord.clone(), events.clone());
+            let (guild, channel) = (guild.to_owned(), channel.to_owned());
+            tokio::spawn(async move {
+                if let Err(error) = discord
+                    .send_voice_message(&guild, &channel, ogg, duration_secs, &waveform)
+                    .await
+                {
+                    tracing::warn!(%error, "could not send Discord voice message");
+                    let _ = events.send(Event::Error(format!(
+                        "Could not send voice message: {error}"
+                    )));
+                }
+            });
+        }
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::MarkUnread {
+        room,
+        before_message,
+        sync,
+    }) = command
+    {
+        if let (Ok(discord), Some((_, channel))) = (discord, discord::parse_room(&room)) {
+            discord.mark_unread(channel, &before_message, sync);
+        }
+        return None;
+    }
     if let Command::Discord(DiscordCommand::ResolveInvite { code, typed }) = command {
         match discord {
             Ok(discord) => {

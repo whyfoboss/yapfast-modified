@@ -82,15 +82,81 @@ pub fn executable_path(id_or_name: &str) -> Option<PathBuf> {
         .filter(|path| path.is_file())
 }
 
-/// How often the running processes are looked at: every 15 seconds, or
+/// How often the running processes are looked at: every 3 seconds, or
 /// every half second against the test server, where detection runs only
 /// for tests that ask for it, so they don't wait out the scans.
 fn interval() -> Duration {
     if crate::client::test_server().is_some() {
         Duration::from_millis(500)
     } else {
-        Duration::from_secs(15)
+        Duration::from_secs(3)
     }
+}
+
+fn scan_trigger() -> &'static tokio::sync::Notify {
+    static TRIGGER: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    TRIGGER.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Wakes automatic game detection immediately (e.g. when the foreground window changes).
+pub fn trigger_scan() {
+    scan_trigger().notify_one();
+}
+
+fn obs_channel() -> &'static watch::Sender<bool> {
+    static OBS: std::sync::OnceLock<watch::Sender<bool>> = std::sync::OnceLock::new();
+    OBS.get_or_init(|| watch::channel(false).0)
+}
+
+/// Subscribes to whether streaming software (OBS / Streamlabs / XSplit) is running.
+pub fn subscribe_obs_running() -> watch::Receiver<bool> {
+    obs_channel().subscribe()
+}
+
+/// Returns whether streaming software was detected on the last scan.
+pub fn is_obs_running() -> bool {
+    *obs_channel().borrow()
+}
+
+fn is_streaming_exe(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "obs64.exe"
+            | "obs32.exe"
+            | "obs.exe"
+            | "obs"
+            | "streamlabs obs.exe"
+            | "streamlabs desktop.exe"
+            | "xsplit.broadcaster.exe"
+    )
+}
+
+/// Standalone lightweight check for running streaming software (used when
+/// game detection is disabled or Discord is unlinked).
+pub fn scan_streaming_software() -> bool {
+    if !sysinfo::IS_SUPPORTED_SYSTEM {
+        return false;
+    }
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
+    let running = system
+        .processes()
+        .values()
+        .any(|proc| is_streaming_exe(&proc.name().to_string_lossy()));
+    obs_channel().send_if_modified(|prev| {
+        if *prev == running {
+            false
+        } else {
+            *prev = running;
+            true
+        }
+    });
+    running
 }
 
 pub(crate) fn start(api: Arc<Api>) -> watch::Receiver<Option<Arc<Value>>> {
@@ -179,6 +245,9 @@ async fn run(
                 }
                 due = false;
                 next_refresh = Instant::now() + if success { catalog::MAX_AGE } else { Duration::from_secs(3600) };
+            }
+            _ = scan_trigger().notified() => {
+                ticks.reset_immediately();
             }
             _ = exit_checks.tick(), if detector.selection.active.is_some() => {
                 let scanned = tokio::task::spawn_blocking(move || {
@@ -514,6 +583,19 @@ impl Detector {
                 .with_exe(UpdateKind::Always)
                 .with_user(UpdateKind::OnlyIfNotSet),
         );
+        // Populates streaming-software detection at zero extra scan cost.
+        let obs_running = system
+            .processes()
+            .values()
+            .any(|proc| is_streaming_exe(&proc.name().to_string_lossy()));
+        obs_channel().send_if_modified(|prev| {
+            if *prev == obs_running {
+                false
+            } else {
+                *prev = obs_running;
+                true
+            }
+        });
         let me = sysinfo::get_current_pid()
             .ok()
             .and_then(|pid| system.process(pid))

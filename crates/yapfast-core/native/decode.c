@@ -2,6 +2,7 @@
  * through FFmpeg, both inside Yapfast's libwebrtc archive. Pictures come out
  * as I420 planes that stay valid until the next call on the decoder. */
 #include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,9 +22,10 @@ struct yapfast_decoder {
   AVCodecContext *context;
   AVPacket *packet;
   AVFrame *frame;
-  AVFrame *scratch;
   unsigned char *padded;
   size_t padded_size;
+  unsigned char *conv;
+  size_t conv_size;
 };
 
 struct yapfast_picture {
@@ -45,8 +47,8 @@ void yapfast_decoder_free(struct yapfast_decoder *decoder) {
     avcodec_free_context(&decoder->context);
     av_packet_free(&decoder->packet);
     av_frame_free(&decoder->frame);
-    av_frame_free(&decoder->scratch);
     free(decoder->padded);
+    free(decoder->conv);
   }
   free(decoder);
 }
@@ -71,17 +73,17 @@ struct yapfast_decoder *yapfast_decoder_new(int codec, unsigned threads) {
   decoder->context = h264 ? avcodec_alloc_context3(h264) : NULL;
   decoder->packet = av_packet_alloc();
   decoder->frame = av_frame_alloc();
-  decoder->scratch = av_frame_alloc();
-  if (!decoder->context || !decoder->packet || !decoder->frame || !decoder->scratch) {
+  if (!decoder->context || !decoder->packet || !decoder->frame) {
     yapfast_decoder_free(decoder);
     return NULL;
   }
   decoder->context->thread_count = (int)threads;
   decoder->context->thread_type = FF_THREAD_SLICE;
   decoder->context->max_pixels = (int64_t)MAX_SIDE * MAX_SIDE;
-  /* Show each intact frame as soon as it's decoded; never emit error-concealed
-   * corrupt pictures that mask loss from recovery. */
-  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY;
+  /* Show each frame as soon as it's decoded, allowing intact P-frames whose
+   * reference went missing on RTP to keep flowing while soft PLI fetches an IDR;
+   * genuinely damaged slices are still rejected via decode_error_flags below. */
+  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_OUTPUT_CORRUPT;
   if (avcodec_open2(decoder->context, h264, NULL) < 0) {
     yapfast_decoder_free(decoder);
     return NULL;
@@ -93,29 +95,133 @@ void yapfast_decoder_flush(struct yapfast_decoder *decoder) {
   if (!decoder) return;
   if (decoder->codec == YAPFAST_H264 && decoder->context) {
     av_frame_unref(decoder->frame);
-    av_frame_unref(decoder->scratch);
     avcodec_flush_buffers(decoder->context);
   }
 }
 
-static int drain_h264_frames(AVCodecContext *context, AVFrame **latest, AVFrame **scratch,
-                             int *got) {
-  for (;;) {
-    av_frame_unref(*scratch);
-    int received = avcodec_receive_frame(context, *scratch);
-    if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) return 0;
-    if (received < 0) return received;
-    AVFrame *previous = *latest;
-    *latest = *scratch;
-    *scratch = previous;
-    *got = 1;
+static unsigned char *ensure_h264_conv(struct yapfast_decoder *decoder, size_t needed) {
+  if (decoder->conv_size < needed) {
+    unsigned char *grown = realloc(decoder->conv, needed);
+    if (!grown) return NULL;
+    decoder->conv = grown;
+    decoder->conv_size = needed;
   }
+  return decoder->conv;
 }
 
-/* Decodes one frame. Returns 1 with a picture, 0 when the decoder has none
- * yet, or a negative number when the frame couldn't be decoded. */
+static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_picture *picture) {
+  AVFrame *frame = decoder->frame;
+  if (frame->decode_error_flags &
+      (FF_DECODE_ERROR_INVALID_BITSTREAM | FF_DECODE_ERROR_CONCEALMENT_ACTIVE |
+       FF_DECODE_ERROR_DECODE_SLICES)) {
+    av_frame_unref(decoder->frame);
+    return -4;
+  }
+  int recovered = (frame->flags & AV_FRAME_FLAG_CORRUPT) != 0 ||
+                  (frame->decode_error_flags & FF_DECODE_ERROR_MISSING_REFERENCE) != 0;
+  if (frame->width <= 0 || frame->height <= 0 || frame->width > MAX_SIDE ||
+      frame->height > MAX_SIDE) {
+    av_frame_unref(decoder->frame);
+    return -2;
+  }
+  int w = frame->width;
+  int h = frame->height;
+  int cw = (w + 1) / 2;
+  int ch = (h + 1) / 2;
+  if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
+    picture->width = w;
+    picture->height = h;
+    picture->y = frame->data[0];
+    picture->u = frame->data[1];
+    picture->v = frame->data[2];
+    picture->y_stride = frame->linesize[0];
+    picture->u_stride = frame->linesize[1];
+    picture->v_stride = frame->linesize[2];
+    return recovered ? 2 : 1;
+  }
+  if (frame->format == AV_PIX_FMT_NV12) {
+    size_t chroma = (size_t)cw * (size_t)ch;
+    unsigned char *buf = ensure_h264_conv(decoder, chroma * 2);
+    if (!buf) return -3;
+    unsigned char *dst_u = buf;
+    unsigned char *dst_v = buf + chroma;
+    for (int row = 0; row < ch; ++row) {
+      const unsigned char *src = frame->data[1] + (size_t)row * (size_t)frame->linesize[1];
+      unsigned char *u_row = dst_u + (size_t)row * (size_t)cw;
+      unsigned char *v_row = dst_v + (size_t)row * (size_t)cw;
+      for (int col = 0; col < cw; ++col) {
+        u_row[col] = src[col * 2];
+        v_row[col] = src[col * 2 + 1];
+      }
+    }
+    picture->width = w;
+    picture->height = h;
+    picture->y = frame->data[0];
+    picture->u = dst_u;
+    picture->v = dst_v;
+    picture->y_stride = frame->linesize[0];
+    picture->u_stride = cw;
+    picture->v_stride = cw;
+    return recovered ? 2 : 1;
+  }
+  if (frame->format == AV_PIX_FMT_YUV420P10LE) {
+    size_t luma = (size_t)w * (size_t)h;
+    size_t chroma = (size_t)cw * (size_t)ch;
+    unsigned char *buf = ensure_h264_conv(decoder, luma + chroma * 2);
+    if (!buf) return -3;
+    unsigned char *dst_y = buf;
+    unsigned char *dst_u = dst_y + luma;
+    unsigned char *dst_v = dst_u + chroma;
+    for (int row = 0; row < h; ++row) {
+      const unsigned char *src = frame->data[0] + (size_t)row * (size_t)frame->linesize[0];
+      unsigned char *dst = dst_y + (size_t)row * (size_t)w;
+      for (int col = 0; col < w; ++col) {
+        uint16_t sample = (uint16_t)src[col * 2] | ((uint16_t)src[col * 2 + 1] << 8);
+        dst[col] = (unsigned char)(sample >> 2);
+      }
+    }
+    for (int row = 0; row < ch; ++row) {
+      const unsigned char *su = frame->data[1] + (size_t)row * (size_t)frame->linesize[1];
+      const unsigned char *sv = frame->data[2] + (size_t)row * (size_t)frame->linesize[2];
+      unsigned char *du = dst_u + (size_t)row * (size_t)cw;
+      unsigned char *dv = dst_v + (size_t)row * (size_t)cw;
+      for (int col = 0; col < cw; ++col) {
+        uint16_t u10 = (uint16_t)su[col * 2] | ((uint16_t)su[col * 2 + 1] << 8);
+        uint16_t v10 = (uint16_t)sv[col * 2] | ((uint16_t)sv[col * 2 + 1] << 8);
+        du[col] = (unsigned char)(u10 >> 2);
+        dv[col] = (unsigned char)(v10 >> 2);
+      }
+    }
+    picture->width = w;
+    picture->height = h;
+    picture->y = dst_y;
+    picture->u = dst_u;
+    picture->v = dst_v;
+    picture->y_stride = w;
+    picture->u_stride = cw;
+    picture->v_stride = cw;
+    return recovered ? 2 : 1;
+  }
+  av_frame_unref(decoder->frame);
+  return -2;
+}
+
+int yapfast_decoder_receive(struct yapfast_decoder *decoder, struct yapfast_picture *picture) {
+  if (!decoder || decoder->codec != YAPFAST_H264 || !decoder->context) return 0;
+  av_frame_unref(decoder->frame);
+  int received = avcodec_receive_frame(decoder->context, decoder->frame);
+  if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) return 0;
+  if (received < 0) {
+    av_frame_unref(decoder->frame);
+    return -1;
+  }
+  return export_h264_frame(decoder, picture);
+}
+
+/* Decodes one frame and returns at most one picture so queued frames are never
+ * discarded; callers drain additional queued pictures with yapfast_decoder_receive. */
 int yapfast_decoder_decode(struct yapfast_decoder *decoder, const unsigned char *data,
-                        size_t size, struct yapfast_picture *picture) {
+                           size_t size, struct yapfast_picture *picture) {
   if (size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) return -1;
   if (decoder->codec == YAPFAST_VP8) {
     if (vpx_codec_decode(&decoder->vpx, data, (unsigned int)size, NULL, 0)) return -1;
@@ -156,31 +262,28 @@ int yapfast_decoder_decode(struct yapfast_decoder *decoder, const unsigned char 
   int got = 0;
   int sent = avcodec_send_packet(decoder->context, decoder->packet);
   if (sent == AVERROR(EAGAIN)) {
-    int drained = drain_h264_frames(decoder->context, &decoder->frame, &decoder->scratch, &got);
-    if (drained < 0 && !got) return -1;
+    int received = avcodec_receive_frame(decoder->context, decoder->frame);
+    if (received == 0) {
+      got = 1;
+    } else if (received != AVERROR(EAGAIN) && received != AVERROR_EOF) {
+      av_frame_unref(decoder->frame);
+      return -1;
+    }
     sent = avcodec_send_packet(decoder->context, decoder->packet);
   }
   if (sent < 0 && sent != AVERROR(EAGAIN)) {
-    av_frame_unref(decoder->frame);
-    return -1;
+    if (!got) {
+      av_frame_unref(decoder->frame);
+      return -1;
+    }
   }
-  int drained = drain_h264_frames(decoder->context, &decoder->frame, &decoder->scratch, &got);
-  if (drained < 0 && !got) return -1;
-  if (!got) return 0;
-  AVFrame *frame = decoder->frame;
-  if ((frame->flags & AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags != 0) {
-    av_frame_unref(decoder->frame);
-    return -4;
+  if (!got) {
+    int received = avcodec_receive_frame(decoder->context, decoder->frame);
+    if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) return 0;
+    if (received < 0) {
+      av_frame_unref(decoder->frame);
+      return -1;
+    }
   }
-  if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P) return -2;
-  if (frame->width > MAX_SIDE || frame->height > MAX_SIDE) return -2;
-  picture->width = frame->width;
-  picture->height = frame->height;
-  picture->y = frame->data[0];
-  picture->u = frame->data[1];
-  picture->v = frame->data[2];
-  picture->y_stride = frame->linesize[0];
-  picture->u_stride = frame->linesize[1];
-  picture->v_stride = frame->linesize[2];
-  return 1;
+  return export_h264_frame(decoder, picture);
 }

@@ -942,6 +942,12 @@ fn gpu_preview(
     submit: bool,
     publish: impl FnOnce(&I420Buffer),
 ) -> Result<()> {
+    if readback
+        .as_ref()
+        .is_some_and(|existing| existing.size != size)
+    {
+        *readback = None;
+    }
     if readback.is_none() {
         if !submit {
             return Ok(());

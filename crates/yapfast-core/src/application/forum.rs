@@ -38,6 +38,12 @@ pub struct ForumView {
     /// The last message read here when it opened, a snowflake: posts made
     /// after it, which this account never opened, are new.
     read: u64,
+    /// Tag ids selected to filter posts in this forum (empty = all posts).
+    pub selected_tags: Vec<String>,
+    /// Optional user sort override (`Some(true)` = newest created, `Some(false)` = recent activity).
+    pub sort_by_creation: Option<bool>,
+    /// Optional user layout override (`Some(true)` = gallery grid, `Some(false)` = compact list).
+    pub gallery: Option<bool>,
 }
 
 /// A forum's posts as it shows them.
@@ -88,6 +94,11 @@ impl ForumView {
     pub fn wants_more(&self, cards: usize) -> bool {
         self.list.search.is_none() && (self.list.more || cards > self.shown)
     }
+
+    /// Whether posts should currently render in gallery grid mode.
+    pub fn is_gallery(&self, is_media_channel: bool) -> bool {
+        self.gallery.unwrap_or(is_media_channel)
+    }
 }
 
 impl AppState {
@@ -136,6 +147,35 @@ impl Application {
             Some(forum) => forum.list.search(query),
             None => vec![],
         }
+    }
+
+    /// Toggles a tag filter on the currently open forum.
+    pub(super) fn toggle_forum_tag(&mut self, tag: String) -> Vec<Effect> {
+        let Some(forum) = self.state.forum.as_mut() else {
+            return vec![];
+        };
+        if let Some(pos) = forum.selected_tags.iter().position(|id| id == &tag) {
+            forum.selected_tags.remove(pos);
+        } else {
+            forum.selected_tags.push(tag);
+        }
+        vec![]
+    }
+
+    /// Overrides post sort order on the currently open forum.
+    pub(super) fn set_forum_sort(&mut self, by_creation: bool) -> Vec<Effect> {
+        if let Some(forum) = self.state.forum.as_mut() {
+            forum.sort_by_creation = Some(by_creation);
+        }
+        vec![]
+    }
+
+    /// Switches between list and gallery layout on the currently open forum.
+    pub(super) fn set_forum_gallery(&mut self, gallery: bool) -> Vec<Effect> {
+        if let Some(forum) = self.state.forum.as_mut() {
+            forum.gallery = Some(gallery);
+        }
+        vec![]
     }
 
     /// Wants another page of cards, as the list does when scrolled near its
@@ -256,26 +296,43 @@ impl Application {
             new: !thread.archived && !thread.opened && created(thread) > forum.read,
             thread: thread.clone(),
         };
+        let matches_tags = |post: &ForumPost| {
+            forum.selected_tags.is_empty()
+                || forum
+                    .selected_tags
+                    .iter()
+                    .all(|wanted| post.thread.tags.iter().any(|id| id == wanted))
+        };
         let mut active: Vec<_> = sections
             .joined
             .iter()
             .chain(&sections.other)
             .map(post)
+            .filter(&matches_tags)
             .collect();
-        let order = |post: &ForumPost| match info.by_creation {
+        let by_creation = forum.sort_by_creation.unwrap_or(info.by_creation);
+        let order = |post: &ForumPost| match by_creation {
             true => created(&post.thread),
             false => post.thread.last,
         };
         active.sort_by_key(|post| (!post.thread.pinned, std::cmp::Reverse(order(post))));
         let found = forum.list.search.as_ref().map(|search| {
-            search
-                .found
-                .as_ref()
-                .map(|found| found.clone().map(|found| found.iter().map(post).collect()))
+            search.found.as_ref().map(|found| {
+                found
+                    .clone()
+                    .map(|found| found.iter().map(post).filter(&matches_tags).collect())
+            })
         });
+        let mut older: Vec<_> = sections
+            .older
+            .iter()
+            .map(post)
+            .filter(&matches_tags)
+            .collect();
+        older.sort_by_key(|post| std::cmp::Reverse(order(post)));
         Some(ForumPosts {
             active,
-            older: sections.older.iter().map(post).collect(),
+            older,
             found,
         })
     }
@@ -321,4 +378,26 @@ fn created(thread: &ListedThread) -> u64 {
         .next()
         .and_then(|id| id.parse().ok())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forum_view_defaults_gallery_for_media_and_tracks_filters() {
+        let mut view = ForumView::default();
+        assert!(!view.is_gallery(false));
+        assert!(view.is_gallery(true));
+
+        view.gallery = Some(false);
+        assert!(!view.is_gallery(true));
+        view.gallery = Some(true);
+        assert!(view.is_gallery(false));
+
+        view.selected_tags.push("tag-a".into());
+        assert_eq!(view.selected_tags, vec!["tag-a"]);
+        view.sort_by_creation = Some(true);
+        assert_eq!(view.sort_by_creation, Some(true));
+    }
 }

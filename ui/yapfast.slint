@@ -37,9 +37,10 @@ import "fonts/AtkinsonHyperlegibleNext-ExtraBold.ttf";
 // Yapfast's window. Its parts live beside it, by area: theme.slint, controls.slint,
 // discord.slint, voice.slint, rail.slint, composer.slint, messages.slint,
 // settings.slint, people.slint, friends.slint, dialogs.slint and sign-in.slint.
-import { Theme, ThemeStyle, TuiLegend, AnimConfig, Tip, BadgeTip, ReactionHover, Middle, Popup, PopupMotion, Twemoji, Looks, MediaPlayer, I18n } from "theme.slint";
+import { Theme, ThemeStyle, TuiLegend, AnimConfig, RoleColorConfig, Tip, BadgeTip, ReactionHover, Middle, Popup, PopupMotion, Twemoji, Looks, MediaPlayer, I18n, StreamerMode } from "theme.slint";
 import { TitleBar, ResizeEdges } from "title_bar.slint";
-import { InboxRow, InboxPopout } from "yapfast/inbox.slint";
+import { InboxRow, BookmarkRow, InboxPopout } from "yapfast/inbox.slint";
+import { StreamPopoutWindow, VoiceOverlayWindow, OverlayPersonRow } from "popout.slint";
 import { AccountSwitcherFlyout } from "yapfast/account-popover.slint";
 import { GifPicker, GifTile, PickerTab } from "gifs.slint";
 import { StickerPicker, StickerGridTile } from "stickers.slint";
@@ -47,7 +48,7 @@ import { ActionButton, IconButton, PingToggle, DeviceToggle, Avatar, TextField, 
 import { PersonRow, WatchedStreamRow, CallLink, CallLinkCard, LinkTouch, SignalIcon, VoiceDock, StreamPip, CallInvite, JoinVoice, ParticipantGrid, CallControls, IncomingCall, SwitchDialog, InputLevel, ShareMenu, ShareScreen, StreamPreviewCard, VolumeMenu, Soundboard, SoundRow } from "voice.slint";
 import { ServerRow, RoomRow, StatusDot, ServerRail, ServerHeader, RoomList } from "rail.slint";
 import { StagedFile, StagedTile, Composer, MentionRow, MentionList, EmojiSuggestions, RequestBar } from "composer.slint";
-import { EmojiCell, EmojiRow, EmojiTile, EmojiSection, RailSection, EmojiCard, EmojiCardView, MessageStickerCard, MessageStickerCardView, MessageRow, ReactionToggle, EmojiButton, EmojiPicker, MessageHover, MessageMenu, MessageGallery, MessageStickers, FileCard, MessageContent, EmbedView, BotTag, NoConversation, ConversationStart, HistoryEdge, UnreadBar, PresentBar, ImageViewer, VideoViewer, VideoPlayer, Polls } from "messages.slint";
+import { EmojiCell, EmojiRow, EmojiTile, EmojiSection, RailSection, EmojiCard, EmojiCardView, MessageStickerCard, MessageStickerCardView, MessageRow, ServerInviteCard, InviteCards, ReactionToggle, EmojiButton, EmojiPicker, MessageHover, MessageMenu, MessageGallery, MessageStickers, FileCard, MessageContent, EmbedView, BotTag, NoConversation, ConversationStart, HistoryEdge, UnreadBar, PresentBar, ImageViewer, VideoViewer, VideoPlayer, Polls } from "messages.slint";
 import { Choices, SettingsRow, SettingsSearchHit, SettingsScreen, AccountSettings, AppearanceSettings, AccessibilitySettings, UiThemeCard, ThemeCard, ThemeColour, CustomSoundRow, VoiceSettings, KeybindSettings, KeybindRow, MessageSettings, NotificationSettings, SoundSettings, AdvancedSettings, DiscordLinkSettings, DiscordSettings, BlockedRow, GameActivitySettings, DetectedAppRow, PluginsSettings, AboutSettings } from "settings.slint";
 import { MemberRow, MemberActivityRow, ProfileData, BadgeTipCard, ProfileServerRow, MemberPanel, ProfileCard, ServerCard, RoleCard, ActivityRow } from "people.slint";
 import { RequestRow, FriendRow, FriendsScreen, HeaderTab, RequestsScreen, AddFriendDialog } from "friends.slint";
@@ -59,7 +60,7 @@ import { PermissionRow, RoleMemberRow, RoleRow, RoleSwatch, RolesPrompt } from "
 import { BansPrompt, SafetyOption, SafetyPrompt } from "moderation.slint";
 import { ChannelSettingsPrompt, ChannelSettingsScreen, OverwriteRow, ThreeStateRow } from "channel_settings.slint";
 import { MfaChoice, MfaPrompt, MfaDialog } from "mfa.slint";
-import { FoundRow, SearchPageButton, PickRow, ThreadRow, HeaderSearch, PinsPopover, ThreadsPopover, AddPeoplePopover, SearchPanel, TopicPopover, SearchFilterItem, SearchFilterDropdown } from "header.slint";
+import { FoundRow, SearchPageButton, SearchChip, PickRow, ThreadRow, HeaderSearch, PinsPopover, ThreadsPopover, AddPeoplePopover, SearchPanel, TopicPopover, SearchFilterItem, SearchFilterDropdown } from "header.slint";
 import { ThreadPanel, NewThreadPanel } from "thread.slint";
 import { BotSelectDropdown, BotModalDialog, SelectChoice, ModalField } from "interactions.slint";
 import { CommandChoice, CommandOptionPill, CommandList } from "app_commands.slint";
@@ -68,7 +69,8 @@ import { BrowseRow, BrowseScreen } from "browse.slint";
 import { EditHistoryRow, EditHistoryPanel } from "history.slint";
 
 // Rust sees these, besides YapfastWindow.
-export { SearchFilterItem, SearchPageButton } from "header.slint";
+export { SearchFilterItem, SearchPageButton, SearchChip } from "header.slint";
+export { StreamPopoutWindow, VoiceOverlayWindow, OverlayPersonRow } from "popout.slint";
 
 /// One compact message row inside the Alt-hover channel Peek popover.
 export struct PeekMessageRow {
@@ -79,15 +81,15 @@ export struct PeekMessageRow {
     has-color: bool,
 }
 export { ClientStyle } from "yapfast/style.slint";
-export { InboxRow } from "yapfast/inbox.slint";
-export { Theme, I18n, ThemeStyle, AnimConfig, FocusRing, Badges, Popup, Tip, Twemoji, Looks, MediaPlayer } from "theme.slint";
+export { InboxRow, BookmarkRow } from "yapfast/inbox.slint";
+export { Theme, I18n, ThemeStyle, AnimConfig, RoleColorConfig, FocusRing, Badges, Popup, Tip, Twemoji, Looks, MediaPlayer, StreamerMode } from "theme.slint";
 export { Autoscroll } from "scrollview.slint";
 export { PersonRow, WatchedStreamRow, CallLink, ShareScreen } from "voice.slint";
 export { ServerRow, RoomRow, FolderServer } from "rail.slint";
 export { PictureStore, EmojiAnimations, Motion, AccountLook, NameStyleRow, NameLetter, EffectLayer, NameStyles } from "controls.slint";
 export { ServerTagRow, VerificationFieldRow } from "server.slint";
 export { StagedFile, MentionRow } from "composer.slint";
-export { EmojiCell, EmojiRow, EmojiTile, EmojiSection, RailSection, EmojiCard, MessageStickerCard, EmojiFavorites, ReactionChip, ImageCell, FileCell, EmbedField, EmbedFieldRow, EmbedCard, CardButtonStyle, CardButton, TextBlock, CardRowKind, CardRow, ComponentCard, GameInviteCard, MessageRow, VideoPlayer, PollAction, PollAnswerRow, PollCard, Polls } from "messages.slint";
+export { EmojiCell, EmojiRow, EmojiTile, EmojiSection, RailSection, EmojiCard, MessageStickerCard, EmojiFavorites, ReactionChip, ImageCell, FileCell, EmbedField, EmbedFieldRow, EmbedCard, CardButtonStyle, CardButton, TextBlock, CardRowKind, CardRow, ComponentCard, GameInviteCard, ServerInviteCard, InviteCards, MessageRow, VideoPlayer, PollAction, PollAnswerRow, PollCard, Polls } from "messages.slint";
 export { MemberRow, MemberActivityRow, ProfileRole, ProfileRoleRow, ProfileServerRow, ProfileFriendRow, ProfileBadgeRow, ProfileData, ActivityRow, ActivityClock, ProfileGameRow, ProfileWidgetRow, ProfileWishlistRow, ProfileRecentRow } from "people.slint";
 export { RequestRow, FriendRow } from "friends.slint";
 export { ContactRow, PlaceRow, ReactionPill, ReactorRow, PollAnswerDraft, SavedAccountRow } from "dialogs.slint";
@@ -799,6 +801,7 @@ export component YapfastWindow inherits Window {
     /// Server usernames show their highest role's colour.
     in-out property <bool> role-colors-everywhere;
     callback role-colors-everywhere-toggled(bool);
+    callback role-colors-changed;
     /// Retain deleted messages and previous versions of edited messages in memory.
     in-out property <bool> message-logger;
     callback message-logger-toggled(bool);
@@ -810,6 +813,26 @@ export component YapfastWindow inherits Window {
     /// by user id.
     in property <[BlockedRow]> blocked-people;
     callback unblock(string);
+    callback block-person(string);
+    in-out property <bool> streamer-mode: false;
+    in-out property <bool> streamer-mode-auto-obs: false;
+    callback streamer-mode-toggled(bool);
+    callback streamer-mode-auto-obs-toggled(bool);
+    in property <bool> popout-active: false;
+    callback popout-stream(string);
+    in property <string> room-voice-status;
+    in-out property <bool> voice-status-editing: false;
+    in-out property <string> voice-status-draft;
+    callback set-voice-channel-status(string);
+    in property <bool> can-voice-message: false;
+    in property <bool> voice-recording: false;
+    in property <string> voice-record-time: "0:00";
+    in property <[float]> voice-record-bars;
+    callback start-voice-record;
+    callback cancel-voice-record;
+    callback send-voice-record;
+    callback mark-unread(string);
+    callback toggle-bookmark(string);
     in property <bool> room-selected;
     in property <bool> room-ready;
     in property <bool> room-encrypted;
@@ -910,6 +933,7 @@ export component YapfastWindow inherits Window {
     in property <string> composer-placeholder;
     // Who else is typing in the open conversation; it takes the hint's place.
     in property <string> typing;
+    in property <styled-text> typing-styled;
     // Who the `@` word being typed may mention; the chosen one is highlighted.
     in property <[MentionRow]> mentions;
     in-out property <int> mention-index;
@@ -1364,8 +1388,8 @@ export component YapfastWindow inherits Window {
     in-out property <bool> stage-full: false;
     out property <bool> stage-full-active: root.stage-full && root.voice-active && (root.call-focus >= 0 || root.single-watched-slot >= 0);
     changed voice-active => { if !root.voice-active { root.stage-full = false; } }
-    changed call-focus => { if root.call-focus < 0 && root.single-watched-slot < 0 { root.stage-full = false; } }
-    changed single-watched-slot => { if root.call-focus < 0 && root.single-watched-slot < 0 { root.stage-full = false; } }
+    changed call-focus => { if root.call-focus < 0 && root.single-watched-slot < 0 { root.stage-full = false; } root.stream-tick(); }
+    changed single-watched-slot => { if root.call-focus < 0 && root.single-watched-slot < 0 { root.stage-full = false; } root.stream-tick(); }
     changed stage-full-active => { root.set-window-fullscreen(root.stage-full-active); }
     /// Whose stream is watched: their participant id.
     in property <string> watch-user;
@@ -1429,6 +1453,9 @@ export component YapfastWindow inherits Window {
     in-out property <string> friend-filter;
     /// The list shows all friends rather than those around.
     in-out property <bool> friends-all;
+    /// Active tab on Friends screen: 0 = Online, 1 = All, 2 = Blocked.
+    in-out property <int> friends-tab: 0;
+    changed friends-tab => { root.friends-all = self.friends-tab == 1; }
     callback friend-filter-edited;
     callback open-friends;
     /// Open the DM with a friend, by user id.
@@ -1469,8 +1496,11 @@ export component YapfastWindow inherits Window {
     in-out property <bool> inbox-open;
     in-out property <int> inbox-tab;
     in property <[InboxRow]> inbox-rows;
+    in property <[BookmarkRow]> inbox-bookmarks;
     /// The inbox opened or changed tab.
     callback inbox-opened;
+    callback jump-bookmark(string, string);
+    callback remove-bookmark(string);
     /// Someone is in the open DM's call, so the header joins rather than starts it.
     in property <bool> call-going;
     callback start-call;
@@ -1520,8 +1550,17 @@ export component YapfastWindow inherits Window {
     in-out property <string> posts-query;
     in property <bool> posts-more;
     in property <bool> posts-loading;
+    in property <[PostTagChoice]> forum-filter-tags;
+    in property <bool> forum-sort-by-creation;
+    in property <bool> forum-gallery-mode;
     callback search-posts(string);
+    callback toggle-forum-tag(string);
+    callback set-forum-sort(bool);
+    callback set-forum-gallery(bool);
     callback more-posts;
+    in property <[SearchChip]> search-filter-chips;
+    in property <int> search-highlight-index: -1;
+    callback remove-search-chip(int);
     // The form for a post in the forum; see NewPostForm. Its files are the
     // staged ones.
     in property <bool> can-post;
@@ -1801,6 +1840,11 @@ export component YapfastWindow inherits Window {
     in-out property <string> talk-key;
     in-out property <bool> talk-recording;
     in-out property <int> talk-delay: 20;
+    in-out property <bool> ptt-sounds: true;
+    in-out property <int> voice-attenuation: 0;
+    in-out property <bool> voice-overlay-enabled: false;
+    in-out property <int> voice-overlay-corner: 0;
+    in-out property <bool> voice-overlay-speaking-only: false;
     in-out property <string> talk-note;
     callback record-talk-key(bool);
     /// Keybinds: see KeybindSettings. The keys pressed so far go to
@@ -2917,7 +2961,7 @@ export component YapfastWindow inherits Window {
     Timer {
         // File video follows its audio clock. Go Live and cameras publish on new frames.
         interval: 8ms;
-        running: !Motion.surface-paused && !root.stream-surface-hidden && root.video-active;
+        running: (!Motion.surface-paused && !root.stream-surface-hidden && root.video-active) || root.popout-active;
         triggered => { root.stream-tick(); }
     }
     media-player-timer := Timer {
@@ -3811,6 +3855,8 @@ export component YapfastWindow inherits Window {
             start-forward(item) => { root.start-forward(item); message-menu.close(); }
             copy-text(text) => { root.copy-text(text); message-menu.close(); }
             pin-message(item) => { root.pin-message(item); message-menu.close(); }
+            mark-unread(item) => { root.mark-unread(item); message-menu.close(); }
+            toggle-bookmark(item) => { root.toggle-bookmark(item); message-menu.close(); }
             // Shift and a click deletes at once, as Discord's menu does; a
             // plain click asks first.
             request-delete(item) => {
@@ -4634,7 +4680,81 @@ export component YapfastWindow inherits Window {
                             font-size: ThemeStyle.tui-chrome ? 15.5px : 16px; font-weight: ThemeStyle.tui-chrome ? 500 : 700; overflow: elide; vertical-alignment: center;
                             opacity: Popup.fade ? root.chat-transition-opacity : 1.0;
                             // The name gives way to what follows it, and fills the bar when nothing does.
-                            horizontal-stretch: (root.room-has-activity && root.room-direct) || root.friends-open || root.has-topic ? 0 : 1;
+                            horizontal-stretch: (root.room-has-activity && root.room-direct) || root.friends-open || root.has-topic || root.voice-room ? 0 : 1;
+                        }
+                        if root.voice-room && root.room-selected && !root.voice-status-editing: Middle {
+                            horizontal-stretch: 1;
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 6px;
+                                Rectangle {
+                                    height: 24px;
+                                    width: min(260px, vs-row.preferred-width);
+                                    border-radius: 12px;
+                                    background: vs-touch.has-hover ? Theme.hover : (root.room-voice-status != "" ? Theme.raised : transparent);
+                                    vs-row := HorizontalLayout {
+                                        padding-left: 8px; padding-right: 8px; spacing: 5px;
+                                        Middle { Image { source: @image-url("icons/pencil.svg"); width: 12px; height: 12px; colorize: Theme.muted; } }
+                                        Text {
+                                            text: root.room-voice-status != "" ? root.room-voice-status : I18n.t("Set channel status", "Статус канала");
+                                            color: root.room-voice-status != "" ? Theme.secondary : Theme.muted;
+                                            font-size: 12px;
+                                            font-weight: 500;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    vs-touch := TouchArea {
+                                        mouse-cursor: MouseCursor.pointer;
+                                        clicked => {
+                                            root.voice-status-draft = root.room-voice-status;
+                                            root.voice-status-editing = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.voice-room && root.room-selected && root.voice-status-editing: HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 6px;
+                            alignment: start;
+                            TextField {
+                                horizontal-stretch: 1;
+                                min-width: 110px;
+                                max-width: 240px;
+                                min-height: 28px;
+                                text-size: 13px;
+                                pad: 6px;
+                                fill: Theme.sunken;
+                                text <=> root.voice-status-draft;
+                                placeholder: I18n.t("Voice status...", "Статус войса...");
+                                label: I18n.t("Voice channel status", "Статус голосового канала");
+                                init => { self.focus-input(); }
+                                accepted => {
+                                    root.set-voice-channel-status(root.voice-status-draft);
+                                    root.voice-status-editing = false;
+                                }
+                            }
+                            Middle {
+                                ActionButton {
+                                    text: I18n.t("Save", "Ок");
+                                    small: true;
+                                    primary: true;
+                                    clicked => {
+                                        root.set-voice-channel-status(root.voice-status-draft);
+                                        root.voice-status-editing = false;
+                                    }
+                                }
+                            }
+                            Middle {
+                                IconButton {
+                                    icon: @image-url("icons/x.svg");
+                                    label: I18n.t("Cancel", "Отмена");
+                                    size: 26px;
+                                    glyph: 14px;
+                                    clicked => { root.voice-status-editing = false; }
+                                }
+                            }
                         }
                         // A server channel's topic, after a rule, as Discord shows it:
                         // one line, cut short, and in full once clicked.
@@ -4685,10 +4805,13 @@ export component YapfastWindow inherits Window {
                         }
                         if root.friends-open: Middle { Rectangle { width: 1px; height: 24px; background: Theme.line; } }
                         if root.friends-open: Middle {
-                            HeaderTab { text: I18n.t("Online", "В сети"); selected: !root.friends-all; clicked => { root.friends-all = false; } }
+                            HeaderTab { text: I18n.t("Online", "В сети"); selected: root.friends-tab == 0; clicked => { root.friends-tab = 0; } }
                         }
                         if root.friends-open: Middle {
-                            HeaderTab { text: I18n.t("All", "Все"); selected: root.friends-all; clicked => { root.friends-all = true; } }
+                            HeaderTab { text: I18n.t("All", "Все"); selected: root.friends-tab == 1; clicked => { root.friends-tab = 1; } }
+                        }
+                        if root.friends-open: Middle {
+                            HeaderTab { text: I18n.t("Blocked", "Заблокированные"); selected: root.friends-tab == 2; clicked => { root.friends-tab = 2; } }
                         }
                         if root.friends-open: Middle {
                             ActionButton { text: I18n.t("Add Friend", "Добавить в друзья"); small: true; primary: true; clicked => { root.open-add-friend(); } }
@@ -5122,6 +5245,27 @@ export component YapfastWindow inherits Window {
                         }
                         if root.graphics-notice != "": Banner { text <=> root.graphics-notice; dismissed => { root.graphics-notice = ""; } }
                         if root.notice != "": Banner { text: root.notice; dismissed => { root.dismiss-notice(); } }
+                        if StreamerMode.active: Rectangle {
+                            min-height: streamer-content.preferred-height;
+                            vertical-stretch: 0;
+                            background: #5865f22e;
+                            streamer-content := HorizontalLayout {
+                                padding-left: 16px; padding-right: 10px; padding-top: 6px; padding-bottom: 6px; spacing: 10px;
+                                Image { source: @image-url("icons/eye-off.svg"); width: 16px; image-fit: contain; colorize: Theme.accent; }
+                                Text {
+                                    text: I18n.t("Streamer Mode is enabled — personal details, invite links, and notifications are hidden.", "Режим стримера активен — личные данные, ссылки-приглашения и уведомления скрыты.");
+                                    color: Theme.text; font-size: 13px; font-weight: 500; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1;
+                                }
+                                Middle {
+                                    ActionButton {
+                                        text: I18n.t("Disable", "Отключить");
+                                        ghost: true;
+                                        small: true;
+                                        clicked => { root.streamer-mode = false; root.streamer-mode-toggled(false); }
+                                    }
+                                }
+                            }
+                        }
                         if root.account-restriction != "": Rectangle {
                             min-height: restriction-content.preferred-height; vertical-stretch: 0;
                             background: Theme.danger.with-alpha(0.14);
@@ -5192,6 +5336,7 @@ export component YapfastWindow inherits Window {
                                     add-stream(id) => { root.add-stream(id); }
                                     show-voice-person(room, id) => { root.show-voice-person(room, id); }
                                     stop-watching(id) => { root.stop-watching(id); }
+                                    popout-stream(id) => { root.popout-stream(id); }
                                     set-layout-mode(mode) => {
                                         root.voice-grid-mode = !mode;
                                         root.set-layout-mode(mode);
@@ -5269,6 +5414,9 @@ export component YapfastWindow inherits Window {
                         if root.room-forum && !root.voice-panel: ForumPanel {
                             vertical-stretch: 1;
                             rows: root.post-rows; note: root.posts-note; empty: root.posts-empty;
+                            filter-tags: root.forum-filter-tags;
+                            sort-by-creation: root.forum-sort-by-creation;
+                            gallery-mode: root.forum-gallery-mode;
                             searching: root.posts-searching; searchable: root.posts-searchable;
                             query <=> root.posts-query;
                             more: root.posts-more; loading: root.posts-loading;
@@ -5280,6 +5428,9 @@ export component YapfastWindow inherits Window {
                             staged: root.staged; can-attach: root.can-attach; can-mark-spoilers: root.can-mark-spoilers;
                             posting: root.posting; post-error: root.post-error; leaving: root.post-leaving;
                             search(text) => { root.search-posts(text); }
+                            toggle-filter-tag(id) => { root.toggle-forum-tag(id); }
+                            set-sort(by-creation) => { root.set-forum-sort(by-creation); }
+                            set-gallery(gallery) => { root.set-forum-gallery(gallery); }
                             more-posts => { root.more-posts(); }
                             open(room, beside) => { root.open-listed-thread(room, beside); }
                             new-post => { root.new-post(); }
@@ -5814,16 +5965,19 @@ export component YapfastWindow inherits Window {
                                     root.profile-at-pointer = true;
                                     root.show-profile(id);
                                 }
+                                open-request-menu(id, x, y) => { root.open-context-menu(id, true, x, y); }
                             }
                             if root.friends-open: FriendsScreen {
                                 width: parent.width; height: parent.height;
-                                rows: root.friends-all ? root.friends : root.friends-online;
-                                all: root.friends-all; total: root.friend-count;
+                                rows: root.friends-tab == 1 ? root.friends : root.friends-online;
+                                blocked: root.blocked-people;
+                                tab: root.friends-tab; total: root.friend-count;
                                 filter <=> root.friend-filter;
                                 filter-edited => { root.friend-filter-edited(); }
                                 message(id) => { root.message-friend(id); }
                                 open-voice(id) => { root.open-conversation(id); }
                                 add-friend => { root.open-add-friend(); }
+                                unblock(id) => { root.unblock(id); }
                                 open-friend-menu(id, x, y) => { root.open-context-menu(id, true, x, y); }
                             }
                             // The conversation's opening, or what to do when none is chosen.
@@ -5896,12 +6050,12 @@ export component YapfastWindow inherits Window {
                             // and 16px in), and it breathes gently while they type.
                             if root.typing != "" && root.room-selected && !root.voice-panel: Rectangle {
                                 x: 72px - 4px; y: parent.height - self.height;
-                                width: min(parent.width - 72px - 12px, typing-text.preferred-width + 8px); height: 20px;
+                                width: min(parent.width - 72px - 12px, typing-text.preferred-width + 12px); height: 20px;
                                 background: Theme.chat;
-                                typing-text := Text {
-                                    x: 4px; width: parent.width - 8px;
-                                    text: root.typing; color: Theme.text; font-size: 13px; font-weight: 500;
-                                    vertical-alignment: center; overflow: elide;
+                                typing-text := StyledText {
+                                    x: 4px; width: parent.width - 8px; height: parent.height;
+                                    text: root.typing-styled; default-color: Theme.text; link-color: Theme.link;
+                                    default-font-size: 13px; max-lines: 1; vertical-alignment: center;
                                     opacity: Motion.playing ? 0.75 + 0.25 * sin(animation-tick() / 1ms * 0.25deg) : 1.0;
                                 }
                             }
@@ -6247,6 +6401,17 @@ export component YapfastWindow inherits Window {
                                             }
                                         }
                                     }
+                                    if root.can-voice-message && !root.is-editing && root.command-name == "": VerticalLayout {
+                                        alignment: end; padding-bottom: composer-box.btn-inset;
+                                        IconButton {
+                                            icon: @image-url("icons/mic.svg");
+                                            label: I18n.t("Record voice message", "Записать голосовое сообщение");
+                                            glyph: 20px;
+                                            enabled: root.composer-enabled && !root.sending;
+                                            tint: ThemeStyle.accent-headings ? Theme.accent : Theme.secondary;
+                                            clicked => { root.start-voice-record(); }
+                                        }
+                                    }
                                     if ThemeStyle.spotify-dock: VerticalLayout {
                                         alignment: end; padding-bottom: composer-box.btn-inset;
                                         sp-send := Rectangle {
@@ -6301,6 +6466,62 @@ export component YapfastWindow inherits Window {
                                     }
                                 }
                             }
+                            if root.voice-recording: Rectangle {
+                                width: parent.width;
+                                height: parent.height;
+                                border-radius: composer-box.radius;
+                                background: composer-box.background;
+                                TouchArea { }
+                                HorizontalLayout {
+                                    padding-left: 10px; padding-right: 10px; spacing: 10px;
+                                    Middle {
+                                        IconButton {
+                                            icon: @image-url("icons/trash-2.svg");
+                                            label: I18n.t("Cancel voice message", "Отменить запись");
+                                            tint: Theme.danger;
+                                            clicked => { root.cancel-voice-record(); }
+                                        }
+                                    }
+                                    Middle {
+                                        Rectangle {
+                                            width: 10px; height: 10px; border-radius: 5px;
+                                            background: Theme.danger;
+                                        }
+                                    }
+                                    Middle {
+                                        Text {
+                                            text: root.voice-record-time;
+                                            color: Theme.text;
+                                            font-size: 14px;
+                                            font-weight: 700;
+                                        }
+                                    }
+                                    Middle {
+                                        horizontal-stretch: 1;
+                                        HorizontalLayout {
+                                            spacing: 3px;
+                                            alignment: center;
+                                            height: 26px;
+                                            for bar in root.voice-record-bars: Rectangle {
+                                                width: 3px;
+                                                height: max(4px, min(24px, bar * 24px));
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 1.5px;
+                                                background: Theme.accent;
+                                            }
+                                        }
+                                    }
+                                    Middle {
+                                        ActionButton {
+                                            text: I18n.t("Send", "Отправить");
+                                            icon: @image-url("icons/send-horizontal.svg");
+                                            primary: true;
+                                            small: true;
+                                            clicked => { root.send-voice-record(); }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         // A hint under the field when there is one; otherwise as much
                         // room below it as beside it.
@@ -6342,6 +6563,9 @@ export component YapfastWindow inherits Window {
                         x: right-dock.tui-inset; y: right-dock.top-inset;
                         width: max(0px, parent.width - 2 * right-dock.tui-inset); height: max(0px, parent.height - right-dock.top-inset - right-dock.tui-inset);
                         results: root.search-results; heading: root.search-heading; note: root.search-note;
+                        filter-chips: root.search-filter-chips;
+                        highlight-index: root.search-highlight-index;
+                        remove-filter-chip(idx) => { root.remove-search-chip(idx); }
                         total: root.search-total; page: root.search-page;
                         total-pages: root.search-total-pages; page-revision: root.search-page-revision;
                         pages: root.search-pages; search-generation: root.search-generation;
@@ -6548,6 +6772,8 @@ export component YapfastWindow inherits Window {
                                 data: root.panel-profile;
                                 enlarge => { root.enlarge-panel-profile(); }
                                 befriend => { root.befriend(root.panel-profile.id); }
+                                block-person(id) => { root.block-person(id); }
+                                unblock-person(id) => { root.unblock(id); }
                                 more(x, y) => { root.open-context-menu(root.panel-profile.id, true, x, y); }
                                 send-message(text) => { root.message-from-profile(root.panel-profile.id, text); }
                                 edit-profile => { root.edit-profile(); }
@@ -6732,6 +6958,7 @@ export component YapfastWindow inherits Window {
                 add-stream(id) => { root.add-stream(id); }
                 show-voice-person(room, id) => { root.show-voice-person(room, id); }
                 stop-watching(id) => { root.stop-watching(id); }
+                popout-stream(id) => { root.popout-stream(id); }
                 set-layout-mode(mode) => {
                     root.voice-grid-mode = !mode;
                     root.set-layout-mode(mode);
@@ -6945,6 +7172,11 @@ export component YapfastWindow inherits Window {
             sensitivity <=> root.sensitivity; gate-level: root.gate-level; gate-sending: root.gate-sending; gate-meter-note: root.gate-meter-note;
             input-mode <=> root.input-mode; talk-key: root.talk-key; talk-recording <=> root.talk-recording; recorded-keys: root.recorded-keys;
             talk-delay <=> root.talk-delay; talk-note: root.talk-note;
+            ptt-sounds <=> root.ptt-sounds;
+            voice-attenuation <=> root.voice-attenuation;
+            voice-overlay-enabled <=> root.voice-overlay-enabled;
+            voice-overlay-corner <=> root.voice-overlay-corner;
+            voice-overlay-speaking-only <=> root.voice-overlay-speaking-only;
             microphone-volume <=> root.microphone-volume; speaker-volume <=> root.speaker-volume;
             soundboard-volume <=> root.soundboard-volume; entrance-servers: root.entrance-servers;
             entrance-server <=> root.entrance-server; entrance-sound: root.entrance-sound;
@@ -7110,6 +7342,10 @@ export component YapfastWindow inherits Window {
             hide-blocked-toggled(hide) => { root.hide-blocked = hide; root.hide-blocked-toggled(hide); }
             hide-voice-activity: root.hide-voice-activity;
             hide-voice-activity-toggled(hide) => { root.hide-voice-activity = hide; root.hide-voice-activity-toggled(hide); }
+            streamer-mode: root.streamer-mode;
+            streamer-mode-toggled(on) => { root.streamer-mode = on; root.streamer-mode-toggled(on); }
+            streamer-mode-auto-obs: root.streamer-mode-auto-obs;
+            streamer-mode-auto-obs-toggled(on) => { root.streamer-mode-auto-obs = on; root.streamer-mode-auto-obs-toggled(on); }
             blocked: root.blocked-people;
             unblock(id) => { root.unblock(id); }
             sync-discord-reads-toggled(sync) => { root.sync-discord-reads = sync; root.sync-discord-reads-toggled(sync); }
@@ -7119,6 +7355,7 @@ export component YapfastWindow inherits Window {
             dont-show-typing <=> root.dont-show-typing;
             role-colors-everywhere: root.role-colors-everywhere;
             role-colors-everywhere-toggled(on) => { root.role-colors-everywhere = on; root.role-colors-everywhere-toggled(on); }
+            role-colors-changed => { root.role-colors-changed(); }
             message-logger: root.message-logger;
             message-logger-toggled(on) => { root.message-logger = on; root.message-logger-toggled(on); }
             clear-logger => { root.clear-logger(); }
@@ -7429,6 +7666,8 @@ export component YapfastWindow inherits Window {
             enlarge => { root.enlarge-profile(); }
             close => { root.close-profile(); }
             befriend => { root.befriend(root.profile.id); }
+            block-person(id) => { root.block-person(id); }
+            unblock-person(id) => { root.unblock(id); }
             more(x, y) => { root.open-context-menu(root.profile.id, true, x, y); }
             open-link(link) => { root.open-link(link); }
             send-message(text) => { root.message-from-profile(root.profile.id, text); }
@@ -7490,6 +7729,8 @@ export component YapfastWindow inherits Window {
                 view-avatar => { root.view-profile-avatar(); }
                 close => { root.close-profile(); }
                 befriend => { root.befriend(root.profile.id); }
+                block-person(id) => { root.block-person(id); }
+                unblock-person(id) => { root.unblock(id); }
                 message-person(user) => { root.close-profile(); root.message-person(user); }
                 more(x, y) => { root.open-context-menu(root.profile.id, true, x, y); }
                 open-link(link) => { root.open-link(link); }
@@ -8072,12 +8313,18 @@ export component YapfastWindow inherits Window {
         x: root.width - self.width - 8px; y: root.title-height + 4px + self.slide;
         height: min(560px, root.height - root.title-height - 16px);
         rows: root.inbox-rows;
+        bookmarks: root.inbox-bookmarks;
         tab <=> root.inbox-tab;
         changed-tab => { root.inbox-opened(); }
         open(id) => {
             root.inbox-open = false;
             root.switch-to(id);
         }
+        jump-bookmark(room, item) => {
+            root.inbox-open = false;
+            root.jump-bookmark(room, item);
+        }
+        remove-bookmark(id) => { root.remove-bookmark(id); }
         close => { root.inbox-open = false; }
     }
     if root.title-height > 0 && root.themed-window-bar: WindowBar {

@@ -88,6 +88,25 @@ export global AnimConfig {
     out property <int> picture-min-delay-ms: root.high-fps ? 16 : 40;
 }
 
+// Granular per-surface toggles for the `Role colours everywhere` plugin.
+export global RoleColorConfig {
+    in-out property <bool> settings-expanded: false;
+    in-out property <bool> messages: true;
+    in-out property <bool> replies: true;
+    in-out property <bool> mentions: true;
+    in-out property <bool> mention-suggestions: true;
+    in-out property <bool> member-list: true;
+    in-out property <bool> activity-panel: true;
+    in-out property <bool> voice-sidebar: true;
+    in-out property <bool> voice-call: true;
+    in-out property <bool> voice-stage: true;
+    in-out property <bool> profiles: true;
+    in-out property <bool> search-pins-peek: true;
+    in-out property <bool> threads-forums: true;
+    in-out property <bool> typing: true;
+    in-out property <bool> gradients: true;
+}
+
 // Scalar layout geometry tokens for built-in custom UI themes. Defaults match Yap 1:1
 // so switching UI themes or colour palettes never recreates UI widgets.
 export global ThemeStyle {
@@ -157,6 +176,9 @@ export global MediaPlayer {
     in-out property <string> source: "";
     in-out property <string> album: "";
     in-out property <bool> playing: false;
+    in-out property <bool> shuffle: false;
+    /// 0 = off, 1 = repeat all/playlist, 2 = repeat current track.
+    in-out property <int> repeat-mode: 0;
     in-out property <int> duration-ms: 0;
     in-out property <int> position-ms: 0;
     in-out property <string> elapsed-text: "0:00";
@@ -166,6 +188,8 @@ export global MediaPlayer {
     callback prev();
     callback toggle();
     callback next();
+    callback toggle-shuffle();
+    callback cycle-repeat();
     in-out property <int> track-generation;
     pure callback format-position(int) -> string;
     callback seek(float);
@@ -569,6 +593,10 @@ export component MenuSurface inherits Rectangle {
 // The way in and out of a popup shown with `if`: `amount` goes from 0 to
 // 1 as it opens and back as it closes with non-linear easing curves matching
 // the selected Better Animations preset, and `shown` holds until exit finishes.
+export global StreamerMode {
+    in-out property <bool> active: false;
+}
+
 export component PopupMotion {
     in property <bool> open;
     in property <bool> anchored;

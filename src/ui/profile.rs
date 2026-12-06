@@ -898,7 +898,7 @@ pub(super) fn profile_data_with_role_colors(
             view.note.clone().unwrap_or_default().into()
         },
         // Matrix IDs start with `@`; Discord user ids are numbers.
-        friend: if profile.id.starts_with('@') {
+        friend: if profile.id.starts_with('@') || state.is_blocked(&profile.id) {
             0
         } else {
             match state.relation(&profile.id) {
@@ -966,6 +966,7 @@ pub(super) fn profile_data_with_role_colors(
                     && (state.relation(&profile.id) == Relation::Friend
                         || !profile.servers.is_empty()))),
         own,
+        blocked: discord && state.is_blocked(&profile.id),
         frame: frame_rows(
             cosmetics
                 .frame(Some(&profile.frame))
@@ -1042,12 +1043,59 @@ pub(super) fn role_rows(roles: &[ProfileRole], width: f32) -> ModelRc<ProfileRol
 }
 
 /// How many avatars' colours are kept before they're worked out afresh.
-const AVATAR_COLORS: usize = 64;
+const AVATAR_COLORS: usize = 128;
 
 thread_local! {
     /// [`dominant_color`] of the avatars profiles have shown, by address:
     /// `profile_data` runs on every refresh with a profile open.
     static AVATAR_COLOR: RefCell<HashMap<String, u32>> = RefCell::default();
+}
+
+/// Extracts the preferred solid colour from a Discord profile:
+/// Nitro profile primary theme colour, else explicit banner/accent colour,
+/// else the dominant colour of a cached banner image.
+fn profile_tile_color(
+    state: &AppState,
+    pictures: &mut HashMap<String, slint::Image>,
+    profile: &yapfast_core::chat::Profile,
+) -> Option<u32> {
+    profile
+        .theme
+        .map(|theme| theme[0])
+        .or(profile.accent)
+        .or_else(|| {
+            let url = profile.banner.as_deref()?;
+            let banner = cached_picture(pictures, state, Some(url));
+            avatar_color(Some(url), &banner)
+        })
+}
+
+/// Resolves the voice stage tile background colour for a call participant,
+/// matching Discord's call tiles: Nitro profile primary theme / banner accent
+/// colour when known, else the dominant colour of the participant's avatar.
+pub(super) fn voice_tile_color(
+    state: &AppState,
+    pictures: &mut HashMap<String, slint::Image>,
+    person: &yapfast_core::voice::Participant,
+    avatar: &slint::Image,
+) -> Option<u32> {
+    if person.local
+        && let Some(profile) = state.account_profile.as_deref()
+        && let Some(color) = profile_tile_color(state, pictures, profile)
+    {
+        return Some(color);
+    }
+    for view in [&state.profile, &state.panel_profile].into_iter().flatten() {
+        if view.profile.id == person.id
+            && let Some(color) = profile_tile_color(state, pictures, &view.profile)
+        {
+            return Some(color);
+        }
+    }
+    if let Some(&color) = state.profile_tile_colors.get(&person.id) {
+        return Some(color);
+    }
+    avatar_color(person.avatar.as_deref(), avatar)
 }
 
 /// [`dominant_color`] of the avatar at `url`, worked out once it has arrived.

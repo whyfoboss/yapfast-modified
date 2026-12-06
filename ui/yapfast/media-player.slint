@@ -4,9 +4,10 @@ component MediaButton inherits Rectangle {
     in property <string> label;
     in property <string> shape;
     in property <image> icon;
+    in property <bool> active: false;
     callback activated();
 
-    width: ThemeStyle.tui-chrome ? 34px : 32px;
+    width: ThemeStyle.tui-chrome ? 32px : 30px;
     border-radius: ThemeStyle.tui-chrome ? 0px : 5px;
     background: pointer.has-hover || (focus.has-focus && FocusRing.keyboard) ? Theme.hover : transparent;
     animate background { duration: Theme.quick; }
@@ -15,7 +16,7 @@ component MediaButton inherits Rectangle {
     accessible-action-default => { root.activated(); }
     forward-focus: focus;
 
-    property <color> ink: pointer.has-hover ? Theme.text : Theme.secondary;
+    property <color> ink: root.active ? Theme.accent : (pointer.has-hover ? Theme.text : Theme.secondary);
     if root.shape != "": Path {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
@@ -188,7 +189,15 @@ export component CompactMediaPlayer inherits VerticalLayout {
         }
     }
     HorizontalLayout {
-        height: 32px; spacing: root.terminal ? 16px : 14px; alignment: center;
+        height: 32px; spacing: root.terminal ? 10px : 8px; alignment: center;
+        MediaButton {
+            label: MediaPlayer.shuffle
+                ? I18n.t("Disable shuffle", "Выключить перемешивание")
+                : I18n.t("Enable shuffle", "Включить перемешивание");
+            icon: @image-url("../icons/shuffle.svg");
+            active: MediaPlayer.shuffle;
+            activated => { MediaPlayer.toggle-shuffle(); }
+        }
         MediaButton {
             label: I18n.t("Previous track", "Предыдущий трек");
             shape: "M 2 2 L 3.5 2 L 3.5 10 L 2 10 Z M 10 2.2 L 4.5 6 L 10 9.8 Z";
@@ -203,6 +212,18 @@ export component CompactMediaPlayer inherits VerticalLayout {
             label: I18n.t("Next track", "Следующий трек");
             shape: "M 2 2.2 L 7.5 6 L 2 9.8 Z M 8.5 2 L 10 2 L 10 10 L 8.5 10 Z";
             activated => { MediaPlayer.next(); }
+        }
+        MediaButton {
+            label: MediaPlayer.repeat-mode == 2
+                ? I18n.t("Repeat one (turn off)", "Повтор трека (выключить)")
+                : MediaPlayer.repeat-mode == 1
+                    ? I18n.t("Repeat all (switch to repeat one)", "Повтор списка (повтор трека)")
+                    : I18n.t("Repeat off (turn on repeat all)", "Повтор выкл. (повтор списка)");
+            icon: MediaPlayer.repeat-mode == 2
+                ? @image-url("../icons/repeat-1.svg")
+                : @image-url("../icons/repeat.svg");
+            active: MediaPlayer.repeat-mode > 0;
+            activated => { MediaPlayer.cycle-repeat(); }
         }
     }
 }

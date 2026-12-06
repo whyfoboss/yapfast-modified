@@ -301,6 +301,44 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
         }
     });
     let state = adapter.clone();
+    let shuffle_weak = weak.clone();
+    media.on_toggle_shuffle(move || {
+        use yapfast_core::activity::windows_smtc::SmtcCommand;
+        let Some(window) = shuffle_weak.upgrade() else {
+            return;
+        };
+        let mut ad = state.borrow_mut();
+        let next = !window.global::<yapfast_ui::MediaPlayer>().get_shuffle();
+        if let Some(track) = ad.activity_manager.active_media.as_mut() {
+            track.shuffle = next;
+        }
+        window.global::<yapfast_ui::MediaPlayer>().set_shuffle(next);
+        if let Some(controller) = ad.media_controller.as_ref() {
+            controller.send(SmtcCommand::SetShuffle(next));
+        }
+    });
+    let state = adapter.clone();
+    let repeat_weak = weak.clone();
+    media.on_cycle_repeat(move || {
+        use yapfast_core::activity::{RepeatMode, windows_smtc::SmtcCommand};
+        let Some(window) = repeat_weak.upgrade() else {
+            return;
+        };
+        let mut ad = state.borrow_mut();
+        let current =
+            RepeatMode::from_i32(window.global::<yapfast_ui::MediaPlayer>().get_repeat_mode());
+        let next = current.next();
+        if let Some(track) = ad.activity_manager.active_media.as_mut() {
+            track.repeat_mode = next;
+        }
+        window
+            .global::<yapfast_ui::MediaPlayer>()
+            .set_repeat_mode(next.as_i32());
+        if let Some(controller) = ad.media_controller.as_ref() {
+            controller.send(SmtcCommand::SetRepeat(next));
+        }
+    });
+    let state = adapter.clone();
     let seek_weak = weak.clone();
     media.on_seek(move |ratio| {
         use yapfast_core::activity::windows_smtc::{SmtcCommand, seek_position_ms};
@@ -488,6 +526,8 @@ pub(super) fn sync_media_player(adapter: &mut Adapter, window: &YapfastWindow) {
             media.set_source(SharedString::default());
             media.set_album(SharedString::default());
             media.set_playing(false);
+            media.set_shuffle(false);
+            media.set_repeat_mode(0);
             media.set_duration_ms(0);
             media.set_position_ms(0);
             media.set_elapsed_text("0:00".into());
@@ -538,6 +578,13 @@ pub(super) fn sync_media_player(adapter: &mut Adapter, window: &YapfastWindow) {
     }
     if media.get_playing() != track.is_playing {
         media.set_playing(track.is_playing);
+    }
+    if media.get_shuffle() != track.shuffle {
+        media.set_shuffle(track.shuffle);
+    }
+    let repeat_mode = track.repeat_mode.as_i32();
+    if media.get_repeat_mode() != repeat_mode {
+        media.set_repeat_mode(repeat_mode);
     }
     if media.get_duration_ms() != duration_i32 {
         media.set_duration_ms(duration_i32);
@@ -1645,6 +1692,7 @@ fn soundcloud_matches_browser_metadata_and_holds_the_smtc_position() {
         thumbnail: None,
         url: None,
         source: Some("Chrome".into()),
+        ..Default::default()
     };
     manager.set_media_track(Some(track.clone()));
     let row = local_activity_row(&manager, Some(&playing), now + 20_000).unwrap();

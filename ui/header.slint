@@ -881,10 +881,18 @@ export component AddPeoplePopover inherits Rectangle {
     }
 }
 
+/// An active parsed search filter chip (`from:alice`, `has:image`, etc.).
+export struct SearchChip {
+    key: string,
+    value: string,
+}
+
 // What a search found, beside the conversation: newest first,
 // one page (<= 25 hits) at a time with Discord-style pagination and lazy previews.
 export component SearchPanel inherits Rectangle {
     in property <[FoundRow]> results;
+    in property <[SearchChip]> filter-chips;
+    in property <int> highlight-index: -1;
     in property <int> total;
     in property <int> page: 1;
     in property <int> total-pages: 0;
@@ -901,6 +909,7 @@ export component SearchPanel inherits Rectangle {
     }
     callback start-at(string);
     callback go-page(int);
+    callback remove-filter-chip(int);
     callback viewport-changed(int, int);
     callback search-here;
     property <string> position;
@@ -973,6 +982,54 @@ export component SearchPanel inherits Rectangle {
                         clicked => { root.search-here(); }
                     }
                 }
+                if root.filter-chips.length > 0: FlexboxLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for chip[idx] in root.filter-chips: Rectangle {
+                        height: 24px;
+                        width: chip-row.preferred-width;
+                        border-radius: 12px;
+                        background: Theme.accent.with-alpha(0.18);
+                        border-width: 1px;
+                        border-color: Theme.accent.with-alpha(0.45);
+                        accessible-role: button;
+                        accessible-label: I18n.t("Remove filter ", "Убрать фильтр ") + chip.key + ":" + chip.value;
+                        accessible-action-default => { root.remove-filter-chip(idx); }
+                        chip-row := HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 6px;
+                            spacing: 4px;
+                            Middle {
+                                Text {
+                                    text: chip.key + ":";
+                                    color: Theme.accent;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                }
+                            }
+                            Middle {
+                                Text {
+                                    text: chip.value;
+                                    color: Theme.text;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                }
+                            }
+                            Middle {
+                                Image {
+                                    source: @image-url("icons/x.svg");
+                                    width: 12px;
+                                    height: 12px;
+                                    colorize: Theme.muted;
+                                }
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.remove-filter-chip(idx); }
+                        }
+                    }
+                }
             }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
         }
@@ -1011,7 +1068,7 @@ export component SearchPanel inherits Rectangle {
                         FoundCard {
                             animation-viewport: { limited: true, top: results-list.absolute-position.y, bottom: results-list.absolute-position.y + results-list.visible-height };
                             found: found;
-                            highlighted: false;
+                            highlighted: root.highlight-index == index;
                             jump => { root.jump(found.room, found.item); }
                             view-image(att-index) => { root.view-image(found.room, found.item, att-index); }
                             reveal-attachment(att-index) => { root.reveal-attachment(found.item, att-index); }
@@ -1023,12 +1080,12 @@ export component SearchPanel inherits Rectangle {
         }
         Rectangle {
             clip: true;
-            visible: root.total-pages > 1;
-            height: root.total-pages > 1 ? pager-col.preferred-height : 0px;
+            visible: root.total > 1;
+            height: root.total > 1 ? pager-col.preferred-height : 0px;
             Rectangle { y: 0px; height: 1px; background: Theme.line; }
             pager-col := VerticalLayout {
                 padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 10px; spacing: 8px;
-                HorizontalLayout {
+                if root.total-pages > 1: HorizontalLayout {
                     alignment: center; spacing: 4px;
                     prev-btn := Rectangle {
                         width: 28px; height: 28px; border-radius: 6px;
@@ -1106,19 +1163,19 @@ export component SearchPanel inherits Rectangle {
                         horizontal-stretch: 1;
                         property <bool> field-focused: self.focused;
                         changed field-focused => {
-                            root.jump-focused = self.field-focused && root.total-pages > 1;
+                            root.jump-focused = self.field-focused && root.total > 1;
                             root.sync-jump-bounds();
                         }
-                        enabled: root.total-pages > 1 && !root.loading;
+                        enabled: root.total > 1 && !root.loading;
                         text <=> root.position;
-                        placeholder: I18n.t("Go to page #", "Страница #");
-                        label: I18n.t("Go to page", "Перейти к странице"); text-size: 13px;
+                        placeholder: I18n.t("Page or #result (e.g. #42)", "Стр. или #результат (#42)");
+                        label: I18n.t("Go to page or result", "Перейти к странице или результату"); text-size: 13px;
                         accepted => { root.start-at(root.position); }
                     }
                     ActionButton {
                         text: root.loading ? I18n.t("...", "...") : I18n.t("Go", "Перейти");
                         small: true;
-                        enabled: root.total-pages > 1 && !root.loading;
+                        enabled: root.total > 1 && !root.loading;
                         clicked => { root.start-at(root.position); }
                     }
                 }

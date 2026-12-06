@@ -117,6 +117,8 @@ events! {
     ChannelRecipientRemove = "CHANNEL_RECIPIENT_REMOVE",
     VoiceStateUpdate = "VOICE_STATE_UPDATE",
     VoiceServerUpdate = "VOICE_SERVER_UPDATE",
+    /// The custom status line shown under a voice channel.
+    VoiceChannelStatusUpdate = "VOICE_CHANNEL_STATUS_UPDATE",
     /// Calls in DMs and group DMs.
     CallCreate = "CALL_CREATE",
     CallUpdate = "CALL_UPDATE",

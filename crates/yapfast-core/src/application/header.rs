@@ -439,6 +439,14 @@ impl Application {
     /// page cache (zero HTTP requests) or a single HTTP request with
     /// `offset = (target_page - 1) * SEARCH_PAGE`.
     pub(super) fn search_page(&mut self, target_page: u32) -> Vec<Effect> {
+        self.search_page_with_highlight(target_page, None)
+    }
+
+    fn search_page_with_highlight(
+        &mut self,
+        target_page: u32,
+        highlight_index: Option<usize>,
+    ) -> Vec<Effect> {
         let Some(search) = self.state.search.as_mut() else {
             return vec![];
         };
@@ -448,9 +456,13 @@ impl Application {
         }
         search.jump_hint.clear();
         search.error = None;
+        search.highlight_index = highlight_index;
         if (!search.loading && search.page == target_page)
             || (search.loading && search.requested_page == target_page)
         {
+            if highlight_index.is_some() {
+                search.page_revision = search.page_revision.wrapping_add(1);
+            }
             return vec![];
         }
         if let Some(mut cached) = cache_take_page(&mut search.page_cache, target_page) {
@@ -486,7 +498,47 @@ impl Application {
         }))]
     }
 
+    /// Jumps directly to 1-based result `#N` (e.g. `42` or `#42`), fetching the
+    /// owning page and highlighting row `(N - 1) % SEARCH_PAGE`.
+    pub(super) fn search_jump_result(&mut self, position: String) -> Vec<Effect> {
+        let Some(search) = self.state.search.as_mut() else {
+            return vec![];
+        };
+        search.jump_revision = search.jump_revision.wrapping_add(1);
+        let max_results = search
+            .total
+            .min(SEARCH_MAX_PAGES.saturating_mul(SEARCH_PAGE));
+        if max_results == 0 {
+            search.jump_hint.clear();
+            return vec![];
+        }
+        let trimmed = position.trim().trim_start_matches('#').trim();
+        let parsed = (!trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| trimmed.parse::<u32>().ok())
+            .flatten();
+        match parsed {
+            Some(n) if n >= 1 && n <= max_results => {
+                search.jump_hint.clear();
+                let target_page = (n - 1) / SEARCH_PAGE + 1;
+                let row_index = ((n - 1) % SEARCH_PAGE) as usize;
+                self.search_page_with_highlight(target_page, Some(row_index))
+            }
+            Some(n) if n > max_results && search.total > max_results => {
+                search.jump_hint = format!("Discord supports results 1 to {max_results}");
+                vec![]
+            }
+            _ => {
+                search.jump_hint = format!("Enter a result # from 1 to {max_results}");
+                vec![]
+            }
+        }
+    }
+
     pub(super) fn search_start_at(&mut self, position: String) -> Vec<Effect> {
+        let trimmed = position.trim();
+        if trimmed.starts_with('#') {
+            return self.search_jump_result(position);
+        }
         let Some(search) = self.state.search.as_mut() else {
             return vec![];
         };
@@ -496,10 +548,7 @@ impl Application {
             search.jump_hint.clear();
             return vec![];
         }
-        let trimmed = position.trim();
-        let parsed = trimmed
-            .bytes()
-            .all(|byte| byte.is_ascii_digit())
+        let parsed = (!trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()))
             .then(|| trimmed.parse::<u32>().ok())
             .flatten();
         match parsed {
@@ -512,7 +561,7 @@ impl Application {
                 vec![]
             }
             _ => {
-                search.jump_hint = format!("Enter a page from 1 to {max_page}");
+                search.jump_hint = format!("Enter a page from 1 to {max_page} (or #result)");
                 vec![]
             }
         }

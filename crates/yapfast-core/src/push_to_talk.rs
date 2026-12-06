@@ -23,12 +23,18 @@ pub const MOST_RELEASE_DELAY: u32 = 2000;
 static ON: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicBool = AtomicBool::new(false);
 static MUTING: AtomicBool = AtomicBool::new(false);
+static SOUNDS: AtomicBool = AtomicBool::new(true);
+static ATTENUATION: AtomicU32 = AtomicU32::new(0);
 static DELAY: AtomicU32 = AtomicU32::new(DEFAULT_RELEASE_DELAY);
 /// When the key last came up, in milliseconds since [`START`].
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// Ticks whenever the mode or the key changes, for a call that waits on it.
 static CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
+/// Monotonic PTT edge events `(seq, down)` for playing activation/deactivation tones off the hook thread.
+static PTT_EDGES: LazyLock<watch::Sender<(u64, bool)>> =
+    LazyLock::new(|| watch::channel((0, false)).0);
+static PTT_EDGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Chooses push-to-talk, or voice activation, for every call; a call going on
 /// switches at once.
@@ -53,6 +59,42 @@ fn release_delay() -> Duration {
     Duration::from_millis(DELAY.load(Ordering::Relaxed).into())
 }
 
+/// Enables or disables push-to-talk activate/deactivate sounds.
+pub fn set_sounds(on: bool) {
+    SOUNDS.store(on, Ordering::Relaxed);
+}
+
+/// Whether push-to-talk activate/deactivate sounds are enabled.
+pub fn sounds_enabled() -> bool {
+    SOUNDS.load(Ordering::Relaxed)
+}
+
+/// Subscribes to push-to-talk press/release edge notifications `(seq, down)`.
+pub fn subscribe_ptt_edges() -> watch::Receiver<(u64, bool)> {
+    PTT_EDGES.subscribe()
+}
+
+/// Sets attenuation percentage (`0..=100`): how much to duck streams and
+/// soundboard audio while someone in the voice call is speaking.
+pub fn set_attenuation(percent: u32) {
+    ATTENUATION.store(percent.min(100), Ordering::Relaxed);
+}
+
+/// Current attenuation percentage (`0..=100`).
+pub fn attenuation() -> u32 {
+    ATTENUATION.load(Ordering::Relaxed)
+}
+
+/// Multiplicative gain (`0.0..=1.0`) applied to streams / soundboard while
+/// `speaking` is true.
+pub fn attenuation_gain(speaking: bool) -> f32 {
+    if !speaking {
+        return 1.0;
+    }
+    let pct = ATTENUATION.load(Ordering::Relaxed).min(100);
+    1.0 - (pct as f32 / 100.0)
+}
+
 /// The key went down or came up. Repeats change nothing.
 pub fn hold(held: bool) {
     if HELD.swap(held, Ordering::Relaxed) == held {
@@ -60,6 +102,10 @@ pub fn hold(held: bool) {
     }
     if !held {
         RELEASED.store(START.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+    if on() && sounds_enabled() {
+        let seq = PTT_EDGE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        PTT_EDGES.send_replace((seq, held));
     }
     CHANGES.send_replace(());
 }

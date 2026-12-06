@@ -32,16 +32,16 @@ use crate::{
 };
 
 /// How often a viewer may ask for a keyframe during hard recovery (`PLI + FIR`).
-const KEYFRAME_REQUESTS: Duration = Duration::from_millis(250);
+const KEYFRAME_REQUESTS: Duration = Duration::from_millis(200);
 /// Cooldown for soft `PLI`-only recovery during live playback after ordinary loss.
-const SOFT_PLI_COOLDOWN: Duration = Duration::from_millis(350);
-/// Maximum UDP packets drained per `select!` iteration to absorb keyframe bursts
+const SOFT_PLI_COOLDOWN: Duration = Duration::from_millis(250);
+/// Maximum UDP packets drained per `select!` iteration to absorb large keyframe bursts
 /// without starving WebSocket / heartbeat / timer arms.
-const MAX_UDP_BURST_PACKETS: usize = 128;
+const MAX_UDP_BURST_PACKETS: usize = 256;
 /// Pixel budget advertised in Go Live `op 15` (`pixelCounts`), keeping Discord's
-/// SFU on the highest simulcast layer (at least 1080p, capped at 1440p).
+/// SFU on the highest simulcast layer (at least 1080p, up to 4K).
 const STREAM_MIN_PIXEL_COUNT: u32 = 1920 * 1080;
-const STREAM_MAX_PIXEL_COUNT: u32 = 2560 * 1440;
+const STREAM_MAX_PIXEL_COUNT: u32 = 3840 * 2160;
 /// How often to gently re-request `preferred_video` while temporarily on a lower
 /// simulcast layer with low packet loss.
 const SIMULCAST_UPGRADE_POLL: Duration = Duration::from_secs(3);
@@ -64,7 +64,7 @@ const SEND_QUEUE_CAPACITY: usize = 16;
 /// Maximum paced RTP packets buffered across frames while sending a large keyframe.
 const MAX_PENDING_PACKETS: usize = 384;
 /// Decrypted frames buffered between network receiver and video decoder.
-const RECEIVE_QUEUE_CAPACITY: usize = 64;
+const RECEIVE_QUEUE_CAPACITY: usize = 96;
 /// How often a streamer sends an RTCP sender report.
 const SENDER_REPORTS: Duration = Duration::from_secs(1);
 /// How often a streamer sends an RTCP keepalive even when the shared screen is static.
@@ -171,6 +171,7 @@ pub struct ReceivedFrame {
     pub codec: Codec,
     pub data: Vec<u8>,
     pub keyframe: bool,
+    pub timestamp: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1310,15 +1311,25 @@ struct Video {
 }
 
 impl Video {
-    fn push_ordered(&mut self, codec: Codec, packet: &rtp::Packet<'_>) -> (rtp::Pushed, bool) {
+    fn push_ordered(
+        &mut self,
+        codec: Codec,
+        packet: &rtp::Packet<'_>,
+        continue_playback: bool,
+    ) -> (rtp::Pushed, bool) {
         let changed = self.assembler.codec() != codec;
         if changed {
             self.assembler = Assembler::new(codec);
             self.keyframe_queued = false;
         }
-        // Always gate broken reference chains behind a clean keyframe so packet
-        // loss or encoder restarts never push damaged P-frames into the decoder.
-        (self.assembler.push_for_decryption(packet, false), changed)
+        // During live playback, drop only the damaged frame and offer subsequent
+        // intact frames to the decoder while soft PLI fetches a clean keyframe,
+        // avoiding ~0.3 s hard freezes on brief single-packet losses.
+        (
+            self.assembler
+                .push_for_decryption(packet, continue_playback && !changed),
+            changed,
+        )
     }
 
     fn require_keyframe(&mut self) {
@@ -2018,7 +2029,8 @@ async fn receive_stream_once(
             if Some(ssrc) != streamer.video {
                 continue;
             }
-            let (ready, skipped) = if decoded_picture && video.keyframe_queued {
+            let continue_playback = decoded_picture && video.keyframe_queued;
+            let (ready, skipped) = if continue_playback {
                 video.reorder.ready_for_playback(now)
             } else {
                 video.reorder.ready(now)
@@ -2028,12 +2040,22 @@ async fn receive_stream_once(
                 shared
                     .transport_errors
                     .fetch_add(skipped, Ordering::Relaxed);
+                tracing::info!(
+                    target: "yapfast_stream",
+                    skipped,
+                    continue_playback,
+                    recovered = received.recovered,
+                    late = received.late,
+                    codec = ?streamer.codec,
+                    "stream reorder gave up on missing packets"
+                );
             }
             for held in ready {
                 let Some(codec) = streamer.codec(&held.packet()) else {
                     continue;
                 };
-                let (pushed, changed) = video.push_ordered(codec, &held.packet());
+                let continue_now = decoded_picture && video.keyframe_queued;
+                let (pushed, changed) = video.push_ordered(codec, &held.packet(), continue_now);
                 recovering |= changed || pushed.lost;
                 hard_keyframe |= changed || (pushed.lost && video.assembler.is_waiting());
                 let Some(frame) = pushed.frame else { continue };
@@ -2067,7 +2089,7 @@ async fn receive_stream_once(
                     codec == Codec::Av1 && (recovering || !video.keyframe_queued);
                 let keyframe =
                     frame.keyframe || checking_av1_keyframe && rtp::av1_recovery_keyframe(&data);
-                if checking_av1_keyframe && !keyframe {
+                if checking_av1_keyframe && !continue_now && !keyframe {
                     received.av1_waiting += 1;
                     continue;
                 }
@@ -2075,6 +2097,7 @@ async fn receive_stream_once(
                     codec,
                     data,
                     keyframe,
+                    timestamp: frame.timestamp,
                 };
                 match frames.try_send(frame) {
                     Ok(()) => {
@@ -2091,6 +2114,12 @@ async fn receive_stream_once(
                     Err(channel::TrySendError::Full(_)) => {
                         received.behind += 1;
                         shared.transport_errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::info!(
+                            target: "yapfast_stream",
+                            behind = received.behind,
+                            codec = ?codec,
+                            "stream receive queue full; requesting recovery keyframe"
+                        );
                         video.require_keyframe();
                         recovering = true;
                         hard_keyframe = true;
@@ -2133,6 +2162,15 @@ async fn receive_stream_once(
         {
             asked = Instant::now();
             received.keyframe_requests += 1;
+            tracing::info!(
+                target: "yapfast_stream",
+                kind = ?request_kind,
+                waiting = incoming.get(&media).is_some_and(|v| v.assembler.is_waiting()),
+                lost = received.given_up,
+                requests = received.keyframe_requests,
+                codec = ?streamer.codec,
+                "sent stream keyframe request"
+            );
             send_keyframe_request(&mut connection, shared, media, request_kind).await?;
         }
         if stalled_video.is_some_and(|(started, latest)| {
@@ -2300,7 +2338,7 @@ mod tests {
                 .map(|held| {
                     let packet = held.packet();
                     let codec = streamer.codec(&packet).unwrap();
-                    let (pushed, _) = video.push_ordered(codec, &packet);
+                    let (pushed, _) = video.push_ordered(codec, &packet, false);
                     (codec, pushed.frame.expect("ordered frame").keyframe)
                 })
                 .collect::<Vec<_>>()
@@ -2472,16 +2510,16 @@ mod tests {
     }
 
     #[test]
-    fn video_gates_broken_pframes_after_loss_or_dave_failure_until_idr() {
+    fn video_continues_live_playback_after_loss_and_gates_on_require_keyframe() {
         let mut video = Video {
             reorder: rtp::Reorder::default(),
-            assembler: Assembler::new(Codec::H264),
+            assembler: Assembler::new(Codec::H265),
             keyframe_queued: false,
             reported: (0, 0),
         };
         fn pkt(sequence: u16, timestamp: u32, marker: bool, payload: &[u8]) -> rtp::Packet<'_> {
             rtp::Packet {
-                payload_type: Codec::H264.payload_types().0,
+                payload_type: Codec::H265.payload_types().0,
                 marker,
                 sequence,
                 timestamp,
@@ -2489,37 +2527,46 @@ mod tests {
                 payload,
             }
         }
+        let idr = [19u8 << 1, 1, 0x80, 0xaa];
+        let p_first_slice = [1u8 << 1, 1, 0x80, 0xbb];
+        let p_cont_fu = [49u8 << 1, 1, 0x40 | 1, 0x00, 0xcc];
 
         // Initial clean IDR establishes playback.
-        let (first, _) = video.push_ordered(Codec::H264, &pkt(1, 90, true, &[0x65, 1]));
+        let (first, _) = video.push_ordered(Codec::H265, &pkt(1, 90, true, &idr), false);
         assert!(first.frame.is_some_and(|f| f.keyframe));
         video.keyframe_queued = true;
 
-        // Packet loss (seq 2 missing): P-frame on seq 3 must NOT pass to the decoder,
-        // and assembler must stay waiting for a clean keyframe.
-        let (lost_p, _) = video.push_ordered(Codec::H264, &pkt(3, 180, true, &[0x41, 2]));
-        assert!(lost_p.frame.is_none() && lost_p.lost);
-        assert!(video.assembler.is_waiting());
-
-        // Subsequent P-frame (even with no new gap) stays gated while waiting for IDR.
-        let (next_p, _) = video.push_ordered(Codec::H264, &pkt(4, 270, true, &[0x41, 3]));
-        assert!(next_p.frame.is_none() && next_p.lost);
-        assert!(video.assembler.is_waiting());
-
-        // Clean IDR immediately unlocks playback.
-        let (idr, _) = video.push_ordered(Codec::H264, &pkt(5, 360, true, &[0x65, 4]));
-        assert!(idr.frame.is_some_and(|f| f.keyframe));
+        // During live playback, a damaged mid-frame packet (gap + FU continuation without S=1)
+        // is dropped with `lost = true` (triggering soft PLI), yet does NOT gate subsequent
+        // intact frames behind `waiting = true`.
+        let (damaged, _) = video.push_ordered(Codec::H265, &pkt(3, 180, true, &p_cont_fu), true);
+        assert!(damaged.frame.is_none() && damaged.lost);
         assert!(!video.assembler.is_waiting());
-        video.keyframe_queued = true;
 
-        // Explicit require_keyframe (e.g. DAVE decrypt failure or queue overflow on H264)
-        // must also gate P-frames until the next IDR arrives.
+        // Very next intact P-frame flows immediately without ~0.3 s IDR freeze.
+        let (next_p, _) = video.push_ordered(Codec::H265, &pkt(4, 270, true, &p_first_slice), true);
+        assert!(next_p.frame.is_some_and(|f| !f.keyframe));
+        assert!(!video.assembler.is_waiting());
+
+        // A single lost packet between two complete frames (e.g. lost padding probe or dropped
+        // single-packet non-ref frame) lets the next intact first-slice P-frame pass directly
+        // while still signaling `lost = true` for soft PLI.
+        let (clean_after_gap, _) =
+            video.push_ordered(Codec::H265, &pkt(6, 360, true, &p_first_slice), true);
+        assert!(clean_after_gap.lost);
+        assert!(clean_after_gap.frame.is_some_and(|f| !f.keyframe));
+
+        // Explicit require_keyframe (e.g. DAVE decrypt failure, SSRC switch, or decoder reset)
+        // gates P-frames until a fresh IDR arrives.
         video.require_keyframe();
         assert!(!video.keyframe_queued);
-        let (gated_p, _) = video.push_ordered(Codec::H264, &pkt(6, 450, true, &[0x41, 5]));
+        let (gated_p, _) =
+            video.push_ordered(Codec::H265, &pkt(7, 450, true, &p_first_slice), false);
         assert!(gated_p.frame.is_none() && gated_p.lost);
-        let (idr2, _) = video.push_ordered(Codec::H264, &pkt(7, 540, true, &[0x65, 6]));
+        assert!(video.assembler.is_waiting());
+        let (idr2, _) = video.push_ordered(Codec::H265, &pkt(8, 540, true, &idr), false);
         assert!(idr2.frame.is_some_and(|f| f.keyframe));
+        assert!(!video.assembler.is_waiting());
     }
 
     #[test]

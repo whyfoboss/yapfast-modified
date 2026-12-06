@@ -1,6 +1,6 @@
 import { ClientStyle } from "yapfast/style.slint";
 import { ListView, ScrollView } from "scrollview.slint";
-import { Theme, Tip, ReactionHover, Middle, Label, Twemoji, Popup, Looks, ThemeStyle, AnimConfig, MenuSurface, I18n } from "theme.slint";
+import { Theme, Tip, ReactionHover, Middle, Label, Twemoji, Popup, Looks, ThemeStyle, AnimConfig, MenuSurface, I18n, StreamerMode } from "theme.slint";
 import { ActionButton, IconButton, Avatar, Picture, PictureViewport, PictureStore, EmojiAnimations, Skeleton, SpoilerCover, MenuItem, TextField, ContextMenu, MenuRow, StyledName, NameStyleRow, ServerTagChip, VolumeSlider, Motion } from "controls.slint";
 import { FavoriteStar, GifFavorites } from "gifs.slint";
 import { CommandChoice } from "app_commands.slint";
@@ -761,6 +761,142 @@ export struct GameInviteCard {
     tint: color,
 }
 
+/// An inline Discord server invite card rendered beneath a message containing a `discord.gg/...` link.
+export struct ServerInviteCard {
+    code: string,
+    name: string,
+    channel: string,
+    icon-url: string,
+    initial: string,
+    tint: color,
+    online: int,
+    members: int,
+    joined: bool,
+    loading: bool,
+    invalid: bool,
+}
+
+export global InviteCards {
+    callback join(string);
+}
+
+component ServerInviteView inherits HorizontalLayout {
+    in property <ServerInviteCard> invite;
+    property <string> icon-url: root.invite.icon-url;
+    property <image> icon-pic: self.icon-url != "" ? PictureStore.picture(self.icon-url, PictureStore.revision) : @image-url("");
+    init => {
+        if self.icon-url != "" && self.icon-pic.width == 0 { PictureStore.request(self.icon-url); }
+    }
+    changed icon-url => {
+        if self.icon-url != "" && self.icon-pic.width == 0 { PictureStore.request(self.icon-url); }
+    }
+    padding-top: 4px;
+    Rectangle {
+        max-width: 432px;
+        horizontal-stretch: 100;
+        border-radius: min(10px, ThemeStyle.card-radius);
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.raised;
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            Text {
+                text: root.invite.invalid
+                    ? I18n.t("INVALID INVITE", "НЕДЕЙСТВИТЕЛЬНОЕ ПРИГЛАШЕНИЕ")
+                    : I18n.t("YOU'VE BEEN INVITED TO JOIN A SERVER", "ПРИГЛАШЕНИЕ НА СЕРВЕР");
+                color: Theme.muted;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 0.4px;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Middle {
+                    Rectangle {
+                        width: 46px;
+                        height: 46px;
+                        border-radius: 12px;
+                        clip: true;
+                        background: root.invite.invalid ? Theme.sunken : root.invite.tint;
+                        if root.icon-pic.width > 0: Image {
+                            width: parent.width;
+                            height: parent.height;
+                            source: root.icon-pic;
+                            image-fit: cover;
+                        }
+                        if root.icon-pic.width == 0: Text {
+                            text: root.invite.invalid ? "!" : root.invite.initial;
+                            color: root.invite.invalid ? Theme.muted : #ffffff;
+                            font-size: 18px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 3px;
+                    Text {
+                        text: root.invite.loading
+                            ? I18n.t("Loading invite...", "Загрузка приглашения...")
+                            : root.invite.invalid
+                                ? I18n.t("Invite Invalid", "Приглашение недействительно")
+                                : StreamerMode.active
+                                    ? I18n.t("Server Invite (hidden)", "Приглашение (скрыто)")
+                                    : root.invite.name;
+                        color: Theme.text;
+                        font-size: 15px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    if !root.invite.loading && !root.invite.invalid: HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        if root.invite.online > 0: HorizontalLayout {
+                            spacing: 5px;
+                            Middle { Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.live; } }
+                            Text {
+                                text: root.invite.online + I18n.t(" Online", " в сети");
+                                color: Theme.muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.invite.members > 0: HorizontalLayout {
+                            spacing: 5px;
+                            Middle { Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.faint; } }
+                            Text {
+                                text: root.invite.members + I18n.t(" Members", " участн.");
+                                color: Theme.muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    if root.invite.invalid: Text {
+                        text: I18n.t("This invite may be expired or you might not have permission to join.", "Срок действия истёк или нет доступа.");
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+                if !root.invite.loading && !root.invite.invalid: Middle {
+                    ActionButton {
+                        text: root.invite.joined ? I18n.t("Joined", "Открыть") : I18n.t("Join", "Вступить");
+                        primary: !root.invite.joined;
+                        small: true;
+                        clicked => { InviteCards.join(root.invite.code); }
+                    }
+                }
+            }
+        }
+    }
+}
+
 component GameInviteView inherits HorizontalLayout {
     in property <GameInviteCard> invite;
     property <string> icon-url: root.invite.icon-url;
@@ -947,6 +1083,10 @@ export struct MessageRow {
     poll: PollCard, has-poll: bool,
     /// A Discord game or activity invite card.
     game-invite: GameInviteCard, has-game-invite: bool,
+    /// Inline Discord server invite cards resolved from `discord.gg/...` links in the message.
+    server-invites: [ServerInviteCard],
+    /// Whether this message is saved in local bookmarks.
+    bookmarked: bool,
     /// An app's answer only this account sees, with "Only you can see this ·
     /// Dismiss message" under it.
     ephemeral: bool,
@@ -1547,6 +1687,8 @@ export component MessageMenu inherits Rectangle {
     callback report-message(string);
     callback copy-text(string);
     callback pin-message(string);
+    callback mark-unread(string);
+    callback toggle-bookmark(string);
     callback request-delete(string);
     callback cancel-send(string);
     /// Asks to make sure before closing this account's poll.
@@ -1703,6 +1845,17 @@ export component MessageMenu inherits Rectangle {
             build: root.enter-amount; build-position: (self.absolute-position.y - menu-content.absolute-position.y) / max(1px, menu-content.height - self.height); build-above: root.opens-above;
             text: I18n.t("Open Link", "Открыть ссылку"); icon: @image-url("icons/external-link.svg");
             clicked => { root.open-link(root.link); }
+        }
+        if !root.menu-message.deleted && root.menu-message.item.starts-with("d:") && root.menu-message.delivery == "" && !root.menu-message.ephemeral: MenuItem {
+            build: root.enter-amount; build-position: (self.absolute-position.y - menu-content.absolute-position.y) / max(1px, menu-content.height - self.height); build-above: root.opens-above;
+            text: I18n.t("Mark as Unread", "Отметить непрочитанным"); icon: @image-url("icons/inbox.svg");
+            clicked => { root.mark-unread(root.menu-message.item); }
+        }
+        if !root.menu-message.deleted && root.menu-message.delivery == "" && !root.menu-message.ephemeral: MenuItem {
+            build: root.enter-amount; build-position: (self.absolute-position.y - menu-content.absolute-position.y) / max(1px, menu-content.height - self.height); build-above: root.opens-above;
+            text: root.menu-message.bookmarked ? I18n.t("Remove Bookmark", "Убрать из закладок") : I18n.t("Save to Bookmarks", "В закладки");
+            icon: root.menu-message.bookmarked ? @image-url("icons/star-filled.svg") : @image-url("icons/star.svg");
+            clicked => { root.toggle-bookmark(root.menu-message.item); }
         }
         if !root.menu-message.deleted && ((root.menu-message.can-delete && root.composer-enabled) || root.menu-message.can-report): Rectangle { height: 1px; background: Theme.line; opacity: Popup.chunk-opacity(Popup.menu-phase(root.enter-amount, (self.absolute-position.y - menu-content.absolute-position.y) / max(1px, menu-content.height - self.height), root.opens-above, 0)); }
         if !root.menu-message.deleted && root.menu-message.can-delete && root.composer-enabled: MenuItem {
@@ -3235,6 +3388,7 @@ export component MessageContent inherits VerticalLayout {
             }
             if message.has-poll: PollView { poll: message.poll; item: message.item; emoji-font: root.emoji-font; }
             if message.has-game-invite: GameInviteView { invite: message.game-invite; }
+            for invite in message.server-invites: ServerInviteView { invite: invite; }
             for embed in message.embeds: EmbedView {
                 animation-viewport: root.animation-viewport;
                 embed: embed; item: message.item;

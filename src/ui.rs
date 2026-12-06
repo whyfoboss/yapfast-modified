@@ -60,9 +60,11 @@ mod messages;
 #[cfg(windows)]
 mod move_loop;
 mod name_style;
+mod overlay;
 mod pictures;
 mod placement;
 mod polls;
+mod popout;
 mod profile;
 mod refresh;
 mod search;
@@ -88,6 +90,17 @@ use profile::*;
 use refresh::{AccountCardShown, Reach, SidebarShown, SwitcherShown};
 use tiles::{Focus, Pip, Stage, Tiles};
 use yapfast_ui::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowKind {
+    Main,
+    Popout,
+    Overlay,
+}
+
+thread_local! {
+    pub(super) static NEXT_WINDOW_KIND: Cell<WindowKind> = const { Cell::new(WindowKind::Main) };
+}
 
 /// How the desktop window ended.
 pub enum Exit {
@@ -279,8 +292,17 @@ pub fn run(
         ),
     };
     selector
-        .with_winit_window_attributes_hook(|attributes| {
-            crate::instance::attributes(title_bar::attributes(crate::icon::attributes(attributes)))
+        .with_winit_window_attributes_hook(|attributes| match NEXT_WINDOW_KIND.get() {
+            WindowKind::Main => crate::instance::attributes(title_bar::attributes(
+                crate::icon::attributes(attributes),
+            )),
+            WindowKind::Popout => crate::icon::attributes(attributes)
+                .with_decorations(true)
+                .with_resizable(true),
+            WindowKind::Overlay => attributes
+                .with_transparent(true)
+                .with_decorations(false)
+                .with_resizable(false),
         })
         .select()
         .context("could not select the Slint desktop backend")?;
@@ -340,6 +362,7 @@ pub fn run(
     watch_window(&window, &adapter);
     adapter.borrow_mut().watch_away();
     adapter.borrow_mut().watch_keybinds(&window);
+    adapter.borrow_mut().start_background_watchers(&window);
     adapter.borrow().show_protocol(&window);
     if !preview && adapter.borrow().layout.auto_update {
         let weak_ctrl = adapter.clone();
@@ -406,6 +429,7 @@ pub fn run(
     }
     placement::flush(&adapter);
     // The icon goes before Yapfast does, not when Windows next looks at it.
+    adapter.overlay.hide();
     adapter.tray = None;
     adapter.stop_backend();
     // A window made late, as from the tray after starting in it, failed on the GPU.
@@ -967,6 +991,8 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                 }
                 if let WindowEvent::Focused(focused) = event {
                     FOCUSED.set(*focused);
+                    #[cfg(feature = "discord")]
+                    yapfast_core::yapfast_discord::game_detection::trigger_scan();
                     if *focused {
                         visibility::set_occluded_hint(false);
                     }
@@ -1990,6 +2016,17 @@ pub(super) struct LocalFolder {
     pub servers: Vec<String>,
 }
 
+/// One locally saved message bookmark persisted in `Layout`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct SavedBookmark {
+    pub(super) id: String,
+    pub(super) room: String,
+    pub(super) room_name: String,
+    pub(super) author: String,
+    pub(super) body: String,
+    pub(super) time: String,
+}
+
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Layout {
@@ -2059,8 +2096,12 @@ struct Layout {
     #[serde(default)]
     hide_voice_activity: bool,
     /// Server usernames take their highest role's colour (including enhanced
-    /// role gradients); on unless turned off.
+    /// role gradients); on unless turned off. Kept in sync with
+    /// [`Self::role_color_settings`] for backwards compatibility.
     role_colors: Option<bool>,
+    /// Granular per-surface toggles for the `Role colours everywhere` plugin.
+    #[serde(default)]
+    role_color_settings: Option<RoleColorSettings>,
     /// Retain deleted messages and previous versions of edited messages in memory.
     message_logger: bool,
     /// A call from someone's menu starts without asking first.
@@ -2150,6 +2191,30 @@ struct Layout {
     input_mode: InputMode,
     push_to_talk_key: Option<crate::keybinds::Shortcut>,
     push_to_talk_release_delay: Option<u32>,
+    /// Play subtle tones on Push-to-Talk press/release (default true).
+    #[serde(default)]
+    ptt_sounds: Option<bool>,
+    /// Attenuation percentage (0..=100) ducking Go Live & soundboard audio while someone speaks.
+    #[serde(default)]
+    voice_attenuation: u32,
+    /// Borderless in-game voice overlay (explicitly disabled by default).
+    #[serde(default)]
+    voice_overlay_enabled: bool,
+    /// Overlay corner: 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right.
+    #[serde(default)]
+    voice_overlay_corner: u8,
+    /// Show only actively speaking participants in the voice overlay.
+    #[serde(default)]
+    voice_overlay_speaking_only: bool,
+    /// Manual Streamer Mode toggle.
+    #[serde(default)]
+    streamer_mode: bool,
+    /// Automatically enable Streamer Mode when OBS/Streamlabs/XSplit or Go Live is active.
+    #[serde(default)]
+    streamer_mode_auto_obs: bool,
+    /// Locally saved message bookmarks shown in Inbox -> Saved.
+    #[serde(default)]
+    bookmarks: Vec<SavedBookmark>,
     /// The Keybinds page's keybinds, in its order.
     keybinds: Vec<crate::keybinds::Binding>,
     /// How loud every call sends the microphone and plays, as sliders'
@@ -2218,6 +2283,10 @@ struct Layout {
     /// Show the local Go Live preview at full stream resolution and frame rate.
     #[serde(default)]
     enhanced_live_preview: bool,
+    /// One-time migration marker upgrading legacy `enhanced_live_preview: false`
+    /// configs to full native stream preview quality by default.
+    #[serde(default)]
+    live_preview_native_migrated: bool,
     /// Privacy: suppress capturing and uploading outgoing Go Live stream previews.
     #[serde(default)]
     hide_stream_preview: bool,
@@ -2282,6 +2351,118 @@ struct Layout {
     system_title_bar: Option<bool>,
     /// Where the window was when Yapfast last ran, and how big.
     window: Option<placement::Placement>,
+}
+
+/// Granular per-surface toggles for `Role colours everywhere`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct RoleColorSettings {
+    pub enabled: bool,
+    pub settings_expanded: bool,
+    pub messages: bool,
+    pub replies: bool,
+    pub mentions: bool,
+    pub mention_suggestions: bool,
+    pub member_list: bool,
+    pub activity_panel: bool,
+    pub voice_sidebar: bool,
+    pub voice_call: bool,
+    pub voice_stage: bool,
+    pub profiles: bool,
+    pub search_pins_peek: bool,
+    pub threads_forums: bool,
+    pub typing: bool,
+    pub gradients: bool,
+}
+
+impl Default for RoleColorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            settings_expanded: false,
+            messages: true,
+            replies: true,
+            mentions: true,
+            mention_suggestions: true,
+            member_list: true,
+            activity_panel: true,
+            voice_sidebar: true,
+            voice_call: true,
+            voice_stage: true,
+            profiles: true,
+            search_pins_peek: true,
+            threads_forums: true,
+            typing: true,
+            gradients: true,
+        }
+    }
+}
+
+impl RoleColorSettings {
+    fn messages(self) -> bool {
+        self.enabled && self.messages
+    }
+
+    fn replies(self) -> bool {
+        self.enabled && self.replies
+    }
+
+    fn mentions(self) -> bool {
+        self.enabled && self.mentions
+    }
+
+    fn mention_suggestions(self) -> bool {
+        self.enabled && self.mention_suggestions
+    }
+
+    fn member_list(self) -> bool {
+        self.enabled && self.member_list
+    }
+
+    fn activity_panel(self) -> bool {
+        self.enabled && self.activity_panel
+    }
+
+    fn voice_sidebar(self) -> bool {
+        self.enabled && self.voice_sidebar
+    }
+
+    fn voice_call(self) -> bool {
+        self.enabled && self.voice_call
+    }
+
+    fn voice_stage(self) -> bool {
+        self.enabled && self.voice_stage
+    }
+
+    fn profiles(self) -> bool {
+        self.enabled && self.profiles
+    }
+
+    fn search_pins_peek(self) -> bool {
+        self.enabled && self.search_pins_peek
+    }
+
+    fn threads_forums(self) -> bool {
+        self.enabled && self.threads_forums
+    }
+
+    fn typing(self) -> bool {
+        self.enabled && self.typing
+    }
+
+    fn gradients(self) -> bool {
+        self.enabled && self.gradients
+    }
+
+    fn message_zones(self) -> messages::MessageRoleColors {
+        messages::MessageRoleColors {
+            messages: self.messages(),
+            replies: self.replies(),
+            mentions: self.mentions(),
+            gradients: self.gradients(),
+        }
+    }
 }
 
 /// Sub-settings for Better Animations and the opt-in High-FPS toggle.
@@ -2546,12 +2727,70 @@ fn chosen<T: Copy>(choices: &[T], index: i32) -> T {
 }
 
 impl Layout {
+    fn role_colors(&self) -> RoleColorSettings {
+        self.role_color_settings
+            .unwrap_or_else(|| RoleColorSettings {
+                enabled: self.role_colors.unwrap_or(true),
+                ..RoleColorSettings::default()
+            })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn role_colors_everywhere(&self) -> bool {
-        self.role_colors.unwrap_or(true)
+        self.role_colors().enabled
     }
 
     fn set_role_colors_everywhere(&mut self, on: bool) {
+        let mut settings = self.role_colors();
+        settings.enabled = on;
         self.role_colors = Some(on);
+        self.role_color_settings = Some(settings);
+    }
+
+    fn apply_role_colors(&self, window: &YapfastWindow) {
+        let settings = self.role_colors();
+        window.set_role_colors_everywhere(settings.enabled);
+        let config = window.global::<RoleColorConfig>();
+        config.set_settings_expanded(settings.settings_expanded);
+        config.set_messages(settings.messages);
+        config.set_replies(settings.replies);
+        config.set_mentions(settings.mentions);
+        config.set_mention_suggestions(settings.mention_suggestions);
+        config.set_member_list(settings.member_list);
+        config.set_activity_panel(settings.activity_panel);
+        config.set_voice_sidebar(settings.voice_sidebar);
+        config.set_voice_call(settings.voice_call);
+        config.set_voice_stage(settings.voice_stage);
+        config.set_profiles(settings.profiles);
+        config.set_search_pins_peek(settings.search_pins_peek);
+        config.set_threads_forums(settings.threads_forums);
+        config.set_typing(settings.typing);
+        config.set_gradients(settings.gradients);
+    }
+
+    fn read_role_colors(&mut self, window: &YapfastWindow) {
+        let config = window.global::<RoleColorConfig>();
+        let enabled = window.get_role_colors_everywhere();
+        let settings = RoleColorSettings {
+            enabled,
+            settings_expanded: config.get_settings_expanded(),
+            messages: config.get_messages(),
+            replies: config.get_replies(),
+            mentions: config.get_mentions(),
+            mention_suggestions: config.get_mention_suggestions(),
+            member_list: config.get_member_list(),
+            activity_panel: config.get_activity_panel(),
+            voice_sidebar: config.get_voice_sidebar(),
+            voice_call: config.get_voice_call(),
+            voice_stage: config.get_voice_stage(),
+            profiles: config.get_profiles(),
+            search_pins_peek: config.get_search_pins_peek(),
+            threads_forums: config.get_threads_forums(),
+            typing: config.get_typing(),
+            gradients: config.get_gradients(),
+        };
+        self.role_colors = Some(enabled);
+        self.role_color_settings = Some(settings);
     }
 
     /// Hands the date format to what formats times.
@@ -2680,6 +2919,18 @@ impl Layout {
                 theme::migrated_ui_theme(layout.theme.as_deref(), &layout.custom_themes);
         }
         layout.anim.migrate();
+        if let Some(settings) = layout.role_color_settings {
+            layout.role_colors = Some(settings.enabled);
+        } else {
+            layout.role_color_settings = Some(RoleColorSettings {
+                enabled: layout.role_colors.unwrap_or(true),
+                ..RoleColorSettings::default()
+            });
+        }
+        if !layout.live_preview_native_migrated {
+            layout.enhanced_live_preview = true;
+            layout.live_preview_native_migrated = true;
+        }
         layout
     }
 
@@ -3069,7 +3320,7 @@ impl Layout {
         window.set_show_idle(self.show_idle.unwrap_or(true));
         window.set_hide_blocked(self.hide_blocked);
         window.set_hide_voice_activity(self.hide_voice_activity);
-        window.set_role_colors_everywhere(self.role_colors_everywhere());
+        self.apply_role_colors(window);
         window.set_message_logger(self.message_logger);
         window.set_skip_call_prompt(self.skip_call_prompt);
         window.set_activity_cards_hidden(self.activity_cards_hidden);
@@ -3142,6 +3393,20 @@ impl Layout {
         );
         window.set_talk_delay(self.release_delay() as i32);
         yapfast_core::push_to_talk::set_release_delay(self.release_delay());
+        let ptt_sounds = self.ptt_sounds.unwrap_or(true);
+        window.set_ptt_sounds(ptt_sounds);
+        yapfast_core::push_to_talk::set_sounds(ptt_sounds);
+        let attenuation = self.voice_attenuation.min(100);
+        window.set_voice_attenuation(attenuation as i32);
+        yapfast_core::push_to_talk::set_attenuation(attenuation);
+        window.set_voice_overlay_enabled(self.voice_overlay_enabled);
+        window.set_voice_overlay_corner(self.voice_overlay_corner.min(3) as i32);
+        window.set_voice_overlay_speaking_only(self.voice_overlay_speaking_only);
+        window.set_streamer_mode(self.streamer_mode);
+        window.set_streamer_mode_auto_obs(self.streamer_mode_auto_obs);
+        window
+            .global::<StreamerMode>()
+            .set_active(self.streamer_mode);
         window.set_microphone_volume(self.microphone_volume.unwrap_or(100).into());
         window.set_speaker_volume(self.speaker_volume.unwrap_or(100).into());
         play_call_volumes(window);
@@ -3248,7 +3513,7 @@ impl Layout {
             if let Some(notice) = &message.notice
                 && !message.blocked
             {
-                row.styled = notice_text(message, notice, &sent, self.role_colors_everywhere());
+                row.styled = notice_text(message, notice, &sent, self.role_colors().messages());
             }
             row.time_styled = slint::StyledText::from_plain_text(&sent);
             row.time = sent.into();
@@ -3321,6 +3586,10 @@ struct Models {
     roster_activity: Rc<VecModel<MemberActivityRow>>,
     /// What waits in the title bar's inbox, while it is open.
     inbox: Rc<VecModel<InboxRow>>,
+    inbox_bookmarks: Rc<VecModel<BookmarkRow>>,
+    forum_filter_tags: Rc<VecModel<PostTagChoice>>,
+    search_filter_chips: Rc<VecModel<SearchChip>>,
+    voice_record_bars: Rc<VecModel<f32>>,
     mentions: Rc<VecModel<MentionRow>>,
     new_dm_people: Rc<VecModel<ContactRow>>,
     /// The open DM's pinned messages, what its search found, and the
@@ -3420,6 +3689,10 @@ impl Models {
         window.set_roster(ModelRc::from(self.roster.clone()));
         window.set_roster_activity(ModelRc::from(self.roster_activity.clone()));
         window.set_inbox_rows(ModelRc::from(self.inbox.clone()));
+        window.set_inbox_bookmarks(ModelRc::from(self.inbox_bookmarks.clone()));
+        window.set_forum_filter_tags(ModelRc::from(self.forum_filter_tags.clone()));
+        window.set_search_filter_chips(ModelRc::from(self.search_filter_chips.clone()));
+        window.set_voice_record_bars(ModelRc::from(self.voice_record_bars.clone()));
         window.set_mentions(ModelRc::from(self.mentions.clone()));
         window.set_new_dm_people(ModelRc::from(self.new_dm_people.clone()));
         window.set_pins(ModelRc::from(self.pins.clone()));
@@ -3953,6 +4226,15 @@ struct Adapter {
     /// Populated lazily only when Appearance opens so startup cost stays near zero.
     fonts_loaded: bool,
     available_fonts: Vec<String>,
+    popout: popout::PopoutManager,
+    overlay: overlay::OverlayManager,
+    #[cfg(feature = "discord")]
+    voice_recorder: Option<yapfast_core::voice_recorder::VoiceRecorder>,
+    voice_record_timer: slint::Timer,
+    obs_running: bool,
+    ptt_edge_task: Option<slint::JoinHandle<()>>,
+    obs_task: Option<slint::JoinHandle<()>>,
+    invite_cards_sig: u64,
 }
 
 impl Adapter {
@@ -4350,6 +4632,15 @@ impl Adapter {
                 marketplace_query: String::new(),
                 fonts_loaded: false,
                 available_fonts: Vec::new(),
+                popout: popout::PopoutManager::default(),
+                overlay: overlay::OverlayManager::default(),
+                #[cfg(feature = "discord")]
+                voice_recorder: None,
+                voice_record_timer: slint::Timer::default(),
+                obs_running: false,
+                ptt_edge_task: None,
+                obs_task: None,
+                invite_cards_sig: 0,
             })
         }))
         .inspect(|adapter| {
@@ -4358,6 +4649,63 @@ impl Adapter {
             borrowed.refresh_marketplace_model(window);
             borrowed.sync_editor_base_options(window);
         })
+    }
+
+    pub(super) fn streamer_mode_active(&self) -> bool {
+        self.layout.streamer_mode
+            || (self.layout.streamer_mode_auto_obs
+                && (self.obs_running || self.app.state.voice.sharing.is_some()))
+    }
+
+    pub(super) fn sync_streamer_mode(&self, window: &YapfastWindow) {
+        window
+            .global::<StreamerMode>()
+            .set_active(self.streamer_mode_active());
+    }
+
+    fn start_background_watchers(&mut self, window: &YapfastWindow) {
+        // Play subtle Push-to-Talk press/release tones off the keybind hook thread.
+        let adapter = self.weak.clone();
+        let mut ptt_rx = yapfast_core::push_to_talk::subscribe_ptt_edges();
+        self.ptt_edge_task = slint::spawn_local(async move {
+            while ptt_rx.changed().await.is_ok() {
+                let (seq, held) = *ptt_rx.borrow_and_update();
+                if seq == 0 {
+                    continue;
+                }
+                if let Some(adapter) = adapter.upgrade()
+                    && let Ok(ad) = adapter.try_borrow()
+                    && yapfast_core::push_to_talk::sounds_enabled()
+                    && ad.app.state.voice.active()
+                    && !ad.app.state.voice.muted
+                    && !ad.app.state.voice.deafened
+                {
+                    ad.play(if held { Sound::PttOn } else { Sound::PttOff });
+                }
+            }
+        })
+        .ok();
+
+        #[cfg(feature = "discord")]
+        {
+            let adapter = self.weak.clone();
+            let weak_win = window.as_weak();
+            let mut obs_rx = yapfast_core::yapfast_discord::game_detection::subscribe_obs_running();
+            self.obs_running = *obs_rx.borrow();
+            self.sync_streamer_mode(window);
+            self.obs_task = slint::spawn_local(async move {
+                while obs_rx.changed().await.is_ok() {
+                    let running = *obs_rx.borrow_and_update();
+                    if let (Some(adapter), Some(win)) = (adapter.upgrade(), weak_win.upgrade())
+                        && let Ok(mut ad) = adapter.try_borrow_mut()
+                    {
+                        ad.obs_running = running;
+                        ad.sync_streamer_mode(&win);
+                    }
+                }
+            })
+            .ok();
+        }
     }
 
     /// Starts, changes or stops watching the keybinds as settings say, and
@@ -4760,6 +5108,9 @@ impl Adapter {
                     }
                 }
                 Effect::Notify(alert) => {
+                    if self.streamer_mode_active() {
+                        continue;
+                    }
                     // A message sounds unless it's in the conversation in front;
                     // a call rings instead.
                     let reading =
@@ -4837,6 +5188,9 @@ impl Adapter {
 
     /// Plays one of Yapfast's sounds as the person set them.
     fn sound(&self, sound: Sound) {
+        if self.streamer_mode_active() && matches!(sound, Sound::Message | Sound::Mention) {
+            return;
+        }
         if should_play_sound(&self.app.state.voice, sound) {
             self.play(sound);
         }
@@ -5610,7 +5964,7 @@ impl Adapter {
     fn apply(&mut self, event: Event) -> Reach {
         #[cfg(windows)]
         let previous_heap = self.media_heap_state();
-        let reach = Reach::of(&event);
+        let reach = Reach::of_for_state(&event, &self.app.state);
         let effects = self.app.apply(event);
         #[cfg(windows)]
         self.update_media_heap_release(previous_heap);

@@ -342,7 +342,9 @@ pub(super) fn start_check(
                         adapter.updater.notes = update.notes.as_str().into();
                         if notify_now {
                             adapter.updater.notified_version = Some(update.version.clone());
-                            if adapter.layout.notifications.unwrap_or(true) {
+                            if adapter.layout.notifications.unwrap_or(true)
+                                && !adapter.streamer_mode_active()
+                            {
                                 let title = super::i18n::tr(
                                     "Yapfast update available",
                                     "Доступно обновление Yapfast",

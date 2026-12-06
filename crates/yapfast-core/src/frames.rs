@@ -393,7 +393,7 @@ impl Frames {
     }
 
     #[cfg_attr(not(feature = "discord"), allow(dead_code))]
-    pub(crate) fn create_i420(width: u32, height: u32) -> Result<Self> {
+    pub fn create_i420(width: u32, height: u32) -> Result<Self> {
         Self::create_format(width, height, true)
     }
 
@@ -554,13 +554,28 @@ impl Frames {
         self.mapping.header().middle.load(Ordering::Acquire) & FRESH != 0
     }
 
+    /// Monotonic wake sequence incremented by [`Self::wake_waiter`].
+    pub fn wake_seq(&self) -> u64 {
+        self.wake_seq.load(Ordering::Acquire)
+    }
+
     /// Blocks up to `timeout` until a fresh frame arrives (or a waiter wakeup
     /// is signaled). Returns whether a fresh frame is currently waiting.
     pub fn wait_fresh(&self, timeout: std::time::Duration) -> bool {
+        let start_wake = self.wake_seq();
+        self.wait_fresh_since(start_wake, timeout)
+    }
+
+    /// Like [`Self::wait_fresh`], using a `start_wake` sequence captured before
+    /// the caller checked its flags and polled [`Self::take_stream`], preventing
+    /// lost wakeups if [`Self::wake_waiter`] fires right before sleeping.
+    pub fn wait_fresh_since(&self, start_wake: u64, timeout: std::time::Duration) -> bool {
         if self.has_fresh() {
             return true;
         }
-        let start_wake = self.wake_seq.load(Ordering::Acquire);
+        if self.wake_seq.load(Ordering::Acquire) != start_wake {
+            return false;
+        }
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
@@ -663,7 +678,7 @@ impl Writer {
     }
 
     #[cfg_attr(not(feature = "discord"), allow(dead_code))]
-    pub(crate) fn write_video(
+    pub fn write_video(
         &mut self,
         picture: I420<'_>,
         width: u32,
@@ -713,6 +728,11 @@ impl Writer {
             return flags.fetch_and(!PREVIEW_REFRESH, Ordering::Relaxed) & PREVIEW_HIDDEN == 0;
         }
         true
+    }
+
+    /// Whether the middle slot currently holds a fresh frame not yet consumed by the UI.
+    pub fn has_fresh(&self) -> bool {
+        self.mapping.header().middle.load(Ordering::Acquire) & FRESH != 0
     }
 
     /// Total number of fresh frames consumed by the reader side.
@@ -943,5 +963,24 @@ mod tests {
         assert!(waiter.join().unwrap());
         assert_eq!(frames.take(|_, _, p| p[0]), Some(9));
         assert_eq!(writer.taken_frames(), 2);
+    }
+
+    #[test]
+    fn wait_fresh_since_handles_pre_wait_wake_without_sleeping() {
+        let frames = std::sync::Arc::new(Frames::create(4, 2).unwrap());
+        let _writer = Writer::open(&frames.path().unwrap()).unwrap();
+        frames.unlink();
+
+        let seq = frames.wake_seq();
+        // Simulate update_target / wake_waiter firing before wait_fresh_since is entered.
+        frames.wake_waiter();
+        let started = std::time::Instant::now();
+        let has_fresh = frames.wait_fresh_since(seq, std::time::Duration::from_millis(500));
+        assert!(!has_fresh, "no frame was written, only a waiter wakeup");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "must not sleep full timeout on pre-wait wake ({:?})",
+            started.elapsed()
+        );
     }
 }

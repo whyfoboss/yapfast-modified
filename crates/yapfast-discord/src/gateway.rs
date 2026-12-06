@@ -290,6 +290,17 @@ impl Gateway {
         presence: Value,
         reconnects: &mut Reconnects,
     ) -> Result<(Self, Value)> {
+        Self::connect_with_versions(token, presence, HashMap::new(), reconnects).await
+    }
+
+    /// Connects and identifies with `presence` and cached `guild_versions` so
+    /// Discord can omit unchanged guild payloads from `READY`.
+    pub async fn connect_with_versions(
+        token: &str,
+        presence: Value,
+        guild_versions: HashMap<String, String>,
+        reconnects: &mut Reconnects,
+    ) -> Result<(Self, Value)> {
         let url = match client::test_server() {
             Some(server) => {
                 let server = server
@@ -300,13 +311,27 @@ impl Gateway {
             None => format!("{URL}{QUERY}"),
         };
         let limiter = Limiter::new(SEND_LIMIT, SEND_WINDOW);
-        Self::connect_to(&url, token, presence, reconnects, limiter).await
+        Self::connect_to_with_versions(&url, token, presence, guild_versions, reconnects, limiter)
+            .await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn connect_to(
         url: &str,
         token: &str,
+        presence: Value,
+        reconnects: &mut Reconnects,
+        limiter: Limiter,
+    ) -> Result<(Self, Value)> {
+        Self::connect_to_with_versions(url, token, presence, HashMap::new(), reconnects, limiter)
+            .await
+    }
+
+    async fn connect_to_with_versions(
+        url: &str,
+        token: &str,
         mut presence: Value,
+        guild_versions: HashMap<String, String>,
         reconnects: &mut Reconnects,
         limiter: Limiter,
     ) -> Result<(Self, Value)> {
@@ -345,7 +370,7 @@ impl Gateway {
             "properties": client::properties(),
             "presence": presence,
             "compress": false,
-            "client_state": {"guild_versions": {}},
+            "client_state": {"guild_versions": guild_versions},
         });
         connection.write(IDENTIFY, &identify).await?;
         connection.last_presence = identify.get("presence").cloned();
@@ -679,7 +704,7 @@ impl Limiter {
 
 /// Upper bound to wait for an in-flight RPC cover lookup so track text and its
 /// resolved `mp:external/...` cover ship together in one `OP 3` update.
-const ARTWORK_COALESCE: Duration = Duration::from_millis(800);
+const ARTWORK_COALESCE: Duration = Duration::from_millis(450);
 
 pub(crate) fn soundcloud_track(presence: &Value) -> Option<&Value> {
     presence["activities"]
@@ -1108,9 +1133,9 @@ impl Connection {
                         {
                             match used {
                                 0..=1 => Duration::ZERO,
-                                2 => Duration::from_millis(250),
-                                3 => Duration::from_millis(350),
-                                _ => Duration::from_millis(500),
+                                2 => Duration::from_millis(150),
+                                3 => Duration::from_millis(250),
+                                _ => Duration::from_millis(350),
                             }
                         } else {
                             Duration::ZERO
@@ -1467,7 +1492,7 @@ fn inflate(zlib: &mut flate2::Decompress, mut compressed: &[u8], out: &mut Vec<u
             if out.len() >= MAX_PAYLOAD {
                 bail!("Discord's gateway sent too much at once");
             }
-            out.reserve((compressed.len() * 4).clamp(16 << 10, MAX_PAYLOAD - out.len()));
+            out.reserve((compressed.len() * 6).clamp(32 << 10, MAX_PAYLOAD - out.len()));
         }
         let (read, written) = (zlib.total_in(), out.len());
         zlib.decompress_vec(compressed, out, flate2::FlushDecompress::Sync)

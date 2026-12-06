@@ -4,6 +4,7 @@
  * until the next call on the decoder. A unit's last OBU may give no size,
  * as DAVE leaves it; dav1d reads it to the end of the unit. */
 #include <errno.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -16,6 +17,8 @@ struct yapfast_av1 {
   Dav1dContext *context;
   Dav1dPicture picture;
   int holds;
+  unsigned char *conv;
+  size_t conv_size;
 };
 
 struct yapfast_picture {
@@ -33,6 +36,7 @@ void yapfast_av1_free(struct yapfast_av1 *decoder) {
   if (!decoder) return;
   if (decoder->holds) dav1d_picture_unref(&decoder->picture);
   dav1d_close(&decoder->context);
+  free(decoder->conv);
   free(decoder);
 }
 
@@ -65,6 +69,88 @@ void yapfast_av1_flush(struct yapfast_av1 *decoder) {
   dav1d_flush(decoder->context);
 }
 
+static int export_av1_picture(struct yapfast_av1 *decoder, struct yapfast_picture *picture) {
+  const Dav1dPicture *p = &decoder->picture;
+  if (p->p.layout != DAV1D_PIXEL_LAYOUT_I420 || p->p.w <= 0 || p->p.h <= 0 ||
+      p->p.w > MAX_SIDE || p->p.h > MAX_SIDE) {
+    return -2;
+  }
+  if (p->p.bpc == 8) {
+    picture->width = p->p.w;
+    picture->height = p->p.h;
+    picture->y = p->data[0];
+    picture->u = p->data[1];
+    picture->v = p->data[2];
+    picture->y_stride = (int)p->stride[0];
+    picture->u_stride = (int)p->stride[1];
+    picture->v_stride = (int)p->stride[1];
+    return 1;
+  }
+  if (p->p.bpc == 10) {
+    int w = p->p.w;
+    int h = p->p.h;
+    int cw = (w + 1) / 2;
+    int ch = (h + 1) / 2;
+    size_t luma = (size_t)w * (size_t)h;
+    size_t chroma = (size_t)cw * (size_t)ch;
+    size_t needed = luma + chroma * 2;
+    if (decoder->conv_size < needed) {
+      unsigned char *grown = realloc(decoder->conv, needed);
+      if (!grown) return -3;
+      decoder->conv = grown;
+      decoder->conv_size = needed;
+    }
+    unsigned char *dst_y = decoder->conv;
+    unsigned char *dst_u = dst_y + luma;
+    unsigned char *dst_v = dst_u + chroma;
+    for (int row = 0; row < h; ++row) {
+      const unsigned char *src = (const unsigned char *)p->data[0] + (size_t)row * (size_t)p->stride[0];
+      unsigned char *dst = dst_y + (size_t)row * (size_t)w;
+      for (int col = 0; col < w; ++col) {
+        uint16_t sample = (uint16_t)src[col * 2] | ((uint16_t)src[col * 2 + 1] << 8);
+        dst[col] = (unsigned char)(sample >> 2);
+      }
+    }
+    for (int row = 0; row < ch; ++row) {
+      const unsigned char *su = (const unsigned char *)p->data[1] + (size_t)row * (size_t)p->stride[1];
+      const unsigned char *sv = (const unsigned char *)p->data[2] + (size_t)row * (size_t)p->stride[1];
+      unsigned char *du = dst_u + (size_t)row * (size_t)cw;
+      unsigned char *dv = dst_v + (size_t)row * (size_t)cw;
+      for (int col = 0; col < cw; ++col) {
+        uint16_t u10 = (uint16_t)su[col * 2] | ((uint16_t)su[col * 2 + 1] << 8);
+        uint16_t v10 = (uint16_t)sv[col * 2] | ((uint16_t)sv[col * 2 + 1] << 8);
+        du[col] = (unsigned char)(u10 >> 2);
+        dv[col] = (unsigned char)(v10 >> 2);
+      }
+    }
+    picture->width = w;
+    picture->height = h;
+    picture->y = dst_y;
+    picture->u = dst_u;
+    picture->v = dst_v;
+    picture->y_stride = w;
+    picture->u_stride = cw;
+    picture->v_stride = cw;
+    return 1;
+  }
+  return -2;
+}
+
+int yapfast_av1_receive(struct yapfast_av1 *decoder, struct yapfast_picture *picture) {
+  if (!decoder || !decoder->context) return 0;
+  if (decoder->holds) {
+    dav1d_picture_unref(&decoder->picture);
+    decoder->holds = 0;
+  }
+  int got = dav1d_get_picture(decoder->context, &decoder->picture);
+  if (got == 0) {
+    decoder->holds = 1;
+    return export_av1_picture(decoder, picture);
+  }
+  if (got == DAV1D_ERR(EAGAIN)) return 0;
+  return -1;
+}
+
 /* Decodes one temporal unit. Returns 1 with a picture, 0 when the decoder
  * has none yet, or a negative number when the unit couldn't be decoded. */
 int yapfast_av1_decode(struct yapfast_av1 *decoder, const unsigned char *data, size_t size,
@@ -89,18 +175,5 @@ int yapfast_av1_decode(struct yapfast_av1 *decoder, const unsigned char *data, s
   if (sent < 0 && sent != DAV1D_ERR(EAGAIN)) return -1;
   if (got == DAV1D_ERR(EAGAIN)) return 0;
   if (got < 0) return -1;
-  const Dav1dPicture *p = &decoder->picture;
-  /* Main profile's 8-bit 4:2:0, as GPU encoders stream it; 10-bit pictures
-   * don't show. */
-  if (p->p.bpc != 8 || p->p.layout != DAV1D_PIXEL_LAYOUT_I420) return -2;
-  if (p->p.w > MAX_SIDE || p->p.h > MAX_SIDE) return -2;
-  picture->width = p->p.w;
-  picture->height = p->p.h;
-  picture->y = p->data[0];
-  picture->u = p->data[1];
-  picture->v = p->data[2];
-  picture->y_stride = (int)p->stride[0];
-  picture->u_stride = (int)p->stride[1];
-  picture->v_stride = (int)p->stride[1];
-  return 1;
+  return export_av1_picture(decoder, picture);
 }

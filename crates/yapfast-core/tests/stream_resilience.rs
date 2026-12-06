@@ -396,7 +396,7 @@ fn watched_streams_survive_hevc_idrs_loss_simulcast_switch_and_10bit_fallback_wi
         "Second concurrent stream audio stayed uninterrupted"
     );
 
-    // Part B: Dave (10-bit HEVC Main 10 HDR -> immediate in-place fallback to 8-bit H264)
+    // Part B: Dave (10-bit HEVC Main 10 HDR -> decoded natively in H265 without fallback)
     // watched concurrently alongside Carol2 without recreating StreamReceiver!
     let dave_server = fake.server_for("1400000000000000077", "sess-dave");
     let carol2_server = fake.server_for("1400000000000000088", "sess-carol2");
@@ -412,30 +412,31 @@ fn watched_streams_survive_hevc_idrs_loss_simulcast_switch_and_10bit_fallback_wi
     let dave_total = dave.pictures_phase1 + dave.pictures_phase2 + dave.pictures_phase3;
     let carol2_total = carol2.pictures_phase1 + carol2.pictures_phase2 + carol2.pictures_phase3;
     eprintln!(
-        "Dave (10-bit HDR->H264):   total={} unsupported={} h264={} audio={} max_gap={}ms",
+        "Dave (10-bit HDR native):   total={} unsupported={} h265={} h264={} audio={} max_gap={}ms",
         dave_total,
         dave.saw_unsupported_format,
+        dave.saw_h265,
         dave.saw_h264,
         dave.audio_decoded,
         dave.max_audio_gap_ms
     );
 
     assert!(
-        dave.saw_unsupported_format,
-        "Dave rejected 10-bit HEVC Main 10 frame"
+        !dave.saw_unsupported_format,
+        "Dave must decode 10-bit HEVC Main 10 natively without unsupported-format fallback"
     );
     assert!(
-        dave.saw_h264 && dave_total >= 45,
-        "Dave fell back to 8-bit H264 in-place and kept advancing ({dave_total} pictures)"
+        dave.saw_h265 && dave_total >= 45,
+        "Dave decoded 10-bit HEVC natively and kept advancing ({dave_total} pictures)"
     );
     assert!(
         dave.audio_decoded >= 110 && dave.audio_errors == 0 && dave.max_audio_gap_ms < 350,
-        "Dave audio continued across H264 fallback (decoded={}, max_gap={}ms)",
+        "Dave audio continued during 10-bit HEVC playback (decoded={}, max_gap={}ms)",
         dave.audio_decoded,
         dave.max_audio_gap_ms
     );
     assert!(
         carol2_total >= 55 && carol2.audio_decoded >= 110,
-        "Second stream worked alongside 10-bit fallback"
+        "Second stream worked alongside 10-bit HEVC playback"
     );
 }

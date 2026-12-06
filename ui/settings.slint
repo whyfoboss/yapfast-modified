@@ -4,7 +4,7 @@ export { SettingsSearchHit }
 import { ClientStyle } from "yapfast/style.slint";
 import { ComboBox } from "std-widgets.slint";
 import { ScrollView } from "scrollview.slint";
-import { Theme, ThemeStyle, AnimConfig, Middle, Label, Tip, Popup, PopupMotion, Looks, I18n } from "theme.slint";
+import { Theme, ThemeStyle, AnimConfig, RoleColorConfig, Middle, Label, Tip, Popup, PopupMotion, Looks, I18n, StreamerMode } from "theme.slint";
 import { ActionButton, IconButton, Avatar, SensitivitySlider, VolumeSlider, TextField, StatusText, AccountLook, Picture, PictureStore, Motion } from "controls.slint";
 import { DiscordLinkPanel } from "discord.slint";
 import { ChannelRow, LiquidAccentBar, StatusDot } from "rail.slint";
@@ -622,7 +622,7 @@ export component AccountSettings inherits VerticalLayout {
                     VerticalLayout {
                         alignment: center; spacing: 2px; horizontal-stretch: 1; min-width: 0px;
                         Text { text: root.details.name != "" ? root.details.name : root.account-name; color: Theme.text; font-size: 20px; font-weight: 700; overflow: elide; }
-                        if root.discord && root.username != "": Label { text: "@" + root.username; color: Theme.secondary; overflow: elide; }
+                        if root.discord && root.username != "": Label { text: StreamerMode.active ? "@••••••••" : "@" + root.username; color: Theme.secondary; overflow: elide; }
                         if !root.discord || root.username == "": StatusText { text: root.account-status; emoji-url: root.account-status-emoji; }
                         if root.profile.badges.length > 0: FlexboxLayout {
                             spacing: 4px; alignment: start;
@@ -649,26 +649,26 @@ export component AccountSettings inherits VerticalLayout {
                             }
                         }
                         AccountInfoRow {
-                            heading: I18n.t("USERNAME", "ИМЯ ПОЛЬЗОВАТЕЛЯ"); value: root.username;
+                            heading: I18n.t("USERNAME", "ИМЯ ПОЛЬЗОВАТЕЛЯ"); value: StreamerMode.active ? "••••••••" : root.username;
                             Middle {
                                 horizontal-stretch: 0;
-                                AccountRowAction { text: I18n.t("Edit", "Изменить"); enabled: root.can-edit; clicked => { root.edit(AccountEditStep.username); } }
+                                AccountRowAction { text: I18n.t("Edit", "Изменить"); enabled: root.can-edit && !StreamerMode.active; clicked => { root.edit(AccountEditStep.username); } }
                             }
                         }
                         AccountInfoRow {
                             heading: I18n.t("EMAIL", "ЭЛЕКТРОННАЯ ПОЧТА");
-                            value: root.details.email != "" ? root.details.email : I18n.t("Not set", "Не указана");
+                            value: StreamerMode.active ? I18n.t("Hidden (Streamer Mode)", "Скрыто (Режим стримера)") : root.details.email != "" ? root.details.email : I18n.t("Not set", "Не указана");
                             Middle {
                                 horizontal-stretch: 0; spacing: 6px;
                                 HorizontalLayout {
                                     horizontal-stretch: 0; alignment: end; spacing: 8px;
-                                    if root.details.email != "": AccountRowAction {
+                                    if root.details.email != "" && !StreamerMode.active: AccountRowAction {
                                         text: root.details.email-revealed ? I18n.t("Hide", "Скрыть") : I18n.t("Reveal", "Показать");
                                         clicked => { root.reveal-email(); }
                                     }
                                     AccountRowAction {
                                         text: root.details.email == "" ? I18n.t("Add", "Добавить") : I18n.t("Edit", "Изменить");
-                                        enabled: root.can-edit; clicked => { root.edit(AccountEditStep.email); }
+                                        enabled: root.can-edit && !StreamerMode.active; clicked => { root.edit(AccountEditStep.email); }
                                     }
                                 }
                                 if root.details.email != "" && !root.details.email-verified: HorizontalLayout {
@@ -682,18 +682,18 @@ export component AccountSettings inherits VerticalLayout {
                         }
                         AccountInfoRow {
                             heading: I18n.t("PHONE NUMBER", "НОМЕР ТЕЛЕФОНА");
-                            value: root.details.phone != "" ? root.details.phone : I18n.t("Not set", "Не указан");
+                            value: StreamerMode.active ? I18n.t("Hidden (Streamer Mode)", "Скрыто (Режим стримера)") : root.details.phone != "" ? root.details.phone : I18n.t("Not set", "Не указан");
                             Middle {
                                 horizontal-stretch: 0; spacing: 6px;
                                 HorizontalLayout {
                                     horizontal-stretch: 0; alignment: end; spacing: 8px;
-                                    if root.details.phone != "": AccountRowAction {
+                                    if root.details.phone != "" && !StreamerMode.active: AccountRowAction {
                                         text: root.details.phone-revealed ? I18n.t("Hide", "Скрыть") : I18n.t("Reveal", "Показать");
                                         clicked => { root.reveal-phone(); }
                                     }
                                     AccountRowAction {
                                         text: root.details.phone == "" ? I18n.t("Add", "Добавить") : I18n.t("Edit", "Изменить");
-                                        enabled: root.can-edit; clicked => { root.edit(AccountEditStep.phone); }
+                                        enabled: root.can-edit && !StreamerMode.active; clicked => { root.edit(AccountEditStep.phone); }
                                     }
                                 }
                                 if root.details.phone != "": HorizontalLayout {
@@ -952,6 +952,14 @@ export component VoiceSettings inherits VerticalLayout {
     in property <string> recorded-keys;
     /// How long the microphone keeps sending after the key comes up, in ms.
     in-out property <int> talk-delay: 20;
+    /// Play subtle sounds when Push to Talk activates and releases.
+    in-out property <bool> ptt-sounds: true;
+    /// Attenuation (0..100%): ducks Go Live stream & soundboard audio while someone speaks.
+    in-out property <int> voice-attenuation: 0;
+    /// Borderless in-game voice overlay (disabled by default).
+    in-out property <bool> voice-overlay-enabled: false;
+    in-out property <int> voice-overlay-corner: 0;
+    in-out property <bool> voice-overlay-speaking-only: false;
     /// Where the key works: in every app, or only in Yapfast and why.
     in property <string> talk-note;
     /// Discord is linked, so its calls' noise suppression shows.
@@ -1227,6 +1235,12 @@ export component VoiceSettings inherits VerticalLayout {
         }
         Label { text: I18n.t("How long your microphone keeps sending after you let go of the key, so the end of a word isn't cut off.", "Как долго микрофон продолжает передачу после отпускания клавиши, чтобы не обрезать конец фразы."); }
     }
+    if root.input-mode == 1: SettingsSwitch {
+        text: I18n.t("Push-to-Talk activation sounds", "Звуки нажатия/отпускания рации");
+        description: I18n.t("Plays a short sound when you press and release your Push-to-Talk key.", "Проигрывает короткий сигнал при нажатии и отпускании клавиши рации.");
+        checked <=> root.ptt-sounds;
+        toggled => { root.preferences-changed(); }
+    }
     if root.discord && root.input-mode == 0: VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("INPUT SENSITIVITY IN DISCORD CALLS", "ЧУВСТВИТЕЛЬНОСТЬ ВВОДА В DISCORD"); }
@@ -1238,6 +1252,43 @@ export component VoiceSettings inherits VerticalLayout {
         Label {
             text: root.gate-meter-note != "" ? root.gate-meter-note
                 : I18n.t("Yapfast sends your voice when it's louder than the handle, and other sounds when they're 18 dB louder still. The bar is your microphone after noise suppression and at its volume, as Yapfast hears it to decide.", "Yapfast передаёт речь, когда она громче порога, а посторонние звуки — когда они ещё на 18 дБ громче. Шкала показывает сигнал микрофона после шумоподавления.");
+        }
+    }
+    if root.discord: VerticalLayout {
+        spacing: 8px;
+        SettingsHeading { text: I18n.t("ATTENUATION", "ПРИГЛУШЕНИЕ (ATTENUATION)"); }
+        VolumeSlider {
+            label: I18n.t("Attenuation", "Приглушение"); value <=> root.voice-attenuation; maximum: 100; step: 5; full-mark: false;
+            shown: self.value + "%";
+            committed => { root.preferences-changed(); }
+        }
+        Label {
+            text: I18n.t("Lowers watched Go Live stream and soundboard volume while someone in the call is speaking.", "Приглушает звук просматриваемой демки и саундборда, когда кто-то говорит в войсе.");
+        }
+    }
+    VerticalLayout {
+        spacing: 8px;
+        SettingsHeading { text: I18n.t("IN-GAME VOICE OVERLAY", "ИГРОВОЙ ГОЛОСОВОЙ ОВЕРЛЕЙ"); }
+        SettingsSwitch {
+            text: I18n.t("Enable borderless voice overlay", "Включить голосовой оверлей поверх окон");
+            description: I18n.t("Compact click-through overlay (no DLL injection, anti-cheat safe) showing who is speaking during a call. Disabled by default.", "Компактный прозрачный click-through оверлей поверх игр (без инжекта, безопасен для античитов). По умолчанию выключен.");
+            checked <=> root.voice-overlay-enabled;
+            toggled => { root.preferences-changed(); }
+        }
+        if root.voice-overlay-enabled: VerticalLayout {
+            spacing: 8px;
+            Choices {
+                label: I18n.t("Overlay corner", "Угол экрана");
+                options: I18n.ru ? ["Слева сверху", "Справа сверху", "Слева снизу", "Справа снизу"] : ["Top-left", "Top-right", "Bottom-left", "Bottom-right"];
+                current <=> root.voice-overlay-corner;
+                chosen => { root.preferences-changed(); }
+            }
+            SettingsSwitch {
+                text: I18n.t("Show speaking participants only", "Показывать только говорящих");
+                description: I18n.t("Keeps the overlay compact by showing only people currently speaking.", "Показывает в оверлее только тех, кто говорит в данный момент.");
+                checked <=> root.voice-overlay-speaking-only;
+                toggled => { root.preferences-changed(); }
+            }
         }
     }
 }
@@ -2852,8 +2903,8 @@ export component AdvancedSettings inherits VerticalLayout {
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
-        text: I18n.t("Enhanced live preview quality", "Повышенное качество локального предпросмотра");
-        description: I18n.t("Show your own Go Live stream preview at full stream resolution and frame rate from your next stream. Off uses a compact throttled preview to save memory.", "Показывать свой предпросмотр Go Live в полном разрешении и FPS со следующей трансляции. Выключение экономит ОЗУ и GPU за счёт троттлинга предпросмотра.");
+        text: I18n.t("Enhanced live preview quality", "Полное качество локального предпросмотра");
+        description: I18n.t("Show your own Go Live stream preview at full native stream resolution and frame rate (on by default). Turn off to use a compact 720p throttled preview when unfocused.", "Показывать свой предпросмотр Go Live в полном разрешении и FPS трансляции (включено по умолчанию). Выключение ограничивает предпросмотр до 720p и снижает FPS в фоне.");
         checked <=> root.enhanced-live-preview;
         toggled => { root.preferences-changed(); }
     }
@@ -3479,6 +3530,8 @@ export component DiscordSettings inherits VerticalLayout {
     in property <bool> show-idle;
     in property <bool> hide-blocked;
     in property <bool> hide-voice-activity;
+    in property <bool> streamer-mode;
+    in property <bool> streamer-mode-auto-obs;
     /// Those the account blocked, by name.
     in property <[BlockedRow]> blocked;
     callback unlink-discord;
@@ -3488,6 +3541,8 @@ export component DiscordSettings inherits VerticalLayout {
     private property <int> blocked-shown: 5;
     callback hide-blocked-toggled(bool);
     callback hide-voice-activity-toggled(bool);
+    callback streamer-mode-toggled(bool);
+    callback streamer-mode-auto-obs-toggled(bool);
     callback sync-discord-reads-toggled(bool);
     callback show-idle-toggled(bool);
     spacing: 16px;
@@ -3523,6 +3578,19 @@ export component DiscordSettings inherits VerticalLayout {
         description: I18n.t("Hides which server voice channel friends are in from the DM list and Friends screen.", "Скрывает в списке ЛС и на экране друзей, в каком голосовом канале сервера находится пользователь.");
         checked: root.hide-voice-activity;
         toggled(hide) => { root.hide-voice-activity-toggled(hide); }
+    }
+    SettingsHeading { text: I18n.t("STREAMER MODE", "РЕЖИМ СТРИМЕРА"); }
+    SettingsSwitch {
+        text: I18n.t("Enable Streamer Mode", "Включить режим стримера");
+        description: I18n.t("Hides email, phone, username, and invite links, and suppresses desktop notifications and alert sounds.", "Скрывает почту, телефон, логин и ссылки-приглашения, а также отключает всплывающие уведомления и звуки.");
+        checked: root.streamer-mode;
+        toggled(on) => { root.streamer-mode-toggled(on); }
+    }
+    SettingsSwitch {
+        text: I18n.t("Automatically enable when OBS or screen share is active", "Автоматически включать при запуске OBS или демки");
+        description: I18n.t("Detects OBS Studio, Streamlabs, XSplit, or active Go Live screen sharing and enables Streamer Mode automatically.", "Определяет запуск OBS Studio, Streamlabs, XSplit или включённую демку и автоматически активирует режим стримера.");
+        checked: root.streamer-mode-auto-obs;
+        toggled(on) => { root.streamer-mode-auto-obs-toggled(on); }
     }
     // As Discord's Ignore & Block lists them, only while there are any.
     if root.blocked.length > 0: VerticalLayout {
@@ -3595,6 +3663,7 @@ export component PluginsSettings inherits VerticalLayout {
     in-out property <bool> dont-show-typing;
     in property <bool> role-colors-everywhere;
     callback role-colors-everywhere-toggled(bool);
+    callback role-colors-changed;
     in property <bool> message-logger;
     callback message-logger-toggled(bool);
     callback clear-logger;
@@ -4215,12 +4284,224 @@ export component PluginsSettings inherits VerticalLayout {
         toggled => { root.preferences-changed(); }
     }
 
-    // 3. Role Colours Everywhere
-    SettingsSwitch {
-        text: I18n.t("Role colours everywhere", "Цвета ролей во всём интерфейсе");
-        description: I18n.t("Use each member's highest role colour for their name in servers: messages, member lists, mentions, replies, search, voice and profiles.", "Использовать цвет высшей роли участника для имён на серверах: в сообщениях, списке участников, поиске, звонках и профилях.");
-        checked: root.role-colors-everywhere;
-        toggled(on) => { root.role-colors-everywhere-toggled(on); }
+    // 3. Role Colours Everywhere (master switch + collapsible granular per-surface toggles)
+    Rectangle {
+        height: role-colors-col.preferred-height;
+        role-colors-col := VerticalLayout {
+            spacing: 4px;
+            role-colors-row := HorizontalLayout {
+                spacing: 12px;
+                if !ClientStyle.enabled: Middle {
+                    Rectangle {
+                        width: 40px; height: 22px;
+                        SettingsToggle { checked: root.role-colors-everywhere; enabled: true; hovered: rc-toggle-left.has-hover; focused: rc-focus.has-focus; }
+                        rc-toggle-left := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.role-colors-everywhere-toggled(!root.role-colors-everywhere); }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 4px; alignment: start; horizontal-stretch: 1;
+                    Rectangle {
+                        width: rc-title.preferred-width; height: max(24px, rc-title.preferred-height);
+                        rc-title := Text {
+                            text: I18n.t("Role colours everywhere", "Цвета ролей во всём интерфейсе"); color: Theme.text; font-size: 15px;
+                            vertical-alignment: center;
+                        }
+                        rc-title-touch := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.role-colors-everywhere-toggled(!root.role-colors-everywhere); }
+                        }
+                    }
+                    Middle {
+                        Rectangle {
+                            width: 24px; height: 24px; border-radius: ThemeStyle.button-radius;
+                            background: rc-chevron-touch.has-hover ? Theme.hover : transparent;
+                            accessible-role: button;
+                            accessible-label: RoleColorConfig.settings-expanded ? I18n.t("Collapse Role colours options", "Свернуть настройки цветов ролей") : I18n.t("Expand Role colours options", "Развернуть настройки цветов ролей");
+                            accessible-expandable: true;
+                            accessible-expanded: RoleColorConfig.settings-expanded;
+                            accessible-action-default => {
+                                RoleColorConfig.settings-expanded = !RoleColorConfig.settings-expanded;
+                                root.role-colors-changed();
+                            }
+                            Image {
+                                source: @image-url("icons/chevron-down.svg");
+                                width: 16px; height: 16px; image-fit: contain;
+                                colorize: rc-chevron-touch.has-hover ? Theme.text : Theme.secondary;
+                                transform-rotation: RoleColorConfig.settings-expanded ? 0deg : -90deg;
+                                animate transform-rotation { duration: AnimConfig.hover-enter; easing: ease-out; }
+                            }
+                            rc-chevron-touch := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => {
+                                    RoleColorConfig.settings-expanded = !RoleColorConfig.settings-expanded;
+                                    root.role-colors-changed();
+                                }
+                            }
+                        }
+                    }
+                }
+                if ClientStyle.enabled: Middle {
+                    Rectangle {
+                        width: 48px; height: 24px;
+                        SettingsToggle { checked: root.role-colors-everywhere; enabled: true; hovered: rc-toggle-right.has-hover || rc-title-touch.has-hover; focused: rc-focus.has-focus; }
+                        rc-toggle-right := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.role-colors-everywhere-toggled(!root.role-colors-everywhere); }
+                        }
+                    }
+                }
+            }
+            Label {
+                text: I18n.t("Use each member's highest role colour for their name in servers. Expand to choose each surface independently.", "Использовать цвет высшей роли участника на серверах. Разверните, чтобы отдельно включать и выключать каждую зону интерфейса.");
+            }
+        }
+        rc-focus := FocusScope {
+            x: 0px; y: 0px; width: 0px; height: 0px;
+            accessible-role: switch;
+            accessible-label: I18n.t("Role colours everywhere", "Цвета ролей во всём интерфейсе");
+            accessible-checkable: true;
+            accessible-checked: root.role-colors-everywhere;
+            accessible-action-default => { root.role-colors-everywhere-toggled(!root.role-colors-everywhere); }
+            key-pressed(event) => {
+                if event.text == " " || event.text == "\n" { root.role-colors-everywhere-toggled(!root.role-colors-everywhere); return accept; }
+                return reject;
+            }
+        }
+    }
+    if root.role-colors-everywhere && RoleColorConfig.settings-expanded: VerticalLayout {
+        padding-left: 16px; padding-bottom: 4px; spacing: 12px;
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            ActionButton {
+                text: I18n.t("Enable all", "Включить все");
+                small: true;
+                clicked => {
+                    RoleColorConfig.messages = true;
+                    RoleColorConfig.replies = true;
+                    RoleColorConfig.mentions = true;
+                    RoleColorConfig.mention-suggestions = true;
+                    RoleColorConfig.member-list = true;
+                    RoleColorConfig.activity-panel = true;
+                    RoleColorConfig.voice-sidebar = true;
+                    RoleColorConfig.voice-call = true;
+                    RoleColorConfig.voice-stage = true;
+                    RoleColorConfig.profiles = true;
+                    RoleColorConfig.search-pins-peek = true;
+                    RoleColorConfig.threads-forums = true;
+                    RoleColorConfig.typing = true;
+                    RoleColorConfig.gradients = true;
+                    root.role-colors-changed();
+                }
+            }
+            ActionButton {
+                text: I18n.t("Discord default", "Как в Discord");
+                small: true;
+                clicked => {
+                    RoleColorConfig.messages = true;
+                    RoleColorConfig.replies = true;
+                    RoleColorConfig.mentions = true;
+                    RoleColorConfig.mention-suggestions = false;
+                    RoleColorConfig.member-list = true;
+                    RoleColorConfig.activity-panel = false;
+                    RoleColorConfig.voice-sidebar = false;
+                    RoleColorConfig.voice-call = false;
+                    RoleColorConfig.voice-stage = false;
+                    RoleColorConfig.profiles = false;
+                    RoleColorConfig.search-pins-peek = false;
+                    RoleColorConfig.threads-forums = false;
+                    RoleColorConfig.typing = false;
+                    RoleColorConfig.gradients = true;
+                    root.role-colors-changed();
+                }
+            }
+        }
+        SettingsSwitch {
+            text: I18n.t("Messages & system notices", "Сообщения и системные уведомления");
+            description: I18n.t("Author names in channels and threads, system notices, slash command authors, and edit history.", "Имена авторов в каналах и ветках, системные уведомления, авторы slash-команд и история правок.");
+            checked <=> RoleColorConfig.messages;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Reply previews", "Превью ответов (реплаи)");
+            description: I18n.t("Author names in quoted reply headers above messages.", "Имена авторов в заголовках ответов над сообщениями.");
+            checked <=> RoleColorConfig.replies;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Mentions, topics & guidelines", "Упоминания, темы и правила каналов");
+            description: I18n.t("Role and user mentions inside message text, search/pin previews, channel topics, forum guidelines, and composer highlights.", "Цвет упоминаний в тексте сообщений, поиске, закреплённых, темах и правилах каналов, а также подсветка @ в поле ввода.");
+            checked <=> RoleColorConfig.mentions;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Composer @ autocomplete", "Подсказки @ в поле ввода");
+            description: I18n.t("Member names in the @ mention autocomplete popup above the composer.", "Имена участников в выпадающем списке автодополнения @.");
+            checked <=> RoleColorConfig.mention-suggestions;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Member list & role members", "Список участников и участники ролей");
+            description: I18n.t("Server member sidebar, role card member list, and Server Settings → Members.", "Правая панель участников, список участников в карточке роли и Настройки сервера → Участники.");
+            checked <=> RoleColorConfig.member-list;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Activity cards", "Карточки активности");
+            description: I18n.t("Member names in the server Activity panel.", "Имена участников в панели активности сервера.");
+            checked <=> RoleColorConfig.activity-panel;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Voice channels in sidebar", "Участники в голосовых каналах (сайдбар)");
+            description: I18n.t("Member names listed under voice channels in the channel sidebar.", "Имена участников, отображаемых под голосовыми каналами в левом списке.");
+            checked <=> RoleColorConfig.voice-sidebar;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Active voice call", "Активный голосовой звонок");
+            description: I18n.t("Participant names under your active voice channel in the sidebar and call banner.", "Имена участников в текущем голосовом канале в сайдбаре и баннере звонка.");
+            checked <=> RoleColorConfig.voice-call;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Voice stage & stream tiles", "Сцена звонка и плитки стримов");
+            description: I18n.t("Participant names on voice stage tiles and Go Live stream badges.", "Имена участников на плитках сцены звонка и плашках Go Live стримов.");
+            checked <=> RoleColorConfig.voice-stage;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Profile cards & popouts", "Карточки и окна профилей");
+            description: I18n.t("Member names inside profile popouts and full profile dialogs opened in a server.", "Имена участников в всплывающих и полных карточках профиля на сервере.");
+            checked <=> RoleColorConfig.profiles;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Search, pins & channel peek", "Поиск, закреплённые и предпросмотр канала");
+            description: I18n.t("Author names in search results, search filter suggestions, pinned messages, thread starters, and channel hover peek.", "Имена авторов в результатах поиска, подсказках фильтров, закреплённых, стартовых сообщениях веток и предпросмотре канала.");
+            checked <=> RoleColorConfig.search-pins-peek;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Threads & forum posts", "Ветки и публикации форумов");
+            description: I18n.t("Author names in the Threads browser and Forum post cards.", "Имена авторов в списке веток и карточках публикаций форумов.");
+            checked <=> RoleColorConfig.threads-forums;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Typing indicator", "Индикатор набора текста");
+            description: I18n.t("Names of server members currently typing above the composer.", "Имена участников сервера в строке «печатает...» над полем ввода.");
+            checked <=> RoleColorConfig.typing;
+            toggled => { root.role-colors-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Role colour gradients", "Градиенты ролей");
+            description: I18n.t("Multi-stop enhanced role gradients in messages, replies, and the member list. Off falls back to the role's primary solid colour.", "Многоцветные градиенты ролей в сообщениях, ответах и списке участников. При выключении используется основной сплошной цвет роли.");
+            checked <=> RoleColorConfig.gradients;
+            toggled => { root.role-colors-changed(); }
+        }
     }
 
     // 4. Message Logger

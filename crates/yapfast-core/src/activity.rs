@@ -39,8 +39,43 @@ pub struct AppIdentity {
     pub small_text: Option<String>,
 }
 
+/// Repeat mode for desktop media playback controls (SoundCloud / SMTC cycle).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RepeatMode {
+    #[default]
+    Off = 0,
+    All = 1,
+    One = 2,
+}
+
+impl RepeatMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+
+    pub fn as_i32(self) -> i32 {
+        match self {
+            Self::Off => 0,
+            Self::All => 1,
+            Self::One => 2,
+        }
+    }
+
+    pub fn from_i32(value: i32) -> Self {
+        match value {
+            1 => Self::All,
+            2 => Self::One,
+            _ => Self::Off,
+        }
+    }
+}
+
 /// A media session track (from SMTC, Spotify, or compatible player).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MediaTrack {
     /// An ambiguous session can enrich an identified music RPC, but cannot win on its own.
     #[serde(default)]
@@ -53,6 +88,14 @@ pub struct MediaTrack {
     #[serde(default)]
     pub position_updated_ms: Option<u64>,
     pub is_playing: bool,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub repeat_mode: RepeatMode,
+    #[serde(default)]
+    pub can_shuffle: bool,
+    #[serde(default)]
+    pub can_repeat: bool,
     pub thumbnail_url: Option<String>,
     #[serde(skip)]
     pub thumbnail: Option<std::sync::Arc<crate::chat::Picture>>,
@@ -764,6 +807,7 @@ impl ActivityManager {
                     thumbnail: None,
                     url: Some("https://open.spotify.com".into()),
                     source: Some("Spotify".into()),
+                    ..Default::default()
                 });
             }
             SimulatedScenario::MusicPaused => {
@@ -780,6 +824,7 @@ impl ActivityManager {
                     thumbnail: None,
                     url: Some("https://open.spotify.com".into()),
                     source: Some("Spotify".into()),
+                    ..Default::default()
                 });
             }
             SimulatedScenario::GameAndMusic => {
@@ -813,6 +858,7 @@ impl ActivityManager {
                     thumbnail: None,
                     url: Some("https://open.spotify.com".into()),
                     source: Some("Spotify".into()),
+                    ..Default::default()
                 });
             }
             SimulatedScenario::RichPresenceParty => {
@@ -1279,6 +1325,7 @@ mod tests {
             thumbnail: None,
             url: None,
             source: Some("SoundCloud".into()),
+            ..Default::default()
         };
         manager.set_media_track(Some(soundcloud_track));
 
@@ -1386,6 +1433,7 @@ mod tests {
             thumbnail: None,
             url: None,
             source: Some("Spotify".into()),
+            ..Default::default()
         };
         manager.update_detected_processes(vec![game], now);
         manager.set_media_track(Some(track));

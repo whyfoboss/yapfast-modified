@@ -54,20 +54,21 @@ impl CustomSoundSlot {
         Self::Ringback,
     ];
 
-    pub const fn from_event(sound: Sound) -> Self {
+    pub const fn from_event(sound: Sound) -> Option<Self> {
         match sound {
-            Sound::Join => Self::Join,
-            Sound::Leave => Self::Leave,
-            Sound::Mute => Self::Mute,
-            Sound::Unmute => Self::Unmute,
-            Sound::Deafen => Self::Deafen,
-            Sound::Undeafen => Self::Undeafen,
-            Sound::Message => Self::Message,
-            Sound::Mention => Self::Mention,
-            Sound::ViewerJoin => Self::ViewerJoin,
-            Sound::ViewerLeave => Self::ViewerLeave,
-            Sound::StreamStart => Self::StreamStart,
-            Sound::StreamStop => Self::StreamStop,
+            Sound::Join => Some(Self::Join),
+            Sound::Leave => Some(Self::Leave),
+            Sound::Mute => Some(Self::Mute),
+            Sound::Unmute => Some(Self::Unmute),
+            Sound::Deafen => Some(Self::Deafen),
+            Sound::Undeafen => Some(Self::Undeafen),
+            Sound::Message => Some(Self::Message),
+            Sound::Mention => Some(Self::Mention),
+            Sound::ViewerJoin => Some(Self::ViewerJoin),
+            Sound::ViewerLeave => Some(Self::ViewerLeave),
+            Sound::StreamStart => Some(Self::StreamStart),
+            Sound::StreamStop => Some(Self::StreamStop),
+            Sound::PttOn | Sound::PttOff => None,
         }
     }
 
@@ -339,7 +340,7 @@ impl CustomSoundStore {
     }
 
     pub fn get_event(&self, sound: Sound) -> Option<Arc<[i16]>> {
-        self.slots.get(&CustomSoundSlot::from_event(sound)).cloned()
+        CustomSoundSlot::from_event(sound).and_then(|slot| self.slots.get(&slot).cloned())
     }
 
     #[cfg(feature = "discord")]

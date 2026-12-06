@@ -1,7 +1,7 @@
 import { DmHeading } from "yapfast/dm-heading.slint";
 import { ClientStyle } from "yapfast/style.slint";
 import { ListView, ScrollView } from "scrollview.slint";
-import { Theme, ThemeStyle, AnimConfig, Tip, Middle, Label, FocusRing, Popup, Looks, I18n } from "theme.slint";
+import { Theme, ThemeStyle, AnimConfig, RoleColorConfig, Tip, Middle, Label, FocusRing, Popup, Looks, I18n } from "theme.slint";
 import { Avatar, Nameplate, PictureStore, StatusText, StyledName, NameStyleRow, VoiceSpot, ServerTagChip } from "controls.slint";
 import { DiscordBadge } from "discord.slint";
 import { PersonRow, LivePill } from "voice.slint";
@@ -55,6 +55,8 @@ export struct RoomRow {
     people: [PersonRow],
     /// Voice channel member cap (`user_limit`); 0 for unlimited.
     user-limit: int,
+    /// Optional status text set on a Discord voice channel.
+    voice-status: string,
     /// A DM with a call going on.
     call: bool,
     /// The server tag a one-to-one DM's person wears, and its badge's address.
@@ -680,6 +682,8 @@ export component ChannelRow inherits Rectangle {
     /// Voice channel participant count and optional user cap (0 = unlimited).
     in property <int> voice-count;
     in property <int> user-limit;
+    /// Optional voice channel status shown beneath the channel name.
+    in property <string> voice-status;
     /// Visual drop target states during voice participant dragging.
     in property <bool> voice-drop-target: false;
     in property <bool> voice-drop-hovered: false;
@@ -719,7 +723,9 @@ export component ChannelRow inherits Rectangle {
     animate hover-shift { duration: root.hovered ? Popup.nudge-enter : Popup.nudge-exit; easing: ease-out; }
     height: root.person
         ? (ThemeStyle.compact-density ? min(36px, ClientStyle.dm-row-height) : ClientStyle.dm-row-height)
-        : (ThemeStyle.compact-density ? min(28px, ClientStyle.channel-row-height) : ClientStyle.channel-row-height);
+        : root.voice-status != ""
+            ? (ThemeStyle.compact-density ? min(40px, ClientStyle.channel-row-height + 10px) : ClientStyle.channel-row-height + 12px)
+            : (ThemeStyle.compact-density ? min(28px, ClientStyle.channel-row-height) : ClientStyle.channel-row-height);
     border-radius: ThemeStyle.nav-indicator-style == 2 ? self.height / 2
         : ThemeStyle.nav-indicator-style == 3 ? 0px
         : ThemeStyle.button-radius == 0px ? 0px : min(10px, max(3px, ThemeStyle.button-radius));
@@ -911,6 +917,12 @@ export component ChannelRow inherits Rectangle {
                                 }
                             }
                         }
+                    }
+                    if !root.person && root.voice-status != "": Text {
+                        text: root.voice-status;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        overflow: elide;
                     }
                     if root.official && !root.has-detail && !root.in-voice: Text {
                         text: I18n.t("Official Discord Message", "Официальное сообщение Discord"); color: Theme.muted; font-size: 12px; overflow: elide;
@@ -1928,6 +1940,7 @@ export component RoomList inherits Rectangle {
                     chat: room.chat;
                     voice-count: room.voice ? (room.id == root.voice-channel ? root.participants.length : room.people.length) : 0;
                     user-limit: room.user-limit;
+                    voice-status: room.voice ? room.voice-status : "";
                     open-chat => { root.open-chat(room.id); }
                     picture: room.picture; picture-url: room.picture-url; discord: room.discord;
                     decoration-url: room.decoration-url; nameplate-url: room.nameplate-url;
@@ -2247,7 +2260,7 @@ export component RoomList inherits Rectangle {
                                 horizontal-stretch: 1;
                                 Text {
                                     text: person.name; font-size: ThemeStyle.tui-chrome ? 14px : 15px; font-weight: ThemeStyle.tui-chrome ? (person.speaking ? 500 : 400) : (person.speaking ? 700 : 500);
-                                    color: person.has-color ? person.color : person.speaking ? Theme.text : person.connected ? Theme.secondary : Theme.muted;
+                                    color: RoleColorConfig.voice-call && person.has-color ? person.color : person.speaking ? Theme.text : person.connected ? Theme.secondary : Theme.muted;
                                     vertical-alignment: center; overflow: elide;
                                 }
                             }
@@ -2436,7 +2449,7 @@ export component RoomList inherits Rectangle {
                 text: root.drag-voice-person.name;
                 font-size: 14px;
                 font-weight: 600;
-                color: root.drag-voice-person.has-color ? root.drag-voice-person.color : Theme.text;
+                color: RoleColorConfig.voice-call && root.drag-voice-person.has-color ? root.drag-voice-person.color : Theme.text;
                 vertical-alignment: center;
                 overflow: elide;
                 horizontal-stretch: 1;

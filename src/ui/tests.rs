@@ -8927,6 +8927,7 @@ fn edit_profile_opens_the_main_profile_editor() {
         thumbnail: None,
         url: None,
         source: Some("Chrome".into()),
+        ..Default::default()
     };
     assert_eq!(window.get_profile_editor_activity().row_count(), 0);
     adapter.borrow_mut().app.state.discord_linked = false;
@@ -16995,9 +16996,9 @@ fn task7_focus_mode_secondary_thumbnails_and_high_res_playback() {
     assert_eq!(window.get_call_focus(), 3);
     assert_eq!(window.get_focused_active(), 3);
 
-    // Verify 1440p watch dimensions
-    assert_eq!(yapfast_core::stream_worker::WATCH_WIDTH, 2560);
-    assert_eq!(yapfast_core::stream_worker::WATCH_HEIGHT, 1440);
+    // Verify 4K watch dimensions (zero CPU downscale up to 3840x2160)
+    assert_eq!(yapfast_core::stream_worker::WATCH_WIDTH, 3840);
+    assert_eq!(yapfast_core::stream_worker::WATCH_HEIGHT, 2160);
 }
 
 #[test]
@@ -19509,6 +19510,7 @@ fn rich_presence_preview_waits_for_the_sent_card() {
                 animation: None,
             })),
             url: None,
+            ..Default::default()
         }));
     games::refresh_game_activity(&mut adapter, &window);
     let row = window.get_game_activity_preview();
@@ -19643,6 +19645,7 @@ fn linked_presence_cards_mirror_outgoing_discord_state_across_all_surfaces() {
             })),
             url: None,
             source: Some("SoundCloud".into()),
+            ..Default::default()
         }));
     ad.show_account(&window);
     ad.refresh_own_activity(&window);
@@ -19825,6 +19828,7 @@ fn task9_live_media_session_updates_game_activity_and_profile() {
         thumbnail: None,
         url: None,
         source: Some("SoundCloud".into()),
+        ..Default::default()
     };
     adapter
         .borrow_mut()
@@ -22945,6 +22949,7 @@ fn spotify_discord_player_header_profile_and_idle_timer() {
             thumbnail: None,
             url: None,
             source: Some("Spotify".into()),
+            ..Default::default()
         }),
     );
     settle(&window);
@@ -22994,6 +22999,7 @@ fn spotify_discord_player_header_profile_and_idle_timer() {
             thumbnail: None,
             url: None,
             source: Some("Spotify".into()),
+            ..Default::default()
         }),
     );
     settle(&window);
@@ -23077,6 +23083,7 @@ fn system24_and_midnight_media_player_controls_and_collapse() {
                 url: None,
                 source: Some(clean_source_name(source)),
                 requires_music_rpc: false,
+                ..Default::default()
             }),
         );
         settle(&window);
@@ -24308,6 +24315,7 @@ fn wave3_own_activity_cover_board_fallback_and_picture_retention() {
                 thumbnail_url: None,
                 thumbnail: Some(Arc::new(art)),
                 url: None,
+                ..Default::default()
             }));
         let sc_sent = yapfast_discord::activity::activities(&serde_json::json!([{
             "type": 2,
@@ -24797,7 +24805,7 @@ fn layout_migration_and_icon_path_traversal_guard() {
     assert_eq!(layout.sidebar_width, Some(270.0));
     assert!(layout.gpu_rendering);
     assert!(!layout.start_minimized);
-    assert!(!layout.enhanced_live_preview);
+    assert!(layout.enhanced_live_preview);
     assert!(!layout.voice_udp_prime);
     assert_eq!(layout.network_proxy, None);
     assert_eq!(layout.game_activity_rules.len(), 1);
@@ -24839,7 +24847,7 @@ fn advanced_network_priming_and_proxy_callbacks() {
                 yapfast_discord::net::set_prime(None);
             }
             #[cfg(feature = "discord")]
-            yapfast_core::stream_worker::set_enhanced_live_preview(false);
+            yapfast_core::stream_worker::set_enhanced_live_preview(true);
         }
     }
     let _reset = ResetNet;
@@ -24855,7 +24863,13 @@ fn advanced_network_priming_and_proxy_callbacks() {
     .unwrap();
     bind_callbacks(&window, &adapter);
 
-    // Enhanced live preview persists and flips worker flag cleanly.
+    // Enhanced live preview defaults on, persists off, and flips worker flag cleanly.
+    assert!(adapter.borrow().layout.enhanced_live_preview);
+    window.set_enhanced_live_preview(false);
+    window.invoke_preferences_changed();
+    assert!(!adapter.borrow().layout.enhanced_live_preview);
+    #[cfg(feature = "discord")]
+    assert!(!yapfast_core::stream_worker::enhanced_live_preview());
     window.set_enhanced_live_preview(true);
     window.invoke_preferences_changed();
     assert!(adapter.borrow().layout.enhanced_live_preview);
@@ -28950,4 +28964,279 @@ fn full_profile_always_uses_split_tabs_and_avatar_opens_fullscreen_viewer() {
     assert!(window.get_profile_open());
     assert!(window.get_profile_large());
     window.hide().unwrap();
+}
+
+#[test]
+fn own_screen_preview_stays_native_resolution_when_watching_another_stream() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    let directory = tempfile::tempdir().unwrap();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    super::SURFACE_PAUSED.set(false);
+
+    let (w, h) = (1920u32, 1080u32);
+    let share_frames = Arc::new(yapfast_core::frames::Frames::create_i420(w, h).unwrap());
+    let mut share_writer =
+        yapfast_core::frames::Writer::open(&share_frames.path().unwrap()).unwrap();
+    let y = vec![160u8; (w * h) as usize];
+    let uv = vec![128u8; ((w / 2) * (h / 2)) as usize];
+    let pic = yapfast_core::picture::I420 {
+        width: w,
+        height: h,
+        y: &y,
+        u: &uv,
+        v: &uv,
+        strides: [w, w / 2, w / 2],
+    };
+    let mut scratch = Vec::new();
+    share_writer.write_video(pic, w, h, &mut scratch);
+
+    let watch_frames = Arc::new(yapfast_core::frames::Frames::create_i420(w, h).unwrap());
+    let mut watch_writer =
+        yapfast_core::frames::Writer::open(&watch_frames.path().unwrap()).unwrap();
+    watch_writer.write_video(pic, w, h, &mut scratch);
+
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = yapfast_core::voice::Phase::Connected;
+        ad.app.state.voice.room = Some("lounge".into());
+        ad.app.state.voice.participants = vec![
+            yapfast_core::voice::Participant {
+                id: "me".into(),
+                user: "Me".into(),
+                local: true,
+                streaming: true,
+                video: None,
+                connected: true,
+                muted: false,
+                deafened: false,
+                server_muted: false,
+                server_deafened: false,
+                speaking: false,
+                problem: None,
+                avatar: None,
+                color: None,
+                person: "me".into(),
+            },
+            yapfast_core::voice::Participant {
+                id: "alice".into(),
+                user: "Alice".into(),
+                local: false,
+                streaming: true,
+                video: None,
+                connected: true,
+                muted: false,
+                deafened: false,
+                server_muted: false,
+                server_deafened: false,
+                speaking: false,
+                problem: None,
+                avatar: None,
+                color: None,
+                person: "alice".into(),
+            },
+        ];
+        ad.app.state.voice.sharing = Some(yapfast_core::voice::Sharing {
+            phase: yapfast_core::voice::SharePhase::Live,
+            frames: share_frames,
+            viewers: vec![],
+        });
+        ad.app.state.voice.watching = vec![yapfast_core::voice::Watching {
+            user: "alice".into(),
+            name: "Alice".into(),
+            opening: false,
+            frames: Some(watch_frames),
+            viewers: vec![],
+        }];
+        ad.call_focus = None;
+        ad.show_stage(&window);
+        ad.show_voice(&window);
+    }
+
+    assert_eq!(window.get_single_watched_slot(), 0);
+    window.set_stage_full(true);
+    window.invoke_stream_tick();
+
+    // First-watch auto-focuses Alice (slot 1), so Alice gets full 1920x1080 and
+    // Your screen in the bottom strip gets crisp STRIP_BOUNDS (640x360).
+    let alice_size = window.get_watch_frame().size();
+    assert_eq!((alice_size.width, alice_size.height), (1920, 1080));
+    let strip_share_size = window.get_share_frame().size();
+    assert_eq!(
+        (strip_share_size.width, strip_share_size.height),
+        (640, 360)
+    );
+
+    // When call_focus is cleared while still watching Alice, Slint shows Your screen
+    // large (single_watched_slot == 0); Rust must deliver full native 1920x1080.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.call_focus = None;
+        ad.show_stage(&window);
+    }
+    window.invoke_stream_tick();
+    let share_size = window.get_share_frame().size();
+    assert_eq!((share_size.width, share_size.height), (1920, 1080));
+
+    // Explicit focus on Alice + Grid mode must keep own screen share at native 1920x1080.
+    window.invoke_focus_tile(1);
+    window.set_voice_grid_mode(true);
+    window.invoke_stream_tick();
+    let grid_share_size = window.get_share_frame().size();
+    assert_eq!(
+        (grid_share_size.width, grid_share_size.height),
+        (1920, 1080)
+    );
+}
+
+#[test]
+fn role_color_settings_migrate_legacy_layout_and_roundtrip_all_surfaces() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    // Legacy layout.json with `role_colors: false` migrates to master OFF, sub-flags ON.
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join(LAYOUT), br#"{"role_colors":false}"#).unwrap();
+    let migrated = Layout::read(folder.path());
+    assert!(!migrated.role_colors_everywhere());
+    let cfg = migrated.role_colors();
+    assert!(!cfg.enabled);
+    assert!(cfg.messages && cfg.replies && cfg.mentions && cfg.typing && cfg.gradients);
+    assert!(!cfg.messages() && !cfg.typing() && !cfg.gradients());
+
+    // Granular changes persist through RoleColorConfig and reload intact.
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    let global = window.global::<RoleColorConfig>();
+    global.set_settings_expanded(true);
+    global.set_replies(false);
+    global.set_voice_sidebar(false);
+    global.set_typing(false);
+    global.set_gradients(false);
+    window.invoke_role_colors_changed();
+
+    let reloaded = Layout::read(directory.path()).role_colors();
+    assert!(reloaded.enabled);
+    assert!(reloaded.settings_expanded);
+    assert!(reloaded.messages);
+    assert!(!reloaded.replies);
+    assert!(reloaded.mentions);
+    assert!(reloaded.member_list);
+    assert!(!reloaded.voice_sidebar);
+    assert!(!reloaded.typing);
+    assert!(!reloaded.gradients);
+}
+
+#[test]
+fn granular_role_colors_toggle_messages_commands_replies_mentions_gradients_and_typing() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let message = ChatMessage {
+        author: "Bob".into(),
+        body: "Hi @Bob".into(),
+        formatted: true,
+        color: Some(0x3498db),
+        color_gradient: Some((0xe74c3c, None)),
+        mentions: vec![yapfast_core::mention::Mentioned {
+            text: "@Bob".into(),
+            target: yapfast_core::mention::Target::User("2".into()),
+            color: Some(0x2ecc71),
+            at: vec![3],
+        }],
+        reply: Some(yapfast_core::chat::Reply {
+            author: "Ann".into(),
+            avatar: None,
+            body: "yo".into(),
+            item: None,
+            color: Some(0x9b59b6),
+            color_gradient: Some((0xf1c40f, None)),
+            attachment: yapfast_core::chat::ReplyAttachment::None,
+        }),
+        used: Some(yapfast_core::chat::UsedCommand {
+            user: "Bob".into(),
+            sender: "2".into(),
+            avatar: None,
+            color: Some(0x1abc9c),
+            name: "/roll".into(),
+            slash: Some("roll".into()),
+            target: None,
+        }),
+        ..Default::default()
+    };
+
+    // Messages OFF, Replies ON, Gradients OFF: author & slash command uncoloured; reply solid only.
+    let row = super::messages::message_row_with_granular_role_colors(
+        &message,
+        &HashSet::new(),
+        super::messages::MessageRoleColors {
+            messages: false,
+            replies: true,
+            mentions: true,
+            gradients: false,
+        },
+    );
+    assert!(!row.has_color);
+    assert!(!row.command_has_color);
+    assert!(row.reply_has_color);
+    assert_eq!(row.reply_color, slint::Color::from_rgb_u8(0x9b, 0x59, 0xb6));
+    assert_eq!(
+        row.reply_name_style.row_count(),
+        0,
+        "reply gradient must stay off when gradients flag is disabled"
+    );
+
+    // Messages ON, Replies OFF, Gradients ON: author & slash command coloured; reply uncoloured.
+    let row2 = super::messages::message_row_with_granular_role_colors(
+        &message,
+        &HashSet::new(),
+        super::messages::MessageRoleColors {
+            messages: true,
+            replies: false,
+            mentions: false,
+            gradients: true,
+        },
+    );
+    assert!(row2.has_color);
+    assert!(row2.command_has_color);
+    assert_eq!(
+        row2.command_color,
+        slint::Color::from_rgb_u8(0x1a, 0xbc, 0x9c)
+    );
+    assert!(!row2.reply_has_color);
+    assert_eq!(row2.reply_name_style.row_count(), 0);
+
+    // Replies ON + Gradients ON enables reply gradient.
+    let row3 = super::messages::message_row_with_granular_role_colors(
+        &message,
+        &HashSet::new(),
+        super::messages::MessageRoleColors::all(true),
+    );
+    assert!(row3.reply_name_style.row_count() > 0);
+
+    // Found row separates author colour (`search_pins_peek`) from body mentions (`mentions`).
+    let found_author_only =
+        super::messages::found_row_styled(&message, false, true, false, None, &HashSet::new());
+    let found_mentions_only =
+        super::messages::found_row_styled(&message, false, false, true, None, &HashSet::new());
+    assert!(found_author_only.has_color);
+    assert!(!found_mentions_only.has_color);
+    assert_ne!(found_author_only.styled, found_mentions_only.styled);
+
+    // Typing indicator styles names with role colours only when `typing` is enabled.
+    let typing_on = super::messages::typing_styled(&[("Bob", Some(0x3498db))], true);
+    let typing_off = super::messages::typing_styled(&[("Bob", Some(0x3498db))], false);
+    assert_ne!(typing_on, typing_off);
 }

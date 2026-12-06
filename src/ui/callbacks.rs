@@ -1020,6 +1020,21 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             );
         }
     });
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_block_person(move |user| {
+            if let Some(window) = weak.upgrade() {
+                state.borrow_mut().action(
+                    &window,
+                    Action::ChangeRelationship {
+                        user: user.to_string(),
+                        change: yapfast_core::chat::RelationshipChange::Block,
+                    },
+                );
+            }
+        });
+    }
     let state = adapter.clone();
     let weak = window.as_weak();
     window.on_remove_friend_request(move |user| {
@@ -1256,6 +1271,301 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     bind_item!(on_request_delete, Action::RequestDelete);
     bind_item!(on_delete_now, Action::DeleteNow);
     bind_item!(on_pin_message, Action::PinMessage);
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_mark_unread(move |item| {
+            let Some(window) = weak.upgrade() else { return };
+            let target = {
+                let ad = adapter.borrow();
+                let room = ad.app.state.selected.clone();
+                let msg_id = ad
+                    .app
+                    .state
+                    .message(item.as_str())
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| item.to_string());
+                room.map(|room| (room, msg_id))
+            };
+            if let Some((room, message)) = target {
+                adapter
+                    .borrow_mut()
+                    .action(&window, Action::MarkUnread { room, message });
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_toggle_bookmark(move |item| {
+            let Some(window) = weak.upgrade() else { return };
+            let mut ad = adapter.borrow_mut();
+            let item = item.to_string();
+            if let Some(pos) = ad.layout.bookmarks.iter().position(|b| b.id == item) {
+                ad.layout.bookmarks.remove(pos);
+            } else if let Some(msg) = ad.app.state.message(&item) {
+                let author = msg.author.clone();
+                let body = msg.body.chars().take(180).collect::<String>();
+                let time = yapfast_core::clock::time_on(msg.timestamp, ad.layout.twelve_hour_clock);
+                let room = ad.app.state.selected.clone().unwrap_or_default();
+                let room_name = ad
+                    .app
+                    .state
+                    .selected_room()
+                    .map(|r| r.name.clone())
+                    .unwrap_or_default();
+                ad.layout.bookmarks.insert(
+                    0,
+                    SavedBookmark {
+                        id: item,
+                        room,
+                        room_name,
+                        author,
+                        body,
+                        time,
+                    },
+                );
+                ad.layout.bookmarks.truncate(200);
+            }
+            ad.layout.write(&ad.root);
+            ad.restyle = true;
+            ad.refresh(&window);
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_jump_bookmark(move |room, item| {
+            if let Some(window) = weak.upgrade() {
+                adapter.borrow_mut().action(
+                    &window,
+                    Action::JumpInRoom {
+                        room: room.into(),
+                        item: item.into(),
+                    },
+                );
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_remove_bookmark(move |id| {
+            let Some(window) = weak.upgrade() else { return };
+            let mut ad = adapter.borrow_mut();
+            let id = id.as_str();
+            ad.layout.bookmarks.retain(|b| b.id != id);
+            ad.layout.write(&ad.root);
+            ad.restyle = true;
+            ad.refresh(&window);
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.global::<InviteCards>().on_join(move |code| {
+            if let Some(window) = weak.upgrade() {
+                adapter
+                    .borrow_mut()
+                    .action(&window, Action::JoinInviteCard(code.into()));
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_set_voice_channel_status(move |status| {
+            let Some(window) = weak.upgrade() else { return };
+            let room = adapter.borrow().app.state.selected.clone();
+            if let Some(room) = room {
+                adapter.borrow_mut().action(
+                    &window,
+                    Action::SetVoiceChannelStatus {
+                        room,
+                        status: {
+                            let s = status.trim().to_owned();
+                            (!s.is_empty()).then_some(s)
+                        },
+                    },
+                );
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_toggle_forum_tag(move |tag| {
+            if let Some(window) = weak.upgrade() {
+                adapter
+                    .borrow_mut()
+                    .action(&window, Action::ToggleForumTag(tag.into()));
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_set_forum_sort(move |by_creation| {
+            if let Some(window) = weak.upgrade() {
+                adapter
+                    .borrow_mut()
+                    .action(&window, Action::SetForumSort(by_creation));
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_set_forum_gallery(move |gallery| {
+            if let Some(window) = weak.upgrade() {
+                adapter
+                    .borrow_mut()
+                    .action(&window, Action::SetForumGallery(gallery));
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_popout_stream(move |target| {
+            let Some(window) = weak.upgrade() else { return };
+            let target = target.to_string();
+            let streamer_name = {
+                let ad = adapter.borrow();
+                if target == "__local__" {
+                    super::i18n::tr("Your screen", "Ваш экран").to_owned()
+                } else {
+                    ad.app
+                        .state
+                        .voice
+                        .participants
+                        .iter()
+                        .find(|p| p.id == target)
+                        .map(|p| p.user.clone())
+                        .unwrap_or_else(|| target.clone())
+                }
+            };
+            let adapter_rc = adapter.clone();
+            adapter
+                .borrow_mut()
+                .popout
+                .open(&window, adapter_rc, target, streamer_name);
+            window.invoke_stream_tick();
+        });
+    }
+    #[cfg(feature = "discord")]
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_start_voice_record(move || {
+            let Some(window) = weak.upgrade() else { return };
+            let mut ad = adapter.borrow_mut();
+            if ad.voice_recorder.is_some() {
+                return;
+            }
+            let mic = ad.app.state.voice.microphone.clone();
+            match yapfast_core::voice_recorder::VoiceRecorder::start(mic) {
+                Ok(recorder) => {
+                    ad.voice_recorder = Some(recorder);
+                    window.set_voice_recording(true);
+                    window.set_voice_record_time("0:00".into());
+                    ad.models.voice_record_bars.set_vec(vec![0.1; 24]);
+                    let weak_ad = adapter.clone();
+                    let weak_win = window.as_weak();
+                    ad.voice_record_timer.start(
+                        slint::TimerMode::Repeated,
+                        Duration::from_millis(80),
+                        move || {
+                            let Some(win) = weak_win.upgrade() else {
+                                return;
+                            };
+                            let Ok(ad) = weak_ad.try_borrow() else { return };
+                            if let Some(rec) = ad.voice_recorder.as_ref() {
+                                let (elapsed_ms, bars) = rec.live_snapshot();
+                                let secs = elapsed_ms / 1000;
+                                win.set_voice_record_time(
+                                    format!("{}:{:02}", secs / 60, secs % 60).into(),
+                                );
+                                ad.models.voice_record_bars.set_vec(bars);
+                            }
+                        },
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "could not start voice message recording");
+                    window.set_notice(err.to_string().into());
+                }
+            }
+        });
+    }
+    #[cfg(feature = "discord")]
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_cancel_voice_record(move || {
+            let Some(window) = weak.upgrade() else { return };
+            let mut ad = adapter.borrow_mut();
+            ad.voice_record_timer.stop();
+            if let Some(rec) = ad.voice_recorder.take() {
+                rec.cancel();
+            }
+            window.set_voice_recording(false);
+            window.set_voice_record_time("0:00".into());
+            ad.models.voice_record_bars.set_vec(Vec::new());
+        });
+    }
+    #[cfg(feature = "discord")]
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_send_voice_record(move || {
+            let Some(window) = weak.upgrade() else { return };
+            let (rec, room, runtime) = {
+                let mut ad = adapter.borrow_mut();
+                ad.voice_record_timer.stop();
+                window.set_voice_recording(false);
+                window.set_voice_record_time("0:00".into());
+                ad.models.voice_record_bars.set_vec(Vec::new());
+                (
+                    ad.voice_recorder.take(),
+                    ad.app.state.selected.clone(),
+                    ad.runtime.clone(),
+                )
+            };
+            let (Some(rec), Some(room)) = (rec, room) else {
+                return;
+            };
+            let adapter_weak = Rc::downgrade(&adapter);
+            let win_weak = window.as_weak();
+            let handle = runtime.handle();
+            let _ = slint::spawn_local(async move {
+                let encoded = match handle.spawn_blocking(move || rec.finish()).await {
+                    Ok(res) => res,
+                    Err(err) => Err(anyhow::anyhow!("voice encode task failed: {err}")),
+                };
+                let (Some(ad), Some(win)) = (adapter_weak.upgrade(), win_weak.upgrade()) else {
+                    return;
+                };
+                match encoded {
+                    Ok(msg) => {
+                        ad.borrow_mut().action(
+                            &win,
+                            Action::SendVoiceMessage {
+                                room,
+                                ogg: msg.ogg,
+                                duration_secs: msg.duration_secs,
+                                waveform: msg.waveform_base64,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to encode voice message");
+                        win.set_notice(err.to_string().into());
+                    }
+                }
+            });
+        });
+    }
     bind_item!(on_retry, Action::Retry);
     bind_item!(on_cancel_send, Action::CancelSend);
     bind_item!(on_start_forward, Action::StartForward);
@@ -2093,6 +2403,33 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             }
         });
     }
+    #[cfg(feature = "discord")]
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_remove_search_chip(move |index| {
+            let Some(window) = weak.upgrade() else { return };
+            if index < 0 {
+                return;
+            }
+            let current = window.get_search_text().to_string();
+            let updated =
+                yapfast_core::yapfast_discord::search::remove_filter_chip(&current, index as usize);
+            window.set_search_text(updated.as_str().into());
+            let bindings = {
+                let mut ad = adapter.borrow_mut();
+                super::search::prune_search_bindings(&updated, &mut ad.search_bindings);
+                ad.search_bindings.clone()
+            };
+            adapter.borrow_mut().action(
+                &window,
+                Action::SearchWithBindings {
+                    query: updated,
+                    bindings,
+                },
+            );
+        });
+    }
     bind!(on_open_add_people, Action::OpenAddPeople);
     bind!(on_confirm_add_people, Action::AddPeople);
     bind!(on_close_add_people, Action::CloseAddPeople);
@@ -2182,7 +2519,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     let mut adapter = adapter.borrow_mut();
                     let adapter = &mut *adapter;
                     super::search::prune_search_bindings(&text, &mut adapter.search_bindings);
-                    let role_colors = adapter.layout.role_colors_everywhere();
+                    let role_colors = adapter.layout.role_colors().search_pins_peek();
                     let suggestions = super::search::compute_search_suggestions(
                         &adapter.app.state,
                         &text,
@@ -2281,7 +2618,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         window.set_search_suggestion_edit(
                             window.get_search_suggestion_edit().wrapping_add(1),
                         );
-                        let role_colors = adapter.layout.role_colors_everywhere();
+                        let role_colors = adapter.layout.role_colors().search_pins_peek();
                         let next_suggestions = super::search::compute_search_suggestions(
                             &adapter.app.state,
                             &new_query,
@@ -3334,6 +3671,18 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         yapfast_core::push_to_talk::set_on(layout.input_mode == InputMode::PushToTalk);
         layout.push_to_talk_release_delay = Some(window.get_talk_delay().max(0) as u32);
         yapfast_core::push_to_talk::set_release_delay(layout.release_delay());
+        let ptt_sounds = window.get_ptt_sounds();
+        layout.ptt_sounds = Some(ptt_sounds);
+        yapfast_core::push_to_talk::set_sounds(ptt_sounds);
+        let attenuation = window.get_voice_attenuation().clamp(0, 100) as u32;
+        layout.voice_attenuation = attenuation;
+        yapfast_core::push_to_talk::set_attenuation(attenuation);
+        let overlay_enabled = window.get_voice_overlay_enabled();
+        let overlay_corner = window.get_voice_overlay_corner().clamp(0, 3) as u8;
+        let overlay_speaking_only = window.get_voice_overlay_speaking_only();
+        layout.voice_overlay_enabled = overlay_enabled;
+        layout.voice_overlay_corner = overlay_corner;
+        layout.voice_overlay_speaking_only = overlay_speaking_only;
         layout.microphone_volume = Some(window.get_microphone_volume().clamp(0, 200) as u8);
         layout.speaker_volume = Some(window.get_speaker_volume().clamp(0, 200) as u8);
         play_call_volumes(&window);
@@ -3405,6 +3754,16 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         }
         if next_stream_stats != prev_stream_stats {
             adapter.show_voice(&window);
+        }
+        {
+            let ad = &mut *adapter;
+            ad.overlay.sync(
+                &window,
+                &ad.app.state.voice,
+                overlay_enabled,
+                overlay_corner,
+                overlay_speaking_only,
+            );
         }
         adapter.run_emoji_animations(&window);
         adapter.watch_keybinds(&window);
@@ -3730,6 +4089,32 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             adapter.show_sidebar(&window);
         }
     });
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_streamer_mode_toggled(move |on| {
+            let mut adapter = state.borrow_mut();
+            adapter.layout.streamer_mode = on;
+            adapter.layout.write(&adapter.root);
+            if let Some(window) = weak.upgrade() {
+                window.set_streamer_mode(on);
+                adapter.sync_streamer_mode(&window);
+            }
+        });
+    }
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_streamer_mode_auto_obs_toggled(move |on| {
+            let mut adapter = state.borrow_mut();
+            adapter.layout.streamer_mode_auto_obs = on;
+            adapter.layout.write(&adapter.root);
+            if let Some(window) = weak.upgrade() {
+                window.set_streamer_mode_auto_obs(on);
+                adapter.sync_streamer_mode(&window);
+            }
+        });
+    }
     let state = adapter.clone();
     let weak = window.as_weak();
     window.on_role_colors_everywhere_toggled(move |on| {
@@ -3737,14 +4122,22 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         adapter.layout.set_role_colors_everywhere(on);
         adapter.layout.write(&adapter.root);
         if let Some(window) = weak.upgrade() {
-            window.set_role_colors_everywhere(on);
-            adapter.restyle = true;
-            adapter.aside_restyle = true;
-            adapter.topic_shown = None;
-            adapter.models.pins.set_vec(Vec::new());
-            adapter.models.search_results.set_vec(Vec::new());
+            adapter.layout.apply_role_colors(&window);
+            invalidate_role_color_caches(&mut adapter);
             adapter.refresh(&window);
         }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_role_colors_changed(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut adapter = state.borrow_mut();
+        adapter.layout.read_role_colors(&window);
+        adapter.layout.write(&adapter.root);
+        invalidate_role_color_caches(&mut adapter);
+        adapter.refresh(&window);
     });
     let state = adapter.clone();
     let weak = window.as_weak();
@@ -5002,22 +5395,38 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let voice_grid_mode = window.get_voice_grid_mode();
         let compact_call = window.get_compact_call();
         let streams_visible = grid_shown || pip_shown;
-        let force_refresh = streams_visible && adapter.stream_refresh_needed.replace(false);
+        let popout_target = adapter.popout.active_target().map(str::to_owned);
+        let share_popped = popout_target.as_deref() == Some("__local__");
+        let force_refresh =
+            (streams_visible || popout_target.is_some()) && adapter.stream_refresh_needed.replace(false);
         let stream_count = voice.watching.len() + usize::from(voice.sharing.is_some());
         let mut any_scaled_target = false;
+        let primary_watching = voice.watching.first().map(|w| w.user.as_str());
+        let stage = super::tiles::Stage {
+            participants: &voice.participants,
+            sharing: voice.sharing.is_some(),
+            watching: &voice.watching,
+        };
+        let large_focus = stage.large_focus(adapter.call_focus.as_ref(), primary_watching);
+        let share_is_large = matches!(large_focus, Some(super::tiles::Focus::OwnScreen));
+        let active_watch_user = match &adapter.call_focus {
+            Some(super::tiles::Focus::Stream(u)) => Some(u.as_str()),
+            _ => primary_watching,
+        };
 
-        let share_target: Option<Option<(u32, u32)>> = if !streams_visible || voice.sharing.is_none()
-        {
+        let share_target: Option<Option<(u32, u32)>> = if voice.sharing.is_none() {
+            None
+        } else if share_popped {
+            Some(None)
+        } else if !streams_visible {
             None
         } else if !grid_shown {
             (pip_shown && pip_kind == 2).then_some(Some(PIP_BOUNDS))
         } else if compact_call {
             Some(Some(STRIP_BOUNDS))
-        } else if voice_grid_mode {
-            Some((stream_count > 1).then_some(MULTI_GRID_BOUNDS))
-        } else if matches!(adapter.call_focus, Some(super::tiles::Focus::OwnScreen))
-            || (adapter.call_focus.is_none() && voice.watching.is_empty())
-        {
+        } else if voice_grid_mode || share_is_large {
+            // Own screen share always renders at full native stream resolution in
+            // Focus large view and Grid mode so the streamer sees what viewers see.
             Some(None)
         } else {
             Some(Some(STRIP_BOUNDS))
@@ -5025,9 +5434,9 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
 
         if let Some(sharing) = voice.sharing.as_ref() {
             let throttled =
-                cfg!(windows) && !super::FOCUSED.get() && !adapter.layout.enhanced_live_preview;
+                cfg!(windows) && !super::FOCUSED.get() && !adapter.layout.enhanced_live_preview && !share_popped;
             sharing.frames.set_preview_demand(
-                share_target.is_some() && window.window().is_visible(),
+                share_target.is_some() && (window.window().is_visible() || share_popped),
                 throttled,
             );
         }
@@ -5063,10 +5472,18 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 )
                 .map(|(img, _)| img);
                 if let Some(frame) = frame {
+                    if share_popped {
+                        adapter.popout.push_frame(
+                            "__local__",
+                            frame.clone(),
+                            &window.get_share_status(),
+                            "",
+                        );
+                    }
                     window.set_share_frame(frame);
                 }
             }
-        } else {
+        } else if !streams_visible || voice.sharing.is_none() {
             #[cfg(not(test))]
             {
                 share_converter = None;
@@ -5077,6 +5494,13 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             }
             if window.get_share_frame().size().width > 0 {
                 window.set_share_frame(slint::Image::default());
+            }
+        } else {
+            // Streams are still visible (e.g. PiP showing another stream): keep the
+            // converter alive and paused so returning to the stage does not flash black.
+            #[cfg(not(test))]
+            if let Some(converter) = share_converter.as_ref() {
+                converter.set_paused(true);
             }
         }
         let placement_key = video_placement_key(&adapter, &window, grid_shown, pip_shown);
@@ -5142,25 +5566,27 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let mut watch_frame_visible = false;
         for (index, person) in voice.participants.iter().enumerate() {
             if let Some(watching) = voice.watching.iter().find(|w| w.user == person.id) {
-                let is_focused = match &adapter.call_focus {
-                    Some(super::tiles::Focus::Stream(u)) => u == &person.id,
-                    None => voice.watching.first().is_some_and(|w| w.user == person.id),
-                    Some(_) => false,
-                };
-                let watch_target: Option<Option<(u32, u32)>> = if !streams_visible {
+                let is_large_watch =
+                    matches!(&large_focus, Some(super::tiles::Focus::Stream(u)) if u == &person.id);
+                let is_watch_frame_user = active_watch_user == Some(person.id.as_str());
+                let is_popped_watch = popout_target.as_deref() == Some(person.id.as_str());
+                let watch_target: Option<Option<(u32, u32)>> = if is_popped_watch {
+                    Some(None)
+                } else if !streams_visible {
                     None
                 } else if !grid_shown {
-                    (pip_shown && pip_kind == 1 && is_focused).then_some(Some(PIP_BOUNDS))
+                    (pip_shown && pip_kind == 1 && is_watch_frame_user)
+                        .then_some(Some(PIP_BOUNDS))
                 } else if compact_call {
                     Some(Some(STRIP_BOUNDS))
                 } else if voice_grid_mode {
                     Some((stream_count > 1).then_some(MULTI_GRID_BOUNDS))
-                } else if is_focused {
+                } else if is_large_watch {
                     Some(None)
                 } else {
                     Some(Some(STRIP_BOUNDS))
                 };
-                if is_focused && watch_target.is_some() {
+                if is_watch_frame_user && watch_target.is_some() {
                     watch_frame_visible = true;
                 }
                 if let Some(target) = watch_target {
@@ -5171,7 +5597,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         let can_store = index < stream_frames.row_count();
                         #[cfg(test)]
                         let needs_current = force_refresh
-                            || (is_focused && window.get_watch_frame().size().width == 0)
+                            || (is_watch_frame_user && window.get_watch_frame().size().width == 0)
                             || (can_store
                                 && stream_frames
                                     .row_data(index)
@@ -5193,7 +5619,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                             } else if let Some(converter) = watch_converters.get(&person.id) {
                                 converter.update_target(target, force_refresh);
                             }
-                            if can_store || is_focused {
+                            if can_store || is_watch_frame_user || is_popped_watch {
                                 watch_converters
                                     .get(&person.id)
                                     .and_then(AsyncStreamConverter::take_ready)
@@ -5202,7 +5628,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                             }
                         };
                         #[cfg(test)]
-                        let frame = if can_store || is_focused {
+                        let frame = if can_store || is_watch_frame_user || is_popped_watch {
                             let pool = watch_pools.entry(person.id.clone()).or_default();
                             fill_stream_frame(
                                 frames,
@@ -5220,10 +5646,28 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                                 && stream_frames
                                     .row_data(index)
                                     .is_none_or(|img| img.size().width == 0);
+                            if is_popped_watch {
+                                let stats = if can_store {
+                                    adapter
+                                        .models
+                                        .participants
+                                        .row_data(index)
+                                        .map(|r| r.stream_stats.to_string())
+                                        .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                adapter.popout.push_frame(
+                                    &person.id,
+                                    frame.clone(),
+                                    &window.get_watch_status(),
+                                    &stats,
+                                );
+                            }
                             if can_store {
                                 stream_frames.set_row_data(index, frame.clone());
                             }
-                            if is_focused {
+                            if is_watch_frame_user {
                                 window.set_watch_frame(frame);
                             }
                             if tracing::enabled!(target: "yapfast_stream", tracing::Level::INFO) {
@@ -5240,7 +5684,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                                     {
                                         last.set(Some(now));
                                         tracing::info!(target: "yapfast_stream", first = is_first_frame,
-                                            focused = is_focused, "stream frame published to UI");
+                                            focused = is_large_watch, "stream frame published to UI");
                                     }
                                 });
                             }
@@ -5253,7 +5697,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                             }
                         }
                     }
-                } else {
+                } else if !streams_visible {
                     #[cfg(not(test))]
                     {
                         watch_converters.remove(&person.id);
@@ -5268,6 +5712,13 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                             .is_some_and(|img| img.size().width > 0)
                     {
                         stream_frames.set_row_data(index, slint::Image::default());
+                    }
+                } else {
+                    // Transiently hidden (e.g. another stream in PiP): pause without
+                    // tearing down converter thread/buffers or flashing the tile black.
+                    #[cfg(not(test))]
+                    if let Some(converter) = watch_converters.get(&person.id) {
+                        converter.set_paused(true);
                     }
                 }
             }
@@ -6280,12 +6731,31 @@ fn key_colours(key: &str) -> Vec<u32> {
         .collect()
 }
 
+/// Invalidates every UI cache affected by `Role colours everywhere` settings
+/// so toggling the master switch or any sub-option updates live immediately.
+fn invalidate_role_color_caches(adapter: &mut Adapter) {
+    adapter.restyle = true;
+    adapter.aside_restyle = true;
+    adapter.topic_shown = None;
+    adapter.guidelines_shown = None;
+    adapter.account_profile_shown = None;
+    adapter.members_shown = None;
+    adapter.sidebar = None;
+    adapter.threads_shown = None;
+    adapter.forum_shown = None;
+    adapter.search_found_members_sig = 0;
+    adapter.pins_row_sigs.clear();
+    adapter.search_row_sigs.clear();
+    adapter.models.pins.set_vec(Vec::new());
+    adapter.models.search_results.set_vec(Vec::new());
+}
+
 /// Maximum target dimensions for non-focused tiles in the call strip.
-const STRIP_BOUNDS: (u32, u32) = (360, 202);
+const STRIP_BOUNDS: (u32, u32) = (640, 360);
 /// Maximum target dimensions for Picture-in-Picture stream tiles.
-const PIP_BOUNDS: (u32, u32) = (480, 270);
+const PIP_BOUNDS: (u32, u32) = (960, 540);
 /// Maximum target dimensions per stream when multiple streams share the grid.
-const MULTI_GRID_BOUNDS: (u32, u32) = (1280, 720);
+const MULTI_GRID_BOUNDS: (u32, u32) = (1920, 1080);
 
 #[cfg(test)]
 fn fill_stream_frame(
@@ -6312,9 +6782,10 @@ fn fill_stream_frame(
     filled
 }
 
-/// Four recycled buffers match `picture::Feed`: one being converted, one ready
-/// for the UI, one on screen, and one the renderer may still reference.
-const FRAME_POOL_SLOTS: usize = 4;
+/// Six recycled buffers avoid CoW reallocations in `make_mut_bytes()` while
+/// Slint/Skia, `stream_frames`, `watch_frame`, and the async converter all
+/// hold references concurrently at 60+ FPS.
+const FRAME_POOL_SLOTS: usize = 6;
 
 #[derive(Default)]
 struct FramePool {
@@ -6332,7 +6803,7 @@ impl FramePool {
     }
 
     fn clear(&mut self) {
-        self.slots = [None, None, None, None];
+        self.slots = std::array::from_fn(|_| None);
         self.next = 0;
         self.last_target = None;
         self.last_bounds = None;
@@ -6378,7 +6849,7 @@ impl FramePool {
         let scaled = (dst_width, dst_height) != (width, height);
         if self.last_target != Some((dst_width, dst_height)) {
             // Drop buffers from the previous target size at once on resize/focus switch.
-            self.slots = [None, None, None, None];
+            self.slots = std::array::from_fn(|_| None);
             self.next = 0;
             self.last_target = Some((dst_width, dst_height));
         }
@@ -6459,6 +6930,7 @@ struct AsyncStreamConverter {
     frames: Arc<yapfast_core::frames::Frames>,
     bounds: Arc<std::sync::atomic::AtomicU64>,
     force_current: Arc<std::sync::atomic::AtomicBool>,
+    paused: Arc<std::sync::atomic::AtomicBool>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     ready: Arc<std::sync::Mutex<Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>>>,
     #[cfg(test)]
@@ -6475,11 +6947,13 @@ impl AsyncStreamConverter {
             initial_bounds,
         )));
         let force_current = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ready = Arc::new(std::sync::Mutex::new(None));
         let worker_frames = frames.clone();
         let worker_bounds = bounds.clone();
         let worker_force = force_current.clone();
+        let worker_paused = paused.clone();
         let worker_stop = stop.clone();
         let worker_ready = ready.clone();
         let _thread = std::thread::Builder::new()
@@ -6487,12 +6961,25 @@ impl AsyncStreamConverter {
             .spawn(move || {
                 let mut pool = FramePool::new();
                 let mut scratch = Vec::new();
+                let mut last_converted = None::<std::time::Instant>;
+                let mut last_woke_fresh = false;
                 while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    // Snapshot `wake_seq` BEFORE polling flags or frames so a concurrent
+                    // `update_target`, `set_paused(false)`, or `stop` can never be lost
+                    // inside `wait_fresh_since`.
+                    let start_wake = worker_frames.wake_seq();
+                    if worker_paused.load(std::sync::atomic::Ordering::Acquire) {
+                        last_converted = None;
+                        last_woke_fresh =
+                            worker_frames.wait_fresh_since(start_wake, Duration::from_millis(100));
+                        continue;
+                    }
                     let target = unpack_stream_bounds(
                         worker_bounds.load(std::sync::atomic::Ordering::Relaxed),
                     );
                     let force = worker_force.swap(false, std::sync::atomic::Ordering::AcqRel)
                         || pool.bounds_changed(target);
+                    let convert_started = std::time::Instant::now();
                     let filled = if force {
                         worker_frames
                             .take_stream(|w, h, pixels, pic| {
@@ -6508,9 +6995,22 @@ impl AsyncStreamConverter {
                             pool.fill_buffer(w, h, pixels, pic, target, &mut scratch)
                         })
                     };
-                    if let Some((buffer, scaled)) = filled {
-                        if !scaled && scratch.capacity() > 0 {
-                            scratch = Vec::new();
+                    if let Some((buffer, _scaled)) = filled {
+                        let convert_us = convert_started.elapsed().as_micros() as u64;
+                        let now = std::time::Instant::now();
+                        if let Some(prev) = last_converted.replace(now) {
+                            let gap = now.saturating_duration_since(prev);
+                            if gap >= Duration::from_millis(100) {
+                                tracing::info!(
+                                    target: "yapfast_stream",
+                                    gap_ms = gap.as_millis() as u64,
+                                    convert_us,
+                                    woke_fresh = last_woke_fresh,
+                                    width = buffer.width(),
+                                    height = buffer.height(),
+                                    "UI stream converter gap >= 100ms"
+                                );
+                            }
                         }
                         *worker_ready
                             .lock()
@@ -6518,7 +7018,8 @@ impl AsyncStreamConverter {
                         wake();
                         continue;
                     }
-                    worker_frames.wait_fresh(Duration::from_millis(250));
+                    last_woke_fresh =
+                        worker_frames.wait_fresh_since(start_wake, Duration::from_millis(50));
                 }
             })
             .ok();
@@ -6526,6 +7027,7 @@ impl AsyncStreamConverter {
             frames,
             bounds,
             force_current,
+            paused,
             stop,
             ready,
             #[cfg(test)]
@@ -6537,13 +7039,25 @@ impl AsyncStreamConverter {
         Arc::ptr_eq(&self.frames, frames)
     }
 
+    fn set_paused(&self, paused: bool) {
+        let was_paused = self
+            .paused
+            .swap(paused, std::sync::atomic::Ordering::AcqRel);
+        if was_paused && !paused {
+            self.force_current
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.frames.wake_waiter();
+        }
+    }
+
     fn update_target(&self, target: Option<(u32, u32)>, force: bool) {
+        let resumed = self.paused.swap(false, std::sync::atomic::Ordering::AcqRel);
         let packed = pack_stream_bounds(target);
         let changed = self
             .bounds
             .swap(packed, std::sync::atomic::Ordering::Relaxed)
             != packed;
-        if changed || force {
+        if changed || force || resumed {
             self.force_current
                 .store(true, std::sync::atomic::Ordering::Release);
             self.frames.wake_waiter();
@@ -6592,11 +7106,13 @@ mod tests {
         let (_img2, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
         let (_img3, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
         let (_img4, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
+        let (_img5, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
+        let (_img6, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
         assert!(pool.slots.iter().all(Option::is_some));
         drop(img1);
-        let (_img5, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
-        let ptr5 = pool.slots[0].as_ref().unwrap().as_bytes().as_ptr();
-        assert_eq!(ptr1, ptr5, "slot 0 buffer allocation should be reused");
+        let (_img7, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
+        let ptr7 = pool.slots[0].as_ref().unwrap().as_bytes().as_ptr();
+        assert_eq!(ptr1, ptr7, "slot 0 buffer allocation should be reused");
         pool.clear();
         assert!(pool.is_empty());
     }
@@ -6644,7 +7160,10 @@ mod tests {
         let (pip_img, pip_scaled) =
             pool.fill(w, h, &packed, Some(pic), Some(PIP_BOUNDS), &mut scratch);
         assert!(pip_scaled);
-        assert_eq!((pip_img.size().width, pip_img.size().height), (480, 270));
+        assert_eq!(
+            (pip_img.size().width, pip_img.size().height),
+            yapfast_core::picture::fit(w, h, PIP_BOUNDS)
+        );
 
         let (grid_img, grid_scaled) = pool.fill(
             w,
@@ -6654,8 +7173,11 @@ mod tests {
             Some(MULTI_GRID_BOUNDS),
             &mut scratch,
         );
-        assert!(grid_scaled);
-        assert_eq!((grid_img.size().width, grid_img.size().height), (1280, 720));
+        assert!(!grid_scaled, "1080p fits directly inside MULTI_GRID_BOUNDS");
+        assert_eq!(
+            (grid_img.size().width, grid_img.size().height),
+            (1920, 1080)
+        );
 
         // Legacy RGBA leaves size untouched even when bounds are supplied.
         let rgba = vec![7u8; 8 * 8 * 4];
@@ -6731,6 +7253,31 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(refreshed.is_some());
+
+        // Pausing suppresses unnecessary conversions without destroying the converter;
+        // resuming via `set_paused(false)` immediately republishes the current frame.
+        converter.set_paused(true);
+        std::thread::sleep(Duration::from_millis(15));
+        let _ = converter.take_ready();
+        let resume_started = Instant::now();
+        converter.set_paused(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut resumed = None;
+        while Instant::now() < deadline {
+            if let Some(img) = converter.take_ready() {
+                resumed = Some(img);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            resumed.is_some(),
+            "resuming converter should republish current frame"
+        );
+        assert!(
+            resume_started.elapsed() < Duration::from_millis(200),
+            "resuming converter must wake immediately without sleeping 250ms"
+        );
         converter.stop_and_join();
     }
 }

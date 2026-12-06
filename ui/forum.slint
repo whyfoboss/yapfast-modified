@@ -449,8 +449,95 @@ component NewPostForm inherits Rectangle {
     }
 }
 
+// A compact vertical card for Forum / Media gallery view.
+component GalleryCard inherits Rectangle {
+    in property <PostRow> entry;
+    callback open(bool);
+    property <bool> shift;
+    height: 236px;
+    border-radius: 10px;
+    border-width: 1px;
+    clip: true;
+    background: pointer.has-hover ? Theme.raised : Theme.hover;
+    border-color: pointer.has-hover ? Theme.active : Theme.line;
+    accessible-role: button;
+    accessible-label: root.entry.name;
+    accessible-action-default => { root.open(false); }
+    pointer := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down { root.shift = event.modifiers.shift; }
+        }
+        clicked => { root.open(!root.shift); }
+    }
+    VerticalLayout {
+        Rectangle {
+            height: 124px;
+            background: Theme.sunken;
+            clip: true;
+            if root.entry.picture-url != "": StoredImage {
+                url: root.entry.picture-url;
+                width: parent.width;
+                height: parent.height;
+                image-fit: cover;
+            }
+            if root.entry.picture-url == "": Image {
+                source: @image-url("icons/thread.svg");
+                width: 30px;
+                height: 30px;
+                colorize: Theme.faint;
+            }
+            if root.entry.spoiler && root.entry.picture-url != "": Rectangle {
+                background: Theme.raised;
+                Text { text: I18n.t("SPOILER", "СПОЙЛЕР"); color: Theme.muted; font-size: 11px; font-weight: 800; }
+            }
+            if root.entry.pinned: Rectangle {
+                x: 8px; y: 8px; width: 22px; height: 22px; border-radius: 11px; background: #00000099;
+                Image { source: @image-url("icons/pin.svg"); width: 13px; height: 13px; colorize: #ffffff; }
+            }
+        }
+        VerticalLayout {
+            padding: 10px;
+            spacing: 5px;
+            vertical-stretch: 1;
+            Text {
+                text: root.entry.name;
+                color: root.entry.unread || root.entry.new ? Theme.text : Theme.secondary;
+                font-size: 14px;
+                font-weight: 700;
+                overflow: elide;
+            }
+            if root.entry.tags.length > 0: HorizontalLayout {
+                spacing: 4px;
+                height: 20px;
+                alignment: start;
+                for tag in root.entry.tags: TagPill { tag: tag; }
+            }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                spacing: 6px;
+                height: 18px;
+                if root.entry.person != "": Text {
+                    text: root.entry.person;
+                    color: root.entry.has-color ? root.entry.color : Theme.muted;
+                    font-size: 12px;
+                    font-weight: 600;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Middle { Image { source: @image-url("icons/message-circle.svg"); width: 12px; height: 12px; colorize: Theme.muted; } }
+                Middle { Text { text: root.entry.replies; color: Theme.muted; font-size: 12px; font-weight: 600; } }
+                Middle { Text { text: root.entry.time; color: Theme.faint; font-size: 11px; } }
+            }
+        }
+    }
+}
+
 export component ForumPanel inherits Rectangle {
     in property <[PostRow]> rows;
+    in property <[PostTagChoice]> filter-tags;
+    in property <bool> sort-by-creation;
+    in property <bool> gallery-mode;
     /// Said instead of the list: while it loads, or why it failed.
     in property <string> note;
     /// There are no posts, or a search found none.
@@ -480,6 +567,9 @@ export component ForumPanel inherits Rectangle {
     in property <string> post-error;
     in property <bool> leaving;
     callback search(string);
+    callback toggle-filter-tag(string);
+    callback set-sort(bool);
+    callback set-gallery(bool);
     callback open(string, bool);
     callback more-posts;
     callback new-post;
@@ -537,6 +627,71 @@ export component ForumPanel inherits Rectangle {
                 clicked => { root.new-post(); }
             }
         }
+        // Forum & Media toolbar: tag filter pills + Sort + Gallery/List view switch.
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: root.searchable || root.can-post ? 0px : 12px;
+            padding-bottom: 8px;
+            spacing: 8px;
+            Flickable {
+                horizontal-stretch: 1;
+                height: 28px;
+                content-width: max(self.width, filter-row.preferred-width);
+                filter-row := HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for tag in root.filter-tags: Rectangle {
+                        height: 28px;
+                        width: fchip.preferred-width;
+                        border-radius: 14px;
+                        background: tag.chosen ? Theme.accent : Theme.raised;
+                        border-width: 1px;
+                        border-color: tag.chosen ? Theme.accent : Theme.line;
+                        accessible-role: checkbox;
+                        accessible-label: tag.tag.name;
+                        accessible-checked: tag.chosen;
+                        accessible-action-default => { root.toggle-filter-tag(tag.id); }
+                        fchip := HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 4px;
+                            if tag.tag.emoji != "" || tag.tag.emoji-url != "": PostEmoji { emoji: tag.tag; size: 13px; }
+                            Middle {
+                                Text {
+                                    text: tag.tag.name;
+                                    color: tag.chosen ? Theme.on-accent : Theme.secondary;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                }
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.toggle-filter-tag(tag.id); }
+                        }
+                    }
+                }
+            }
+            Middle {
+                ActionButton {
+                    text: root.sort-by-creation ? I18n.t("Newest", "Новые") : I18n.t("Activity", "Активность");
+                    icon: @image-url("icons/clock.svg");
+                    ghost: true;
+                    small: true;
+                    clicked => { root.set-sort(!root.sort-by-creation); }
+                }
+            }
+            Middle {
+                IconButton {
+                    icon: root.gallery-mode ? @image-url("icons/message-square-text.svg") : @image-url("icons/layout-grid.svg");
+                    label: root.gallery-mode ? I18n.t("List view", "Список") : I18n.t("Gallery view", "Галерея");
+                    size: 28px;
+                    glyph: 16px;
+                    clicked => { root.set-gallery(!root.gallery-mode); }
+                }
+            }
+        }
         if root.note != "": VerticalLayout {
             padding: 24px; vertical-stretch: 1; alignment: center;
             Text { text: root.note; color: Theme.muted; font-size: 14px; wrap: word-wrap; horizontal-alignment: center; }
@@ -551,12 +706,8 @@ export component ForumPanel inherits Rectangle {
         }
         if root.note == "" && !root.empty: Rectangle {
             vertical-stretch: 1;
-            ListView {
+            if !root.gallery-mode: ListView {
                 width: parent.width; height: parent.height;
-                // More load when a scroll ends near the end, as Discord's
-                // do; a list too short to scroll loads no more. The flag is
-                // set first, as a wheel scroll is reported before its
-                // animation moves the list.
                 scrolled => { root.scrolled-by-hand = true; }
                 changed content-y => {
                     if root.scrolled-by-hand && root.more && !root.loading
@@ -567,6 +718,36 @@ export component ForumPanel inherits Rectangle {
                 for row[index] in root.rows: PostCard {
                     entry: row; first: index == 0;
                     open(beside) => { root.open(row.room, beside); }
+                }
+            }
+            if root.gallery-mode: ListView {
+                width: parent.width; height: parent.height;
+                scrolled => { root.scrolled-by-hand = true; }
+                changed content-y => {
+                    if root.scrolled-by-hand && root.more && !root.loading
+                        && -self.content-y + self.visible-height >= self.content-height - 200px {
+                        root.more-posts();
+                    }
+                }
+                for pair in ceil(root.rows.length / 2): HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: pair == 0 ? 4px : 0px;
+                    padding-bottom: 10px;
+                    spacing: 10px;
+                    if pair * 2 < root.rows.length && root.rows[pair * 2].room != "": GalleryCard {
+                        horizontal-stretch: 1;
+                        entry: root.rows[pair * 2];
+                        open(beside) => { root.open(root.rows[pair * 2].room, beside); }
+                    }
+                    if pair * 2 + 1 < root.rows.length && root.rows[pair * 2 + 1].room != "": GalleryCard {
+                        horizontal-stretch: 1;
+                        entry: root.rows[pair * 2 + 1];
+                        open(beside) => { root.open(root.rows[pair * 2 + 1].room, beside); }
+                    }
+                    if pair * 2 + 1 >= root.rows.length || root.rows[pair * 2 + 1].room == "": Rectangle {
+                        horizontal-stretch: 1;
+                    }
                 }
             }
         }

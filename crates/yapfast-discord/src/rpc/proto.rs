@@ -148,11 +148,125 @@ pub(crate) fn soundcloud_original_thumbnail(url: &str) -> Option<String> {
         .then(|| url.replacen("500x500.", "50x50.", 1))
 }
 
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedRpcClient {
+    #[serde(default)]
+    order: Vec<String>,
+    #[serde(default)]
+    external: Assets,
+    #[serde(default)]
+    fallback_urls: HashMap<String, String>,
+}
+
 type RpcCache = HashMap<(Option<&'static str>, String), CachedClient>;
+
+fn load_disk_rpc_cache() -> RpcCache {
+    let mut map = RpcCache::new();
+    if crate::client::test_server().is_some() {
+        return map;
+    }
+    let Some(path) = crate::cache::rpc_assets_file() else {
+        return map;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return map;
+    };
+    let Ok(persisted) = serde_json::from_slice::<HashMap<String, PersistedRpcClient>>(&bytes)
+    else {
+        return map;
+    };
+    for (client_id, entry) in persisted.into_iter().take(64) {
+        let mut cached = CachedClient::default();
+        let mut pairs = Assets::new();
+        for url in entry.order.into_iter().take(KEPT_IMAGES) {
+            if let Some(mp_key) = entry.external.get(&url)
+                && web_address(&url, 1024)
+                && mp_key.starts_with("mp:")
+                && mp_key.len() <= 512
+            {
+                pairs.insert(url, mp_key.clone());
+            }
+        }
+        for (url, mp_key) in entry.external {
+            if pairs.len() >= KEPT_IMAGES {
+                break;
+            }
+            if web_address(&url, 1024) && mp_key.starts_with("mp:") && mp_key.len() <= 512 {
+                pairs.entry(url).or_insert(mp_key);
+            }
+        }
+        cached.remember_external(pairs);
+        for (broken, orig) in entry.fallback_urls.into_iter().take(KEPT_IMAGES) {
+            if web_address(&broken, 1024) && web_address(&orig, 1024) {
+                cached.fallback_urls.insert(broken, orig);
+            }
+        }
+        if !cached.external.is_empty() || !cached.fallback_urls.is_empty() {
+            map.insert((None, client_id), cached);
+        }
+    }
+    map
+}
+
+fn schedule_disk_rpc_save() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if crate::client::test_server().is_some() {
+        return;
+    }
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let save = move || {
+        PENDING.store(false, Ordering::Release);
+        let Some(path) = crate::cache::rpc_assets_file() else {
+            return;
+        };
+        let snapshot: HashMap<String, PersistedRpcClient> = {
+            let guard = rpc_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .iter()
+                .filter_map(|((server, client_id), cached)| {
+                    if server.is_some()
+                        || (cached.external.is_empty() && cached.fallback_urls.is_empty())
+                    {
+                        return None;
+                    }
+                    Some((
+                        client_id.clone(),
+                        PersistedRpcClient {
+                            order: cached.order.iter().cloned().collect(),
+                            external: cached.external.clone(),
+                            fallback_urls: cached.fallback_urls.clone(),
+                        },
+                    ))
+                })
+                .take(64)
+                .collect()
+        };
+        if let Ok(bytes) = serde_json::to_vec(&snapshot) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = tokio::task::spawn_blocking(save).await;
+        });
+    }
+}
 
 fn rpc_cache() -> &'static Mutex<RpcCache> {
     static CACHE: OnceLock<Mutex<RpcCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    CACHE.get_or_init(|| Mutex::new(load_disk_rpc_cache()))
 }
 
 fn load_cached_client(client: &str) -> CachedClient {
@@ -167,10 +281,18 @@ fn load_cached_client(client: &str) -> CachedClient {
 
 fn update_cached_client(client: &str, update: impl FnOnce(&mut CachedClient)) {
     let key = (crate::client::test_server(), client.to_owned());
-    let mut guard = rpc_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    update(guard.entry(key).or_default());
+    let changed = {
+        let mut guard = rpc_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(key).or_default();
+        let before = (entry.external.len(), entry.fallback_urls.len());
+        update(entry);
+        (entry.external.len(), entry.fallback_urls.len()) != before
+    };
+    if changed {
+        schedule_disk_rpc_save();
+    }
 }
 
 /// Evicts any cached `mp:external/...` asset matching a permanently failed
@@ -185,13 +307,23 @@ pub(crate) fn invalidate_external_asset(proxy_url: &str) {
         return;
     };
     let server = crate::client::test_server();
-    let mut guard = rpc_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for ((entry_server, _), cached) in guard.iter_mut() {
-        if *entry_server == server {
-            cached.invalidate_mp_key(&mp_key);
+    let mut changed = false;
+    {
+        let mut guard = rpc_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for ((entry_server, _), cached) in guard.iter_mut() {
+            if *entry_server == server {
+                let before = cached.external.len();
+                cached.invalidate_mp_key(&mp_key);
+                if cached.external.len() != before {
+                    changed = true;
+                }
+            }
         }
+    }
+    if changed {
+        schedule_disk_rpc_save();
     }
 }
 

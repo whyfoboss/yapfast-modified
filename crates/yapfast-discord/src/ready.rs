@@ -231,6 +231,11 @@ pub struct Server {
     /// start learns afresh.
     #[serde(skip)]
     pub unavailable: bool,
+    /// Discord's `version` token for this guild from `READY` / `GUILD_CREATE`,
+    /// sent back in `IDENTIFY.client_state.guild_versions` so unchanged guilds
+    /// arrive as lightweight partial deltas.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// A server's custom emoji.
@@ -369,6 +374,9 @@ pub struct Channel {
     /// Voice channel member cap, as Discord's `user_limit` says; 0 for unlimited.
     #[serde(default)]
     pub user_limit: u16,
+    /// Custom status line displayed under a voice channel.
+    #[serde(default)]
+    pub voice_status: Option<String>,
 }
 
 /// What a thread has that a channel doesn't; see
@@ -932,6 +940,27 @@ impl Server {
             .retain(|thread| thread.id != id && thread.parent.as_deref() != Some(id));
     }
 
+    /// Sets or clears the custom status line on voice channel `channel_id`.
+    /// Returns whether any channel changed.
+    pub fn set_voice_channel_status(&mut self, channel_id: &str, status: Option<String>) -> bool {
+        let normalized = status.and_then(|text| {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        let Some(channel) = self
+            .voice_channels
+            .iter_mut()
+            .find(|channel| channel.id == channel_id)
+        else {
+            return false;
+        };
+        if channel.voice_status == normalized {
+            return false;
+        }
+        channel.voice_status = normalized;
+        true
+    }
+
     /// Takes a channel or category out of the lists, leaving its threads.
     fn forget(&mut self, id: &str) {
         self.text_channels.retain(|channel| channel.id != id);
@@ -1406,6 +1435,186 @@ pub fn servers(ready: &Value) -> Vec<Server> {
         .collect()
 }
 
+/// Extracts Discord's `guild.version` string (either JSON string or number).
+fn guild_version(guild: &Value) -> Option<String> {
+    guild["version"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or_else(|| guild["version"].as_u64().map(|v| v.to_string()))
+}
+
+/// Applies `READY` / `GUILD_CREATE` voice-channel statuses when present.
+fn apply_voice_channel_statuses(server: &mut Server, guild: &Value) {
+    if let Some(map) = guild["voice_channel_statuses"].as_object() {
+        for (channel_id, value) in map {
+            let status = value.as_str().map(str::to_owned);
+            server.set_voice_channel_status(channel_id, status);
+        }
+    } else if let Some(list) = guild["voice_channel_statuses"].as_array() {
+        for entry in list {
+            if let Some(channel_id) = entry["id"]
+                .as_str()
+                .or_else(|| entry["channel_id"].as_str())
+            {
+                let status = entry["status"].as_str().map(str::to_owned);
+                server.set_voice_channel_status(channel_id, status);
+            }
+        }
+    }
+}
+
+/// Parses `READY.guilds`, merging any `data_mode == "partial"` entries against
+/// cached `earlier` servers so `client_state.guild_versions` skips full payloads.
+pub fn servers_with_earlier(ready: &Value, earlier: &[crate::marked::MarkedServer]) -> Vec<Server> {
+    ready["guilds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .inspect(|guild| trace_guild_channels("READY", guild))
+        .filter_map(|guild| {
+            if guild["data_mode"].as_str() == Some("partial") {
+                let id = guild["id"].as_str()?;
+                if let Some(base) = earlier.iter().find(|known| known.id == id) {
+                    return Some(merge_partial_server(&base.server, guild));
+                }
+                tracing::warn!(
+                    guild_id = id,
+                    "partial guild missing from cache; marking unavailable"
+                );
+                return Some(Server {
+                    id: id.to_owned(),
+                    name: id.to_owned(),
+                    unavailable: true,
+                    ..Default::default()
+                });
+            }
+            server(guild)
+        })
+        .collect()
+}
+
+/// Merges a Discord `data_mode: "partial"` guild object into a cached [`Server`].
+pub fn merge_partial_server(base: &Server, guild: &Value) -> Server {
+    let mut merged = base.clone();
+    merged.unavailable = guild["unavailable"].as_bool().unwrap_or(false);
+    merged.my_timeout = None;
+    if let Some(version) = guild_version(guild) {
+        merged.version = Some(version);
+    }
+    if let Some(count) = guild["member_count"].as_u64() {
+        merged.member_count = Some(count);
+    }
+    if let Some(joined) = guild["joined_at"].as_str() {
+        merged.joined_at = Some(joined.to_owned());
+    }
+    if guild["properties"].is_object() {
+        let props = &guild["properties"];
+        if let Some(name) = props["name"].as_str() {
+            merged.name = name.to_owned();
+        }
+        if let Some(owner) = props["owner_id"].as_str() {
+            merged.owner_id = Some(owner.to_owned());
+        }
+        if props.get("icon").is_some() {
+            merged.icon = props["icon"]
+                .as_str()
+                .map(|hash| server_icon(&merged.id, hash));
+        }
+        if props.get("banner").is_some() {
+            merged.banner = props["banner"]
+                .as_str()
+                .filter(|hash| !hash.is_empty())
+                .map(|hash| self::banner(&merged.id, hash));
+        }
+        if let Some(tier) = props["premium_tier"].as_u64() {
+            merged.premium_tier = u8::try_from(tier).unwrap_or(u8::MAX);
+        }
+        if let Some(features) = props["features"].as_array() {
+            let has = |name: &str| features.iter().any(|f| f.as_str() == Some(name));
+            merged.role_icons_allowed = merged.premium_tier >= 2 || has("ROLE_ICONS");
+            merged.forwarding_disabled = has("FORWARDING_DISABLED");
+            merged.verified = has("VERIFIED") || has("PARTNERED");
+            merged.community = has("COMMUNITY");
+        }
+        if let Some(level) = Level::from(&props["default_message_notifications"]) {
+            merged.default_level = level;
+        }
+    }
+    let updates = &guild["partial_updates"];
+    if updates.is_object() {
+        for id in updates["deleted_channel_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            merged.remove_channel(id);
+        }
+        for channel in updates["channels"].as_array().into_iter().flatten() {
+            if is_thread(channel) {
+                merged.put_thread(channel);
+            } else {
+                merged.put_channel(channel);
+            }
+        }
+        for id in updates["deleted_role_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            merged.remove_role(id);
+        }
+        for role in updates["roles"].as_array().into_iter().flatten() {
+            merged.put_role(role);
+        }
+        let del_emojis: HashSet<&str> = updates["deleted_emoji_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let new_emojis = emojis(&updates["emojis"]);
+        if !del_emojis.is_empty() || !new_emojis.is_empty() {
+            let list = Arc::make_mut(&mut merged.emojis);
+            if !del_emojis.is_empty() {
+                list.retain(|e| !del_emojis.contains(e.id.as_str()));
+            }
+            for emoji in new_emojis {
+                list.retain(|e| e.id != emoji.id);
+                list.push(emoji);
+            }
+            list.sort_by_key(|e| e.name.to_lowercase());
+        }
+        let del_stickers: HashSet<&str> = updates["deleted_sticker_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let new_stickers = crate::stickers::parse_all(&updates["stickers"]);
+        if !del_stickers.is_empty() || !new_stickers.is_empty() {
+            let list = Arc::make_mut(&mut merged.stickers);
+            if !del_stickers.is_empty() {
+                list.retain(|s| !del_stickers.contains(s.id.as_str()));
+            }
+            for sticker in new_stickers {
+                list.retain(|s| s.id != sticker.id);
+                list.push(sticker);
+            }
+        }
+    }
+    if let Some(threads) = guild["threads"].as_array() {
+        for thread in threads {
+            merged.put_thread(thread);
+        }
+    }
+    apply_voice_channel_statuses(&mut merged, guild);
+    merged.sort_channels();
+    merged
+}
+
 /// One guild object, from READY or GUILD_CREATE.
 pub fn server(guild: &Value) -> Option<Server> {
     let id = guild["id"].as_str()?.to_owned();
@@ -1476,6 +1685,7 @@ pub fn server(guild: &Value) -> Option<Server> {
             .or_else(|| Level::from(&guild["default_message_notifications"]))
             .unwrap_or_default(),
         unavailable: guild["unavailable"].as_bool().unwrap_or(false),
+        version: guild_version(guild),
         forwarding_disabled: has("FORWARDING_DISABLED"),
         verified: has("VERIFIED") || has("PARTNERED"),
         community: has("COMMUNITY"),
@@ -1499,6 +1709,7 @@ pub fn server(guild: &Value) -> Option<Server> {
         }
     }
     server.sort_channels();
+    apply_voice_channel_statuses(&mut server, guild);
     // A user account hears only of the active threads it joined. The newest
     // first, as put_thread keeps them.
     let mut threads: Vec<Channel> = guild["threads"]
@@ -1645,6 +1856,11 @@ fn parse_channel(channel: &Value) -> Option<Channel> {
             .as_u64()
             .and_then(|limit| u16::try_from(limit).ok())
             .unwrap_or_default(),
+        voice_status: channel["status"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         ..Default::default()
     };
     trace_channel_label("parsed", &parsed.id, Some(&parsed.name), None, None);
@@ -2629,5 +2845,70 @@ mod tests {
         let top_solid = vec!["1".into(), "2".into(), "3".into()];
         assert_eq!(server.color(&top_solid), Some(0xe74c3c));
         assert_eq!(server.color_gradient(&top_solid), None);
+    }
+
+    #[test]
+    fn partial_server_merge_and_voice_status_updates_work() {
+        let initial = json!({
+            "user": {"id": "1", "username": "me"},
+            "guilds": [{
+                "id": "100",
+                "version": 42,
+                "properties": {"id": "100", "name": "Old Guild"},
+                "channels": [
+                    {"id": "200", "type": 0, "name": "general", "position": 0},
+                    {"id": "201", "type": 2, "name": "Lounge", "position": 1}
+                ],
+                "roles": [{"id": "100", "name": "@everyone", "position": 0, "permissions": "0"}]
+            }]
+        });
+        let cached = servers(&initial);
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].version.as_deref(), Some("42"));
+
+        let partial = json!({
+            "user": {"id": "1", "username": "me"},
+            "guilds": [{
+                "id": "100",
+                "data_mode": "partial",
+                "version": 43,
+                "properties": {"id": "100", "name": "Renamed Guild"},
+                "partial_updates": {
+                    "channels": [
+                        {"id": "202", "type": 0, "name": "updates", "position": 2}
+                    ],
+                    "deleted_channel_ids": ["200"]
+                }
+            }]
+        });
+        let earlier: Vec<crate::marked::MarkedServer> = cached
+            .into_iter()
+            .map(|s| crate::marked::MarkedServer {
+                server: std::sync::Arc::new(s),
+                marks: std::sync::Arc::default(),
+            })
+            .collect();
+        let mut merged = servers_with_earlier(&partial, &earlier);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].name, "Renamed Guild");
+        assert_eq!(merged[0].version.as_deref(), Some("43"));
+        assert!(merged[0].channel("200").is_none());
+        assert!(merged[0].channel("201").is_some());
+        assert!(merged[0].channel("202").is_some());
+
+        assert!(merged[0].set_voice_channel_status("201", Some("Playing Dota 2".into())));
+        assert_eq!(
+            merged[0]
+                .channel("201")
+                .and_then(|c| c.voice_status.as_deref()),
+            Some("Playing Dota 2")
+        );
+        assert!(merged[0].set_voice_channel_status("201", None));
+        assert_eq!(
+            merged[0]
+                .channel("201")
+                .and_then(|c| c.voice_status.as_deref()),
+            None
+        );
     }
 }

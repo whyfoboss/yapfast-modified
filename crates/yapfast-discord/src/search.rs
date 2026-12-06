@@ -68,6 +68,88 @@ const HAS: [(&str, &str); 9] = [
 /// When Discord's snowflakes start: 2015 began, in Unix milliseconds.
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 
+/// Maps English and Russian search filter keys to Discord's canonical filter name.
+pub fn canonical_filter_key(key: &str) -> Option<&'static str> {
+    match key.to_lowercase().as_str() {
+        "from" | "от" => Some("from"),
+        "mentions" | "упоминает" | "упоминания" => Some("mentions"),
+        "in" | "в" => Some("in"),
+        "has" | "имеет" | "содержит" => Some("has"),
+        "before" | "до" => Some("before"),
+        "after" | "после" => Some("after"),
+        "during" | "дата" | "в-день" | "за" => Some("during"),
+        "pinned" | "закреплено" | "закрепленные" | "закреплённые" => {
+            Some("pinned")
+        }
+        _ => None,
+    }
+}
+
+/// Maps English and Russian `has:` values to Discord's wire parameter.
+pub fn canonical_has_value(value: &str) -> Option<&'static str> {
+    if let Some((_, wire)) = HAS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(value))
+    {
+        return Some(*wire);
+    }
+    match value.to_lowercase().as_str() {
+        "ссылка" | "ссылки" => Some("link"),
+        "эмбед" | "вложение" => Some("embed"),
+        "опрос" | "опросы" => Some("poll"),
+        "файл" | "файлы" => Some("file"),
+        "видео" => Some("video"),
+        "картинка" | "картинки" | "изображение" | "фото" => {
+            Some("image")
+        }
+        "звук" | "аудио" | "голосовое" => Some("sound"),
+        "стикер" | "стикеры" => Some("sticker"),
+        "пересылка" | "пересланное" => Some("snapshot"),
+        _ => None,
+    }
+}
+
+/// Extracts recognized filter tokens from a search query for UI filter chips:
+/// `(raw_token, canonical_key, value)`.
+pub fn filter_chips(text: &str) -> Vec<(String, &'static str, String)> {
+    tokens(text)
+        .into_iter()
+        .filter_map(|token| {
+            let (key, value) = token.split_once(':')?;
+            if value.is_empty() {
+                return None;
+            }
+            let canonical = canonical_filter_key(key)?;
+            let clean_val = value.trim_matches('"').to_owned();
+            if clean_val.is_empty() {
+                return None;
+            }
+            Some((token, canonical, clean_val))
+        })
+        .collect()
+}
+
+/// Removes one exact filter token (by index among recognized filter tokens)
+/// from `text` while keeping the rest of the query intact.
+pub fn remove_filter_chip(text: &str, chip_index: usize) -> String {
+    let mut seen = 0usize;
+    let mut kept = Vec::new();
+    for token in tokens(text) {
+        let is_chip = token.split_once(':').is_some_and(|(key, value)| {
+            !value.trim_matches('"').is_empty() && canonical_filter_key(key).is_some()
+        });
+        if is_chip {
+            if seen == chip_index {
+                seen += 1;
+                continue;
+            }
+            seen += 1;
+        }
+        kept.push(token);
+    }
+    kept.join(" ")
+}
+
 impl Query {
     /// Reads a search's text: filters where a word starts with one, a
     /// value in quotes when it has spaces, and the rest as the words to
@@ -76,14 +158,16 @@ impl Query {
         let mut query = Self::default();
         let mut words = Vec::new();
         for token in tokens(text) {
-            let Some((key, value)) = token.split_once(':').filter(|(key, value)| {
-                !value.is_empty() && FILTERS.contains(&key.to_lowercase().as_str())
+            let Some((canonical, value)) = token.split_once(':').and_then(|(key, value)| {
+                (!value.is_empty())
+                    .then(|| canonical_filter_key(key).map(|canonical| (canonical, value)))
+                    .flatten()
             }) else {
                 words.push(token);
                 continue;
             };
             let value = value.trim_matches('"');
-            match key.to_lowercase().as_str() {
+            match canonical {
                 "from" => {
                     if let Some(term) = parse_person_term(value) {
                         query.from.push(term);
@@ -98,19 +182,15 @@ impl Query {
                     .channels
                     .push(value.trim_start_matches('#').to_owned()),
                 "has" => {
-                    let has = HAS
-                        .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case(value))
-                        .map(|(_, has)| *has)
-                        .ok_or_else(|| {
-                            format!("has: takes {}.", HAS.map(|(name, _)| name).join(", "))
-                        })?;
+                    let has = canonical_has_value(value).ok_or_else(|| {
+                        format!("has: takes {}.", HAS.map(|(name, _)| name).join(", "))
+                    })?;
                     query.has.push(has);
                 }
                 "pinned" => {
                     query.pinned = Some(match value.to_lowercase().as_str() {
-                        "true" | "yes" => true,
-                        "false" | "no" => false,
+                        "true" | "yes" | "да" | "1" => true,
+                        "false" | "no" | "нет" | "0" => false,
                         _ => return Err("pinned: takes true or false.".into()),
                     })
                 }
@@ -161,10 +241,6 @@ fn parse_person_term(value: &str) -> Option<PersonTerm> {
         explicit_username,
     })
 }
-
-const FILTERS: [&str; 8] = [
-    "from", "mentions", "in", "has", "before", "after", "during", "pinned",
-];
 
 /// The words of a search, a quoted part, even after a filter's colon,
 /// kept whole with its quotes.

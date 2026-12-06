@@ -488,13 +488,11 @@ const MAX_STREAMS: usize = 4;
 
 impl Watch {
     /// Plays the stream's sound at the volume chosen for it, times the
-    /// speakers'.
-    fn volume(&mut self) {
+    /// speakers' and any active voice-attenuation duck factor.
+    fn volume(&mut self, duck: f32) {
         if let Some((worker, _)) = self.worker.as_mut()
-            && let Err(error) = worker.volume(crate::volume::heard(
-                crate::volume::Kind::Stream,
-                &self.user,
-            ))
+            && let Err(error) =
+                worker.volume(crate::volume::heard(crate::volume::Kind::Stream, &self.user) * duck)
         {
             tracing::warn!(
                 error = format!("{error:#}"),
@@ -889,8 +887,17 @@ pub(crate) async fn call(
         tokio::pin!(gateway_deadline);
         let lost = tokio::time::sleep(MOVE_GRACE);
         tokio::pin!(lost);
+        let mut last_duck: f32 = 1.0;
         loop {
             let talking = capture.as_ref().is_some_and(Capture::talking);
+            let speaking_now = hearing.speaking();
+            let duck = crate::push_to_talk::attenuation_gain(!speaking_now.is_empty());
+            if (duck - last_duck).abs() > 0.005 {
+                last_duck = duck;
+                for w in &mut watches {
+                    w.volume(last_duck);
+                }
+            }
             let snapshot_online = {
                 let snapshot = discord_states.borrow();
                 if snapshot.status == Status::Online {
@@ -899,7 +906,7 @@ pub(crate) async fn call(
                         &channel,
                         &me,
                         state,
-                        &hearing.speaking(),
+                        &speaking_now,
                         talking,
                         filming.as_ref().map(|filming| &filming.feed),
                         &mut cameras,
@@ -921,25 +928,24 @@ pub(crate) async fn call(
                             if still_live {
                                 w.not_live_since = None;
                             } else {
-                                w.not_live_since.get_or_insert(now);
+                                let absent_since = *w.not_live_since.get_or_insert(now);
+                                if !gateway_grace.is_offline()
+                                    && now.saturating_duration_since(absent_since)
+                                        >= STREAMER_ABSENT_GRACE
+                                {
+                                    expired_indices.push(idx);
+                                    continue;
+                                }
                             }
                             if !gateway_grace.is_offline() && w.opening.is_none() && w.worker.is_none() {
-                                if still_live
-                                    || w.not_live_since.is_none_or(|since| {
-                                        now.saturating_duration_since(since) < STREAMER_ABSENT_GRACE
-                                    })
-                                {
-                                    tracing::warn!(
-                                        target: "yapfast_stream",
-                                        waiting_for_gateway = w.waiting_for_gateway,
-                                        still_live,
-                                        "recovering watched stream stranded without an active worker"
-                                    );
-                                    w.schedule_reconnect(discord, state, Duration::ZERO);
-                                    changed_watches = true;
-                                } else {
-                                    expired_indices.push(idx);
-                                }
+                                tracing::warn!(
+                                    target: "yapfast_stream",
+                                    waiting_for_gateway = w.waiting_for_gateway,
+                                    still_live,
+                                    "recovering watched stream stranded without an active worker"
+                                );
+                                w.schedule_reconnect(discord, state, Duration::ZERO);
+                                changed_watches = true;
                             }
                         }
                         for idx in expired_indices.into_iter().rev() {
@@ -1477,7 +1483,7 @@ pub(crate) async fn call(
                 }
                 Ok(()) = volumes.changed() => {
                     for w in &mut watches {
-                        w.volume();
+                        w.volume(last_duck);
                     }
                 }
                 pid = play_pid_changed(&mut play_audio_pid) => {
@@ -1687,7 +1693,7 @@ pub(crate) async fn call(
                         if focused_stream.as_deref() == Some(&user) {
                             focused_stream = watches.first().map(|w| w.user.clone());
                         }
-                        if let Some(err) = error {
+                        if let Some(err) = watch_stop_error(error, still_live) {
                             state.report_error(Some(err));
                         }
                     }
@@ -2425,6 +2431,20 @@ fn is_permanent_watch_open_error(message: &str) -> bool {
             | "The stream is full."
             | "That isn't a stream Yapfast knows how to watch."
     )
+}
+
+/// Filters out normal stream-end / broadcaster-left disconnect messages so
+/// watching a stream that stops or whose host leaves never pops an error banner.
+fn watch_stop_error(error: Option<String>, still_live: bool) -> Option<String> {
+    if !still_live {
+        return None;
+    }
+    error.filter(|message| {
+        !matches!(
+            message.as_str(),
+            "The stream ended before it started." | "The stream was stopped before it started."
+        ) && !message.starts_with("Lost the stream:")
+    })
 }
 
 /// Computes `(self_mute, self_deaf, self_video)` sent to Discord Gateway.

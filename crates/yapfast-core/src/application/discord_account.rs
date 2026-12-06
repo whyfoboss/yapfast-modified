@@ -132,6 +132,7 @@ impl Application {
                 // A window of older messages doesn't read the newest.
                 if self.state.room_ready
                     && !self.state.detached
+                    && self.manual_unread_room.as_deref() != Some(room.id.as_str())
                     && (room.forum || self.state.reading && self.read_marker.is_none())
                     && room.network == Network::Discord
                     && (room.unread > 0 || room.mentions > 0) =>
@@ -362,13 +363,27 @@ impl Application {
             return self.call_person(user);
         }
         let friend = self.state.friends.iter().find(|friend| friend.id == user);
-        // As their DM names them, or the open channel.
+        // As their DM names them, the open channel, a friend request, or an open profile.
         let name = self
             .state
             .dm_with(&user)
             .map(|room| room.name.clone())
             .or_else(|| self.state.person(&user).map(|person| person.name))
-            .or_else(|| friend.map(|friend| friend.name.clone()));
+            .or_else(|| friend.map(|friend| friend.name.clone()))
+            .or_else(|| {
+                self.state
+                    .friend_requests
+                    .iter()
+                    .find(|req| req.id == user)
+                    .map(|req| req.name.clone())
+            })
+            .or_else(|| {
+                [&self.state.profile, &self.state.panel_profile]
+                    .into_iter()
+                    .flatten()
+                    .find(|view| view.profile.id == user)
+                    .map(|view| view.profile.name.clone())
+            });
         let Some(name) = name else {
             return vec![];
         };
@@ -547,6 +562,18 @@ impl Application {
         }
         self.state.discord_ignored = snapshot.ignored.clone();
         self.state.discord_names = Some(snapshot.names.clone());
+        let mut voice_statuses = HashMap::new();
+        for server in &snapshot.servers {
+            for channel in &server.voice_channels {
+                if let Some(status) = channel.voice_status.as_ref() {
+                    voice_statuses.insert(
+                        crate::discord::room_id(&server.id, &channel.id),
+                        status.clone(),
+                    );
+                }
+            }
+        }
+        self.state.voice_statuses = voice_statuses;
         if changed(|a, b| Arc::ptr_eq(&a.friend_list, &b.friend_list)) {
             self.state.friends = snapshot
                 .friend_list

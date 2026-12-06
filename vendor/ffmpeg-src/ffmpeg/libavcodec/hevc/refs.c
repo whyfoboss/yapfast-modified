@@ -544,7 +544,6 @@ static int add_candidate_ref(HEVCContext *s, HEVCLayerContext *l,
         if (!IS_IRAP(s) && list_idx != ST_FOLL && list_idx != LT_FOLL &&
             (s->avctx->flags & AV_CODEC_FLAG_LOW_DELAY) &&
             (s->avctx->flags & AV_CODEC_FLAG_OUTPUT_CORRUPT) &&
-            !(s->avctx->active_thread_type & FF_THREAD_FRAME) &&
             !s->avctx->hwaccel) {
             ref = nearby_reference(l, poc);
             if (!ref)

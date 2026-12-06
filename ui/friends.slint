@@ -3,6 +3,7 @@ import { Theme, ThemeStyle, Middle, Label, Popup, Looks, I18n } from "theme.slin
 import { ActionButton, IconButton, Avatar, TextField, StatusText, VoiceSpot } from "controls.slint";
 import { DiscordBadge } from "discord.slint";
 import { RoomRow, StatusDot, ChannelRow } from "rail.slint";
+import { BlockedRow } from "settings.slint";
 
 export struct RequestRow {
     /// Their Discord user id, or a group's room id.
@@ -92,6 +93,7 @@ export component RequestItem inherits Rectangle {
     callback remove;
     callback open;
     callback open-profile(length, length, length, length);
+    callback context-menu(length, length);
     property <bool> messaged: root.request.room != "";
     property <string> about: root.spam ? I18n.t("Maybe spam", "Возможно, спам")
         : root.request.friend == 1 && root.messaged ? I18n.t("Sent you a friend request and a message", "Запрос в друзья и сообщение")
@@ -116,6 +118,11 @@ export component RequestItem inherits Rectangle {
         mouse-cursor: MouseCursor.pointer;
         clicked => {
             root.open-profile(self.absolute-position.x, self.absolute-position.y, min(self.width, 240px), self.height);
+        }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                root.context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
         }
         layout := HorizontalLayout {
             padding: 10px; spacing: 12px;
@@ -264,10 +271,11 @@ export component FriendItem inherits Rectangle {
     }
 }
 
-/// The Discord friends list, in place of a conversation: those around, or all.
+/// The Discord friends list, in place of a conversation: Online (0), All (1), or Blocked (2).
 export component FriendsScreen inherits Rectangle {
     in property <[FriendRow]> rows;
-    in property <bool> all;
+    in property <[BlockedRow]> blocked;
+    in property <int> tab: 0;
     /// Friends in all, before the search.
     in property <int> total;
     in-out property <string> filter;
@@ -276,9 +284,58 @@ export component FriendsScreen inherits Rectangle {
     /// A friend's voice channel was clicked: its room id.
     callback open-voice(string);
     callback add-friend;
+    callback unblock(string);
     /// A friend's menu was asked for: their id, and where in the window.
     callback open-friend-menu(string, length, length);
-    if root.total == 0: VerticalLayout {
+    if root.tab == 2 && root.blocked.length == 0: VerticalLayout {
+        padding: 32px; spacing: 10px; alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 80px; height: 80px; border-radius: 40px; background: Theme.raised;
+                Image { source: @image-url("icons/ban.svg"); width: 36px; height: 36px; colorize: Theme.secondary; }
+            }
+        }
+        Text { text: I18n.t("No blocked accounts", "Нет заблокированных пользователей"); color: Theme.text; font-size: 22px; font-weight: 700; horizontal-alignment: center; }
+        Text { text: I18n.t("Accounts you block will appear here.", "Здесь отображаются заблокированные аккаунты."); color: Theme.secondary; horizontal-alignment: center; wrap: word-wrap; }
+    }
+    if root.tab == 2 && root.blocked.length > 0: VerticalLayout {
+        padding: 16px; padding-bottom: 0px; spacing: 8px;
+        RequestsHeading { text: I18n.t("BLOCKED — ", "ЗАБЛОКИРОВАНЫ — ") + root.blocked.length; }
+        ListView {
+            vertical-stretch: 1;
+            for person[index] in root.blocked: Rectangle {
+                height: 62px;
+                border-radius: 8px;
+                background: blk-touch.has-hover ? Theme.hover : transparent;
+                if !blk-touch.has-hover: Rectangle { x: 10px; y: 0px; width: parent.width - 20px; height: 1px; background: Theme.line; }
+                blk-touch := TouchArea {
+                    pointer-event(event) => {
+                        if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                            root.open-friend-menu(person.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 10px; padding-right: 10px; spacing: 12px;
+                        Middle { Avatar { size: 32px; initial: person.initial; picture-url: person.avatar-url; } }
+                        VerticalLayout {
+                            alignment: center; spacing: 1px; horizontal-stretch: 1;
+                            Text { text: person.name; color: Theme.text; font-size: 16px; font-weight: 700; overflow: elide; }
+                            if person.username != "": Text { text: person.username; color: Theme.muted; font-size: 13px; overflow: elide; }
+                        }
+                        Middle {
+                            ActionButton {
+                                text: I18n.t("Unblock", "Разблокировать");
+                                small: true;
+                                clicked => { root.unblock(person.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if root.tab != 2 && root.total == 0: VerticalLayout {
         padding: 32px; spacing: 10px; alignment: center;
         HorizontalLayout {
             alignment: center;
@@ -294,14 +351,14 @@ export component FriendsScreen inherits Rectangle {
             ActionButton { text: I18n.t("Add a friend", "Добавить в друзья"); primary: true; clicked => { root.add-friend(); } }
         }
     }
-    if root.total > 0: VerticalLayout {
+    if root.tab != 2 && root.total > 0: VerticalLayout {
         padding: 16px; padding-bottom: 0px; spacing: 8px;
         TextField {
             min-height: 36px; text-size: 15px; pad: 10px; fill: Theme.sunken; ring: false;
             placeholder: I18n.t("Search", "Поиск"); label: I18n.t("Search friends", "Поиск друзей"); text <=> root.filter;
             edited => { root.filter-edited(); }
         }
-        RequestsHeading { text: (root.all ? I18n.t("ALL FRIENDS — ", "ВСЕ ДРУЗЬЯ — ") : I18n.t("ONLINE — ", "В СЕТИ — ")) + root.rows.length; }
+        RequestsHeading { text: (root.tab == 1 ? I18n.t("ALL FRIENDS — ", "ВСЕ ДРУЗЬЯ — ") : I18n.t("ONLINE — ", "В СЕТИ — ")) + root.rows.length; }
         if root.rows.length == 0: HorizontalLayout {
             padding-left: 8px;
             Label {
@@ -380,6 +437,7 @@ export component RequestsScreen inherits Rectangle {
     callback remove(string);
     callback open(string);
     callback open-profile(string, length, length, length, length);
+    callback open-request-menu(string, length, length);
     property <bool> empty: root.incoming.length == 0 && root.sent.length == 0 && root.spam.length == 0;
     property <bool> spam-open;
     if root.empty: VerticalLayout {
@@ -404,6 +462,7 @@ export component RequestsScreen inherits Rectangle {
                 remove => { root.remove(request.id); }
                 open => { root.open(request.room); }
                 open-profile(x, y, width, height) => { root.open-profile(request.id, x, y, width, height); }
+                context-menu(x, y) => { root.open-request-menu(request.id, x, y); }
             }
             if root.sent.length > 0: RequestsHeading { text: I18n.t("SENT — ", "ОТПРАВЛЕННЫЕ — ") + root.sent.length; }
             for request in root.sent: RequestItem {
@@ -411,6 +470,7 @@ export component RequestsScreen inherits Rectangle {
                 remove => { root.remove(request.id); }
                 open => { root.open(request.room); }
                 open-profile(x, y, width, height) => { root.open-profile(request.id, x, y, width, height); }
+                context-menu(x, y) => { root.open-request-menu(request.id, x, y); }
             }
             // Spam folds away, as Discord keeps it apart.
             if root.spam.length > 0: Rectangle {
@@ -441,6 +501,7 @@ export component RequestsScreen inherits Rectangle {
                     remove => { root.remove(request.id); }
                     open => { root.open(request.room); }
                     open-profile(x, y, width, height) => { root.open-profile(request.id, x, y, width, height); }
+                context-menu(x, y) => { root.open-request-menu(request.id, x, y); }
                 }
             }
         }

@@ -142,6 +142,8 @@ impl PreviewCache {
     }
 }
 
+pub(super) type TypingEntry = (String, Option<u32>, Instant);
+
 /// The open channel and those open lately, kept so going back to one shows
 /// it at once. Closed channels follow live events too, and the latest page
 /// loads again when one opens, for what they missed.
@@ -154,8 +156,8 @@ pub struct Channels {
     pub(super) recent: Vec<OpenChannel>,
     pub(super) previews: SharedPreviews,
     pub(super) found_attachments: SharedFoundAttachments,
-    /// Who is typing in each channel, by user id, with their name and until when.
-    pub(super) typing: HashMap<String, HashMap<String, (String, Instant)>>,
+    /// Who is typing in each channel, by user id, with their name, optional role colour, and until when.
+    pub(super) typing: HashMap<String, HashMap<String, TypingEntry>>,
     /// Where this account last told Discord it's typing, and when.
     pub(super) typed: Option<(String, Instant)>,
     /// Counts member searches, so one typed over before it went is dropped.
@@ -171,10 +173,15 @@ impl Channels {
     pub(super) fn typing_changed(&mut self, room: &str, events: &UnboundedSender<Event>) {
         let now = Instant::now();
         let mut names = Vec::new();
+        let mut colors = Vec::new();
         if let Some(typing) = self.typing.get_mut(room) {
-            typing.retain(|_, (_, until)| *until > now);
-            names = typing.values().map(|(name, _)| name.clone()).collect();
+            typing.retain(|_, (_, _, until)| *until > now);
+            names = typing.values().map(|(name, _, _)| name.clone()).collect();
             names.sort();
+            colors = typing
+                .values()
+                .filter_map(|(name, color, _)| Some((name.clone(), (*color)?)))
+                .collect();
             if typing.is_empty() {
                 self.typing.remove(room);
             }
@@ -182,6 +189,10 @@ impl Channels {
         let _ = events.send(Event::Typing {
             room: room.to_owned(),
             names,
+        });
+        let _ = events.send(Event::TypingColors {
+            room: room.to_owned(),
+            colors,
         });
     }
 

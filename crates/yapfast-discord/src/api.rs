@@ -816,6 +816,43 @@ impl Api {
             .await
     }
 
+    /// Posts a Discord voice message (`flags: 1 << 13`) referencing an already
+    /// uploaded OggOpus attachment along with its duration and base64 waveform.
+    pub async fn send_voice_message(
+        &self,
+        channel: &str,
+        upload: &Upload,
+        duration_secs: f64,
+        waveform: &str,
+        nonce: &str,
+    ) -> Result<Value> {
+        const IS_VOICE_MESSAGE: u64 = 1 << 13;
+        let mut body = message_body("", nonce);
+        body["flags"] = IS_VOICE_MESSAGE.into();
+        body["attachments"] = json!([{
+            "id": "0",
+            "filename": upload.filename,
+            "uploaded_filename": upload.uploaded_filename,
+            "duration_secs": duration_secs,
+            "waveform": waveform,
+        }]);
+        let path = format!("/channels/{channel}/messages");
+        self.json(with_json(self.request(Method::POST, &path), &body))
+            .await
+    }
+
+    /// Sets or clears the custom status line shown under a voice channel.
+    pub async fn set_voice_channel_status(
+        &self,
+        channel: &str,
+        status: Option<&str>,
+    ) -> Result<()> {
+        let path = format!("/channels/{channel}/voice-status");
+        let body = json!({"status": status.unwrap_or("")});
+        self.empty(with_json(self.request(Method::PUT, &path), &body))
+            .await
+    }
+
     /// Posts a poll, a message with nothing else.
     pub async fn send_poll(&self, channel: &str, poll: &NewPoll, nonce: &str) -> Result<Value> {
         let mut body = message_body("", nonce);
@@ -1144,6 +1181,23 @@ impl Api {
         // Days since Discord's epoch.
         let days = (crate::message::snowflake_at(now) >> 22) / 86_400_000;
         let body = json!({"token": null, "last_viewed": days});
+        self.json(with_json(self.request(Method::POST, &path), &body))
+            .await
+            .map(drop)
+    }
+
+    /// Manually marks a channel unread starting right after `before_message`.
+    pub async fn ack_manual(
+        &self,
+        channel: &str,
+        before_message: &str,
+        mention_count: u64,
+    ) -> Result<()> {
+        let path = format!("/channels/{channel}/messages/{before_message}/ack");
+        let body = json!({
+            "manual": true,
+            "mention_count": mention_count,
+        });
         self.json(with_json(self.request(Method::POST, &path), &body))
             .await
             .map(drop)

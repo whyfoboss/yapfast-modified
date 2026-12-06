@@ -916,11 +916,20 @@ pub fn live(
             guild.as_deref().unwrap_or(yapfast_discord::ready::PRIVATE),
             channel,
         );
+        let color = guild.as_deref().and_then(|guild_id| {
+            let snapshots = discord.snapshots();
+            let snapshot = snapshots.borrow();
+            snapshot
+                .servers
+                .iter()
+                .find(|server| server.id == guild_id)
+                .and_then(|server| discord.color(server, user))
+        });
         channels
             .typing
             .entry(room.clone())
             .or_default()
-            .insert(user.clone(), (name.clone(), Instant::now() + TYPING));
+            .insert(user.clone(), (name.clone(), color, Instant::now() + TYPING));
         channels.typing_changed(&room, events);
         let done = done.clone();
         tokio::spawn(async move {

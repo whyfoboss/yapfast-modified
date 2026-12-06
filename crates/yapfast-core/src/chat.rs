@@ -3362,6 +3362,29 @@ pub enum DiscordCommand {
         code: String,
         typed: Option<String>,
     },
+    /// Look up an invite link embedded inside a chat message to render an inline card;
+    /// [`Event::MessageInviteResolved`] follows.
+    ResolveMessageInvite {
+        code: String,
+    },
+    /// Set or clear a voice channel's custom status line.
+    SetVoiceChannelStatus {
+        room: String,
+        status: Option<String>,
+    },
+    /// Upload and send a recorded OggOpus voice message (`flags: 1 << 13`).
+    SendVoiceMessage {
+        room: String,
+        ogg: Vec<u8>,
+        duration_secs: f64,
+        waveform: String,
+    },
+    /// Manually mark a channel unread starting right after `before_message`.
+    MarkUnread {
+        room: String,
+        before_message: String,
+        sync: bool,
+    },
     /// Join a Discord server by the invite `preview` shows, from Join a
     /// Server, or from a clicked invite link with `from_link`.
     /// [`Event::ServerJoined`] follows.
@@ -4973,6 +4996,11 @@ pub enum Event {
         code: String,
         result: Result<InvitePreview, String>,
     },
+    /// Inline message invite card lookup result from [`DiscordCommand::ResolveMessageInvite`].
+    MessageInviteResolved {
+        code: String,
+        result: Result<InvitePreview, String>,
+    },
     /// The outcome of [`DiscordCommand::JoinServer`] for this invite code.
     ServerJoined {
         code: String,
@@ -5041,6 +5069,11 @@ pub enum Event {
     Typing {
         room: String,
         names: Vec<String>,
+    },
+    /// Role colours for typing users in a server room, keyed by display name.
+    TypingColors {
+        room: String,
+        colors: Vec<(String, u32)>,
     },
     /// A picture [`DiscordCommand::Pictures`] asked for, decoded.
     Picture {

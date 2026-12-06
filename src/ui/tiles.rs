@@ -113,6 +113,34 @@ impl Stage<'_> {
         }
     }
 
+    /// The tile shown large in Focus mode: the explicitly focused tile when it
+    /// is still present, else this account's shared screen, else the primary
+    /// watched stream (or the first active watched stream in stage order).
+    /// Matches `ParticipantGrid.large-slot` in `ui/voice.slint`.
+    pub(super) fn large_focus(
+        &self,
+        focus: Option<&Focus>,
+        primary_watching: Option<&str>,
+    ) -> Option<Focus> {
+        if let Some(focus) = focus
+            && self.slot(focus).is_some()
+        {
+            return Some(focus.clone());
+        }
+        if self.sharing {
+            return Some(Focus::OwnScreen);
+        }
+        if let Some(user) = primary_watching {
+            let candidate = Focus::Stream(user.to_owned());
+            if self.slot(&candidate).is_some() {
+                return Some(candidate);
+            }
+        }
+        self.streams()
+            .next()
+            .map(|person| Focus::Stream(self.participants[person].id.clone()))
+    }
+
     /// What a click on the tile at `slot` shows large.
     pub(super) fn focus_at(&self, slot: usize) -> Option<Focus> {
         let sharing = usize::from(self.sharing);
@@ -359,5 +387,44 @@ mod tests {
         for other in [0, 1, 2, 4] {
             assert_eq!(full_webcam.shown_at(other, 1.0), None);
         }
+    }
+
+    #[test]
+    fn large_focus_matches_stage_when_sharing_and_watching_simultaneously() {
+        let people = [
+            person("me", true, true, false),
+            person("ana", false, true, false),
+            person("bo", false, true, false),
+        ];
+        let watching = [watching("ana"), watching("bo")];
+        let stage = Stage {
+            participants: &people,
+            sharing: true,
+            watching: &watching,
+        };
+        // With no explicit focus while sharing + watching, Your screen (slot 0) is large.
+        assert_eq!(stage.large_focus(None, Some("ana")), Some(Focus::OwnScreen));
+        assert_eq!(stage.slot(&Focus::OwnScreen), Some(0));
+        // Explicit focus on Ana's stream overrides Your screen.
+        let ana = Focus::Stream("ana".into());
+        assert_eq!(stage.large_focus(Some(&ana), Some("ana")), Some(ana));
+        // Stale focus falls back to OwnScreen when sharing, or primary watched when not sharing.
+        let stale = Focus::Stream("gone".into());
+        assert_eq!(
+            stage.large_focus(Some(&stale), Some("ana")),
+            Some(Focus::OwnScreen)
+        );
+        let watch_only = Stage {
+            sharing: false,
+            ..stage
+        };
+        assert_eq!(
+            watch_only.large_focus(None, Some("bo")),
+            Some(Focus::Stream("bo".into()))
+        );
+        assert_eq!(
+            watch_only.large_focus(Some(&stale), Some("ana")),
+            Some(Focus::Stream("ana".into()))
+        );
     }
 }

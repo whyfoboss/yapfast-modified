@@ -133,10 +133,14 @@ pub enum Sound {
     StreamStart,
     /// Someone else stopped streaming, staying in the call.
     StreamStop,
+    /// Local push-to-talk key pressed while in a call.
+    PttOn,
+    /// Local push-to-talk key released while in a call.
+    PttOff,
 }
 
 impl Sound {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Join,
         Self::Leave,
         Self::Mute,
@@ -149,6 +153,8 @@ impl Sound {
         Self::ViewerLeave,
         Self::StreamStart,
         Self::StreamStop,
+        Self::PttOn,
+        Self::PttOff,
     ];
 }
 
@@ -195,6 +201,9 @@ fn score(sound: Sound) -> (&'static [(f32, f32, f32)], f32, f32) {
             0.9,
             -3.5,
         ),
+        // Subtle crisp PTT activate/deactivate ticks.
+        Sound::PttOn => (&[(0.0, A4, 0.65)], 0.25, -7.0),
+        Sound::PttOff => (&[(0.0, F4, 0.6)], 0.25, -7.5),
     }
 }
 
@@ -358,6 +367,13 @@ fn discord_notes(sound: Sound) -> &'static [DiscordNote] {
             n!(0.068, 587.33, 587.33, 0.010, 0.080, 0.78, 0.16, 0.04, 0.0),
             n!(0.136, 440.00, 392.00, 0.030, 0.120, 0.80, 0.14, 0.03, -0.08),
         ],
+        // Subtle Discord-style push-to-talk activate/deactivate blips.
+        Sound::PttOn => &[n!(
+            0.000, 466.16, 554.37, 0.012, 0.026, 0.68, 0.14, 0.03, 0.0
+        )],
+        Sound::PttOff => &[n!(
+            0.000, 415.30, 349.23, 0.012, 0.028, 0.62, 0.12, 0.02, 0.0
+        )],
     }
 }
 
@@ -667,6 +683,8 @@ pub const fn discord_slot_key(sound: Sound) -> &'static str {
         Sound::ViewerLeave => "viewer_leave",
         Sound::StreamStart => "stream_start",
         Sound::StreamStop => "stream_stop",
+        Sound::PttOn => "ptt_on",
+        Sound::PttOff => "ptt_off",
     }
 }
 

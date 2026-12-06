@@ -338,6 +338,16 @@ pub struct Search {
     pub preview_requested: HashSet<String>,
     /// Bounded LRU cache `(page, hits)` for this query (most recently used at back).
     pub page_cache: std::collections::VecDeque<(u32, Vec<chat::SearchHit>)>,
+    /// Optional 0-based row index on the current page targeted by `#N` result jump.
+    pub highlight_index: Option<usize>,
+}
+
+/// Resolution state for an inline `discord.gg/...` invite card in chat messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InviteCardState {
+    Loading,
+    Ready(Box<chat::InvitePreview>),
+    Invalid,
 }
 
 impl Search {
@@ -750,6 +760,13 @@ pub struct AppState {
     /// The account's own Discord profile, for its card's banner, theme, name
     /// and badges, once its card asked for it.
     pub account_profile: Option<Arc<Profile>>,
+    /// Cached Discord profile primary theme / accent colours by user id, used
+    /// for voice stage tile backgrounds.
+    pub profile_tile_colors: HashMap<String, u32>,
+    /// Custom voice-channel status lines by room id (`discord:<guild>:<channel>`).
+    pub voice_statuses: HashMap<String, String>,
+    /// Lazily resolved inline server invite cards in chat messages, by invite code.
+    pub invite_cards: HashMap<String, InviteCardState>,
     pub account_status: Option<String>,
     pub preview: bool,
     pub busy: bool,
@@ -772,6 +789,8 @@ pub struct AppState {
     pub server_previews: HashMap<String, chat::ServerPreview>,
     /// Who else is typing, by room.
     pub typing: HashMap<String, Vec<String>>,
+    /// Role colours for typing users in server rooms, by room and display name.
+    pub typing_colors: HashMap<String, HashMap<String, u32>>,
     /// The `@` or `#` word being typed in the composer, if any: its sigil and
     /// what follows it.
     pub mention_query: Option<(char, String)>,
@@ -1282,6 +1301,49 @@ impl AppState {
             [one, two, three] => format!("{one}, {two} and {three} are typing..."),
             _ => "Several people are typing...".into(),
         }
+    }
+
+    /// Who else is typing in the open conversation, paired with each person's
+    /// known server role colour (when available).
+    pub fn typing_people(&self) -> Vec<(&str, Option<u32>)> {
+        let Some(room) = self.selected.as_deref() else {
+            return Vec::new();
+        };
+        let Some(names) = self.typing.get(room) else {
+            return Vec::new();
+        };
+        let room_colors = self.typing_colors.get(room);
+        names
+            .iter()
+            .map(|name| {
+                let color = room_colors
+                    .and_then(|map| map.get(name).copied())
+                    .or_else(|| {
+                        self.members
+                            .iter()
+                            .flatten()
+                            .flatten()
+                            .chain(&self.found_members)
+                            .find(|m| m.name == *name && m.color.is_some())
+                            .and_then(|m| m.color)
+                    })
+                    .or_else(|| {
+                        self.messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.author == *name && m.color.is_some())
+                            .and_then(|m| m.color)
+                    })
+                    .or_else(|| {
+                        self.voice
+                            .participants
+                            .iter()
+                            .find(|p| p.user == *name && p.color.is_some())
+                            .and_then(|p| p.color)
+                    });
+                (name.as_str(), color)
+            })
+            .collect()
     }
 
     /// Someone in the selected room, as far as Yapfast knows them: listed, found by a
@@ -2272,6 +2334,12 @@ pub enum Action {
     SearchPosts(String),
     /// The forum's list of posts scrolled near its end: load more of them.
     MorePosts,
+    /// Toggle a tag filter chip on the open forum.
+    ToggleForumTag(String),
+    /// Override post sort order on the open forum (`true` = newest created, `false` = recent activity).
+    SetForumSort(bool),
+    /// Switch between list and gallery view on the open forum.
+    SetForumGallery(bool),
     /// Open the form for a post in the forum on screen.
     NewPost,
     /// Write the form's title or message.
@@ -2338,6 +2406,29 @@ pub enum Action {
     SearchPage(u32),
     /// Jump to a 1-based search page parsed from the quick page-jump input.
     SearchStartAt(String),
+    /// Jump directly to a 1-based result index `#N` in the active search.
+    SearchJumpResult(String),
+    /// Set or clear the custom status line under a Discord voice channel.
+    SetVoiceChannelStatus {
+        room: String,
+        status: Option<String>,
+    },
+    /// Send a recorded OggOpus voice message to `room`.
+    SendVoiceMessage {
+        room: String,
+        ogg: Vec<u8>,
+        duration_secs: f64,
+        waveform: String,
+    },
+    /// Manually mark a message (and everything after it) unread in `room`.
+    MarkUnread {
+        room: String,
+        message: String,
+    },
+    /// Lazily resolve inline `discord.gg/...` invite codes visible in chat messages.
+    ResolveMessageInvites(Vec<String>),
+    /// Join or open a server from an inline message invite card.
+    JoinInviteCard(String),
     /// Alt-hover read-only preview of a server text channel (never marks read).
     PeekChannel(String),
     /// Dismiss any active Alt-hover channel preview.
@@ -2917,6 +3008,9 @@ pub struct Application {
     /// Desired Fake Deafen target while waiting for `Event::Voice` confirmation so rapid
     /// toggles alternate reliably instead of reading a stale snapshot.
     fake_deafen_desired: Option<bool>,
+    /// Room where the user explicitly chose "Mark as Unread", suppressing auto-ack
+    /// until they switch rooms or send a message.
+    manual_unread_room: Option<String>,
     /// The message [`Action::Jump`] or [`Action::JumpToUnread`] brings into
     /// view once the timeline has it.
     seeking: Option<Seeking>,
@@ -4055,7 +4149,10 @@ impl Application {
                 Some(aside) => self.toggle_spoiler_in(aside.room.clone(), index),
                 None => vec![],
             },
-            Action::SelectRoom(id) => self.select_room(id),
+            Action::SelectRoom(id) => {
+                self.manual_unread_room = None;
+                self.select_room(id)
+            }
             Action::MarkRead(id) => self.mark_read(id),
             Action::ReadAllNotifications => self.mark_all_read(),
             Action::EditLast => self.edit_last(),
@@ -4075,7 +4172,10 @@ impl Application {
             }
             Action::MentionQuery(query) => self.mention_query(query),
             Action::SetDraft(body) => self.set_draft(body),
-            Action::Send => self.send(),
+            Action::Send => {
+                self.manual_unread_room = None;
+                self.send()
+            }
             Action::Reply(item) => self.reply(item),
             Action::Edit(item) => self.edit(item),
             Action::CancelCompose => {
@@ -4365,6 +4465,9 @@ impl Application {
             Action::MoreThreads => self.more_threads(),
             Action::SearchPosts(query) => self.search_posts(query),
             Action::MorePosts => self.more_posts(),
+            Action::ToggleForumTag(tag) => self.toggle_forum_tag(tag),
+            Action::SetForumSort(by_creation) => self.set_forum_sort(by_creation),
+            Action::SetForumGallery(gallery) => self.set_forum_gallery(gallery),
             Action::NewPost => {
                 self.open_new_post();
                 vec![]
@@ -4426,6 +4529,114 @@ impl Application {
             Action::MoreResults => self.more_results(),
             Action::SearchPage(page) => self.search_page(page),
             Action::SearchStartAt(position) => self.search_start_at(position),
+            Action::SearchJumpResult(position) => self.search_jump_result(position),
+            Action::SetVoiceChannelStatus { room, status } => {
+                let normalized = status.and_then(|text| {
+                    let trimmed = text.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                });
+                match &normalized {
+                    Some(text) => {
+                        self.state.voice_statuses.insert(room.clone(), text.clone());
+                    }
+                    None => {
+                        self.state.voice_statuses.remove(&room);
+                    }
+                }
+                if self.state.preview {
+                    return vec![];
+                }
+                vec![Effect::Backend(Command::Discord(
+                    DiscordCommand::SetVoiceChannelStatus {
+                        room,
+                        status: normalized,
+                    },
+                ))]
+            }
+            Action::SendVoiceMessage {
+                room,
+                ogg,
+                duration_secs,
+                waveform,
+            } => {
+                self.manual_unread_room = None;
+                if self.state.preview {
+                    return vec![];
+                }
+                vec![Effect::Backend(Command::Discord(
+                    DiscordCommand::SendVoiceMessage {
+                        room,
+                        ogg,
+                        duration_secs,
+                        waveform,
+                    },
+                ))]
+            }
+            Action::MarkUnread { room, message } => {
+                if self.state.preview || Network::of(&room) != Network::Discord {
+                    return vec![];
+                }
+                let before_message = self
+                    .state
+                    .messages
+                    .iter()
+                    .position(|item| item.id == message)
+                    .and_then(|pos| pos.checked_sub(1))
+                    .and_then(|prev| self.state.messages.get(prev))
+                    .map(|prev| prev.id.clone())
+                    .or_else(|| {
+                        message
+                            .parse::<u64>()
+                            .ok()
+                            .map(|id| id.saturating_sub(1).to_string())
+                    });
+                let Some(before_message) = before_message else {
+                    return vec![];
+                };
+                self.manual_unread_room = Some(room.clone());
+                if self.state.selected.as_deref() == Some(room.as_str()) {
+                    self.state.first_unread = Some(message);
+                    self.state.unread_jump = self.state.unread_jump.wrapping_add(1);
+                }
+                vec![Effect::Backend(Command::Discord(
+                    DiscordCommand::MarkUnread {
+                        room,
+                        before_message,
+                        sync: self.state.sync_discord_reads,
+                    },
+                ))]
+            }
+            Action::ResolveMessageInvites(codes) => {
+                if self.state.preview || self.state.discord_user.is_none() {
+                    return vec![];
+                }
+                let mut effects = Vec::new();
+                for code in codes.into_iter().take(4) {
+                    if self.state.invite_cards.contains_key(&code) {
+                        continue;
+                    }
+                    if self.state.invite_cards.len() >= 128 {
+                        self.state.invite_cards.clear();
+                    }
+                    self.state
+                        .invite_cards
+                        .insert(code.clone(), InviteCardState::Loading);
+                    effects.push(Effect::Backend(Command::Discord(
+                        DiscordCommand::ResolveMessageInvite { code },
+                    )));
+                }
+                effects
+            }
+            Action::JoinInviteCard(code) => {
+                if let Some(InviteCardState::Ready(preview)) = self.state.invite_cards.get(&code) {
+                    let preview = (**preview).clone();
+                    if self.state.rooms.iter().any(|room| room.id == preview.room) {
+                        return self.select(preview.room);
+                    }
+                    return self.open_invite_link(code);
+                }
+                self.open_invite_link(code)
+            }
             Action::PeekChannel(room) => self.peek_channel(room),
             Action::ClosePeek => self.close_peek(),
             Action::FetchStreamPreview {
@@ -5065,12 +5276,16 @@ impl Application {
                 } else if self.fake_deafen_desired == Some(state.fake_deafen) {
                     self.fake_deafen_desired = None;
                 }
+                let joining_voice = state.active() && !self.state.voice.active();
                 self.state.voice = state;
                 let mut effects = sounds;
                 if rollback_fake_deafen {
                     effects.push(Effect::Backend(Command::Voice(voice::Command::FakeDeafen(
                         false,
                     ))));
+                }
+                if joining_voice && self.state.account_profile.is_none() {
+                    effects.extend(self.load_own_profile());
                 }
                 effects.extend(self.watch_when_connected());
                 effects.extend(self.film_when_connected());
@@ -5123,8 +5338,18 @@ impl Application {
             Event::Typing { room, names } => {
                 if names.is_empty() {
                     self.state.typing.remove(&room);
+                    self.state.typing_colors.remove(&room);
                 } else {
                     self.state.typing.insert(room, names);
+                }
+            }
+            Event::TypingColors { room, colors } => {
+                if colors.is_empty() {
+                    self.state.typing_colors.remove(&room);
+                } else {
+                    self.state
+                        .typing_colors
+                        .insert(room, colors.into_iter().collect());
                 }
             }
             #[cfg(feature = "discord")]
@@ -5305,6 +5530,29 @@ impl Application {
             }
             Event::InviteSent { result, .. } => self.invite_sent(result),
             Event::InviteResolved { code, result } => return self.invite_resolved(code, result),
+            Event::MessageInviteResolved { code, result } => {
+                let mut effects = Vec::new();
+                match result {
+                    Ok(preview) => {
+                        if let Some(icon) = preview.icon.clone()
+                            && !self.state.pictures.contains_key(&icon)
+                        {
+                            effects.push(Effect::Backend(Command::Discord(
+                                DiscordCommand::Pictures(vec![icon]),
+                            )));
+                        }
+                        self.state
+                            .invite_cards
+                            .insert(code, InviteCardState::Ready(Box::new(preview)));
+                    }
+                    Err(_) => {
+                        self.state
+                            .invite_cards
+                            .insert(code, InviteCardState::Invalid);
+                    }
+                }
+                return effects;
+            }
             Event::ServerJoined { code, result } => return self.server_joined(code, result),
             Event::VerificationFormLoaded { guild, result } => {
                 return self.verification_form_loaded(guild, result);

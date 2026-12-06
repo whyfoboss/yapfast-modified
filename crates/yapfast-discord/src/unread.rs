@@ -424,6 +424,17 @@ impl Unreads {
         Some(last.to_string())
     }
 
+    /// Marks a channel unread starting right after `before_message`.
+    pub fn mark_unread(&mut self, channel: &str, before_message: u64) {
+        self.reads.insert(
+            channel.to_owned(),
+            Read {
+                last: before_message,
+                mentions: 0,
+            },
+        );
+    }
+
     /// Whether the notification settings keep @everyone and @here, and role
     /// mentions, from calling on this account in a server.
     pub fn suppressed(&self, guild: &str) -> (bool, bool) {

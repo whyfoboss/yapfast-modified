@@ -671,13 +671,47 @@ pub(super) fn message_row(message: &ChatMessage, revealed: &HashSet<String>) -> 
     message_row_with_role_colors(message, revealed, true)
 }
 
+/// Granular role colour switches that apply within message rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MessageRoleColors {
+    pub messages: bool,
+    pub replies: bool,
+    pub mentions: bool,
+    pub gradients: bool,
+}
+
+impl MessageRoleColors {
+    pub(super) const fn all(on: bool) -> Self {
+        Self {
+            messages: on,
+            replies: on,
+            mentions: on,
+            gradients: on,
+        }
+    }
+}
+
 /// [`message_row`] with role colours on or off.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn message_row_with_role_colors(
     message: &ChatMessage,
     revealed: &HashSet<String>,
     role_colors: bool,
 ) -> MessageRow {
-    message_row_within_with_role_colors(message, revealed, None, role_colors)
+    message_row_within_with_granular_role_colors(
+        message,
+        revealed,
+        None,
+        MessageRoleColors::all(role_colors),
+    )
+}
+
+pub(super) fn message_row_with_granular_role_colors(
+    message: &ChatMessage,
+    revealed: &HashSet<String>,
+    role_colors: MessageRoleColors,
+) -> MessageRow {
+    message_row_within_with_granular_role_colors(message, revealed, None, role_colors)
 }
 
 /// [`message_row`] with its pictures, and its link previews', shrunk to fit
@@ -688,14 +722,19 @@ pub(super) fn message_row_within(
     revealed: &HashSet<String>,
     fit: Option<i32>,
 ) -> MessageRow {
-    message_row_within_with_role_colors(message, revealed, fit, true)
+    message_row_within_with_granular_role_colors(
+        message,
+        revealed,
+        fit,
+        MessageRoleColors::all(true),
+    )
 }
 
-pub(super) fn message_row_within_with_role_colors(
+pub(super) fn message_row_within_with_granular_role_colors(
     message: &ChatMessage,
     revealed: &HashSet<String>,
     fit: Option<i32>,
-    role_colors: bool,
+    role_colors: MessageRoleColors,
 ) -> MessageRow {
     let laid_out =
         |previews: &[Preview<'_>], covered: &dyn Fn(usize) -> bool, room: Option<i32>| match room {
@@ -707,7 +746,7 @@ pub(super) fn message_row_within_with_role_colors(
     // Custom emoji show as their glyphs once they have them, and clicking any
     // emoji, custom or Unicode, opens its card.
     let mentioned = if message.formatted {
-        with_mentions(&message.body, &message.mentions, role_colors)
+        with_mentions(&message.body, &message.mentions, role_colors.mentions)
     } else {
         String::new()
     };
@@ -715,14 +754,14 @@ pub(super) fn message_row_within_with_role_colors(
     let jumbo = message.formatted && custom_emoji::only_emoji(&glyphs);
     // Headings, quotes and code each show apart; text alone shows as one.
     let blocks = if message.formatted && message.notice.is_none() {
-        body_blocks(message, Some(revealed), role_colors)
+        body_blocks(message, Some(revealed), role_colors.mentions)
     } else {
         None
     };
     let styled = if blocks.is_some() {
         slint::StyledText::default()
     } else if let Some(notice) = &message.notice {
-        notice_text(message, notice, &message.time, role_colors)
+        notice_text(message, notice, &message.time, role_colors.messages)
     } else if message.formatted {
         let carded = emoji_text::linked(&custom_emoji::linked(&mentioned, &message.emoji));
         if message.spoilers {
@@ -971,12 +1010,12 @@ pub(super) fn message_row_within_with_role_colors(
         sender: discord::sender_user(&message.sender)
             .unwrap_or(&message.sender)
             .into(),
-        color: if role_colors {
+        color: if role_colors.messages {
             role_color(message.color)
         } else {
             Default::default()
         },
-        has_color: role_colors && message.color.is_some(),
+        has_color: role_colors.messages && message.color.is_some(),
         author_timed_out: message
             .author_timed_out_until
             .is_some_and(|until| until > yapfast_core::clock::now_ms()),
@@ -1034,18 +1073,18 @@ pub(super) fn message_row_within_with_role_colors(
         reply_author: reply_author.into(),
         reply_initial: initial(reply_author),
         reply_tint: tint(reply_author),
-        reply_color: if role_colors {
+        reply_color: if role_colors.replies {
             role_color(message.reply.as_ref().and_then(|reply| reply.color))
         } else {
             Default::default()
         },
-        reply_has_color: role_colors
+        reply_has_color: role_colors.replies
             && message
                 .reply
                 .as_ref()
                 .is_some_and(|reply| reply.color.is_some()),
         reply_name_style: name_style::role_gradient_row(
-            role_colors,
+            role_colors.replies && role_colors.gradients,
             message.reply.as_ref().and_then(|reply| reply.color),
             message
                 .reply
@@ -1091,11 +1130,16 @@ pub(super) fn message_row_within_with_role_colors(
             .into(),
         command_initial: initial(message.used.as_ref().map_or("", |used| &used.user)),
         command_tint: tint(message.used.as_ref().map_or("", |used| &used.user)),
-        command_color: role_color(message.used.as_ref().and_then(|used| used.color)),
-        command_has_color: message
-            .used
-            .as_ref()
-            .is_some_and(|used| used.color.is_some()),
+        command_color: if role_colors.messages {
+            role_color(message.used.as_ref().and_then(|used| used.color))
+        } else {
+            Default::default()
+        },
+        command_has_color: role_colors.messages
+            && message
+                .used
+                .as_ref()
+                .is_some_and(|used| used.color.is_some()),
         command_picture_url: message
             .used
             .as_ref()
@@ -1179,6 +1223,8 @@ pub(super) fn message_row_within_with_role_colors(
             .map(game_invite_card)
             .unwrap_or_default(),
         has_game_invite: message.game_invite.is_some(),
+        server_invites: ModelRc::default(),
+        bookmarked: false,
         ephemeral: message.flags & EPHEMERAL != 0,
         thinking: message.flags & LOADING != 0,
         timed_out: message.flags & LOADING != 0
@@ -1227,6 +1273,8 @@ pub(super) fn message_row_within_with_role_colors(
             has_poll: false,
             has_game_invite: false,
             game_invite: GameInviteCard::default(),
+            server_invites: ModelRc::default(),
+            bookmarked: false,
             can_reply: false,
             can_edit: false,
             can_react: false,
@@ -1236,6 +1284,116 @@ pub(super) fn message_row_within_with_role_colors(
         };
     }
     row
+}
+
+/// Extracts up to 2 distinct Discord server invite codes from a message body.
+pub(super) fn extract_invite_codes(body: &str) -> Vec<String> {
+    #[cfg(not(feature = "discord"))]
+    {
+        let _ = body;
+        Vec::new()
+    }
+    #[cfg(feature = "discord")]
+    {
+        let mut codes = Vec::new();
+        for token in body.split_whitespace() {
+            let trimmed = token.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\'' | ',' | '.' | '!' | '?'
+                )
+            });
+            let code = yapfast_core::yapfast_discord::invite::link_code(trimmed).or_else(|| {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("discord.gg/")
+                    || lower.starts_with("discord.com/invite/")
+                    || lower.starts_with("discordapp.com/invite/")
+                {
+                    let prefixed = format!("https://{trimmed}");
+                    // Re-extract from original slice length offset.
+                    let len = yapfast_core::yapfast_discord::invite::link_code(&prefixed)?.len();
+                    Some(&trimmed[trimmed.len().saturating_sub(len)..])
+                } else {
+                    None
+                }
+            });
+            if let Some(code) = code
+                && !code.is_empty()
+                && !codes.iter().any(|seen: &String| seen == code)
+            {
+                codes.push(code.to_owned());
+                if codes.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        codes
+    }
+}
+
+/// Builds Slint [`ServerInviteCard`] rows for any invite codes present in a message.
+pub(super) fn server_invite_cards(
+    state: &yapfast_core::application::AppState,
+    codes: &[String],
+) -> ModelRc<yapfast_ui::ServerInviteCard> {
+    if codes.is_empty() {
+        return ModelRc::default();
+    }
+    let rows: Vec<yapfast_ui::ServerInviteCard> = codes
+        .iter()
+        .map(|code| match state.invite_cards.get(code) {
+            Some(yapfast_core::application::InviteCardState::Loading) | None => {
+                yapfast_ui::ServerInviteCard {
+                    code: code.as_str().into(),
+                    name: SharedString::default(),
+                    channel: SharedString::default(),
+                    icon_url: SharedString::default(),
+                    initial: SharedString::default(),
+                    tint: tint(code),
+                    online: 0,
+                    members: 0,
+                    joined: false,
+                    loading: true,
+                    invalid: false,
+                }
+            }
+            Some(yapfast_core::application::InviteCardState::Invalid) => {
+                yapfast_ui::ServerInviteCard {
+                    code: code.as_str().into(),
+                    name: SharedString::default(),
+                    channel: SharedString::default(),
+                    icon_url: SharedString::default(),
+                    initial: SharedString::default(),
+                    tint: tint(code),
+                    online: 0,
+                    members: 0,
+                    joined: false,
+                    loading: false,
+                    invalid: true,
+                }
+            }
+            Some(yapfast_core::application::InviteCardState::Ready(preview)) => {
+                let joined = state
+                    .servers
+                    .iter()
+                    .any(|s| s.id.rsplit(':').next() == Some(preview.server.as_str()));
+                yapfast_ui::ServerInviteCard {
+                    code: code.as_str().into(),
+                    name: preview.name.as_str().into(),
+                    channel: preview.channel.as_str().into(),
+                    icon_url: preview.icon.as_deref().unwrap_or_default().into(),
+                    initial: initial(&preview.name),
+                    tint: tint(&preview.server),
+                    online: i32::try_from(preview.online.unwrap_or(0)).unwrap_or(i32::MAX),
+                    members: i32::try_from(preview.members.unwrap_or(0)).unwrap_or(i32::MAX),
+                    joined,
+                    loading: false,
+                    invalid: false,
+                }
+            }
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
 }
 
 fn game_invite_card(invite: &yapfast_core::chat::GameInvite) -> GameInviteCard {
@@ -1626,18 +1784,27 @@ pub(super) fn found_row(message: &ChatMessage, twelve_hour: bool) -> FoundRow {
     found_row_with_role_colors(message, twelve_hour, true)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn found_row_with_role_colors(
     message: &ChatMessage,
     twelve_hour: bool,
     role_colors: bool,
 ) -> FoundRow {
-    found_row_styled(message, twelve_hour, role_colors, None, &HashSet::new())
+    found_row_styled(
+        message,
+        twelve_hour,
+        role_colors,
+        role_colors,
+        None,
+        &HashSet::new(),
+    )
 }
 
 pub(super) fn found_row_styled(
     message: &ChatMessage,
     twelve_hour: bool,
-    role_colors: bool,
+    author_role_colors: bool,
+    mention_role_colors: bool,
     query: Option<&str>,
     revealed: &HashSet<String>,
 ) -> FoundRow {
@@ -1647,14 +1814,14 @@ pub(super) fn found_row_styled(
         message.body.clone()
     };
     let blocks = if message.formatted {
-        body_blocks(message, None, role_colors)
+        body_blocks(message, None, mention_role_colors)
     } else {
         None
     };
     let styled = if blocks.is_some() {
         slint::StyledText::default()
     } else if message.formatted {
-        let linked = with_mentions(&body, &message.mentions, role_colors);
+        let linked = with_mentions(&body, &message.mentions, mention_role_colors);
         styled(&emoji_text::text(&spoiler::hide(&custom_emoji::text(
             &linked,
             &message.emoji,
@@ -1696,12 +1863,12 @@ pub(super) fn found_row_styled(
         initial: initial(&message.author),
         tint: tint(&message.author),
         picture_url: message.avatar.clone().unwrap_or_default().into(),
-        color: if role_colors {
+        color: if author_role_colors {
             role_color(message.color)
         } else {
             Default::default()
         },
-        has_color: role_colors && message.color.is_some(),
+        has_color: author_role_colors && message.color.is_some(),
         when: if message.timestamp == 0 {
             SharedString::default()
         } else {
@@ -1738,6 +1905,65 @@ pub(super) fn found_row_styled(
 
 /// A Discord channel's topic, as its header shows it: on one line, or in
 /// full.
+/// Formats who is typing in the open conversation, colouring each name with
+/// its highest server role colour when `role_colors` is enabled.
+pub(super) fn typing_styled(
+    people: &[(&str, Option<u32>)],
+    role_colors: bool,
+) -> slint::StyledText {
+    if people.is_empty() {
+        return slint::StyledText::default();
+    }
+    let ru = super::i18n::is_ru();
+    if people.len() > 3 {
+        let text = if ru {
+            "Несколько человек печатают..."
+        } else {
+            "Several people are typing..."
+        };
+        return slint::StyledText::from_plain_text(text);
+    }
+    let name = |person: &(&str, Option<u32>)| {
+        let escaped = escape_markdown(person.0);
+        if role_colors && let Some(rgb) = person.1 {
+            format!(
+                "<font color=\"#{:06x}\">**{escaped}**</font>",
+                rgb & 0xff_ffff
+            )
+        } else {
+            format!("**{escaped}**")
+        }
+    };
+    let markup = if ru {
+        match people {
+            [one] => format!("{} печатает...", name(one)),
+            [one, two] => format!("{} и {} печатают...", name(one), name(two)),
+            [one, two, three] => {
+                format!("{}, {} и {} печатают...", name(one), name(two), name(three))
+            }
+            _ => unreachable!(),
+        }
+    } else {
+        match people {
+            [one] => format!("{} is typing...", name(one)),
+            [one, two] => format!("{} and {} are typing...", name(one), name(two)),
+            [one, two, three] => {
+                format!(
+                    "{}, {} and {} are typing...",
+                    name(one),
+                    name(two),
+                    name(three)
+                )
+            }
+            _ => unreachable!(),
+        }
+    };
+    slint::StyledText::from_markdown(&markup).unwrap_or_else(|_| {
+        let joined: Vec<&str> = people.iter().map(|(n, _)| *n).collect();
+        slint::StyledText::from_plain_text(&joined.join(", "))
+    })
+}
+
 pub(super) fn topic_text_with_role_colors(
     topic: &yapfast_core::chat::Topic,
     one_line: bool,

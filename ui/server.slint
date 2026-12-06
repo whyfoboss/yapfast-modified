@@ -1,7 +1,7 @@
 // Dialogs a Discord server's, category's or channel's menu opens.
 import { StatusDot } from "rail.slint";
 import { ScrollView } from "scrollview.slint";
-import { Theme, ThemeStyle, Label, Middle, Popup, MenuSurface, I18n } from "theme.slint";
+import { Theme, ThemeStyle, Label, Middle, Popup, MenuSurface, I18n, StreamerMode } from "theme.slint";
 import { ActionButton, Avatar, IconButton, MenuItem, TextField, Motion, StatusText, ServerTagChip, PictureStore, StyledName, NameStyleRow, AccountLook, Nameplate } from "controls.slint";
 import { Choices, Picker, UnsavedBar } from "settings.slint";
 import { NameStyles } from "controls.slint";
@@ -72,8 +72,10 @@ export component InviteDialog inherits Rectangle {
                     HorizontalLayout {
                         padding-left: 12px; padding-right: 4px; spacing: 8px;
                         Text {
-                            text: root.prompt.making ? I18n.t("Making a link...", "Создание ссылки...") : root.prompt.link;
-                            color: root.prompt.making ? Theme.muted : Theme.text; font-size: 15px;
+                            text: root.prompt.making ? I18n.t("Making a link...", "Создание ссылки...")
+                                : StreamerMode.active ? I18n.t("discord.gg/•••••••• (Streamer Mode)", "discord.gg/•••••••• (Режим стримера)")
+                                : root.prompt.link;
+                            color: root.prompt.making || StreamerMode.active ? Theme.muted : Theme.text; font-size: 15px;
                             vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
                         }
                         VerticalLayout {
