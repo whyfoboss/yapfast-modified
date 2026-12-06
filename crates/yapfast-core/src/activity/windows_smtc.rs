@@ -193,6 +193,17 @@ impl TimelineSample {
         if self.duration == 0 || self.position >= self.duration {
             return false;
         }
+        // WebView2 keeps `position` near 0ms with the track's start `LastUpdatedTime`
+        // for the entire duration of playback. Reject the old track's stale sample even
+        // when `position <= 1_000` if its revision predates `track_changed_at_ms`.
+        if let (Some(rev), Some(changed_at)) = (self.revision, track_changed_at_ms)
+            && changed_at.saturating_sub(rev) > 2_500
+            && (self == previous
+                || (self.duration == previous.duration
+                    && previous.revision.is_some_and(|prev| rev <= prev)))
+        {
+            return false;
+        }
         if self.position <= 1_000
             || self.duration != previous.duration
             || previous.position.saturating_sub(self.position) >= 1_000
@@ -208,6 +219,52 @@ impl TimelineSample {
             return rev_after_change || jumped;
         }
         false
+    }
+
+    /// Resolves the UTC millisecond anchor (`position_updated_ms`) for this sample.
+    ///
+    /// Preserves WinRT `LastUpdatedTime` when attaching to an already-playing track
+    /// (such as WebView2/SoundCloud, which only reports `Position ≈ 0` at track start
+    /// without periodic updates), while guarding against stale revisions from a
+    /// previous track or out-of-range timestamps.
+    fn resolve_updated_ms(self, previous: Option<Self>, had_stale_track: bool, now_ms: u64) -> u64 {
+        const FUTURE_SKEW_MS: u64 = 1_000;
+        const STALE_SLACK_MS: u64 = 5_000;
+        const UNKNOWN_DURATION_MAX_AGE_MS: u64 = 300_000;
+
+        let Some(stamp) = self.revision else {
+            return now_ms;
+        };
+        if stamp > now_ms.saturating_add(FUTURE_SKEW_MS) {
+            return now_ms;
+        }
+        let clamped_stamp = stamp.min(now_ms);
+        let age = now_ms.saturating_sub(clamped_stamp);
+
+        if had_stale_track {
+            let newer_than_prev = previous
+                .and_then(|old| old.revision)
+                .is_none_or(|old| stamp > old);
+            if !newer_than_prev && age > 2_500 {
+                return now_ms;
+            }
+        } else if let Some(old_rev) = previous.and_then(|old| old.revision)
+            && stamp <= old_rev
+        {
+            return now_ms;
+        }
+
+        let max_age = if self.duration > 0 {
+            self.duration
+                .saturating_sub(self.position)
+                .saturating_add(STALE_SLACK_MS)
+        } else {
+            UNKNOWN_DURATION_MAX_AGE_MS
+        };
+        if age > max_age {
+            return now_ms;
+        }
+        clamped_stamp
     }
 }
 
@@ -260,6 +317,23 @@ impl MediaSessionState {
         } else {
             position_ms.min(duration_ms)
         };
+    }
+
+    /// Freezes the extrapolated playback position when transitioning from playing
+    /// to paused before a fresh SMTC timeline sample arrives.
+    pub fn freeze_playing_position(&mut self, now_ms: u64) {
+        let Some(updated) = self.position_updated_ms else {
+            return;
+        };
+        let next = self
+            .position_ms
+            .saturating_add(now_ms.saturating_sub(updated));
+        self.position_ms = if self.duration_ms == 0 {
+            next
+        } else {
+            next.min(self.duration_ms)
+        };
+        self.position_updated_ms = Some(now_ms);
     }
 
     /// Converts current state into an optional `MediaTrack`.
@@ -1154,13 +1228,28 @@ pub mod winrt {
                         }
                     }
                     soundcloud_gap = None;
-                    if current.as_ref() != subscription.as_ref().map(|sub| &sub.session)
-                        || source.as_deref().is_some_and(|id| id != state.source_id)
-                    {
+                    let is_soundcloud_family = |id: &str| {
+                        matches!(clean_source_name(id).as_str(), "SoundCloud" | "WebView2")
+                    };
+                    if current.as_ref() == subscription.as_ref().map(|sub| &sub.session) {
+                        // Update resolved source label (e.g. `msedgewebview2.exe` <-> `SoundCloud`)
+                        // in place without tearing down the live session or resetting its timeline.
+                        if let Some(id) = source
+                            && id != state.source_id
+                        {
+                            let use_sc_bridge = is_soundcloud_family(&id);
+                            state.source_id = id;
+                            if use_sc_bridge && sc_bridge.is_none() {
+                                sc_bridge = Some(SoundCloudBridgeClient::start(
+                                    SOUNDCLOUD_CONTROL_PIPE.to_owned(),
+                                    wake.clone(),
+                                ));
+                            } else if !use_sc_bridge {
+                                sc_bridge = None;
+                            }
+                        }
+                    } else {
                         while cmd_rx.try_recv().is_ok() {}
-                        let is_soundcloud_family = |id: &str| {
-                            matches!(clean_source_name(id).as_str(), "SoundCloud" | "WebView2")
-                        };
                         let retain_soundcloud = is_soundcloud_family(&state.source_id)
                             && source.as_deref().is_some_and(is_soundcloud_family);
                         subscription = None;
@@ -1415,24 +1504,24 @@ pub mod winrt {
                     if stale_timeline.is_none_or(|(old, changed_at)| {
                         sample.belongs_to_next_track_after(old, Some(changed_at))
                     }) {
-                        let rebasing = track_changed || stale_timeline.take().is_some();
+                        let had_stale_track = stale_timeline.take().is_some();
+                        let rebasing = track_changed || had_stale_track;
                         if rebasing || last_timeline != Some(sample) {
-                            let fresh_stamp = revision.filter(|stamp| {
-                                last_timeline
-                                    .and_then(|old| old.revision)
-                                    .is_none_or(|old| *stamp > old)
-                                    && (!rebasing
-                                        || super::clock_ms().saturating_sub(*stamp) < 2_000)
-                            });
+                            let updated_ms = sample.resolve_updated_ms(
+                                last_timeline,
+                                had_stale_track,
+                                super::clock_ms(),
+                            );
                             state.on_timeline_changed(sample.duration, sample.position);
-                            state.position_updated_ms =
-                                Some(fresh_stamp.unwrap_or_else(super::clock_ms));
+                            state.position_updated_ms = Some(updated_ms);
                             timeline_updated = true;
                         }
                         last_timeline = Some(sample);
                     }
                 }
-                if was_paused && state.is_playing && !timeline_updated {
+                if !was_paused && !state.is_playing && !timeline_updated {
+                    state.freeze_playing_position(super::clock_ms());
+                } else if was_paused && state.is_playing && !timeline_updated {
                     state.position_updated_ms = Some(super::clock_ms());
                 }
                 was_paused = !state.is_playing;
@@ -1765,6 +1854,51 @@ mod tests {
         assert!(fresh_same_duration.belongs_to_next_track_after(prev, Some(5_000)));
         let jumped_same_duration = TimelineSample::new(Some(1_050), 0, 180_000, 120_000);
         assert!(jumped_same_duration.belongs_to_next_track_after(prev, Some(5_000)));
+    }
+
+    #[test]
+    fn mid_track_attach_and_webview2_track_switch_keep_accurate_position() {
+        let now = 1_800_000_100_000_u64;
+        // WebView2/SoundCloud playing for 29s and 100s reports Position ≈ 11ms with LastUpdatedTime at track start.
+        let at_29s = TimelineSample::new(Some(now - 29_000), 0, 136_713, 11);
+        assert_eq!(at_29s.resolve_updated_ms(None, false, now), now - 29_000);
+
+        let at_100s = TimelineSample::new(Some(now - 100_021), 0, 136_713, 11);
+        assert_eq!(at_100s.resolve_updated_ms(None, false, now), now - 100_021);
+
+        // Out-of-range ancient or future revisions fall back to `now`, while tiny future jitter clamps to `now`.
+        let ancient = TimelineSample::new(Some(now - 300_000), 0, 136_713, 11);
+        assert_eq!(ancient.resolve_updated_ms(None, false, now), now);
+        let far_future = TimelineSample::new(Some(now + 5_000), 0, 136_713, 11);
+        assert_eq!(far_future.resolve_updated_ms(None, false, now), now);
+        let slight_future = TimelineSample::new(Some(now + 200), 0, 136_713, 11);
+        assert_eq!(slight_future.resolve_updated_ms(None, false, now), now);
+
+        // Stale WebView2 Track A sample (pos = 11ms from 40s ago) must NOT pass as Track B's timeline.
+        let track_a = TimelineSample::new(Some(now - 40_000), 0, 136_713, 11);
+        assert!(!track_a.belongs_to_next_track_after(track_a, Some(now)));
+        // Track B timeline arriving 150ms before metadata is accepted and retains its exact stamp.
+        let track_b_early = TimelineSample::new(Some(now - 150), 0, 136_713, 14);
+        assert!(track_b_early.belongs_to_next_track_after(track_b_early, Some(now)));
+        assert_eq!(
+            track_b_early.resolve_updated_ms(Some(track_b_early), true, now),
+            now - 150
+        );
+        // Track B timeline arriving 80ms after metadata is accepted and anchored at its revision.
+        let track_b_after = TimelineSample::new(Some(now + 80), 0, 136_713, 14);
+        assert!(track_b_after.belongs_to_next_track_after(track_a, Some(now)));
+        assert_eq!(
+            track_b_after.resolve_updated_ms(Some(track_a), true, now + 85),
+            now + 80
+        );
+
+        // Pausing before TimelinePropertiesChanged freezes the projected elapsed position instead of 0:00.
+        let mut state = MediaSessionState::new();
+        state.on_timeline_changed(136_713, 11);
+        state.position_updated_ms = Some(now - 29_000);
+        state.freeze_playing_position(now);
+        assert_eq!(state.position_ms, 29_011);
+        assert_eq!(state.position_updated_ms, Some(now));
     }
 
     #[test]

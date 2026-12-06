@@ -624,12 +624,23 @@ pub(super) struct PendingMediaSeek {
 }
 
 #[cfg(any(windows, test))]
+fn compatible_media_source(old: Option<&str>, new: Option<&str>) -> bool {
+    use yapfast_core::activity::windows_smtc::is_trusted_music_source;
+    old == new
+        || matches!(
+            (old, new),
+            (Some("WebView2"), Some(source)) | (Some(source), Some("WebView2"))
+                if is_trusted_music_source(source)
+        )
+}
+
+#[cfg(any(windows, test))]
 fn same_media(
     old: &yapfast_core::activity::MediaTrack,
     new: &yapfast_core::activity::MediaTrack,
 ) -> bool {
-    (&old.source, &old.title, &old.artist, &old.album)
-        == (&new.source, &new.title, &new.artist, &new.album)
+    compatible_media_source(old.source.as_deref(), new.source.as_deref())
+        && (&old.title, &old.artist, &old.album) == (&new.title, &new.artist, &new.album)
 }
 
 /// Refreshes detected applications list, active scenario, and Rich Presence preview.
@@ -1774,6 +1785,37 @@ fn smtc_listener_rebinds_without_leaking_and_drops_cleanly() {
     drop(slot);
     let _ = controller;
     assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn same_media_treats_webview2_to_soundcloud_upgrade_as_same_track() {
+    use yapfast_core::activity::MediaTrack;
+
+    let base = MediaTrack {
+        title: "Track".into(),
+        artist: "Artist".into(),
+        album: String::new(),
+        source: Some("WebView2".into()),
+        ..Default::default()
+    };
+    let resolved = MediaTrack {
+        source: Some("SoundCloud".into()),
+        ..base.clone()
+    };
+    let other_player = MediaTrack {
+        source: Some("Spotify".into()),
+        ..base.clone()
+    };
+    let other_track = MediaTrack {
+        title: "Other".into(),
+        ..resolved.clone()
+    };
+
+    assert!(same_media(&base, &resolved));
+    assert!(same_media(&resolved, &base));
+    assert!(!same_media(&resolved, &other_player));
+    assert!(!same_media(&resolved, &other_track));
 }
 
 /// How long a game has run, as the account's menu says after "Playing for".

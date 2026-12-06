@@ -267,6 +267,31 @@ class CursorAwareDesktopCapturer final
 }  // namespace
 #endif  // _WIN64
 
+#ifdef _WIN64
+bool wgc_borderless_supported_os() {
+  using RtlGetVersionFn = long(WINAPI*)(OSVERSIONINFOW*);
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  if (!ntdll) {
+    return false;
+  }
+  auto rtl_get_version =
+      reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
+  if (!rtl_get_version) {
+    return false;
+  }
+  OSVERSIONINFOW info{};
+  info.dwOSVersionInfoSize = sizeof(info);
+  if (rtl_get_version(&info) != 0) {
+    return false;
+  }
+  // Windows Graphics Capture `IsBorderRequired(false)` requires Windows 11 /
+  // Server 2022 (build 20348+). Keep Windows 10 on non-WGC window capture so
+  // the OS does not draw a permanent yellow border around shared windows.
+  return info.dwMajorVersion > 10 ||
+         (info.dwMajorVersion == 10 && info.dwBuildNumber >= 20348);
+}
+#endif  // _WIN64
+
 std::unique_ptr<DesktopCapturer> new_desktop_capturer(
     DesktopCapturerOptions options) {
   webrtc::DesktopCaptureOptions webrtc_options =
@@ -281,8 +306,10 @@ std::unique_ptr<DesktopCapturer> new_desktop_capturer(
       // With WGC enabled here libwebrtc bypasses DXGI Desktop Duplication.
       break;
     case SourceType::Window:
-      webrtc_options.set_allow_wgc_window_capturer(true);
-      webrtc_options.set_allow_wgc_zero_hertz(true);
+      if (wgc_borderless_supported_os()) {
+        webrtc_options.set_allow_wgc_window_capturer(true);
+        webrtc_options.set_allow_wgc_zero_hertz(true);
+      }
       // https://github.com/webrtc-sdk/webrtc/blob/m137_release/modules/desktop_capture/desktop_capture_options.h#L133-L142
       webrtc_options.set_enumerate_current_process_windows(false);
       break;

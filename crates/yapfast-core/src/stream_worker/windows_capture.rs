@@ -16,7 +16,10 @@ use livekit::webrtc::video_frame::{I420Buffer, VideoBuffer};
 use windows::{
     Foundation::TypedEventHandler,
     Graphics::{
-        Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
+        Capture::{
+            Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
+            GraphicsCaptureItem, GraphicsCaptureSession,
+        },
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
         SizeInt32,
     },
@@ -28,13 +31,20 @@ use windows::{
             Direct3D11::*,
             Dxgi::{Common::*, *},
             Gdi::{
-                DISPLAY_DEVICEW, EnumDisplayDevicesW, HMONITOR, MONITOR_DEFAULTTONEAREST,
-                MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow,
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+                DIB_RGB_COLORS, DISPLAY_DEVICEW, DeleteDC, DeleteObject, EnumDisplayDevicesW,
+                GdiFlush, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST,
+                MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow, SelectObject,
             },
         },
+        Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
         System::WinRT::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
             Graphics::Capture::IGraphicsCaptureItemInterop,
+        },
+        UI::WindowsAndMessaging::{
+            CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo,
+            GetWindowRect, HICON, ICONINFO, IsIconic, IsWindow, PW_RENDERFULLCONTENT,
         },
     },
     core::{Interface, PCWSTR, factory},
@@ -47,6 +57,8 @@ const WGC_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalize
 const RGB: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 const YUV: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
 const CAPTURE_SURFACES: usize = 3;
+const MAX_CURSOR_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WINDOW_DIM: u32 = 16_384;
 
 #[derive(Debug)]
 struct SourceClosed;
@@ -216,7 +228,12 @@ struct Wgc {
 }
 
 impl Wgc {
-    fn open(gpu: &Gpu, window: Option<HWND>, monitor: HMONITOR) -> Result<Self> {
+    fn open(
+        gpu: &Gpu,
+        window: Option<HWND>,
+        monitor: HMONITOR,
+        require_borderless: bool,
+    ) -> Result<Self> {
         ensure!(GraphicsCaptureSession::IsSupported()?, "WGC is unavailable");
         // SAFETY: the interop factory receives an HWND or HMONITOR selected above,
         // and the WinRT device wraps the same COM device used by the encoder.
@@ -235,8 +252,25 @@ impl Wgc {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, WGC_FORMAT, 2, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(true);
-        // Capture must also work where borderless permission was not granted.
-        let _ = session.SetIsBorderRequired(false);
+        // On Windows 11 22H2+ `SetIsBorderRequired(false)` works directly when allowed.
+        // On Windows 11 21H2, requesting Borderless access first unlocks it.
+        // On Windows 10 (build < 20348), the interface does not exist and borderless is false.
+        let mut borderless = session.SetIsBorderRequired(false).is_ok()
+            && session.IsBorderRequired().is_ok_and(|required| !required);
+        if !borderless {
+            if let Ok(op) =
+                GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+            {
+                let _ = op.join();
+            }
+            borderless = session.SetIsBorderRequired(false).is_ok()
+                && session.IsBorderRequired().is_ok_and(|required| !required);
+        }
+        if require_borderless && !borderless {
+            let _ = session.Close();
+            let _ = pool.Close();
+            bail!("WGC borderless capture is unavailable on this OS or privacy setting");
+        }
         let closed = Arc::new(AtomicBool::new(false));
         let flag = closed.clone();
         let closed_token = item.Closed(&TypedEventHandler::new(move |_, _| {
@@ -295,9 +329,562 @@ impl Drop for Wgc {
     }
 }
 
+#[derive(Default)]
+struct DxgiCursor {
+    shape: Vec<u8>,
+    shape_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    has_shape: bool,
+    visible: bool,
+    x: i32,
+    y: i32,
+    patch: Option<(ID3D11Texture2D, (u32, u32))>,
+    scratch: Vec<u8>,
+}
+
+impl DxgiCursor {
+    fn update_shape(&mut self, duplication: &IDXGIOutputDuplication, reported_size: u32) {
+        let cap = (reported_size as usize).min(MAX_CURSOR_BYTES);
+        if cap == 0 {
+            return;
+        }
+        if self.shape.len() < cap {
+            self.shape.resize(cap, 0);
+        }
+        let mut required = 0u32;
+        let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+        // SAFETY: `self.shape` is valid writable memory of at least `cap` bytes.
+        let mut res = unsafe {
+            duplication.GetFramePointerShape(
+                cap as u32,
+                self.shape.as_mut_ptr().cast(),
+                &mut required,
+                &mut info,
+            )
+        };
+        if let Err(err) = &res
+            && err.code() == DXGI_ERROR_MORE_DATA
+            && required > cap as u32
+            && (required as usize) <= MAX_CURSOR_BYTES
+        {
+            self.shape.resize(required as usize, 0);
+            // SAFETY: resized buffer holds `required` writable bytes.
+            res = unsafe {
+                duplication.GetFramePointerShape(
+                    required,
+                    self.shape.as_mut_ptr().cast(),
+                    &mut required,
+                    &mut info,
+                )
+            };
+        }
+        if res.is_ok() {
+            let used = (required as usize).min(self.shape.len());
+            self.shape.truncate(used);
+            self.shape_info = info;
+            self.has_shape = info.Width > 0 && info.Height > 0 && info.Pitch > 0;
+        }
+    }
+
+    fn composite(
+        &mut self,
+        gpu: &Gpu,
+        clean_desktop: &ID3D11Texture2D,
+        desktop_size: (u32, u32),
+        target: &ID3D11Texture2D,
+    ) -> Result<()> {
+        if !self.visible || !self.has_shape {
+            return Ok(());
+        }
+        let Some((src_box, src_off)) =
+            clip_cursor_rect(self.x, self.y, &self.shape_info, desktop_size)
+        else {
+            return Ok(());
+        };
+        let patch_w = src_box.right - src_box.left;
+        let patch_h = src_box.bottom - src_box.top;
+        let need_new_patch = self
+            .patch
+            .as_ref()
+            .is_none_or(|(_, (pw, ph))| *pw < patch_w || *ph < patch_h);
+        if need_new_patch {
+            let alloc_w = patch_w.max(64).min(desktop_size.0);
+            let alloc_h = patch_h.max(64).min(desktop_size.1);
+            let tex = gpu.texture((alloc_w, alloc_h), BGRA, true)?;
+            self.patch = Some((tex, (alloc_w, alloc_h)));
+        }
+        let (patch_tex, _) = self.patch.as_ref().expect("allocated above");
+        let total_bytes = (patch_w as usize)
+            .checked_mul(patch_h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .context("cursor patch size overflow")?;
+        self.scratch.resize(total_bytes, 0);
+        let row_bytes = (patch_w as usize) * 4;
+        // SAFETY: `clean_desktop` has size `desktop_size`, `src_box` is clamped within it,
+        // `patch_tex` is staging BGRA >= `(patch_w, patch_h)`, and Map is paired with Unmap.
+        unsafe {
+            gpu.context.CopySubresourceRegion(
+                patch_tex,
+                0,
+                0,
+                0,
+                0,
+                clean_desktop,
+                0,
+                Some(&src_box),
+            );
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.context
+                .Map(patch_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pitch = mapped.RowPitch as usize;
+            if mapped.pData.is_null() || pitch < row_bytes {
+                gpu.context.Unmap(patch_tex, 0);
+                bail!("invalid cursor staging layout");
+            }
+            let mapped_len = pitch
+                .checked_mul(patch_h as usize)
+                .context("cursor staging map size overflow")?;
+            let mapped_bytes = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), mapped_len);
+            for row in 0..patch_h as usize {
+                let src_row = &mapped_bytes[row * pitch..row * pitch + row_bytes];
+                let dst_row = &mut self.scratch[row * row_bytes..(row + 1) * row_bytes];
+                dst_row.copy_from_slice(src_row);
+            }
+            gpu.context.Unmap(patch_tex, 0);
+        }
+
+        blend_dxgi_cursor(
+            &mut self.scratch,
+            patch_w,
+            patch_h,
+            src_off,
+            &self.shape,
+            &self.shape_info,
+        );
+
+        // SAFETY: `target` is a DEFAULT non-MSAA BGRA texture of `desktop_size`, `src_box` is
+        // strictly in bounds, and `self.scratch` holds `patch_w * patch_h * 4` bytes.
+        unsafe {
+            gpu.context.UpdateSubresource(
+                target,
+                0,
+                Some(&src_box),
+                self.scratch.as_ptr().cast(),
+                patch_w * 4,
+                0,
+            );
+        }
+        Ok(())
+    }
+}
+
+fn clip_cursor_rect(
+    x: i32,
+    y: i32,
+    info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    desktop: (u32, u32),
+) -> Option<(D3D11_BOX, (u32, u32))> {
+    let cursor_w = info.Width;
+    let cursor_h = if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
+        info.Height / 2
+    } else {
+        info.Height
+    };
+    if cursor_w == 0 || cursor_h == 0 || desktop.0 == 0 || desktop.1 == 0 {
+        return None;
+    }
+    let left = x.max(0) as u32;
+    let top = y.max(0) as u32;
+    let right = (i64::from(x) + i64::from(cursor_w)).clamp(0, i64::from(desktop.0)) as u32;
+    let bottom = (i64::from(y) + i64::from(cursor_h)).clamp(0, i64::from(desktop.1)) as u32;
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let src_off_x = (i64::from(left) - i64::from(x)) as u32;
+    let src_off_y = (i64::from(top) - i64::from(y)) as u32;
+    Some((
+        D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right,
+            bottom,
+            back: 1,
+        },
+        (src_off_x, src_off_y),
+    ))
+}
+
+fn blend_dxgi_cursor(
+    patch_bgra: &mut [u8],
+    patch_w: u32,
+    patch_h: u32,
+    src_off: (u32, u32),
+    shape: &[u8],
+    info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+) {
+    let pitch = info.Pitch as usize;
+    let row_stride = (patch_w as usize) * 4;
+    if pitch == 0 || patch_bgra.len() < row_stride * (patch_h as usize) {
+        return;
+    }
+    if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
+        let cursor_h = info.Height / 2;
+        for dy in 0..patch_h {
+            let cy = src_off.1 + dy;
+            let and_row = (cy as usize).saturating_mul(pitch);
+            let xor_row = ((cy + cursor_h) as usize).saturating_mul(pitch);
+            for dx in 0..patch_w {
+                let cx = src_off.0 + dx;
+                let byte_off = (cx / 8) as usize;
+                let mask = 0x80u8 >> (cx & 7);
+                let Some(&and_byte) = shape.get(and_row + byte_off) else {
+                    continue;
+                };
+                let Some(&xor_byte) = shape.get(xor_row + byte_off) else {
+                    continue;
+                };
+                let and_val = if and_byte & mask != 0 { 0xFF } else { 0x00 };
+                let xor_val = if xor_byte & mask != 0 { 0xFF } else { 0x00 };
+                let dst = &mut patch_bgra[(dy as usize) * row_stride + (dx as usize) * 4..];
+                dst[0] = (dst[0] & and_val) ^ xor_val;
+                dst[1] = (dst[1] & and_val) ^ xor_val;
+                dst[2] = (dst[2] & and_val) ^ xor_val;
+                dst[3] = 0xFF;
+            }
+        }
+    } else if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
+        for dy in 0..patch_h {
+            let cy = (src_off.1 + dy) as usize;
+            let src_row = cy.saturating_mul(pitch);
+            for dx in 0..patch_w {
+                let cx = (src_off.0 + dx) as usize;
+                let idx = src_row + cx * 4;
+                let Some(src) = shape.get(idx..idx + 4) else {
+                    continue;
+                };
+                let a = u16::from(src[3]);
+                if a == 0 {
+                    continue;
+                }
+                let dst = &mut patch_bgra[(dy as usize) * row_stride + (dx as usize) * 4..];
+                if a == 255 {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    dst[3] = 0xFF;
+                } else {
+                    let inv = 255 - a;
+                    dst[0] = ((u16::from(src[0]) * a + u16::from(dst[0]) * inv + 127) / 255) as u8;
+                    dst[1] = ((u16::from(src[1]) * a + u16::from(dst[1]) * inv + 127) / 255) as u8;
+                    dst[2] = ((u16::from(src[2]) * a + u16::from(dst[2]) * inv + 127) / 255) as u8;
+                    dst[3] = 0xFF;
+                }
+            }
+        }
+    } else if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
+        for dy in 0..patch_h {
+            let cy = (src_off.1 + dy) as usize;
+            let src_row = cy.saturating_mul(pitch);
+            for dx in 0..patch_w {
+                let cx = (src_off.0 + dx) as usize;
+                let idx = src_row + cx * 4;
+                let Some(src) = shape.get(idx..idx + 4) else {
+                    continue;
+                };
+                let dst = &mut patch_bgra[(dy as usize) * row_stride + (dx as usize) * 4..];
+                if src[3] != 0 {
+                    dst[0] ^= src[0];
+                    dst[1] ^= src[1];
+                    dst[2] ^= src[2];
+                } else {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                }
+                dst[3] = 0xFF;
+            }
+        }
+    }
+}
+
+struct DxgiCapture {
+    duplication: IDXGIOutputDuplication,
+    clean: Option<(ID3D11Texture2D, (u32, u32))>,
+    cursor: DxgiCursor,
+}
+
+impl DxgiCapture {
+    fn new(duplication: IDXGIOutputDuplication) -> Self {
+        Self {
+            duplication,
+            clean: None,
+            cursor: DxgiCursor::default(),
+        }
+    }
+
+    fn capture(&mut self, ring: &mut CaptureRing, gpu: &Gpu) -> Result<Option<Arc<Surface>>> {
+        let mut resource = None;
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        // SAFETY: the output slots are valid and each successful acquire is released below.
+        match unsafe {
+            self.duplication
+                .AcquireNextFrame(0, &mut info, &mut resource)
+        } {
+            Ok(()) => {}
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let acquired = (|| -> Result<()> {
+            if info.LastMouseUpdateTime != 0 {
+                self.cursor.visible = info.PointerPosition.Visible.as_bool();
+                self.cursor.x = info.PointerPosition.Position.x;
+                self.cursor.y = info.PointerPosition.Position.y;
+                if info.PointerShapeBufferSize > 0 {
+                    self.cursor
+                        .update_shape(&self.duplication, info.PointerShapeBufferSize);
+                }
+            }
+            if info.LastPresentTime != 0 {
+                let texture = resource
+                    .context("DXGI returned no desktop resource")?
+                    .cast::<ID3D11Texture2D>()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                // SAFETY: the acquired frame still owns this resource.
+                unsafe { texture.GetDesc(&mut desc) };
+                ensure!(
+                    desc.Width > 0 && desc.Height > 0 && desc.Format == BGRA,
+                    "unexpected DXGI desktop surface"
+                );
+                let size = (desc.Width, desc.Height);
+                if self.clean.as_ref().is_none_or(|(_, s)| *s != size) {
+                    let clean_tex = gpu.texture(size, BGRA, false)?;
+                    self.clean = Some((clean_tex, size));
+                }
+                let (clean_tex, _) = self.clean.as_ref().expect("allocated above");
+                // SAFETY: `clean_tex` and `texture` share identical size and BGRA format on `gpu`.
+                unsafe { gpu.context.CopyResource(clean_tex, &texture) };
+            }
+            Ok(())
+        })();
+        // SAFETY: balances the successful `AcquireNextFrame` even when reading the frame failed.
+        let release = unsafe { self.duplication.ReleaseFrame() };
+        acquired?;
+        release?;
+
+        if info.LastPresentTime == 0 && info.LastMouseUpdateTime == 0 {
+            return Ok(None);
+        }
+        let Some((clean_tex, size)) = self.clean.as_ref() else {
+            return Ok(None);
+        };
+        let Some(surface) = ring.copy(gpu, clean_tex, *size)? else {
+            return Ok(None);
+        };
+        if self.cursor.visible && self.cursor.has_shape {
+            let _ = self
+                .cursor
+                .composite(gpu, clean_tex, *size, &surface.texture);
+        }
+        Ok(Some(surface))
+    }
+}
+
+/// Borderless single-window capturer using `PrintWindow(PW_RENDERFULLCONTENT)` for Windows 10
+/// (and Windows 11 systems where WGC borderless permission is denied). Keeps hardware GPU
+/// encoding intact by uploading the captured BGRA DIB into the D3D11 `CaptureRing`.
+struct BorderlessWindow {
+    hwnd: HWND,
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *mut u8,
+    size: (u32, u32),
+}
+
+impl BorderlessWindow {
+    fn open(hwnd: HWND) -> Result<Self> {
+        // SAFETY: `IsWindow` safely validates any HWND value without dereferencing it.
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return Err(SourceClosed.into());
+        }
+        // SAFETY: creating a memory DC compatible with the screen requires no live HWND.
+        let dc = unsafe { CreateCompatibleDC(None) };
+        ensure!(!dc.is_invalid(), "CreateCompatibleDC failed");
+        Ok(Self {
+            hwnd,
+            dc,
+            bitmap: HBITMAP::default(),
+            previous: HGDIOBJ::default(),
+            bits: std::ptr::null_mut(),
+            size: (0, 0),
+        })
+    }
+
+    fn release_dib(&mut self) {
+        if !self.bitmap.is_invalid() {
+            // SAFETY: `self.dc` owns `self.bitmap`; restore `self.previous` before deleting it.
+            unsafe {
+                SelectObject(self.dc, self.previous);
+                let _ = DeleteObject(self.bitmap.into());
+            }
+            self.bitmap = HBITMAP::default();
+            self.previous = HGDIOBJ::default();
+            self.bits = std::ptr::null_mut();
+            self.size = (0, 0);
+        }
+    }
+
+    fn ensure_dib(&mut self, width: u32, height: u32) -> Result<()> {
+        if self.size == (width, height) && !self.bitmap.is_invalid() && !self.bits.is_null() {
+            return Ok(());
+        }
+        ensure!(
+            width > 0 && height > 0 && width <= MAX_WINDOW_DIM && height <= MAX_WINDOW_DIM,
+            "window capture dimensions out of bounds: {width}x{height}"
+        );
+        self.release_dib();
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: i32::try_from(width)?,
+                biHeight: -i32::try_from(height)?,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        // SAFETY: `self.dc` is live, `bmi` describes a top-down 32bpp BGRA DIB, and `bits` is
+        // valid for as long as `bitmap` stays alive and unselected before deletion.
+        let bitmap =
+            unsafe { CreateDIBSection(Some(self.dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)? };
+        if bits.is_null() {
+            // SAFETY: `bitmap` was just created and is not selected into any DC.
+            unsafe {
+                let _ = DeleteObject(bitmap.into());
+            }
+            bail!("CreateDIBSection returned a null pixel buffer");
+        }
+        // SAFETY: `self.dc` and `bitmap` are live; `previous` is restored in `release_dib`/`Drop`.
+        let previous = unsafe { SelectObject(self.dc, bitmap.into()) };
+        self.bitmap = bitmap;
+        self.previous = previous;
+        self.bits = bits.cast();
+        self.size = (width, height);
+        Ok(())
+    }
+
+    fn draw_cursor(&self, window_rect: RECT) {
+        let mut cursor = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `cursor.cbSize` is initialized; any bitmaps created by `GetIconInfo` are deleted.
+        unsafe {
+            if GetCursorInfo(&mut cursor).is_err()
+                || (cursor.flags.0 & CURSOR_SHOWING.0) == 0
+                || cursor.hCursor.is_invalid()
+            {
+                return;
+            }
+            let pt = cursor.ptScreenPos;
+            if pt.x < window_rect.left
+                || pt.x >= window_rect.right
+                || pt.y < window_rect.top
+                || pt.y >= window_rect.bottom
+            {
+                return;
+            }
+            let icon = HICON(cursor.hCursor.0);
+            let mut info = ICONINFO::default();
+            let (hot_x, hot_y) = if GetIconInfo(icon, &mut info).is_ok() {
+                if !info.hbmMask.is_invalid() {
+                    let _ = DeleteObject(info.hbmMask.into());
+                }
+                if !info.hbmColor.is_invalid() {
+                    let _ = DeleteObject(info.hbmColor.into());
+                }
+                (info.xHotspot as i32, info.yHotspot as i32)
+            } else {
+                (0, 0)
+            };
+            let _ = DrawIconEx(
+                self.dc,
+                pt.x - window_rect.left - hot_x,
+                pt.y - window_rect.top - hot_y,
+                icon,
+                0,
+                0,
+                0,
+                None,
+                DI_NORMAL,
+            );
+        }
+    }
+
+    fn capture(&mut self, ring: &mut CaptureRing, gpu: &Gpu) -> Result<Option<Arc<Surface>>> {
+        // SAFETY: `IsWindow`, `IsIconic`, and `GetWindowRect` validate the HWND safely.
+        let rect = unsafe {
+            if !IsWindow(Some(self.hwnd)).as_bool() {
+                return Err(SourceClosed.into());
+            }
+            if IsIconic(self.hwnd).as_bool() {
+                return Ok(None);
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(self.hwnd, &mut rect).is_err() {
+                return Ok(None);
+            }
+            rect
+        };
+        let width = (rect.right - rect.left).max(0) as u32;
+        let height = (rect.bottom - rect.top).max(0) as u32;
+        if width == 0 || height == 0 {
+            return Ok(None);
+        }
+        self.ensure_dib(width, height)?;
+        // SAFETY: `self.dc` has the matching top-down 32bpp DIB selected.
+        let ok = unsafe {
+            PrintWindow(self.hwnd, self.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
+                || PrintWindow(self.hwnd, self.dc, PRINT_WINDOW_FLAGS(0)).as_bool()
+        };
+        if !ok {
+            return Ok(None);
+        }
+        self.draw_cursor(rect);
+        // SAFETY: flushes GDI writes into `self.bits` before D3D11 reads the slice.
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .context("window pixel buffer size overflow")?;
+        // SAFETY: `self.bits` points to `width * height * 4` initialized BGRA bytes owned by
+        // `self.bitmap`, valid for the entire duration of `ring.upload`.
+        let pixels = unsafe { std::slice::from_raw_parts(self.bits, len) };
+        ring.upload(gpu, pixels, (width, height))
+    }
+}
+
+impl Drop for BorderlessWindow {
+    fn drop(&mut self) {
+        self.release_dib();
+        if !self.dc.is_invalid() {
+            // SAFETY: `self.dc` was created by `CreateCompatibleDC` and has no selected bitmap.
+            unsafe {
+                let _ = DeleteDC(self.dc);
+            }
+        }
+    }
+}
+
 enum Acquisition {
-    Dxgi(IDXGIOutputDuplication),
+    Dxgi(DxgiCapture),
     Wgc(Wgc),
+    Window(BorderlessWindow),
 }
 
 struct Desktop {
@@ -314,7 +901,17 @@ impl Desktop {
         let gpu = Arc::new(Gpu::open(&adapter)?);
         let backend = match source {
             Source::Window(id) => {
-                Acquisition::Wgc(Wgc::open(&gpu, Some(HWND(*id as usize as _)), monitor)?)
+                let hwnd = HWND(*id as usize as _);
+                match Wgc::open(&gpu, Some(hwnd), monitor, true) {
+                    Ok(wgc) => Acquisition::Wgc(wgc),
+                    Err(error) => {
+                        tracing::info!(
+                            error = format!("{error:#}"),
+                            "using borderless PrintWindow capture to avoid OS yellow border"
+                        );
+                        Acquisition::Window(BorderlessWindow::open(hwnd)?)
+                    }
+                }
             }
             _ => Self::monitor_backend(&gpu, &output, monitor)?,
         };
@@ -328,11 +925,12 @@ impl Desktop {
     }
 
     fn monitor_backend(gpu: &Gpu, output: &IDXGIOutput, monitor: HMONITOR) -> Result<Acquisition> {
-        // Desktop Duplication surfaces are returned unrotated. WGC handles rotated outputs.
+        // Desktop Duplication has no OS capture border on Windows 10 or 11.
+        // Fall back to WGC only for rotated outputs or when duplication is unavailable.
         if let Ok(duplication) = Self::duplicate(gpu, output) {
-            return Ok(Acquisition::Dxgi(duplication));
+            return Ok(Acquisition::Dxgi(DxgiCapture::new(duplication)));
         }
-        Ok(Acquisition::Wgc(Wgc::open(gpu, None, monitor)?))
+        Ok(Acquisition::Wgc(Wgc::open(gpu, None, monitor, false)?))
     }
 
     fn duplicate(gpu: &Gpu, output: &IDXGIOutput) -> Result<IDXGIOutputDuplication> {
@@ -352,50 +950,27 @@ impl Desktop {
         match self.backend {
             Acquisition::Dxgi(_) => "dxgi",
             Acquisition::Wgc(_) => "wgc",
+            Acquisition::Window(_) => "printwindow",
         }
     }
 
     fn capture(&mut self) -> Result<Option<Arc<Surface>>> {
-        let duplication = match &mut self.backend {
-            Acquisition::Wgc(capture) => return capture.capture(&mut self.ring, &self.gpu),
-            Acquisition::Dxgi(duplication) => duplication,
-        };
-        let mut resource = None;
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        // SAFETY: the output slots are valid and each successful acquire is released below.
-        match unsafe { duplication.AcquireNextFrame(0, &mut info, &mut resource) } {
-            Ok(()) => {}
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
-            Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
-                self.backend = Self::monitor_backend(&self.gpu, &self.output, self.monitor)?;
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
+        match &mut self.backend {
+            Acquisition::Wgc(capture) => capture.capture(&mut self.ring, &self.gpu),
+            Acquisition::Window(capture) => capture.capture(&mut self.ring, &self.gpu),
+            Acquisition::Dxgi(capture) => match capture.capture(&mut self.ring, &self.gpu) {
+                Ok(frame) => Ok(frame),
+                Err(error)
+                    if error
+                        .downcast_ref::<windows::core::Error>()
+                        .is_some_and(|err| err.code() == DXGI_ERROR_ACCESS_LOST) =>
+                {
+                    self.backend = Self::monitor_backend(&self.gpu, &self.output, self.monitor)?;
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            },
         }
-        // DXGI reports a visible pointer separately when the pointer is on a
-        // hardware plane. WGC includes that plane, including masked cursors.
-        let separate_cursor =
-            info.LastMouseUpdateTime != 0 && info.PointerPosition.Visible.as_bool();
-        let copied = if separate_cursor || info.LastPresentTime == 0 {
-            Ok(None)
-        } else {
-            (|| {
-                let texture = resource
-                    .context("DXGI returned no desktop resource")?
-                    .cast::<ID3D11Texture2D>()?;
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                // SAFETY: the acquired frame still owns this resource.
-                unsafe { texture.GetDesc(&mut desc) };
-                self.ring
-                    .copy(&self.gpu, &texture, (desc.Width, desc.Height))
-            })()
-        };
-        // SAFETY: this balances the successful acquisition even when the copy failed.
-        unsafe { duplication.ReleaseFrame()? };
-        if separate_cursor {
-            self.backend = Acquisition::Wgc(Wgc::open(&self.gpu, None, self.monitor)?);
-        }
-        copied
     }
 }
 
@@ -410,6 +985,26 @@ struct CaptureRing {
 }
 
 impl CaptureRing {
+    fn acquire(&mut self, gpu: &Gpu, size: (u32, u32)) -> Result<Option<Arc<Surface>>> {
+        self.surfaces.retain(|surface| surface.size == size);
+        match self
+            .surfaces
+            .iter()
+            .find(|surface| Arc::strong_count(surface) == 1)
+        {
+            Some(surface) => Ok(Some(surface.clone())),
+            None if self.surfaces.len() < CAPTURE_SURFACES => {
+                let surface = Arc::new(Surface {
+                    texture: gpu.texture(size, BGRA, false)?,
+                    size,
+                });
+                self.surfaces.push(surface.clone());
+                Ok(Some(surface))
+            }
+            None => Ok(None),
+        }
+    }
+
     fn copy(
         &mut self,
         gpu: &Gpu,
@@ -427,22 +1022,8 @@ impl CaptureRing {
                 && desc.Format == BGRA,
             "unexpected D3D11 capture surface"
         );
-        self.surfaces.retain(|surface| surface.size == size);
-        let surface = match self
-            .surfaces
-            .iter()
-            .find(|surface| Arc::strong_count(surface) == 1)
-        {
-            Some(surface) => surface.clone(),
-            None if self.surfaces.len() < CAPTURE_SURFACES => {
-                let surface = Arc::new(Surface {
-                    texture: gpu.texture(size, BGRA, false)?,
-                    size,
-                });
-                self.surfaces.push(surface.clone());
-                surface
-            }
-            None => return Ok(None),
+        let Some(surface) = self.acquire(gpu, size)? else {
+            return Ok(None);
         };
         let rect = D3D11_BOX {
             left: 0,
@@ -458,6 +1039,33 @@ impl CaptureRing {
             gpu.context
                 .CopySubresourceRegion(&surface.texture, 0, 0, 0, 0, texture, 0, Some(&rect))
         };
+        Ok(Some(surface))
+    }
+
+    fn upload(&mut self, gpu: &Gpu, bgra: &[u8], size: (u32, u32)) -> Result<Option<Arc<Surface>>> {
+        let expected = (size.0 as usize)
+            .checked_mul(size.1 as usize)
+            .and_then(|px| px.checked_mul(4))
+            .context("upload surface size overflow")?;
+        ensure!(
+            size.0 > 0 && size.1 > 0 && bgra.len() >= expected,
+            "unexpected BGRA upload size"
+        );
+        let Some(surface) = self.acquire(gpu, size)? else {
+            return Ok(None);
+        };
+        // SAFETY: `surface.texture` is a DEFAULT BGRA texture of `size` with no reader,
+        // and `bgra` has at least `size.0 * size.1 * 4` bytes.
+        unsafe {
+            gpu.context.UpdateSubresource(
+                &surface.texture,
+                0,
+                None,
+                bgra.as_ptr().cast(),
+                size.0 * 4,
+                0,
+            );
+        }
         Ok(Some(surface))
     }
 }
@@ -1119,5 +1727,95 @@ mod tests {
             "expected at least one D3D11 surface encoder on GPU {:#x}",
             gpu.vendor
         );
+    }
+
+    #[test]
+    fn dxgi_cursor_blending_handles_color_masked_monochrome_and_clipping() {
+        // 1. Monochrome cursor (2x2 visible -> 2x4 buffer: top 2 rows AND, bottom 2 rows XOR):
+        // (0,0): AND=1,XOR=0 (transparent) | (1,0): AND=0,XOR=0 (black)
+        // (0,1): AND=0,XOR=1 (white)       | (1,1): AND=1,XOR=1 (invert)
+        let mono_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+            Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32,
+            Width: 2,
+            Height: 4,
+            Pitch: 1,
+            ..Default::default()
+        };
+        let mono_shape = [0b1000_0000, 0b0100_0000, 0b0000_0000, 0b1100_0000];
+        let mut patch = vec![
+            10, 20, 30, 255, // (0,0)
+            40, 50, 60, 255, // (1,0)
+            70, 80, 90, 255, // (0,1)
+            100, 150, 200, 255, // (1,1)
+        ];
+        blend_dxgi_cursor(&mut patch, 2, 2, (0, 0), &mono_shape, &mono_info);
+        assert_eq!(&patch[0..4], &[10, 20, 30, 255]); // transparent
+        assert_eq!(&patch[4..8], &[0, 0, 0, 255]); // black
+        assert_eq!(&patch[8..12], &[255, 255, 255, 255]); // white
+        assert_eq!(&patch[12..16], &[!100u8, !150u8, !200u8, 255]); // inverted
+
+        // 2. Straight-alpha COLOR cursor: opaque, transparent, and 50% translucent pixels.
+        let color_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+            Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
+            Width: 3,
+            Height: 1,
+            Pitch: 12,
+            ..Default::default()
+        };
+        let color_shape = [
+            255, 0, 0, 255, // opaque blue
+            0, 255, 0, 0, // fully transparent
+            200, 100, 0, 128, // ~50% alpha
+        ];
+        let mut color_patch = vec![10, 20, 30, 255, 40, 50, 60, 255, 0, 0, 200, 255];
+        blend_dxgi_cursor(&mut color_patch, 3, 1, (0, 0), &color_shape, &color_info);
+        assert_eq!(&color_patch[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&color_patch[4..8], &[40, 50, 60, 255]);
+        assert!((color_patch[8] as i32 - 100).abs() <= 1);
+        assert!((color_patch[9] as i32 - 50).abs() <= 1);
+        assert!((color_patch[10] as i32 - 100).abs() <= 1);
+
+        // 3. MASKED_COLOR cursor: mask==0 replaces, mask!=0 XORs.
+        let masked_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+            Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32,
+            Width: 2,
+            Height: 1,
+            Pitch: 8,
+            ..Default::default()
+        };
+        let masked_shape = [12, 34, 56, 0x00, 0xFF, 0x00, 0xFF, 0xFF];
+        let mut masked_patch = vec![100, 100, 100, 255, 0x0F, 0xAA, 0xF0, 255];
+        blend_dxgi_cursor(&mut masked_patch, 2, 1, (0, 0), &masked_shape, &masked_info);
+        assert_eq!(&masked_patch[0..4], &[12, 34, 56, 255]);
+        assert_eq!(&masked_patch[4..8], &[0xF0, 0xAA, 0x0F, 255]);
+
+        // 4. Negative and edge clipping stays within desktop bounds.
+        let (rect, off) = clip_cursor_rect(
+            -4,
+            1070,
+            &DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+                Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
+                Width: 32,
+                Height: 32,
+                Pitch: 128,
+                ..Default::default()
+            },
+            (1920, 1080),
+        )
+        .unwrap();
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (0, 1070, 28, 1080)
+        );
+        assert_eq!(off, (4, 0));
+        assert!(clip_cursor_rect(1920, 0, &color_info, (1920, 1080)).is_none());
+    }
+
+    #[test]
+    fn borderless_window_rejects_invalid_hwnd_as_source_closed() {
+        let err = BorderlessWindow::open(HWND(std::ptr::null_mut()))
+            .err()
+            .expect("null hwnd must fail");
+        assert!(is_source_closed(&err));
     }
 }

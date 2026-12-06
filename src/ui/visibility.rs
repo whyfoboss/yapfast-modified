@@ -767,6 +767,7 @@ impl Adapter {
             self.visibility.memory_release = None;
         }
         self.call_timer.resume(window);
+        super::games::sync_media_player(self, window);
         super::pictures::refresh_avatar_sources(&self.app.state);
         self.app.state.picture_changes += 1;
         self.avatar_sources_version = self.app.state.picture_changes;
