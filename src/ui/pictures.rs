@@ -44,11 +44,7 @@ pub(super) fn load_thumbnail(
 ) {
     let reading = {
         let path = path.clone();
-        runtime.spawn_blocking(move || {
-            std::fs::read(&path)
-                .ok()
-                .and_then(|data| yapfast_core::chat::decode_picture(&data, 240, 240))
-        })
+        runtime.spawn_blocking(move || yapfast_core::chat::decode_thumbnail_file(&path, 240, 240))
     };
     let task = slint::spawn_local(async move {
         let picture = reading.await.ok().flatten();

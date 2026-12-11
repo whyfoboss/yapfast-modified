@@ -123,8 +123,8 @@ impl Listener for Hearing {
         if self.deafened.load(Ordering::Relaxed) {
             return;
         }
-        let output = self.output.lock().unwrap();
-        let Some(output) = output.as_ref() else {
+        let mut output = self.output.lock().unwrap();
+        let Some(sender) = output.as_ref() else {
             return;
         };
         let volume =
@@ -142,11 +142,12 @@ impl Listener for Hearing {
         drop(sounds);
         // A full queue means the speakers are behind; dropping a frame keeps
         // the delay from growing.
-        match output.try_send(frame) {
+        match sender.try_send(frame) {
             Ok(()) => {}
             Err(TrySendError::Full(frame)) => recycle(frame),
             Err(TrySendError::Disconnected(frame)) => {
                 tracing::warn!("Discord speakers stopped");
+                *output = None;
                 recycle(frame);
             }
         }
@@ -344,11 +345,22 @@ pub type Reverse = Arc<Mutex<Receiver<Vec<i16>>>>;
 /// Plays the call through the chosen speakers until dropped.
 pub struct Speakers {
     stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Speakers {
+    /// Signals the playback thread to stop immediately without draining.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for Speakers {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -415,7 +427,7 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         let _ = self.track.pause();
     }
 }
@@ -426,6 +438,7 @@ impl Drop for Capture {
 /// outside calls and beside one. Stops when dropped.
 pub struct GateMeter {
     shared: Arc<MeterShared>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 struct MeterShared {
@@ -456,10 +469,14 @@ impl GateMeter {
                     worker.failed.store(true, Ordering::Relaxed);
                 }
             });
-        if spawned.is_err() {
-            shared.failed.store(true, Ordering::Relaxed);
-        }
-        Self { shared }
+        let thread = match spawned {
+            Ok(thread) => Some(thread),
+            Err(_) => {
+                shared.failed.store(true, Ordering::Relaxed);
+                None
+            }
+        };
+        Self { shared, thread }
     }
 
     /// In RMS dBFS; minus infinity before the first block.
@@ -480,7 +497,10 @@ impl GateMeter {
 
 impl Drop for GateMeter {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -489,6 +509,7 @@ impl Drop for GateMeter {
 /// back locally without sending over the network; stops cleanly on drop.
 pub struct MicTest {
     shared: Arc<MeterShared>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl MicTest {
@@ -510,10 +531,14 @@ impl MicTest {
                     worker.failed.store(true, Ordering::Relaxed);
                 }
             });
-        if spawned.is_err() {
-            shared.failed.store(true, Ordering::Relaxed);
-        }
-        Self { shared }
+        let thread = match spawned {
+            Ok(thread) => Some(thread),
+            Err(_) => {
+                shared.failed.store(true, Ordering::Relaxed);
+                None
+            }
+        };
+        Self { shared, thread }
     }
 
     pub fn level(&self) -> f32 {
@@ -531,7 +556,10 @@ impl MicTest {
 
 impl Drop for MicTest {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -557,7 +585,7 @@ pub fn speakers(
     let (opened, result) = mpsc::sync_channel(1);
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
-    thread::Builder::new()
+    let thread = thread::Builder::new()
         .name("yapfast-discord-out".into())
         .spawn(move || {
             crate::audio_io::raise_thread_priority();
@@ -572,7 +600,9 @@ pub fn speakers(
             );
             let mut stream = match stream {
                 Ok(stream) => {
-                    let _ = opened.send(Ok(()));
+                    if stopped.load(Ordering::Acquire) || opened.send(Ok(())).is_err() {
+                        return;
+                    }
                     stream
                 }
                 Err(error) => {
@@ -587,7 +617,7 @@ pub fn speakers(
             // while more wait than the ticks' unevenness needs.
             let mut waiting = VecDeque::with_capacity(QUEUE + 1);
             let mut surplus = Surplus::default();
-            while !stopped.load(Ordering::Relaxed) {
+            while !stopped.load(Ordering::Acquire) {
                 while let Ok(frame) = queue.try_recv() {
                     waiting.push_back(frame);
                     if waiting.len() > QUEUE
@@ -616,14 +646,26 @@ pub fn speakers(
                     recycle(frame);
                 }
             }
-            stream.drain();
+            if !stopped.load(Ordering::Acquire) {
+                stream.drain();
+            }
         })
         .context("could not start Discord speakers")?;
-    result
+    let outcome = result
         .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| anyhow!("The speakers didn't open in time."))?
-        .context("Could not open your speakers. Choose another device.")?;
-    Ok((Speakers { stop }, frames))
+        .map_err(|_| anyhow!("The speakers didn't open in time."))
+        .and_then(|opened| opened.context("Could not open your speakers. Choose another device."));
+    if let Err(error) = outcome {
+        stop.store(true, Ordering::Release);
+        return Err(error);
+    }
+    Ok((
+        Speakers {
+            stop,
+            thread: Some(thread),
+        },
+        frames,
+    ))
 }
 
 /// The microphone's processing, block by block: WebRTC cancels echo and
@@ -714,6 +756,11 @@ impl Processing {
         for (sample, value) in block.iter_mut().zip(&self.samples) {
             *sample = value.clamp(-32768.0, 32767.0) as i16;
         }
+        if talking == Some(false) {
+            let volume = crate::volume::microphone();
+            self.level = decibels(block) + 20.0 * volume.log10();
+            return self.gate.pass(&self.samples, false);
+        }
         let _ = self.gain.process_stream(block, SAMPLE_RATE as i32, 1);
         // The gate hears the voice at its volume, as it's sent, but before
         // leveling, which could lift noise past it.
@@ -748,10 +795,13 @@ impl Processing {
 /// does, and rises at once.
 fn measure(microphone: Option<&str>, shared: &MeterShared) -> Result<()> {
     let mut stream = open_microphone(microphone)?;
+    if shared.stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let mut processing = Processing::new(None);
     let mut block = [0i16; BLOCK];
     let mut shown = f32::NEG_INFINITY;
-    while !shared.stop.load(Ordering::Relaxed) {
+    while !shared.stop.load(Ordering::Acquire) {
         stream.read(&mut block);
         processing.block(&mut block);
         shown = processing.level.max(shown - 0.9);
@@ -772,11 +822,14 @@ fn loopback(microphone: Option<&str>, speaker: Option<&str>, shared: &MeterShare
         CHANNELS,
         Some(SPEAKER_QUEUE),
     )?;
+    if shared.stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let mut processing = Processing::new(None);
     let mut block = [0i16; BLOCK];
     let mut stereo = [0i16; BLOCK * 2];
     let mut shown = f32::NEG_INFINITY;
-    while !shared.stop.load(Ordering::Relaxed) {
+    while !shared.stop.load(Ordering::Acquire) {
         input.read(&mut block);
         processing.block(&mut block);
         shown = processing.level.max(shown - 0.9);
@@ -792,8 +845,30 @@ fn loopback(microphone: Option<&str>, speaker: Option<&str>, shared: &MeterShare
         }
         output.write(&stereo);
     }
-    output.drain();
     Ok(())
+}
+
+const MICROPHONE_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn wait_for_capture_open(
+    result: Receiver<Result<()>>,
+    timeout: Duration,
+    stop: &AtomicBool,
+    on_abort: impl FnOnce(),
+) -> Result<()> {
+    let outcome = result
+        .recv_timeout(timeout)
+        .map_err(|_| anyhow!("The microphone didn't open in time."))
+        .and_then(|opened| {
+            opened.context(
+                "Could not open your microphone. Check permissions or choose another device.",
+            )
+        });
+    if outcome.is_err() {
+        stop.store(true, Ordering::Release);
+        on_abort();
+    }
+    outcome
 }
 
 /// Opens the microphone on `thread` and sends its processed audio while
@@ -818,10 +893,9 @@ pub fn capture(
         talking: talking.clone(),
         opened,
     })?;
-    result
-        .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| anyhow!("The microphone didn't open in time."))?
-        .context("Could not open your microphone. Check permissions or choose another device.")?;
+    wait_for_capture_open(result, MICROPHONE_OPEN_TIMEOUT, &stop, || {
+        let _ = track.pause();
+    })?;
     Ok(Capture {
         stop,
         talking,
@@ -829,55 +903,97 @@ pub fn capture(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_capture<S>(
+    stop: Arc<AtomicBool>,
+    talking: Arc<AtomicBool>,
+    opened: mpsc::SyncSender<Result<()>>,
+    reverse: Reverse,
+    denoiser: Option<Denoiser>,
+    open: impl FnOnce() -> Result<S>,
+    mut read: impl FnMut(&mut S, &mut [i16; BLOCK]),
+    mut set_playing: impl FnMut(bool),
+    mut push: impl FnMut(&[f32]),
+) -> Option<Denoiser> {
+    if stop.load(Ordering::Acquire) {
+        set_playing(false);
+        return denoiser;
+    }
+    let mut stream = match open() {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ = opened.send(Err(error));
+            return denoiser;
+        }
+    };
+    if stop.load(Ordering::Acquire) || opened.send(Ok(())).is_err() {
+        drop(stream);
+        set_playing(false);
+        return denoiser;
+    }
+    // The modules aren't Send, so they live on this thread.
+    let mut processing = Processing::new(denoiser);
+    let reverse = reverse.lock().unwrap();
+    // Drop what played before the microphone opened.
+    while let Ok(played) = reverse.try_recv() {
+        recycle(played);
+    }
+    let mut block = [0i16; BLOCK];
+    while !stop.load(Ordering::Acquire) {
+        read(&mut stream, &mut block);
+        while let Ok(mut played) = reverse.try_recv() {
+            processing.played(&mut played);
+            recycle(played);
+        }
+        let was_open = processing.gate.is_open();
+        let sent = processing.block(&mut block);
+        // The gate sends while it's open.
+        let open = !sent.is_empty();
+        if open != was_open {
+            talking.store(open, Ordering::Relaxed);
+            set_playing(open);
+        }
+        for samples in sent {
+            push(samples);
+        }
+    }
+    talking.store(false, Ordering::Relaxed);
+    set_playing(false);
+    Some(processing.denoiser)
+}
+
 impl CaptureRequest {
     /// Captures until stopped, with `denoiser` if it's the suppressor
     /// chosen, and returns the one it used, or `denoiser` if the microphone
     /// didn't open.
     fn run(self, denoiser: Option<Denoiser>) -> Option<Denoiser> {
-        let mut stream = match open_microphone(self.microphone.as_deref()) {
-            Ok(stream) => {
-                let _ = self.opened.send(Ok(()));
-                stream
-            }
-            Err(error) => {
-                let _ = self.opened.send(Err(error));
-                return denoiser;
-            }
-        };
-        // The modules aren't Send, so they live on this thread.
-        let mut processing = Processing::new(denoiser);
-        let reverse = self.reverse.lock().unwrap();
-        // Drop what played before the microphone opened.
-        while let Ok(played) = reverse.try_recv() {
-            recycle(played);
-        }
-        let mut block = [0i16; BLOCK];
-        while !self.stop.load(Ordering::Relaxed) {
-            stream.read(&mut block);
-            while let Ok(mut played) = reverse.try_recv() {
-                processing.played(&mut played);
-                recycle(played);
-            }
-            let was_open = processing.gate.is_open();
-            let sent = processing.block(&mut block);
-            // The gate sends while it's open.
-            let open = !sent.is_empty();
-            if open != was_open {
-                self.talking.store(open, Ordering::Relaxed);
+        let CaptureRequest {
+            microphone,
+            reverse,
+            out,
+            track,
+            stop,
+            talking,
+            opened,
+        } = self;
+        run_capture(
+            stop,
+            talking,
+            opened,
+            reverse,
+            denoiser,
+            || open_microphone(microphone.as_deref()),
+            |stream, block| stream.read(block),
+            |open| {
                 let _ = if open {
-                    self.out.clear();
-                    self.track.play()
+                    out.clear();
+                    track.play()
                 } else {
-                    self.track.pause()
+                    track.pause()
                 };
-            }
-            for samples in sent {
-                self.out.push(samples);
-            }
-        }
-        self.talking.store(false, Ordering::Relaxed);
-        let _ = self.track.pause();
-        Some(processing.denoiser)
+            },
+            |samples| out.push(samples),
+        )
     }
 }
 
@@ -1345,5 +1461,188 @@ mod tests {
         let hiss = vec![10i16; FRAME * 2];
         hearing.tick(&[(1, &speech), (2, &hiss)]);
         assert_eq!(hearing.speaking(), vec![1]);
+    }
+
+    #[test]
+    fn timed_out_capture_sets_stop_and_never_starts_track() {
+        let (opened, result) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let talking = Arc::new(AtomicBool::new(false));
+        let (_rev_tx, rev_rx) = mpsc::sync_channel(1);
+        let reverse = Arc::new(Mutex::new(rev_rx));
+        let played = Arc::new(AtomicBool::new(false));
+        let pushed = Arc::new(AtomicBool::new(false));
+        let aborted = Arc::new(AtomicBool::new(false));
+
+        let stop_worker = stop.clone();
+        let talking_worker = talking.clone();
+        let played_worker = played.clone();
+        let pushed_worker = pushed.clone();
+        let worker = thread::spawn(move || {
+            run_capture(
+                stop_worker,
+                talking_worker,
+                opened,
+                reverse,
+                None,
+                || {
+                    thread::sleep(Duration::from_millis(120));
+                    Ok(())
+                },
+                |_, block| block.fill(12_000),
+                |open| {
+                    if open {
+                        played_worker.store(true, Ordering::SeqCst);
+                    }
+                },
+                |_| {
+                    pushed_worker.store(true, Ordering::SeqCst);
+                },
+            );
+        });
+
+        let aborted_cb = aborted.clone();
+        let err = wait_for_capture_open(result, Duration::from_millis(40), &stop, move || {
+            aborted_cb.store(true, Ordering::SeqCst);
+        });
+        assert!(err.is_err(), "capture open must time out");
+        assert!(
+            stop.load(Ordering::Acquire),
+            "timeout must signal stop to cancel queued request"
+        );
+        assert!(aborted.load(Ordering::SeqCst));
+
+        worker.join().expect("worker exits cleanly after late open");
+        assert!(
+            !played.load(Ordering::SeqCst),
+            "timed-out capture must never call track.play()"
+        );
+        assert!(
+            !pushed.load(Ordering::SeqCst),
+            "timed-out capture must never push microphone audio"
+        );
+    }
+
+    #[test]
+    fn pre_stopped_capture_request_skips_opening_microphone() {
+        let (opened, _result) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(true));
+        let talking = Arc::new(AtomicBool::new(false));
+        let (_rev_tx, rev_rx) = mpsc::sync_channel(1);
+        let reverse = Arc::new(Mutex::new(rev_rx));
+        let mut opened_called = false;
+        let mut played = false;
+        run_capture(
+            stop,
+            talking,
+            opened,
+            reverse,
+            None,
+            || -> Result<()> {
+                opened_called = true;
+                Ok(())
+            },
+            |_, _| {},
+            |open| {
+                if open {
+                    played = true;
+                }
+            },
+            |_| {},
+        );
+        assert!(!opened_called, "stopped request must not open microphone");
+        assert!(!played, "stopped request must not play track");
+    }
+
+    #[test]
+    fn speakers_drop_joins_thread_and_hearing_clears_disconnected_output() {
+        let (ended, _) = tokio::sync::mpsc::unbounded_channel();
+        let hearing = Hearing::new(ended);
+        let (rev_tx, _rev_rx) = mpsc::sync_channel(4);
+        let (speakers, output) = speakers(None, rev_tx).expect("silent test speakers open");
+        hearing.set_output(Some(output));
+        let silence = vec![0i16; FRAME * 2];
+        hearing.tick(&[(1, &silence)]);
+
+        speakers.stop();
+        hearing.set_output(None);
+        let started = Instant::now();
+        drop(speakers);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "dropping speakers should join promptly without blocking on drain"
+        );
+
+        // Even if a disconnected sender is left attached, Hearing clears it on first failure.
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        hearing.set_output(Some(tx));
+        hearing.tick(&[(1, &silence)]);
+        assert!(
+            hearing.output.lock().unwrap().is_none(),
+            "disconnected output must be cleared so Hearing::tick does not spam warnings"
+        );
+    }
+
+    #[test]
+    fn processing_skips_leveler_when_push_to_talk_is_released() {
+        let prev_ptt = crate::push_to_talk::on();
+        let prev_held = crate::push_to_talk::held();
+        let prev_muting = crate::push_to_talk::muting();
+        let prev_noise = crate::noise::chosen();
+
+        crate::noise::set(crate::noise::Suppressor::Off);
+        crate::push_to_talk::set_on(true);
+        crate::push_to_talk::hold(false);
+        crate::push_to_talk::hold_mute(false);
+
+        let mut processing = Processing::new(None);
+        for i in 0..20 {
+            let mut block = [0i16; BLOCK];
+            for (n, sample) in block.iter_mut().enumerate() {
+                let t = (i * BLOCK + n) as f32 * std::f32::consts::TAU * 300.0 / SAMPLE_RATE as f32;
+                *sample = (t.sin() * 12_000.0) as i16;
+            }
+            let sent = processing.block(&mut block);
+            assert!(sent.is_empty(), "released PTT must emit no frames");
+        }
+        assert_eq!(
+            processing.leveler.usual(),
+            None,
+            "leveler.usual must not drift while Sent::Never"
+        );
+
+        crate::push_to_talk::set_on(prev_ptt);
+        crate::push_to_talk::hold(prev_held);
+        crate::push_to_talk::hold_mute(prev_muting);
+        crate::noise::set(prev_noise);
+    }
+
+    #[test]
+    fn gate_meter_and_mic_test_join_worker_on_drop() {
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_worker = exited.clone();
+        let shared = Arc::new(MeterShared {
+            level: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
+            open: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        });
+        let stop = shared.clone();
+        let thread = thread::spawn(move || {
+            while !stop.stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            exited_worker.store(true, Ordering::Release);
+        });
+        let meter = GateMeter {
+            shared,
+            thread: Some(thread),
+        };
+        drop(meter);
+        assert!(
+            exited.load(Ordering::Acquire),
+            "GateMeter::drop must wait for worker thread exit"
+        );
     }
 }

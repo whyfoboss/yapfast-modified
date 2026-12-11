@@ -52,6 +52,7 @@ unsafe extern "C" {
 #[cfg(hevcdec)]
 unsafe extern "C" {
     fn yapfast_hevc_new_ex(threads: c_uint, frame_threading: c_int) -> *mut Raw;
+    fn yapfast_hevc_is_frame_threaded(decoder: *const Raw) -> c_int;
     fn yapfast_hevc_decode(
         decoder: *mut Raw,
         data: *const c_uchar,
@@ -161,6 +162,10 @@ pub struct Picture<'a> {
     /// True when the decoder substituted a nearby reference picture after RTP
     /// packet loss so playback keeps flowing while PLI fetches a clean IDR.
     pub recovered: bool,
+    /// True when `decode()` returned a previously buffered picture while the
+    /// underlying decoder returned `EAGAIN` for the newly submitted packet; the
+    /// caller should consume this picture and resubmit the same input slice.
+    pub input_pending: bool,
     y: &'a [u8],
     u: &'a [u8],
     v: &'a [u8],
@@ -174,15 +179,16 @@ impl Decoder {
         Self::with_threads(codec, threads as u32)
     }
 
-    /// A high-throughput Go Live watch decoder: enables multi-core frame
-    /// threading on HEVC (eliminating single-slice CPU spikes on 1080p60/1440p60/4K60)
-    /// and scales AV1 worker threads cleanly. Callers drain queued pictures with
+    /// A high-throughput Go Live watch decoder: enables 2-thread frame
+    /// threading on HEVC (eliminating single-slice CPU spikes on 1080p60/1440p60/4K60
+    /// while keeping FFmpeg DPB/context memory lean and pipeline delay to 1 frame)
+    /// and bounds AV1/H264/VP8 worker threads. Callers drain queued pictures with
     /// [`Self::receive`] and flush static-screen frames with [`Self::receive_sync`].
     pub fn for_stream(codec: Codec) -> Result<Self> {
         let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
         let (threads, frame_threading) = match codec {
-            Codec::H265 => (cores.min(4) as u32, cores > 1),
-            Codec::Av1 => (cores.min(8) as u32, false),
+            Codec::H265 => (cores.min(2) as u32, cores > 1),
+            Codec::Av1 => (cores.min(4) as u32, false),
             Codec::H264 | Codec::Vp8 => (cores.min(4) as u32, false),
         };
         Self::open(codec, threads, frame_threading)
@@ -235,6 +241,15 @@ impl Decoder {
         if raw.is_null() {
             bail!("could not start the {codec:?} decoder");
         }
+        #[cfg(hevcdec)]
+        let frame_threaded = if codec == Codec::H265 {
+            // Query FFmpeg's actual active_thread_type rather than assuming the request stuck.
+            unsafe { yapfast_hevc_is_frame_threaded(raw) != 0 }
+        } else {
+            false
+        };
+        #[cfg(not(hevcdec))]
+        let frame_threaded = false;
         Ok(Self {
             raw,
             codec,
@@ -252,6 +267,11 @@ impl Decoder {
 
     pub fn is_frame_threaded(&self) -> bool {
         self.frame_threaded
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_ptr(&self) -> usize {
+        self.raw as usize
     }
 
     /// Discards queued/reference decoder state before decoding a fresh
@@ -318,7 +338,8 @@ impl Decoder {
                 Ok(Some(Picture {
                     width,
                     height,
-                    recovered: code == 2,
+                    recovered: code == 2 || code == 4,
+                    input_pending: code == 3 || code == 4,
                     y: plane(raw.y, raw.y_stride, height as usize),
                     u: plane(raw.u, raw.u_stride, chroma),
                     v: plane(raw.v, raw.v_stride, chroma),
@@ -406,6 +427,82 @@ pub(crate) fn extract_stream_params(codec: Codec, frame: &[u8]) -> Option<Vec<u8
             (!out.is_empty()).then_some(out)
         }
         Codec::Vp8 => None,
+    }
+}
+
+/// Tracks AV1 `OBU_SEQUENCE_HEADER` (type 1) so recreated `dav1d` instances can
+/// still decode mid-sequence recovery keyframes that omit the sequence header.
+#[derive(Clone, Default)]
+pub(crate) struct Av1ParamCache {
+    seq_hdr: Option<Vec<u8>>,
+}
+
+impl Av1ParamCache {
+    pub(crate) fn clear(&mut self) {
+        self.seq_hdr = None;
+    }
+
+    pub(crate) fn update(&mut self, frame: &[u8]) -> bool {
+        let Some(elements) = yapfast_discord::rtp::obu_elements(frame) else {
+            return false;
+        };
+        let Some(seq_hdr) = elements
+            .into_iter()
+            .find(|el| el.first().is_some_and(|&h| (h >> 3) & 0x0f == 1))
+        else {
+            return false;
+        };
+        let changed = self
+            .seq_hdr
+            .as_deref()
+            .is_some_and(|prev| prev != seq_hdr.as_slice());
+        if self.seq_hdr.as_deref() != Some(seq_hdr.as_slice()) {
+            self.seq_hdr = Some(seq_hdr);
+        }
+        changed
+    }
+
+    pub(crate) fn prepend_missing<'a>(
+        &self,
+        frame: &'a [u8],
+        scratch: &'a mut Vec<u8>,
+    ) -> &'a [u8] {
+        let Some(seq_hdr) = self.seq_hdr.as_deref() else {
+            return frame;
+        };
+        let has_seq_hdr = yapfast_discord::rtp::obu_elements(frame).is_some_and(|elements| {
+            elements
+                .iter()
+                .any(|el| el.first().is_some_and(|&h| (h >> 3) & 0x0f == 1))
+        });
+        if has_seq_hdr {
+            return frame;
+        }
+        let Some(&header) = seq_hdr.first() else {
+            return frame;
+        };
+        let header_size = if header & 0x04 != 0 { 2 } else { 1 };
+        let Some(payload) = seq_hdr.get(header_size..) else {
+            return frame;
+        };
+        scratch.clear();
+        scratch.push(header | 0x02);
+        scratch.extend_from_slice(&seq_hdr[1..header_size]);
+        let mut remaining = payload.len();
+        loop {
+            let mut byte = (remaining & 0x7f) as u8;
+            remaining >>= 7;
+            if remaining != 0 {
+                byte |= 0x80;
+            }
+            scratch.push(byte);
+            if remaining == 0 {
+                break;
+            }
+        }
+        scratch.extend_from_slice(payload);
+        scratch.extend_from_slice(frame);
+        scratch.as_slice()
     }
 }
 
@@ -984,6 +1081,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn av1_param_cache_prepends_sequence_header_for_recreated_decoder() {
+        let unit = first_temporal_unit(&fixture("stream-av1.obu"));
+        let mut cache = Av1ParamCache::default();
+        assert!(
+            !cache.update(&unit),
+            "first sequence header is not a change"
+        );
+        assert!(
+            !cache.update(&unit),
+            "identical sequence header is not a change"
+        );
+
+        // Strip the OBU_SEQUENCE_HEADER to simulate a mid-sequence recovery keyframe.
+        let elements = yapfast_discord::rtp::obu_elements(&unit).unwrap();
+        let mut frame_only = Vec::new();
+        let non_seq: Vec<_> = elements
+            .into_iter()
+            .filter(|el| el.first().is_some_and(|&h| (h >> 3) & 0x0f != 1))
+            .collect();
+        for (idx, el) in non_seq.iter().enumerate() {
+            let sized = idx + 1 < non_seq.len();
+            let header_size = if el[0] & 0x04 != 0 { 2 } else { 1 };
+            let payload = &el[header_size..];
+            frame_only.push(if sized { el[0] | 0x02 } else { el[0] & !0x02 });
+            frame_only.extend_from_slice(&el[1..header_size]);
+            if sized {
+                let mut rem = payload.len();
+                loop {
+                    let mut b = (rem & 0x7f) as u8;
+                    rem >>= 7;
+                    if rem != 0 {
+                        b |= 0x80;
+                    }
+                    frame_only.push(b);
+                    if rem == 0 {
+                        break;
+                    }
+                }
+            }
+            frame_only.extend_from_slice(payload);
+        }
+
+        let mut scratch = Vec::new();
+        let repaired = cache.prepend_missing(&frame_only, &mut scratch);
+        let mut decoder = Decoder::for_stream(Codec::Av1).unwrap();
+        let picture = decoder
+            .decode(repaired)
+            .expect("recreated dav1d must decode recovery keyframe with prepended sequence header")
+            .expect("AV1 recovery keyframe must emit a picture");
+        assert!(picture.width > 0 && picture.height > 0);
+        // Units that already contain OBU_SEQUENCE_HEADER are returned without copying.
+        assert_eq!(cache.prepend_missing(&unit, &mut scratch), unit.as_slice());
+    }
+
     #[cfg(hevcdec)]
     #[test]
     fn hevc_decoder_emits_zero_delay_pictures_on_four_threads() {
@@ -1034,6 +1186,12 @@ mod tests {
         assert!(units.len() >= 12);
 
         let mut decoder = Decoder::for_stream(Codec::H265).unwrap();
+        if std::thread::available_parallelism().is_ok_and(|cores| cores.get() > 1) {
+            assert!(
+                decoder.is_frame_threaded(),
+                "FFmpeg must actually activate FF_THREAD_FRAME for multi-core HEVC stream decoding"
+            );
+        }
         // Feed first keyframe and drain synchronously so startup shows immediately
         // without flushing the DPB.
         let mut produced = 0usize;
@@ -1075,24 +1233,55 @@ mod tests {
         // Drop frame 6 (simulate unrepaired single-frame packet loss) and feed frames 7..11:
         // continuity reference reuse must keep producing pictures without freezing.
         let before_loss = produced;
-        for unit in &units[7..11] {
-            match decoder.decode(unit) {
-                Ok(Some(pic)) => {
-                    assert_eq!((pic.width, pic.height), (320, 180));
-                    produced += 1;
+        let mut max_luma_spread = 0u8;
+        let record_spread = |pic: &Picture<'_>, spread: &mut u8| {
+            let mut min_y = u8::MAX;
+            let mut max_y = 0u8;
+            for row in 0..pic.height as usize {
+                let start = row * pic.strides[0] as usize;
+                for &v in &pic.y[start..start + pic.width as usize] {
+                    min_y = min_y.min(v);
+                    max_y = max_y.max(v);
                 }
-                Ok(None) => {}
-                Err(err) => panic!("expected continuity decode across 1 dropped frame: {err:#}"),
             }
-            while let Ok(Some(pic)) = decoder.receive() {
-                assert_eq!((pic.width, pic.height), (320, 180));
-                produced += 1;
+            *spread = (*spread).max(max_y.saturating_sub(min_y));
+        };
+        for unit in &units[7..11] {
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                match decoder.decode(unit) {
+                    Ok(Some(pic)) => {
+                        let retry = pic.input_pending;
+                        assert_eq!((pic.width, pic.height), (320, 180));
+                        record_spread(&pic, &mut max_luma_spread);
+                        produced += 1;
+                        while let Ok(Some(extra)) = decoder.receive() {
+                            assert_eq!((extra.width, extra.height), (320, 180));
+                            record_spread(&extra, &mut max_luma_spread);
+                            produced += 1;
+                        }
+                        if retry && attempts < 8 {
+                            continue;
+                        }
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        panic!("expected continuity decode across 1 dropped frame: {err:#}")
+                    }
+                }
             }
         }
         while let Ok(Some(pic)) = decoder.receive_sync() {
             assert_eq!((pic.width, pic.height), (320, 180));
+            record_spread(&pic, &mut max_luma_spread);
             produced += 1;
         }
+        assert!(
+            max_luma_spread > 16,
+            "frame-threaded HEVC continuity recovery must reuse nearby_reference instead of flat gray (spread={max_luma_spread})"
+        );
         assert!(
             produced >= before_loss + 3,
             "frame-threaded HEVC must continue producing pictures across single-frame loss (got {} after loss)",
@@ -1114,5 +1303,30 @@ mod tests {
         let mut rgba = vec![0u8; (picture.width * picture.height * 4) as usize];
         picture.to_rgba(&mut rgba);
         assert!(rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+    }
+
+    #[test]
+    fn native_decoders_reject_empty_and_oversized_vp8_before_allocation() {
+        let mut vp8 = Decoder::new(Codec::Vp8).unwrap();
+        assert!(vp8.decode(&[]).is_err());
+
+        // Crafted VP8 keyframe header claiming 10000x10000 (> MAX_SIDE=8192).
+        // Byte 0 bit 0 == 0 (keyframe), start code 0x9D 0x01 0x2A, width/height = 10000 (0x2710).
+        let oversized_vp8 = [
+            0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x10, 0x27, 0x10, 0x27, 0x00,
+        ];
+        assert!(vp8.decode(&oversized_vp8).is_err());
+
+        let mut h264 = Decoder::new(Codec::H264).unwrap();
+        assert!(h264.decode(&[]).is_err());
+
+        let mut av1 = Decoder::new(Codec::Av1).unwrap();
+        assert!(av1.decode(&[]).is_err());
+
+        #[cfg(hevcdec)]
+        {
+            let mut hevc = Decoder::new(Codec::H265).unwrap();
+            assert!(hevc.decode(&[]).is_err());
+        }
     }
 }

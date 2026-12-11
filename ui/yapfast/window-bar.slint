@@ -145,9 +145,11 @@ export component WindowBar inherits Rectangle {
     }
     if ThemeStyle.tui-chrome: Text {
         x: ThemeStyle.window-pad; y: 0px; height: parent.height;
-        text: "system24"; color: Theme.muted.mix(Theme.text, 0.10);
+        width: max(0px, parent.width - ThemeStyle.window-pad - 240px);
+        text: root.place != "" ? root.place : "Yapfast";
+        color: Theme.muted.mix(Theme.text, 0.10);
         font-family: ThemeStyle.tui-legend-font; font-size: 15px; font-weight: 500;
-        vertical-alignment: center;
+        vertical-alignment: center; overflow: elide;
     }
     if !ThemeStyle.tui-chrome: HorizontalLayout {
         x: (parent.width - self.width) / 2; width: min(label.preferred-width + 26px, parent.width - 460px);

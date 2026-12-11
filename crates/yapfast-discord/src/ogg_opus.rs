@@ -53,17 +53,31 @@ pub fn encode_voice_message(pcm: &[i16]) -> Result<EncodedVoiceMessage> {
 
     // Page 0: BOS OpusHead (19 bytes).
     let head = opus_head_packet();
-    write_ogg_page(&mut ogg, 0x02, 0, serial, seq, &[head.as_slice()]);
-    seq += 1;
+    write_ogg_page(&mut ogg, 0x02, 0, serial, &mut seq, &[head.as_slice()]);
 
     // Page 1: OpusTags.
     let tags = opus_tags_packet();
-    write_ogg_page(&mut ogg, 0x00, 0, serial, seq, &[tags.as_slice()]);
-    seq += 1;
+    write_ogg_page(&mut ogg, 0x00, 0, serial, &mut seq, &[tags.as_slice()]);
 
     // Audio pages.
     let total_samples = pcm.len() as u64 + u64::from(PRE_SKIP);
-    let page_chunks: Vec<&[Vec<u8>]> = packets.chunks(PACKETS_PER_PAGE).collect();
+    let mut page_chunks: Vec<Vec<&[u8]>> = Vec::new();
+    let mut current: Vec<&[u8]> = Vec::new();
+    let mut current_segments = 0usize;
+    for packet in &packets {
+        let segs = packet.len() / 255 + 1;
+        if !current.is_empty()
+            && (current.len() >= PACKETS_PER_PAGE || current_segments + segs > 255)
+        {
+            page_chunks.push(std::mem::take(&mut current));
+            current_segments = 0;
+        }
+        current.push(packet.as_slice());
+        current_segments += segs;
+    }
+    if !current.is_empty() {
+        page_chunks.push(current);
+    }
     let mut encoded_samples = u64::from(PRE_SKIP);
     for (idx, group) in page_chunks.iter().enumerate() {
         let is_last = idx + 1 == page_chunks.len();
@@ -74,9 +88,7 @@ pub fn encode_voice_message(pcm: &[i16]) -> Result<EncodedVoiceMessage> {
             encoded_samples
         };
         let header_type = if is_last { 0x04 } else { 0x00 };
-        let refs: Vec<&[u8]> = group.iter().map(Vec::as_slice).collect();
-        write_ogg_page(&mut ogg, header_type, granule, serial, seq, &refs);
-        seq += 1;
+        write_ogg_page(&mut ogg, header_type, granule, serial, &mut seq, group);
     }
 
     Ok(EncodedVoiceMessage {
@@ -154,7 +166,7 @@ fn write_ogg_page(
     header_type: u8,
     granule: u64,
     serial: u32,
-    seq: u32,
+    seq: &mut u32,
     packets: &[&[u8]],
 ) {
     let mut segments = Vec::with_capacity(packets.len() * 2);
@@ -166,25 +178,67 @@ fn write_ogg_page(
         }
         segments.push(rem as u8);
     }
-    debug_assert!(segments.len() <= 255);
-
-    let start = out.len();
-    out.extend_from_slice(b"OggS");
-    out.push(0); // stream structure version
-    out.push(header_type);
-    out.extend_from_slice(&granule.to_le_bytes());
-    out.extend_from_slice(&serial.to_le_bytes());
-    out.extend_from_slice(&seq.to_le_bytes());
-    let crc_pos = out.len();
-    out.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
-    out.push(segments.len() as u8);
-    out.extend_from_slice(&segments);
-    for pkt in packets {
-        out.extend_from_slice(pkt);
+    if segments.is_empty() {
+        return;
     }
 
-    let crc = ogg_crc32(&out[start..]);
-    out[crc_pos..crc_pos + 4].copy_from_slice(&crc.to_le_bytes());
+    let total_pages = segments.len().div_ceil(255);
+    let mut pkt_idx = 0usize;
+    let mut pkt_off = 0usize;
+    let mut continued = (header_type & 0x01) != 0;
+
+    for (page_idx, seg_chunk) in segments.chunks(255).enumerate() {
+        let is_first = page_idx == 0;
+        let is_last = page_idx + 1 == total_pages;
+        let mut flags = 0u8;
+        if continued {
+            flags |= 0x01;
+        }
+        if is_first {
+            flags |= header_type & 0x02;
+        }
+        if is_last {
+            flags |= header_type & 0x04;
+        }
+        let page_granule = if is_last { granule } else { u64::MAX };
+        let body_len: usize = seg_chunk.iter().map(|&b| usize::from(b)).sum();
+
+        let start = out.len();
+        out.extend_from_slice(b"OggS");
+        out.push(0); // stream structure version
+        out.push(flags);
+        out.extend_from_slice(&page_granule.to_le_bytes());
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&(*seq).to_le_bytes());
+        let crc_pos = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+        out.push(u8::try_from(seg_chunk.len()).expect("segment chunk capped at 255"));
+        out.extend_from_slice(seg_chunk);
+
+        let mut remaining = body_len;
+        while remaining > 0 {
+            let pkt = packets[pkt_idx];
+            let avail = pkt.len() - pkt_off;
+            if avail == 0 {
+                pkt_idx += 1;
+                pkt_off = 0;
+                continue;
+            }
+            let take = avail.min(remaining);
+            out.extend_from_slice(&pkt[pkt_off..pkt_off + take]);
+            pkt_off += take;
+            remaining -= take;
+            if pkt_off == pkt.len() {
+                pkt_idx += 1;
+                pkt_off = 0;
+            }
+        }
+
+        let crc = ogg_crc32(&out[start..]);
+        out[crc_pos..crc_pos + 4].copy_from_slice(&crc.to_le_bytes());
+        *seq = seq.wrapping_add(1);
+        continued = seg_chunk.last().copied() == Some(255);
+    }
 }
 
 /// Official Ogg CRC32 (polynomial `0x04c11db7`, MSB-first, init 0, no final xor).
@@ -255,5 +309,43 @@ mod tests {
             pages += 1;
         }
         assert!(pages >= 3);
+    }
+
+    #[test]
+    fn write_ogg_page_splits_more_than_255_segments_without_truncation() {
+        let large: Vec<u8> = (0..70_000usize).map(|i| (i % 251) as u8).collect();
+        let mut out = Vec::new();
+        let mut seq = 0u32;
+        write_ogg_page(&mut out, 0x06, 12345, 7, &mut seq, &[large.as_slice()]);
+        assert_eq!(seq, 2);
+
+        let mut cursor = 0usize;
+        let mut reconstructed = Vec::new();
+        let mut pages = 0usize;
+        while cursor < out.len() {
+            assert_eq!(&out[cursor..cursor + 4], b"OggS");
+            let flags = out[cursor + 5];
+            let seg_count = usize::from(out[cursor + 26]);
+            assert!(seg_count <= 255);
+            let body_len: usize = out[cursor + 27..cursor + 27 + seg_count]
+                .iter()
+                .map(|&b| usize::from(b))
+                .sum();
+            let page_len = 27 + seg_count + body_len;
+            let mut page = out[cursor..cursor + page_len].to_vec();
+            let stored_crc = u32::from_le_bytes(page[22..26].try_into().unwrap());
+            page[22..26].fill(0);
+            assert_eq!(stored_crc, ogg_crc32(&page));
+            if pages == 0 {
+                assert_eq!(flags, 0x02);
+            } else {
+                assert_eq!(flags, 0x05, "continued + EOS on second page");
+            }
+            reconstructed.extend_from_slice(&out[cursor + 27 + seg_count..cursor + page_len]);
+            cursor += page_len;
+            pages += 1;
+        }
+        assert_eq!(pages, 2);
+        assert_eq!(reconstructed, large);
     }
 }

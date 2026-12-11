@@ -150,14 +150,35 @@ impl MemberLists {
             gateway.subscribe(guild, Some(channel.as_str())).await?;
         }
         let active_id = active_guild.as_ref().map(|(guild, _, _)| guild.as_str());
-        for guild in &self.viewing {
-            if Some(guild.as_str()) == active_id {
-                continue;
-            }
-            gateway.subscribe(guild, None).await?;
-        }
+        // Subscribe only to the active server on reconnect; other previously
+        // visited servers re-subscribe lazily if the user opens them again.
+        self.viewing
+            .retain(|guild| Some(guild.as_str()) == active_id);
         self.stale.as_mut().reset(Instant::now() + LIST_FRESH);
         Ok(())
+    }
+
+    /// Removes all subscriptions and cached member lists for a guild that
+    /// this account left or lost access to.
+    pub(super) fn guild_deleted(&mut self, guild: &str) {
+        self.viewing.remove(guild);
+        self.subscribed.remove(guild);
+        self.subscribed_ranges.remove(guild);
+        self.kept.retain(|list| list.guild() != guild);
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|list| list.guild() == guild)
+        {
+            self.shown = None;
+        }
+        if self
+            .listing
+            .as_ref()
+            .is_some_and(|(listed_guild, _)| listed_guild == guild)
+        {
+            self.listing = None;
+        }
     }
 
     /// Drops what only a session had. The list on screen is kept with the
@@ -611,6 +632,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_list_on_screen_is_kept_through_a_disconnect() {
+        let _guard = cache::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (live, _) = broadcast::channel(8);
         let mut lists = MemberLists::new(Vec::new(), live, Arc::default(), Presence::Online);
         let mut list = MemberList::new("10".into(), "11".into(), "everyone".into());
@@ -628,6 +652,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_channel_shown_before_keeps_its_list() {
+        let _guard = cache::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (live, _) = broadcast::channel(8);
         let names = Arc::<RwLock<Names>>::default();
         let tracker = Tracker::from_ready("1".into(), &json!({}), names.clone());
@@ -738,5 +765,76 @@ mod tests {
         );
         let capped = plan_member_ranges(&list, 2500, 2600).expect("must plan within MAX_ROWS");
         assert!(capped.iter().all(|&(_, end)| end < member_list::MAX_ROWS));
+    }
+
+    #[tokio::test]
+    async fn invalidate_clears_freshness_so_returning_to_channel_resubscribes() {
+        let _guard = cache::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (live, _) = broadcast::channel(8);
+        let names = Arc::<RwLock<Names>>::default();
+        let tracker = Tracker::from_ready("1".into(), &json!({}), names.clone());
+        let mut lists = MemberLists::new(Vec::new(), live, names, Presence::Online);
+        lists.shown = Some(Arc::new(MemberList::new(
+            "10".into(),
+            "11".into(),
+            "everyone".into(),
+        )));
+        lists.update(&tracker, &sync("everyone"));
+        assert!(lists.shown.as_ref().unwrap().heard_within(LIST_FRESH));
+
+        // Switch to channel B, then Discord invalidates channel A's list.
+        let second = Arc::new(MemberList::new(
+            "10".into(),
+            "12".into(),
+            "3007946959".into(),
+        ));
+        let first = lists.shown.replace(second).unwrap();
+        lists.keep(first);
+        lists.update(
+            &tracker,
+            &json!({"guild_id": "10", "id": "everyone", "ops": [{"op": "INVALIDATE", "range": [0, 99]}]}),
+        );
+
+        // Returning to channel A must not treat the invalidated list as fresh.
+        let returned = lists.take("10", "11", "everyone");
+        assert!(!returned.heard_within(LIST_FRESH));
+        assert!(returned.synced());
+    }
+
+    #[tokio::test]
+    async fn guild_deleted_removes_viewing_and_cached_lists() {
+        let _guard = cache::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (live, _) = broadcast::channel(8);
+        let names = Arc::<RwLock<Names>>::default();
+        let mut lists = MemberLists::new(Vec::new(), live, names, Presence::Online);
+        for i in 0..10 {
+            let guild = format!("g{i}");
+            lists.viewing.insert(guild.clone());
+            lists.keep(Arc::new(MemberList::new(
+                guild,
+                format!("c{i}"),
+                "everyone".into(),
+            )));
+        }
+        lists.listing = Some(("g3".into(), "c3".into()));
+        lists.shown = Some(Arc::new(MemberList::new(
+            "g3".into(),
+            "c3".into(),
+            "everyone".into(),
+        )));
+        lists.subscribed.insert("g3".into(), "everyone".into());
+        lists.subscribed_ranges.insert("g3".into(), vec![(0, 99)]);
+
+        lists.guild_deleted("g3");
+        assert!(!lists.viewing.contains("g3"));
+        assert!(!lists.subscribed.contains_key("g3"));
+        assert!(!lists.subscribed_ranges.contains_key("g3"));
+        assert!(lists.shown.is_none());
+        assert!(lists.listing.is_none());
+        assert!(lists.kept.iter().all(|l| l.guild() != "g3"));
     }
 }

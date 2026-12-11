@@ -16,6 +16,32 @@ mod winmm {
     }
 }
 
+#[cfg(windows)]
+mod kernel32 {
+    pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentThread() -> *mut core::ffi::c_void;
+        pub fn SetThreadPriority(hthread: *mut core::ffi::c_void, npriority: i32) -> i32;
+    }
+}
+
+/// Raises the calling thread to `THREAD_PRIORITY_ABOVE_NORMAL` on Windows so
+/// active video decoding and YUV->RGBA conversion are not preempted by games
+/// or background CPU bursts. No-op on non-Windows platforms.
+pub fn boost_media_thread_priority() {
+    #[cfg(windows)]
+    // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle for the
+    // calling thread and `SetThreadPriority` fails gracefully if disallowed.
+    unsafe {
+        let _ = kernel32::SetThreadPriority(
+            kernel32::GetCurrentThread(),
+            kernel32::THREAD_PRIORITY_ABOVE_NORMAL,
+        );
+    }
+}
+
 /// Keeps Windows' multimedia timer resolution at 1 ms while alive.
 /// On non-Windows platforms this is a zero-sized no-op.
 #[derive(Debug)]

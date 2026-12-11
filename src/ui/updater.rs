@@ -679,8 +679,9 @@ pub fn launch_installer(pending: PendingUpdate, restart_args: &[String]) -> anyh
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let current_exe = std::env::current_exe()?;
     let spec = build_launch_spec(&pending, restart_args)?;
+    let powershell = crate::icon::system_powershell_path()?;
 
-    std::process::Command::new("powershell")
+    std::process::Command::new(powershell)
         .args([
             "-NoProfile",
             "-WindowStyle",

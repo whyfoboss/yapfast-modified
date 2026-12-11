@@ -18,6 +18,44 @@ pub const MAX_IMPORT_THEME_BYTES: usize = 256 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (b & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(v4));
+            }
+            if !v6.is_unspecified() && !v6.is_loopback() {
+                let segs = v6.segments();
+                if segs[0..6] == [0; 6] {
+                    let octets = v6.octets();
+                    let v4 =
+                        std::net::Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
+                    if is_disallowed_ip(IpAddr::V4(v4)) {
+                        return true;
+                    }
+                }
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
 /// Validates that `raw` is a safe external HTTPS URL without embedded credentials,
 /// loopback/local targets, or path traversal segments.
 pub fn validate_url(raw: &str) -> Result<Url> {
@@ -61,9 +99,9 @@ pub fn validate_url(raw: &str) -> Result<Url> {
         bail!("Localhost and .local theme URLs are not allowed.");
     }
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
-        && (ip.is_loopback() || ip.is_unspecified() || ip.is_multicast())
+        && is_disallowed_ip(ip)
     {
-        bail!("Loopback or non-routable IP theme URLs are not allowed.");
+        bail!("Loopback, private, or non-routable IP theme URLs are not allowed.");
     }
     if url
         .path_segments()
@@ -145,6 +183,8 @@ mod tests {
     fn validates_external_https_urls_strictly() {
         assert!(validate_url(DEFAULT_CATALOG_URL).is_ok());
         assert!(validate_url("https://example.com/themes/neon.json").is_ok());
+        assert!(validate_url("https://1.1.1.1/theme.json").is_ok());
+        assert!(validate_url("https://[2606:4700:4700::1111]/theme.json").is_ok());
 
         for bad in [
             "",
@@ -154,6 +194,18 @@ mod tests {
             "https://user:pass@example.com/theme.json",
             "https://localhost/theme.json",
             "https://127.0.0.1/theme.json",
+            "https://10.0.0.1/theme.json",
+            "https://172.16.0.5/theme.json",
+            "https://192.168.1.1/theme.json",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/theme.json",
+            "https://[::1]/theme.json",
+            "https://[fe80::1]/theme.json",
+            "https://[fc00::1]/theme.json",
+            "https://[fd12:3456::1]/theme.json",
+            "https://[::ffff:127.0.0.1]/theme.json",
+            "https://[::ffff:192.168.1.1]/theme.json",
+            "https://[::ffff:169.254.169.254]/theme.json",
             "https://example.com/a/../secret.json",
         ] {
             assert!(validate_url(bad).is_err(), "expected rejection for {bad}");

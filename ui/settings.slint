@@ -4,7 +4,7 @@ export { SettingsSearchHit }
 import { ClientStyle } from "yapfast/style.slint";
 import { ComboBox } from "std-widgets.slint";
 import { ScrollView } from "scrollview.slint";
-import { Theme, ThemeStyle, AnimConfig, RoleColorConfig, Middle, Label, Tip, Popup, PopupMotion, Looks, I18n, StreamerMode } from "theme.slint";
+import { Theme, ThemeStyle, AnimConfig, RoleColorConfig, SettingsJump, Middle, Label, Tip, Popup, PopupMotion, Looks, I18n, StreamerMode } from "theme.slint";
 import { ActionButton, IconButton, Avatar, SensitivitySlider, VolumeSlider, TextField, StatusText, AccountLook, Picture, PictureStore, Motion } from "controls.slint";
 import { DiscordLinkPanel } from "discord.slint";
 import { ChannelRow, LiquidAccentBar, StatusDot } from "rail.slint";
@@ -29,6 +29,9 @@ export component SettingsSwitch inherits Rectangle {
     in property <string> description;
     in-out property <bool> checked;
     in property <bool> enabled: true;
+    /// Optional stable search-jump key for auto-scroll & highlight.
+    in property <string> search-key: "";
+    in property <string> alt-search-key: "";
     /// Why it can't change, shown while the pointer is on the switch.
     in property <string> locked-tip;
     /// Its owner sets `checked`, from what a flip asks for: the switch only
@@ -36,6 +39,18 @@ export component SettingsSwitch inherits Rectangle {
     in property <bool> controlled;
     callback toggled(bool);
     out property <length> title-height: row.height;
+    property <bool> jump-matched: root.search-key != "" && (
+        SettingsJump.active-key == root.search-key
+        || (root.alt-search-key != "" && SettingsJump.active-key == root.alt-search-key)
+    );
+    property <int> jump-tick: SettingsJump.locate-tick;
+    changed jump-tick => {
+        if root.jump-matched {
+            SettingsJump.target-y = root.absolute-position.y;
+            SettingsJump.target-height = root.height;
+            SettingsJump.located-tick += 1;
+        }
+    }
     height: column.preferred-height;
     function toggle() {
         if root.enabled {
@@ -46,6 +61,15 @@ export component SettingsSwitch inherits Rectangle {
             root.checked = !root.checked;
             root.toggled(root.checked);
         }
+    }
+    if root.jump-matched: Rectangle {
+        property <bool> lit: SettingsJump.lit;
+        x: -8px; y: -4px; width: parent.width + 16px; height: parent.height + 8px;
+        border-radius: ThemeStyle.tui-chrome ? 0px : 8px;
+        background: Theme.accent.with-alpha(self.lit ? 0.14 : 0.0);
+        border-width: ThemeStyle.tui-chrome ? 2px : 1.5px;
+        border-color: Theme.accent.with-alpha(self.lit ? 0.85 : 0.0);
+        animate background, border-color { duration: Looks.moving ? 700ms : 0ms; easing: ease-out; }
     }
     column := VerticalLayout {
         spacing: 4px;
@@ -121,6 +145,43 @@ export component SettingsSwitch inherits Rectangle {
     }
 }
 
+// Lightweight wrapper marking any non-switch settings block as a search-jump target
+// with exact auto-scroll reporting and brief accent highlight fade-out.
+export component SettingsAnchor inherits Rectangle {
+    in property <string> key;
+    in property <string> alt-key-1: "";
+    in property <string> alt-key-2: "";
+    in property <string> alt-key-3: "";
+    property <bool> matched: root.key != "" && (
+        SettingsJump.active-key == root.key
+        || (root.alt-key-1 != "" && SettingsJump.active-key == root.alt-key-1)
+        || (root.alt-key-2 != "" && SettingsJump.active-key == root.alt-key-2)
+        || (root.alt-key-3 != "" && SettingsJump.active-key == root.alt-key-3)
+    );
+    property <int> tick: SettingsJump.locate-tick;
+    changed tick => {
+        if root.matched {
+            SettingsJump.target-y = root.absolute-position.y;
+            SettingsJump.target-height = root.height;
+            SettingsJump.located-tick += 1;
+        }
+    }
+    height: content.preferred-height;
+    if root.matched: Rectangle {
+        property <bool> lit: SettingsJump.lit;
+        x: -8px; y: -4px; width: parent.width + 16px; height: parent.height + 8px;
+        border-radius: ThemeStyle.tui-chrome ? 0px : 8px;
+        background: Theme.accent.with-alpha(self.lit ? 0.14 : 0.0);
+        border-width: ThemeStyle.tui-chrome ? 2px : 1.5px;
+        border-color: Theme.accent.with-alpha(self.lit ? 0.85 : 0.0);
+        animate background, border-color { duration: Looks.moving ? 700ms : 0ms; easing: ease-out; }
+    }
+    content := VerticalLayout {
+        spacing: 0px;
+        @children
+    }
+}
+
 export component Choices inherits Rectangle {
     in property <[string]> options;
     in property <string> label;
@@ -132,9 +193,10 @@ export component Choices inherits Rectangle {
     /// update would no longer show.
     in property <bool> controlled;
     callback chosen(int);
-    height: 36px; min-width: 0px; max-width: 560px;
-    border-radius: 8px; background: Theme.sunken;
-    border-width: 1px; border-color: Theme.line;
+    height: ThemeStyle.tui-chrome ? 40px : 36px; min-width: 0px; max-width: 560px;
+    border-radius: ThemeStyle.choice-radius; background: Theme.sunken;
+    border-width: ThemeStyle.choice-border-width;
+    border-color: ThemeStyle.tui-chrome ? Theme.outline : Theme.line;
     accessible-role: groupbox;
     accessible-label: root.label;
     HorizontalLayout {
@@ -142,11 +204,12 @@ export component Choices inherits Rectangle {
         for option[index] in root.options: segment := Rectangle {
             property <bool> active: index == root.current || (root.secondary-current >= 0 && index == root.secondary-current);
             min-width: 0px; horizontal-stretch: 1;
-            border-radius: 6px; border-width: 1px;
+            border-radius: ThemeStyle.choice-item-radius;
+            border-width: ThemeStyle.choice-border-width;
             background: self.active ? Theme.active : choice.has-hover ? Theme.hover : Theme.raised.with-alpha(0.55);
             border-color: self.active
-                ? (ThemeStyle.tui-chrome || ThemeStyle.accent-headings ? Theme.accent.with-alpha(0.65) : Theme.outline.brighter(0.25))
-                : choice.has-hover ? Theme.outline : Theme.line.with-alpha(0.7);
+                ? (ThemeStyle.tui-chrome ? Theme.accent : ThemeStyle.accent-headings ? Theme.accent.with-alpha(0.65) : Theme.outline.brighter(0.25))
+                : choice.has-hover ? Theme.outline : (ThemeStyle.tui-chrome ? Theme.line : Theme.line.with-alpha(0.7));
             animate background { duration: Theme.quick; }
             accessible-role: button;
             accessible-label: self.active ? option + I18n.t(", chosen", ", выбрано") : option;
@@ -262,7 +325,107 @@ export component SettingsFrame inherits Rectangle {
     out property <length> body-width: max(0px, min(root.discord-layout ? 696px : 660px,
         scroll.visible-width - page.padding-left - page.padding-right));
     callback chose(int);
+    callback chose-setting(int, string);
     callback close;
+    property <bool> jump-pending: false;
+    property <bool> jump-located: false;
+    property <int> jump-retries: 0;
+    property <bool> jump-holding: false;
+    property <bool> jump-clearing: false;
+    property <bool> scroll-animating: false;
+    property <length> scroll-start-y: 0px;
+    property <length> scroll-target-y: 0px;
+    property <float> scroll-start-ms: 0.0;
+    property <int> jump-located-tick: SettingsJump.located-tick;
+
+    public function trigger-jump(key: string) {
+        root.scroll-animating = false;
+        root.jump-located = false;
+        root.jump-retries = 0;
+        if key == "" {
+            SettingsJump.active-key = "";
+            SettingsJump.lit = false;
+            root.jump-pending = false;
+            root.jump-holding = false;
+            root.jump-clearing = false;
+            scroll.content-y = 0px;
+            return;
+        }
+        SettingsJump.active-key = key;
+        SettingsJump.lit = true;
+        root.jump-pending = true;
+        root.jump-holding = true;
+        root.jump-clearing = true;
+        settle-timer.restart();
+        hold-timer.restart();
+        clear-timer.restart();
+    }
+
+    function scroll-to(desired: length) {
+        if !Looks.moving || !Looks.better-animations || abs(scroll.content-y - desired) <= 2px {
+            root.scroll-animating = false;
+            scroll.content-y = desired;
+            return;
+        }
+        root.scroll-start-y = scroll.content-y;
+        root.scroll-target-y = desired;
+        root.scroll-start-ms = animation-tick() / 1ms;
+        root.scroll-animating = true;
+    }
+
+    changed jump-located-tick => {
+        if SettingsJump.active-key != "" {
+            root.jump-located = true;
+            root.jump-pending = false;
+            let rel-y = SettingsJump.target-y - page.absolute-position.y;
+            let max-scroll = min(0px, scroll.visible-height - scroll.content-height);
+            let desired = clamp(-(rel-y - max(24px, (scroll.visible-height - SettingsJump.target-height) * 0.25)), max-scroll, 0px);
+            root.scroll-to(desired);
+        }
+    }
+
+    settle-timer := Timer {
+        interval: 24ms;
+        running: root.jump-pending;
+        triggered => {
+            SettingsJump.locate-tick += 1;
+            root.jump-retries += 1;
+            if root.jump-located || root.jump-retries >= 6 {
+                root.jump-pending = false;
+            }
+        }
+    }
+    hold-timer := Timer {
+        interval: 1100ms;
+        running: root.jump-holding;
+        triggered => {
+            root.jump-holding = false;
+            SettingsJump.lit = false;
+        }
+    }
+    clear-timer := Timer {
+        interval: 1850ms;
+        running: root.jump-clearing;
+        triggered => {
+            root.jump-clearing = false;
+            SettingsJump.lit = false;
+            SettingsJump.active-key = "";
+        }
+    }
+    Timer {
+        interval: 16ms;
+        running: root.scroll-animating;
+        triggered => {
+            let t = clamp((animation-tick() / 1ms - root.scroll-start-ms) / 180.0, 0.0, 1.0);
+            if t >= 1.0 {
+                scroll.content-y = root.scroll-target-y;
+                root.scroll-animating = false;
+            } else {
+                let eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+                scroll.content-y = root.scroll-start-y + (root.scroll-target-y - root.scroll-start-y) * eased;
+            }
+        }
+    }
     /// Takes the keys back, for Escape, once what had them is gone.
     public function focus-keys() { keys.focus(); }
     background: root.discord-layout ? Theme.panel : Theme.chat;
@@ -283,7 +446,14 @@ export component SettingsFrame inherits Rectangle {
                 update-badge-version: root.update-badge-version;
                 may-edit-profile: root.may-edit-profile;
                 search-hits: root.search-hits;
-                chose(id) => { root.chose(id); }
+                chose(id) => {
+                    root.trigger-jump("");
+                    root.chose(id);
+                }
+                chose-setting(id, key) => {
+                    root.trigger-jump(key);
+                    root.chose-setting(id, key);
+                }
                 edit-profile => { root.edit-profile(); }
                 search(q) => { root.search(q); }
             }
@@ -455,8 +625,16 @@ export component SettingsScreen inherits Rectangle {
     callback close;
     callback edit-profile;
     callback search(string);
+    callback jump-setting(int, string);
     callback refresh-devices;
     callback refresh-game-activity;
+    public function jump-to-setting(section: int, key: string) {
+        root.settings-section = section;
+        if section == 1 { root.refresh-devices(); }
+        if section == 8 { root.refresh-game-activity(); }
+        frame.trigger-jump(key);
+        root.jump-setting(section, key);
+    }
     property <[SettingsRow]> with-discord: [
         { heading: true, text: I18n.t("SETTINGS", "НАСТРОЙКИ") },
         { text: I18n.t("My account", "Моя учётная запись"), icon: @image-url("icons/user.svg"), id: 0 },
@@ -516,6 +694,12 @@ export component SettingsScreen inherits Rectangle {
                 if id == 1 { root.refresh-devices(); }
                 if id == 8 { root.refresh-game-activity(); }
             }
+            chose-setting(id, key) => {
+                root.settings-section = id;
+                if id == 1 { root.refresh-devices(); }
+                if id == 8 { root.refresh-game-activity(); }
+                root.jump-setting(id, key);
+            }
             close => { root.close(); }
             @children
         }
@@ -536,7 +720,7 @@ component AccountInfoRow inherits HorizontalLayout {
 
 component AccountRowAction inherits ActionButton {
     small: true;
-    min-width: 118px; max-width: self.min-width; min-height: 30px;
+    min-width: 118px; min-height: 30px;
 }
 
 export component AccountSettings inherits VerticalLayout {
@@ -584,7 +768,9 @@ export component AccountSettings inherits VerticalLayout {
 
     spacing: 16px;
     SettingsTitle { text: I18n.t("My account", "Моя учётная запись"); }
-    account-card := Rectangle {
+    SettingsAnchor {
+        key: "account.edit-profile";
+        account-card := Rectangle {
         background: Theme.sidebar; border-radius: ThemeStyle.panel-radius;
         border-width: ThemeStyle.tui-chrome ? 1px : 0px;
         border-color: ThemeStyle.night-chrome || Theme.edge == Theme.sidebar ? Theme.line : Theme.edge;
@@ -711,7 +897,12 @@ export component AccountSettings inherits VerticalLayout {
             }
         }
     }
-    if root.discord: VerticalLayout {
+    }
+    if root.discord: SettingsAnchor {
+        key: "account.password-auth";
+        alt-key-1: "account.change-password";
+        alt-key-2: "account.backup-codes";
+        VerticalLayout {
         spacing: 10px;
         SettingsTitle { text: I18n.t("Password and Authentication", "Пароль и аутентификация"); }
         FlexboxLayout {
@@ -736,8 +927,13 @@ export component AccountSettings inherits VerticalLayout {
             Label { text: I18n.t("Manage security keys and passkeys in Discord.", "Управляйте ключами безопасности и ключами доступа в Discord."); vertical-alignment: center; horizontal-stretch: 1; }
             ActionButton { text: I18n.t("Open in browser", "Открыть в браузере"); clicked => { root.open-browser(); } }
         }
+        }
     }
-    if root.discord: VerticalLayout {
+    if root.discord: SettingsAnchor {
+        key: "account.removal";
+        alt-key-1: "account.disable";
+        alt-key-2: "account.delete";
+        VerticalLayout {
         spacing: 10px;
         SettingsTitle { text: I18n.t("Account removal", "Удаление учётной записи"); }
         FlexboxLayout {
@@ -745,11 +941,14 @@ export component AccountSettings inherits VerticalLayout {
             ActionButton { text: I18n.t("Disable account", "Отключить учётную запись"); enabled: root.can-edit; clicked => { root.edit(AccountEditStep.disable-account); } }
             ActionButton { text: I18n.t("Delete account", "Удалить учётную запись"); danger: true; enabled: root.can-edit; clicked => { root.edit(AccountEditStep.delete-account); } }
         }
+        }
     }
     if root.discord: Rectangle { height: 88px; }
     SettingsTitle { text: "Yapfast"; }
     if root.storage != "": Label { text: root.storage; }
-    FlexboxLayout {
+    SettingsAnchor {
+        key: "account.manage-accounts";
+        FlexboxLayout {
         alignment: start; spacing: 8px;
         if !root.preview && (!root.online || (root.discord && !root.discord-online)): ActionButton {
             text: I18n.t("Reconnect", "Переподключиться"); icon: @image-url("icons/refresh-cw.svg"); enabled: !root.busy;
@@ -767,6 +966,7 @@ export component AccountSettings inherits VerticalLayout {
             text: root.preview ? I18n.t("Back to sign in", "Назад ко входу") : I18n.t("Sign out", "Выйти"); icon: @image-url("icons/log-out.svg");
             danger: !root.preview; enabled: !root.busy && !root.sending;
             clicked => { root.sign-out(); }
+        }
         }
     }
 }
@@ -824,10 +1024,13 @@ export component KeybindSettings inherits VerticalLayout {
     callback toggle-enabled(int, bool);
     callback open-shortcuts-help;
     spacing: 16px;
-    HorizontalLayout {
-        spacing: 16px;
-        SettingsTitle { text: I18n.t("Keybinds", "Горячие клавиши"); horizontal-stretch: 1; }
-        Middle { ActionButton { text: I18n.t("Add a Keybind", "Добавить клавишу"); clicked => { root.add(); } } }
+    SettingsAnchor {
+        key: "keybinds.add";
+        HorizontalLayout {
+            spacing: 16px;
+            SettingsTitle { text: I18n.t("Keybinds", "Горячие клавиши"); horizontal-stretch: 1; }
+            Middle { ActionButton { text: I18n.t("Add a Keybind", "Добавить клавишу"); clicked => { root.add(); } } }
+        }
     }
     Label { text: root.note != "" ? root.note : I18n.t("Keybinds mute, deafen or talk from any app. Add one, choose what it does, and record its keys.", "Горячие клавиши выключают микрофон или звук из любого приложения. Добавьте комбинацию, выберите действие и запишите клавиши."); }
     for row[index] in root.rows: Rectangle {
@@ -839,11 +1042,13 @@ export component KeybindSettings inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 12px;
                 VerticalLayout {
-                    // As wide as the longest action, so rows line up.
-                    width: 220px; spacing: 8px; alignment: start;
+                    // Wide enough for the longest EN and RU global keybind labels.
+                    width: 260px; spacing: 8px; alignment: start;
                     SettingsHeading { text: I18n.t("ACTION", "ДЕЙСТВИЕ"); }
                     Picker {
-                        model: I18n.ru ? ["Не назначено", "Нажать для разговора", "Нажать для мута", "Перекл. микрофон", "Перекл. звук", "Перекл. активацию голосом"] : ["Unassigned", "Push to Talk (Normal)", "Push to Mute", "Toggle Mute", "Toggle Deafen", "Toggle VAD"];
+                        model: I18n.ru
+                            ? ["Не назначено", "Нажать для разговора", "Нажать для мута", "Перекл. микрофон", "Перекл. звук", "Перекл. активацию голосом", "Вкл/выкл голосовой оверлей", "Вкл/выкл ложное заглушение", "Открыть/закрыть окно стрима"]
+                            : ["Unassigned", "Push to Talk (Normal)", "Push to Mute", "Toggle Mute", "Toggle Deafen", "Toggle VAD", "Toggle Voice Overlay", "Toggle Fake Deafen", "Toggle Stream Popout"];
                         chosen: row.action; accessible-label: I18n.t("Action", "Действие");
                         selected => { root.action-chosen(index, self.current-index); }
                     }
@@ -883,7 +1088,10 @@ export component KeybindSettings inherits VerticalLayout {
         }
     }
     Rectangle { height: 1px; background: Theme.line; }
-    VerticalLayout {
+    SettingsAnchor {
+        key: "keybinds.defaults";
+        alt-key-1: "keybinds.all-shortcuts";
+        VerticalLayout {
         spacing: 10px;
         HorizontalLayout {
             spacing: 8px;
@@ -903,6 +1111,7 @@ export component KeybindSettings inherits VerticalLayout {
                 Text { text: "Alt+↑/↓ — " + I18n.t("Switch channel", "Смена канала") + "   |   Ctrl+Alt+↑/↓ — " + I18n.t("Switch server", "Смена сервера") + "   |   Ctrl+, — " + I18n.t("Settings", "Настройки"); color: Theme.secondary; font-size: 12px; wrap: word-wrap; }
                 Text { text: "Ctrl+Shift+M/D/U — " + I18n.t("Mute / Deafen / Members", "Микрофон / Звук / Участники") + "   |   Esc / Shift+Esc — " + I18n.t("Mark read", "Отметить прочитанным"); color: Theme.secondary; font-size: 12px; wrap: word-wrap; }
             }
+        }
         }
     }
 }
@@ -958,8 +1167,10 @@ export component VoiceSettings inherits VerticalLayout {
     in-out property <int> voice-attenuation: 0;
     /// Borderless in-game voice overlay (disabled by default).
     in-out property <bool> voice-overlay-enabled: false;
-    in-out property <int> voice-overlay-corner: 0;
     in-out property <bool> voice-overlay-speaking-only: false;
+    in-out property <int> voice-overlay-opacity: 72;
+    in-out property <int> voice-overlay-scale: 100;
+    in-out property <bool> voice-overlay-positioning: false;
     /// Where the key works: in every app, or only in Yapfast and why.
     in property <string> talk-note;
     /// Discord is linked, so its calls' noise suppression shows.
@@ -993,6 +1204,7 @@ export component VoiceSettings inherits VerticalLayout {
     callback select-camera(int);
     callback refresh-devices;
     callback preferences-changed;
+    callback toggle-voice-overlay-positioning(bool);
     /// Starts or stops recording the push-to-talk keybind.
     callback record-talk-key(bool);
     spacing: 16px;
@@ -1002,29 +1214,39 @@ export component VoiceSettings inherits VerticalLayout {
     // has one.
     HorizontalLayout {
         spacing: 16px;
-        VerticalLayout {
-            spacing: 8px; horizontal-stretch: 1; min-width: 0; preferred-width: 0;
-            SettingsHeading { text: I18n.t("MICROPHONE", "МИКРОФОН"); }
-            ComboBox { model: root.microphones; current-index <=> root.microphone-index; enabled: root.microphones.length > 0; accessible-label: I18n.t("Microphone device", "Микрофон"); selected => { root.select-microphone(self.current-index); } }
-            VolumeSlider {
-                label: I18n.t("Microphone volume", "Громкость микрофона"); value <=> root.microphone-volume;
-                changed => { root.call-volumes-changed(); }
-                committed => { root.preferences-changed(); }
+        SettingsAnchor {
+            key: "voice.microphone";
+            horizontal-stretch: 1; min-width: 0; preferred-width: 0;
+            VerticalLayout {
+                spacing: 8px;
+                SettingsHeading { text: I18n.t("MICROPHONE", "МИКРОФОН"); }
+                ComboBox { model: root.microphones; current-index <=> root.microphone-index; enabled: root.microphones.length > 0; accessible-label: I18n.t("Microphone device", "Микрофон"); selected => { root.select-microphone(self.current-index); } }
+                VolumeSlider {
+                    label: I18n.t("Microphone volume", "Громкость микрофона"); value <=> root.microphone-volume;
+                    changed => { root.call-volumes-changed(); }
+                    committed => { root.preferences-changed(); }
+                }
             }
         }
-        VerticalLayout {
-            spacing: 8px; horizontal-stretch: 1; min-width: 0; preferred-width: 0;
-            SettingsHeading { text: I18n.t("SPEAKERS", "ДИНАМИКИ"); }
-            ComboBox { model: root.speakers; current-index <=> root.speaker-index; enabled: root.speakers.length > 0; accessible-label: I18n.t("Speaker device", "Устройство вывода"); selected => { root.select-speaker(self.current-index); } }
-            VolumeSlider {
-                label: I18n.t("Speaker volume", "Громкость динамиков"); value <=> root.speaker-volume;
-                changed => { root.call-volumes-changed(); }
-                committed => { root.preferences-changed(); }
+        SettingsAnchor {
+            key: "voice.speakers";
+            horizontal-stretch: 1; min-width: 0; preferred-width: 0;
+            VerticalLayout {
+                spacing: 8px;
+                SettingsHeading { text: I18n.t("SPEAKERS", "ДИНАМИКИ"); }
+                ComboBox { model: root.speakers; current-index <=> root.speaker-index; enabled: root.speakers.length > 0; accessible-label: I18n.t("Speaker device", "Устройство вывода"); selected => { root.select-speaker(self.current-index); } }
+                VolumeSlider {
+                    label: I18n.t("Speaker volume", "Громкость динамиков"); value <=> root.speaker-volume;
+                    changed => { root.call-volumes-changed(); }
+                    committed => { root.preferences-changed(); }
+                }
             }
         }
     }
     if root.microphones.length == 0 && root.speakers.length == 0: Label { text: I18n.t("No audio devices found. Connect one, then refresh.", "Аудиоустройства не найдены. Подключите устройство и обновите список."); }
-    if root.discord: VerticalLayout {
+    if root.discord: SettingsAnchor {
+        key: "voice.mic-test";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("MIC TEST", "ПРОВЕРКА МИКРОФОНА"); }
         HorizontalLayout {
@@ -1054,8 +1276,11 @@ export component VoiceSettings inherits VerticalLayout {
                 : root.mic-testing ? I18n.t("Speak into your microphone to hear yourself back. Active calls are temporarily deafened while testing.", "Скажите что-нибудь в микрофон, чтобы услышать себя. Звук активного звонка временно заглушён на время проверки.")
                 : I18n.t("Loop your processed microphone back to your speakers locally to check volume and noise suppression.", "Локально воспроизводит ваш обработанный микрофон в динамиках для проверки громкости и шумоподавления.");
         }
+        }
     }
-    HorizontalLayout {
+    SettingsAnchor {
+        key: "voice.camera";
+        HorizontalLayout {
         spacing: 16px;
         VerticalLayout {
             spacing: 8px; horizontal-stretch: 1; min-width: 0; preferred-width: 0; alignment: start;
@@ -1088,6 +1313,7 @@ export component VoiceSettings inherits VerticalLayout {
                 Rectangle { horizontal-stretch: 1; }
             }
         }
+        }
     }
     HorizontalLayout {
         ActionButton { text: I18n.t("Refresh devices", "Обновить устройства"); icon: @image-url("icons/refresh-cw.svg"); ghost: true; small: true; clicked => { root.refresh-devices(); } }
@@ -1095,28 +1321,37 @@ export component VoiceSettings inherits VerticalLayout {
     }
     Rectangle { height: 1px; background: Theme.line; }
     SettingsSwitch {
+        search-key: "voice.unmute-on-join";
         text: I18n.t("Turn on your microphone when you join a call", "Включать микрофон при входе в звонок");
         description: I18n.t("Otherwise you join muted, and unmute when you're ready.", "Иначе вы будете входить с выключенным микрофоном.");
         checked <=> root.unmute-on-join;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "voice.level-voice";
         text: I18n.t("Even out your voice", "Выравнивать громкость голоса");
         description: I18n.t("Keeps your voice steady as you lean towards the microphone or away from it. Whispers and shouts still come through as they are.", "Автоматически выравнивает уровень, если вы приближаетесь или отодвигаетесь от микрофона.");
         checked <=> root.level-voice;
         toggled => { root.preferences-changed(); }
     }
-    if root.discord: VerticalLayout {
+    if root.discord: SettingsAnchor {
+        key: "voice.screen-share";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("SCREEN SHARE", "ДЕМОНСТРАЦИЯ ЭКРАНА"); }
         SettingsSwitch {
+            search-key: "voice.hide-stream-preview";
             text: I18n.t("Hide my stream preview", "Скрыть предпросмотр моего стрима");
             description: I18n.t("Don't capture or upload static preview thumbnails while you share your screen. Takes effect immediately.", "Не создавать и не отправлять кадры предпросмотра во время демонстрации экрана. Применяется сразу.");
             checked <=> root.hide-stream-preview;
             toggled => { root.preferences-changed(); }
         }
+        }
     }
-    if root.discord: VerticalLayout {
+    if root.discord: SettingsAnchor {
+        key: "voice.noise-suppression";
+        alt-key-1: root.noise-suppression == 2 ? "voice.noise-strength" : "";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("NOISE SUPPRESSION IN DISCORD CALLS", "ШУМОПОДАВЛЕНИЕ В ЗВОНКАХ DISCORD"); }
         Choices {
@@ -1125,8 +1360,11 @@ export component VoiceSettings inherits VerticalLayout {
             chosen => { root.preferences-changed(); }
         }
         Label { text: I18n.t("DeepFilterNet also takes out typing and other sudden noise. RNNoise uses less processing. Off sends your microphone as it is, for a quiet room. A call going on switches straight away.", "DeepFilterNet убирает даже стук клавиш и резкие шумы. RNNoise меньше нагружает процессор. «Выкл.» передаёт чистый сигнал с микрофона. В активном звонке режим меняется сразу."); }
+        }
     }
-    if root.discord && root.noise-suppression != 2: VerticalLayout {
+    if root.discord && root.noise-suppression != 2: SettingsAnchor {
+        key: "voice.noise-strength";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("NOISE SUPPRESSION STRENGTH", "СИЛА ШУМОПОДАВЛЕНИЯ"); }
         Choices {
@@ -1135,8 +1373,11 @@ export component VoiceSettings inherits VerticalLayout {
             chosen => { root.preferences-changed(); }
         }
         Label { text: I18n.t("Full takes out the most noise, but can cut off giggles and breathy laughs. Medium and Light leave a little of the room's sound in, which can sound more natural, and let a little more noise through.", "«Максимум» глушит больше всего шума, но может приглушать тихий смех. «Средняя» и «Слабая» звучат естественнее, оставляя немного фона комнаты."); }
+        }
     }
-    if root.discord: VerticalLayout {
+    if root.discord: SettingsAnchor {
+        key: "voice.soundboard-volume";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("SOUNDBOARD VOLUME", "ГРОМКОСТЬ ЗВУКОВОЙ ПАНЕЛИ"); }
         VolumeSlider {
@@ -1144,8 +1385,11 @@ export component VoiceSettings inherits VerticalLayout {
             committed(value) => { root.soundboard-volume-committed(value); }
         }
         Label { text: I18n.t("How loud soundboard sounds play in Discord calls, yours and everyone else's. Discord keeps it for all your devices.", "Громкость звуков звуковой панели в звонках Discord — ваших и чужих. Настройка синхронизируется с аккаунтом Discord."); }
+        }
     }
-    if root.discord: VerticalLayout {
+    if root.discord: SettingsAnchor {
+        key: "voice.entrance-sounds";
+        VerticalLayout {
         spacing: 8px;
         init => { root.entrance-sounds-wanted(); }
         SettingsHeading { text: I18n.t("ENTRANCE SOUNDS", "ЗВУКИ ПРИ ВХОДЕ"); }
@@ -1191,14 +1435,21 @@ export component VoiceSettings inherits VerticalLayout {
                 close => { chooser.close(); }
             }
         }
+        }
     }
     if root.discord: SettingsSwitch {
+        search-key: "voice.dereverb";
         text: I18n.t("Take out your room's echo in Discord calls", "Подавлять эхо комнаты в звонках Discord");
         description: I18n.t("For a bare or echoey room that makes your voice sound far away. Uses a little more processing, and your voice goes out 10 ms later.", "Для помещений с эхом. Незначительно повышает нагрузку на процессор и добавляет 10 мс задержки.");
         checked <=> root.dereverb;
         toggled => { root.preferences-changed(); }
     }
-    VerticalLayout {
+    SettingsAnchor {
+        key: "voice.input-mode";
+        alt-key-1: root.input-mode == 0 ? "voice.ptt-keybind" : "voice.input-sensitivity";
+        alt-key-2: root.input-mode == 0 ? "voice.ptt-delay" : "";
+        alt-key-3: root.input-mode == 0 ? "voice.ptt-sounds" : "";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("INPUT MODE", "РЕЖИМ ВВОДА"); }
         Choices {
@@ -1210,8 +1461,11 @@ export component VoiceSettings inherits VerticalLayout {
             text: root.input-mode == 0 ? I18n.t("Yapfast sends your voice when it hears you speak.", "Yapfast передаёт звук, когда слышит вашу речь.")
                 : I18n.t("Yapfast sends your microphone only while you hold a key.", "Yapfast включает микрофон только пока вы удерживаете клавишу.");
         }
+        }
     }
-    if root.input-mode == 1: VerticalLayout {
+    if root.input-mode == 1: SettingsAnchor {
+        key: "voice.ptt-keybind";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("PUSH TO TALK KEYBIND", "КЛАВИША РАЦИИ"); }
         KeyRecorder {
@@ -1224,8 +1478,11 @@ export component VoiceSettings inherits VerticalLayout {
                 : root.talk-key == "" ? I18n.t("Push to talk is on, but no keybind is set, so your microphone sends nothing.", "Режим рации включён, но клавиша не задана — микрофон ничего не передаёт.")
                 : root.talk-note;
         }
+        }
     }
-    if root.input-mode == 1: VerticalLayout {
+    if root.input-mode == 1: SettingsAnchor {
+        key: "voice.ptt-delay";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("PUSH TO TALK RELEASE DELAY", "ЗАДЕРЖКА ОТПУСКАНИЯ РАЦИИ"); }
         VolumeSlider {
@@ -1234,14 +1491,18 @@ export component VoiceSettings inherits VerticalLayout {
             committed => { root.preferences-changed(); }
         }
         Label { text: I18n.t("How long your microphone keeps sending after you let go of the key, so the end of a word isn't cut off.", "Как долго микрофон продолжает передачу после отпускания клавиши, чтобы не обрезать конец фразы."); }
+        }
     }
     if root.input-mode == 1: SettingsSwitch {
+        search-key: "voice.ptt-sounds";
         text: I18n.t("Push-to-Talk activation sounds", "Звуки нажатия/отпускания рации");
         description: I18n.t("Plays a short sound when you press and release your Push-to-Talk key.", "Проигрывает короткий сигнал при нажатии и отпускании клавиши рации.");
         checked <=> root.ptt-sounds;
         toggled => { root.preferences-changed(); }
     }
-    if root.discord && root.input-mode == 0: VerticalLayout {
+    if root.discord && root.input-mode == 0: SettingsAnchor {
+        key: "voice.input-sensitivity";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("INPUT SENSITIVITY IN DISCORD CALLS", "ЧУВСТВИТЕЛЬНОСТЬ ВВОДА В DISCORD"); }
         SensitivitySlider {
@@ -1253,8 +1514,11 @@ export component VoiceSettings inherits VerticalLayout {
             text: root.gate-meter-note != "" ? root.gate-meter-note
                 : I18n.t("Yapfast sends your voice when it's louder than the handle, and other sounds when they're 18 dB louder still. The bar is your microphone after noise suppression and at its volume, as Yapfast hears it to decide.", "Yapfast передаёт речь, когда она громче порога, а посторонние звуки — когда они ещё на 18 дБ громче. Шкала показывает сигнал микрофона после шумоподавления.");
         }
+        }
     }
-    if root.discord: VerticalLayout {
+    if root.discord: SettingsAnchor {
+        key: "voice.attenuation";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("ATTENUATION", "ПРИГЛУШЕНИЕ (ATTENUATION)"); }
         VolumeSlider {
@@ -1265,29 +1529,64 @@ export component VoiceSettings inherits VerticalLayout {
         Label {
             text: I18n.t("Lowers watched Go Live stream and soundboard volume while someone in the call is speaking.", "Приглушает звук просматриваемой демки и саундборда, когда кто-то говорит в войсе.");
         }
-    }
-    VerticalLayout {
-        spacing: 8px;
-        SettingsHeading { text: I18n.t("IN-GAME VOICE OVERLAY", "ИГРОВОЙ ГОЛОСОВОЙ ОВЕРЛЕЙ"); }
-        SettingsSwitch {
-            text: I18n.t("Enable borderless voice overlay", "Включить голосовой оверлей поверх окон");
-            description: I18n.t("Compact click-through overlay (no DLL injection, anti-cheat safe) showing who is speaking during a call. Disabled by default.", "Компактный прозрачный click-through оверлей поверх игр (без инжекта, безопасен для античитов). По умолчанию выключен.");
-            checked <=> root.voice-overlay-enabled;
-            toggled => { root.preferences-changed(); }
         }
-        if root.voice-overlay-enabled: VerticalLayout {
-            spacing: 8px;
-            Choices {
-                label: I18n.t("Overlay corner", "Угол экрана");
-                options: I18n.ru ? ["Слева сверху", "Справа сверху", "Слева снизу", "Справа снизу"] : ["Top-left", "Top-right", "Bottom-left", "Bottom-right"];
-                current <=> root.voice-overlay-corner;
-                chosen => { root.preferences-changed(); }
-            }
+    }
+    SettingsAnchor {
+        key: "voice.overlay";
+        VerticalLayout {
+            spacing: 10px;
+            SettingsHeading { text: I18n.t("IN-GAME VOICE OVERLAY", "ИГРОВОЙ ГОЛОСОВОЙ ОВЕРЛЕЙ"); }
             SettingsSwitch {
-                text: I18n.t("Show speaking participants only", "Показывать только говорящих");
-                description: I18n.t("Keeps the overlay compact by showing only people currently speaking.", "Показывает в оверлее только тех, кто говорит в данный момент.");
-                checked <=> root.voice-overlay-speaking-only;
+                text: I18n.t("Enable borderless voice overlay", "Включить голосовой оверлей поверх окон");
+                description: I18n.t("Click-through overlay (no DLL injection, anti-cheat safe) shown automatically over running games while in a voice call. Disabled by default.", "Прозрачный click-through оверлей (без инжекта, безопасен для античитов), появляется автоматически только поверх запущенных игр во время голосового звонка. По умолчанию выключен.");
+                checked <=> root.voice-overlay-enabled;
                 toggled => { root.preferences-changed(); }
+            }
+            if root.voice-overlay-enabled: VerticalLayout {
+                spacing: 10px;
+                SettingsSwitch {
+                    text: I18n.t("Show speaking participants only", "Показывать только говорящих");
+                    description: I18n.t("Keeps the overlay compact by showing only people currently speaking.", "Показывает в оверлее только тех, кто говорит в данный момент.");
+                    checked <=> root.voice-overlay-speaking-only;
+                    toggled => { root.preferences-changed(); }
+                }
+                VolumeSlider {
+                    label: I18n.t("Opacity", "Прозрачность");
+                    value <=> root.voice-overlay-opacity;
+                    minimum: 25;
+                    maximum: 100;
+                    step: 5;
+                    full-mark: false;
+                    shown: self.value + "%";
+                    changed => { root.preferences-changed(); }
+                    committed => { root.preferences-changed(); }
+                }
+                VolumeSlider {
+                    label: I18n.t("Scale", "Масштаб");
+                    value <=> root.voice-overlay-scale;
+                    minimum: 70;
+                    maximum: 150;
+                    step: 5;
+                    full-mark: true;
+                    shown: self.value + "%";
+                    changed => { root.preferences-changed(); }
+                    committed => { root.preferences-changed(); }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    ActionButton {
+                        text: root.voice-overlay-positioning
+                            ? I18n.t("Done", "Готово")
+                            : I18n.t("Adjust Position", "Настроить расположение");
+                        primary: root.voice-overlay-positioning;
+                        small: true;
+                        clicked => { root.toggle-voice-overlay-positioning(!root.voice-overlay-positioning); }
+                    }
+                }
+                if root.voice-overlay-positioning: Label {
+                    text: I18n.t("Drag the overlay anywhere on screen to position it, then click Done.", "Перетащите оверлей в нужное место на экране и нажмите «Готово».");
+                }
             }
         }
     }
@@ -1354,6 +1653,7 @@ component UiThemeTile inherits Rectangle {
     in property <UiThemeCard> card;
     in property <bool> current;
     in property <bool> reviewing;
+    in property <bool> marketplace: true;
     callback choose();
     clip: true;
     preferred-height: 208px;
@@ -1543,10 +1843,12 @@ component UiThemeTile inherits Rectangle {
     Rectangle {
         x: 10px; y: parent.height - 40px; width: parent.width - 20px; height: 30px;
         border-radius: 6px; border-width: 1px;
-        border-color: focus.has-focus || pointer.has-hover ? Theme.accent : Theme.line;
-        background: pointer.pressed || root.reviewing ? Theme.active : Theme.raised;
+        border-color: focus.has-focus || pointer.has-hover || (!root.marketplace && root.current) ? Theme.accent : Theme.line;
+        background: pointer.pressed || root.reviewing || (!root.marketplace && root.current) ? Theme.active : Theme.raised;
         Text {
-            text: root.reviewing ? I18n.t("Reviewing", "Открыто") : I18n.t("Review & Try", "Обзор и тест");
+            text: root.marketplace
+                ? (root.reviewing ? I18n.t("Reviewing", "Открыто") : I18n.t("Review & Try", "Обзор и тест"))
+                : (root.current ? I18n.t("Active", "Активна") : I18n.t("Apply", "Применить"));
             horizontal-alignment: center; vertical-alignment: center;
             color: Theme.text; font-size: 12px; font-weight: 600;
         }
@@ -1898,7 +2200,7 @@ export component AppearanceSettings inherits VerticalLayout {
     spacing: 16px;
     SettingsTitle { text: I18n.t("Appearance", "Внешний вид"); }
     // Four-tab Appearance hub. Switching out of Create cancels an open draft.
-    Rectangle {
+    if !ThemeStyle.tui-chrome: Rectangle {
         property <int> columns: root.available-width < 520px ? 2 : 4;
         property <length> gap: 6px;
         property <length> cell-width: min(162px, max(0px, (self.width - self.gap * (self.columns - 1)) / self.columns));
@@ -1922,7 +2224,78 @@ export component AppearanceSettings inherits VerticalLayout {
             }
         }
     }
-    if !root.editor && root.active-tab == 0: VerticalLayout {
+    if ThemeStyle.tui-chrome: Rectangle {
+        property <int> columns: root.available-width < 520px ? 2 : 4;
+        property <length> gap: 6px;
+        property <length> pad: 4px;
+        property <length> row-h: 32px;
+        property <length> inner-w: max(0px, self.width - self.pad * 2);
+        property <length> cell-width: max(0px, (self.inner-w - self.gap * (self.columns - 1)) / self.columns);
+        height: self.pad * 2 + (self.columns == 2 ? self.row-h * 2 + self.gap : self.row-h);
+        border-radius: 0px;
+        border-width: 2px;
+        border-color: Theme.outline;
+        background: Theme.sunken;
+        for tab[index] in [
+            { title: I18n.t("Installed", "Установленные"), icon: @image-url("icons/palette.svg") },
+            { title: I18n.t("Marketplace", "Маркетплейс"), icon: @image-url("icons/shop.svg") },
+            { title: I18n.t("Import & Share", "Импорт и обмен"), icon: @image-url("icons/download.svg") },
+            { title: I18n.t("Create", "Создать"), icon: @image-url("icons/brush.svg") },
+        ]: tui-tab := Rectangle {
+            property <bool> active: root.editor ? index == 3 : root.active-tab == index;
+            x: parent.pad + mod(index, parent.columns) * (parent.cell-width + parent.gap);
+            y: parent.pad + floor(index / parent.columns) * (parent.row-h + parent.gap);
+            width: parent.cell-width; height: parent.row-h;
+            border-radius: 0px;
+            border-width: 2px;
+            background: self.active ? Theme.active : tui-tab-touch.has-hover ? Theme.hover : Theme.raised.with-alpha(0.55);
+            border-color: self.active ? Theme.accent : tui-tab-touch.has-hover ? Theme.outline : Theme.line;
+            animate background { duration: Theme.quick; }
+            accessible-role: button;
+            accessible-label: tab.title;
+            HorizontalLayout {
+                padding-left: 8px; padding-right: 8px; spacing: 6px; alignment: center;
+                Image { source: tab.icon; width: 14px; height: 14px; image-fit: contain; colorize: tui-tab.active ? Theme.text : Theme.secondary; }
+                Text {
+                    text: tab.title; font-size: 13px; overflow: elide;
+                    vertical-alignment: center;
+                    color: tui-tab.active ? Theme.text : Theme.secondary;
+                    font-weight: tui-tab.active ? 700 : 500;
+                }
+            }
+            tui-tab-touch := TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                clicked => {
+                    if index != 3 && root.editor { root.cancel-theme(); }
+                    root.active-tab = index;
+                    if index == 1 { root.refresh-marketplace(); }
+                    if index == 3 && !root.editor { root.new-theme(); }
+                }
+            }
+        }
+    }
+    if !root.editor && root.active-tab == 0 && root.ui-themes.length > 0: VerticalLayout {
+        spacing: 8px;
+        SettingsHeading { text: I18n.t("UI THEME", "ТЕМА ИНТЕРФЕЙСА"); }
+        Rectangle {
+            property <length> gap: 12px;
+            property <int> columns: max(1, floor((self.width + self.gap) / (220px + self.gap)));
+            property <length> card-width: (self.width - (self.columns - 1) * self.gap) / self.columns;
+            property <length> card-height: 208px;
+            height: max(0px, ceil(root.ui-themes.length / self.columns) * (self.card-height + self.gap) - self.gap);
+            accessible-role: list; accessible-label: I18n.t("UI themes", "Темы интерфейса");
+            for card[index] in root.ui-themes: UiThemeTile {
+                x: mod(index, parent.columns) * (parent.card-width + parent.gap);
+                y: floor(index / parent.columns) * (parent.card-height + parent.gap);
+                width: parent.card-width; height: parent.card-height;
+                card: card; current: card.id == root.ui-theme-id; marketplace: false;
+                choose => { root.choose-ui-theme(card.id); }
+            }
+        }
+    }
+    if !root.editor && root.active-tab == 0: SettingsAnchor {
+        key: "appearance.colour-palette";
+        VerticalLayout {
         spacing: 8px;
         HorizontalLayout {
             SettingsHeading { text: I18n.t("COLOUR PALETTE", "ЦВЕТОВАЯ ПАЛИТРА"); vertical-alignment: center; horizontal-stretch: 1; }
@@ -1937,7 +2310,7 @@ export component AppearanceSettings inherits VerticalLayout {
             property <int> columns: max(1, floor((self.width + self.gap) / (150px + self.gap)));
             property <length> card-width: (self.width - (self.columns - 1) * self.gap) / self.columns;
             property <length> card-height: 142px;
-            height: ceil(root.themes.length / self.columns) * (self.card-height + self.gap) - self.gap;
+            height: max(0px, ceil(root.themes.length / self.columns) * (self.card-height + self.gap) - self.gap);
             accessible-role: list; accessible-label: I18n.t("Colour palettes", "Цветовые палитры");
             for card[index] in root.themes: ThemeTile {
                 x: mod(index, parent.columns) * (parent.card-width + parent.gap);
@@ -1948,8 +2321,11 @@ export component AppearanceSettings inherits VerticalLayout {
                 edit => { root.edit-theme(card.id); }
             }
         }
+        }
     }
-    if !root.editor && root.active-tab == 0: VerticalLayout {
+    if !root.editor && root.active-tab == 0: SettingsAnchor {
+        key: "appearance.interface-font";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("INTERFACE FONT", "ШРИФТ ИНТЕРФЕЙСА"); }
         Rectangle {
@@ -1997,14 +2373,18 @@ export component AppearanceSettings inherits VerticalLayout {
                 }
             }
         }
+        }
     }
     if !root.editor && root.active-tab == 0 && root.title-bar-choice: SettingsSwitch {
+        search-key: "appearance.system-title-bar";
         text: I18n.t("Use the system title bar", "Системный заголовок окна");
         description: I18n.t("Your desktop draws the window's title bar and buttons, as on its other windows. Off, Yapfast draws its own.", "Использовать стандартную рамку и кнопки окна ОС вместо собственной.");
         checked <=> root.system-title-bar;
         toggled => { root.title-bar-toggled(); }
     }
-    if !root.editor && root.active-tab == 0: VerticalLayout {
+    if !root.editor && root.active-tab == 0: SettingsAnchor {
+        key: "appearance.language";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("LANGUAGE", "ЯЗЫК"); }
         Choices {
@@ -2013,113 +2393,128 @@ export component AppearanceSettings inherits VerticalLayout {
             current <=> root.language;
             chosen => { root.preferences-changed(); }
         }
+        }
     }
     if !root.editor && root.active-tab == 0: VerticalLayout {
         spacing: 12px;
         SettingsHeading { text: I18n.t("PROFILES", "ПРОФИЛИ"); }
         SettingsSwitch {
+            search-key: "appearance.profile-effects";
             text: I18n.t("Play profile effects", "Эффекты профилей");
             description: I18n.t("The animations some people put over their profile cards.", "Анимации поверх карточек профиля.");
             checked <=> Looks.profile-effects;
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
+            search-key: "appearance.avatar-decorations";
             text: I18n.t("Show avatar decorations", "Украшения аватаров");
             description: I18n.t("The pictures around people's avatars.", "Декоративные рамки вокруг аватаров пользователей.");
             checked <=> Looks.decorations;
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
+            search-key: "appearance.nameplates";
             text: I18n.t("Show nameplates", "Показывать плашки профиля");
             description: I18n.t("The pictures Discord members equip behind their rows in the member list and on your account card.", "Фоновые баннеры строк участников в списке и на карточке аккаунта.");
             checked <=> root.show-nameplates;
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
+            search-key: "appearance.animate-decorations";
             text: I18n.t("Animate decorations and nameplates", "Анимировать украшения и плашки");
             description: I18n.t("They play when pointed at, as in Discord. Off, they hold still.", "Воспроизводятся при наведении курсора. При выключении остаются статичными.");
             checked <=> Looks.moving;
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
+            search-key: "appearance.name-styles";
             text: I18n.t("Show name styles", "Стили отображаемых имён");
             description: I18n.t("The fonts and colours people give their display names.", "Шрифты и цвета, которые пользователи задают своим именам.");
             checked <=> Looks.name-styles;
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
+            search-key: "appearance.server-tags";
             text: I18n.t("Show server tags", "Показывать теги серверов");
             description: I18n.t("The tag and its badge beside people's names.", "Тег и значок гильдии рядом с именем пользователя.");
             checked <=> Looks.server-tags;
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
+            search-key: "appearance.profile-frames";
             text: I18n.t("Show profile frames", "Показывать рамки профиля");
             description: I18n.t("The frames some people put around their profile cards.", "Декоративные рамки вокруг карточек профиля.");
             checked <=> Looks.profile-frames;
             toggled => { root.preferences-changed(); }
         }
         Rectangle { height: 1px; background: Theme.line; }
-        SettingsHeading { text: I18n.t("APPLICATION ICON", "ИКОНКА ПРИЛОЖЕНИЯ"); }
-        Rectangle {
-            border-radius: 8px; background: Theme.sunken; border-width: 1px; border-color: Theme.line;
+        SettingsAnchor {
+            key: "appearance.app-icon";
             VerticalLayout {
-                padding: 12px; spacing: 10px;
-                HorizontalLayout {
-                    spacing: 12px;
-                    Rectangle {
-                        width: 44px; height: 44px; border-radius: 10px; background: Theme.raised;
-                        border-width: 1px; border-color: Theme.line;
-                        if root.app-icon-preview.width > 0: Image {
-                            source: root.app-icon-preview; width: 32px; height: 32px; image-fit: contain;
-                        }
-                        if root.app-icon-preview.width == 0: Image {
-                            source: @image-url("icons/logo.svg"); width: 28px; height: 28px; colorize: Theme.accent;
-                        }
-                    }
+                spacing: 8px;
+                SettingsHeading { text: I18n.t("APPLICATION ICON", "ИКОНКА ПРИЛОЖЕНИЯ"); }
+                Rectangle {
+                    border-radius: 8px; background: Theme.sunken; border-width: 1px; border-color: Theme.line;
                     VerticalLayout {
-                        spacing: 6px; horizontal-stretch: 1; alignment: center;
+                        padding: 12px; spacing: 10px;
                         HorizontalLayout {
-                            spacing: 6px; alignment: start;
-                            ActionButton {
-                                small: true; primary: root.app-icon-mode == 0; ghost: root.app-icon-mode != 0;
-                                text: I18n.t("Follow theme", "По теме");
-                                clicked => { root.choose-app-icon(0, ""); }
+                            spacing: 12px;
+                            Rectangle {
+                                width: 44px; height: 44px; border-radius: 10px; background: Theme.raised;
+                                border-width: 1px; border-color: Theme.line;
+                                if root.app-icon-preview.width > 0: Image {
+                                    source: root.app-icon-preview; width: 32px; height: 32px; image-fit: contain;
+                                }
+                                if root.app-icon-preview.width == 0: Image {
+                                    source: @image-url("icons/logo.svg"); width: 28px; height: 28px; colorize: Theme.accent;
+                                }
                             }
-                            ActionButton {
-                                small: true; primary: root.app-icon-mode == 1; ghost: root.app-icon-mode != 1;
-                                text: I18n.t("Default", "Стандартная");
-                                clicked => { root.choose-app-icon(1, ""); }
-                            }
-                            ActionButton {
-                                small: true; primary: root.app-icon-mode == 2; ghost: root.app-icon-mode != 2;
-                                text: I18n.t("Theme preset", "Из палитры");
-                                clicked => { root.choose-app-icon(2, root.app-icon-theme-id != "" ? root.app-icon-theme-id : root.theme-id); }
-                            }
-                            ActionButton {
-                                small: true; primary: root.app-icon-mode == 3; ghost: root.app-icon-mode != 3;
-                                text: I18n.t("Custom image...", "Своя картинка...");
-                                clicked => { root.pick-custom-app-icon(); }
+                            VerticalLayout {
+                                spacing: 6px; horizontal-stretch: 1; alignment: center;
+                                HorizontalLayout {
+                                    spacing: 6px; alignment: start;
+                                    ActionButton {
+                                        small: true; primary: root.app-icon-mode == 0; ghost: root.app-icon-mode != 0;
+                                        text: I18n.t("Follow theme", "По теме");
+                                        clicked => { root.choose-app-icon(0, ""); }
+                                    }
+                                    ActionButton {
+                                        small: true; primary: root.app-icon-mode == 1; ghost: root.app-icon-mode != 1;
+                                        text: I18n.t("Default", "Стандартная");
+                                        clicked => { root.choose-app-icon(1, ""); }
+                                    }
+                                    ActionButton {
+                                        small: true; primary: root.app-icon-mode == 2; ghost: root.app-icon-mode != 2;
+                                        text: I18n.t("Theme preset", "Из палитры");
+                                        clicked => { root.choose-app-icon(2, root.app-icon-theme-id != "" ? root.app-icon-theme-id : root.theme-id); }
+                                    }
+                                    ActionButton {
+                                        small: true; primary: root.app-icon-mode == 3; ghost: root.app-icon-mode != 3;
+                                        text: I18n.t("Custom image...", "Своя картинка...");
+                                        clicked => { root.pick-custom-app-icon(); }
+                                    }
+                                }
                             }
                         }
-                    }
-                }
-                if root.app-icon-mode == 2: HorizontalLayout {
-                    spacing: 6px; alignment: start;
-                    for card in root.themes: Rectangle {
-                        width: 24px; height: 24px; border-radius: 12px;
-                        background: card.accent;
-                        border-width: root.app-icon-theme-id == card.id ? 2px : 1px;
-                        border-color: root.app-icon-theme-id == card.id ? Theme.text : Theme.line;
-                        TouchArea {
-                            mouse-cursor: MouseCursor.pointer;
-                            clicked => { root.choose-app-icon(2, card.id); }
+                        if root.app-icon-mode == 2: HorizontalLayout {
+                            spacing: 6px; alignment: start;
+                            for card in root.themes: Rectangle {
+                                width: 24px; height: 24px; border-radius: 12px;
+                                background: card.accent;
+                                border-width: root.app-icon-theme-id == card.id ? 2px : 1px;
+                                border-color: root.app-icon-theme-id == card.id ? Theme.text : Theme.line;
+                                TouchArea {
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => { root.choose-app-icon(2, card.id); }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
         SettingsSwitch {
+            search-key: "appearance.tray-uses-app-icon";
             text: I18n.t("Use app icon in system tray", "Та же иконка в системном трее");
             description: I18n.t("Off, you can pick a separate icon or image for the tray.", "Если выкл., можно выбрать отдельную иконку или изображение для трея.");
             checked: root.tray-uses-app-icon;
@@ -2237,7 +2632,9 @@ export component AppearanceSettings inherits VerticalLayout {
             }
         }
     }
-    if !root.editor && root.active-tab == 2: VerticalLayout {
+    if !root.editor && root.active-tab == 2: SettingsAnchor {
+        key: "appearance.import-share";
+        VerticalLayout {
         spacing: 14px;
         SettingsHeading { text: I18n.t("EXPORT ACTIVE THEME", "ЭКСПОРТ ТЕКУЩЕЙ ТЕМЫ"); }
         Label { text: I18n.t("JSON exports include the palette and style. Local font and sound files stay on this device.", "Экспорт JSON переносит палитру и оформление. Файлы локального шрифта и звуков остаются на этом устройстве."); }
@@ -2305,10 +2702,11 @@ export component AppearanceSettings inherits VerticalLayout {
         if root.theme-io-error != "": Text {
             text: root.theme-io-error; color: Theme.danger-text; font-size: 13px; wrap: word-wrap;
         }
+        }
     }
     if root.editor: form := VerticalLayout {
         property <bool> confirming;
-        property <bool> advanced;
+        property <bool> advanced: SettingsJump.active-key == "appearance.compact-density" || SettingsJump.active-key == "appearance.show-dividers";
         spacing: 16px;
         VerticalLayout {
             spacing: 8px;
@@ -2409,11 +2807,13 @@ export component AppearanceSettings inherits VerticalLayout {
                     changed(v) => { root.theme-style-override-changed(root.override-panel-radius, root.override-card-radius, root.override-button-radius, v, root.override-compact, root.override-dividers); }
                 }
                 SettingsSwitch {
+                    search-key: "appearance.compact-density";
                     text: I18n.t("Compact density", "Компактная плотность");
                     checked <=> root.override-compact;
                     toggled(v) => { root.theme-style-override-changed(root.override-panel-radius, root.override-card-radius, root.override-button-radius, root.override-panel-gap, v, root.override-dividers); }
                 }
                 SettingsSwitch {
+                    search-key: "appearance.show-dividers";
                     text: I18n.t("Show dividers", "Показывать разделители");
                     checked <=> root.override-dividers;
                     toggled(v) => { root.theme-style-override-changed(root.override-panel-radius, root.override-card-radius, root.override-button-radius, root.override-panel-gap, root.override-compact, v); }
@@ -2546,6 +2946,8 @@ export component MessageSettings inherits VerticalLayout {
     in-out property <bool> strip-tracking;
     in-out property <bool> peek-channels: true;
     in-out property <bool> dm-search-switcher: false;
+    /// Oversized media auto-compression mode: 0 Ask, 1 Automatic, 2 Off.
+    in-out property <int> upload-compression: 0;
     /// The networks in use, which the descriptions name.
     in property <bool> matrix;
     in property <bool> discord;
@@ -2571,7 +2973,9 @@ export component MessageSettings inherits VerticalLayout {
             }
         }
     }
-    VerticalLayout {
+    SettingsAnchor {
+        key: "messages.text-size";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("TEXT SIZE", "РАЗМЕР ТЕКСТА"); }
         Choices {
@@ -2582,70 +2986,114 @@ export component MessageSettings inherits VerticalLayout {
                 root.preferences-changed();
             }
         }
+        }
     }
     VerticalLayout {
         spacing: 8px;
-        SettingsHeading { text: I18n.t("CLOCK", "ФОРМАТ ВРЕМЕНИ"); }
-        Choices {
-            label: I18n.t("Clock", "Часы"); options: I18n.ru ? ["24-часовой", "12-часовой"] : ["24-hour", "12-hour"];
-            current: root.twelve-hour-clock ? 1 : 0;
-            chosen(index) => { root.twelve-hour-clock = index == 1; root.preferences-changed(); }
+        SettingsAnchor {
+            key: "messages.clock";
+            VerticalLayout {
+                spacing: 8px;
+                SettingsHeading { text: I18n.t("CLOCK", "ФОРМАТ ВРЕМЕНИ"); }
+                Choices {
+                    label: I18n.t("Clock", "Часы"); options: I18n.ru ? ["24-часовой", "12-часовой"] : ["24-hour", "12-hour"];
+                    current: root.twelve-hour-clock ? 1 : 0;
+                    chosen(index) => { root.twelve-hour-clock = index == 1; root.preferences-changed(); }
+                }
+            }
         }
         SettingsSwitch {
+            search-key: "messages.show-seconds";
             text: I18n.t("Show seconds", "Показывать секунды");
             description: I18n.t("Message times show them, as 21:41:05.", "Отображать секунды во времени сообщений, например 21:41:05.");
             checked <=> root.clock-seconds;
             toggled => { root.preferences-changed(); }
         }
-        SettingsHeading { text: I18n.t("DATE FORMAT", "ФОРМАТ ДАТЫ"); }
-        Choices {
-            label: I18n.t("DATE FORMAT", "ФОРМАТ ДАТЫ"); options: I18n.ru ? ["День/Месяц/Год", "Месяц/День/Год", "Год-Месяц-День"] : ["Day/Month/Year", "Month/Day/Year", "Year-Month-Day"];
-            current: root.date-format >= 0 ? root.date-format : root.twelve-hour-clock ? 1 : 0;
-            chosen(index) => { root.date-format = index; root.preferences-changed(); }
+        SettingsAnchor {
+            key: "messages.date-format";
+            VerticalLayout {
+                spacing: 8px;
+                SettingsHeading { text: I18n.t("DATE FORMAT", "ФОРМАТ ДАТЫ"); }
+                Choices {
+                    label: I18n.t("DATE FORMAT", "ФОРМАТ ДАТЫ"); options: I18n.ru ? ["День/Месяц/Год", "Месяц/День/Год", "Год-Месяц-День"] : ["Day/Month/Year", "Month/Day/Year", "Year-Month-Day"];
+                    current: root.date-format >= 0 ? root.date-format : root.twelve-hour-clock ? 1 : 0;
+                    chosen(index) => { root.date-format = index; root.preferences-changed(); }
+                }
+            }
         }
     }
     Rectangle { height: 1px; background: Theme.line; }
     SettingsSwitch {
+        search-key: "messages.link-previews";
         text: I18n.t("Show link previews", "Предпросмотр ссылок");
         description: I18n.t("Cards for links, videos and bots under messages. Linked pictures still show.", "Карточки ссылок, видео и ботов под сообщениями. Картинки по ссылкам остаются видны.");
         checked <=> root.link-previews;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "messages.collapse-long";
         text: I18n.t("Collapse long messages", "Сворачивать длинные сообщения");
         description: I18n.t("Long messages and code show their first lines, with Show more to see the rest.", "Длинные тексты и код показывают первые строки с кнопкой «Показать полностью».");
         checked <=> root.collapse-long;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "messages.boost-gems";
         text: I18n.t("Show boost gems", "Значки буста сервера");
         description: I18n.t("A gem by the name of each member boosting their Discord server, in the member list.", "Кристалл рядом с именем бустеров в списке участников.");
         checked <=> root.boost-gems;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "messages.reply-ping";
         text: I18n.t("Mention people you reply to", "Упоминать при ответе");
         description: I18n.t("They get notified of your reply. Switch it for one reply with @ On on the reply bar.", "Автор исходного сообщения получит уведомление. Можно переключать отдельно для каждого ответа.");
         checked <=> root.reply-ping;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "messages.strip-tracking";
         text: I18n.t("Remove tracking from links you send", "Очищать метки отслеживания в ссылках");
         description: I18n.t("Takes out tags like utm_source and fbclid, and share ids from YouTube, Spotify and X. The links still go to the same page.", "Удаляет utm_source, fbclid и параметры шеринга YouTube, Spotify и X перед отправкой.");
         checked <=> root.strip-tracking;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "messages.peek-channels";
         text: I18n.t("Peek at channels", "Предпросмотр каналов по Alt");
         description: I18n.t("Hold Alt and hover a channel or DM in the sidebar to preview recent messages without marking them read.", "Удерживайте Alt и наведите на канал или ЛС в боковой панели, чтобы увидеть последние сообщения без отметки о прочтении.");
         checked <=> root.peek-channels;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "messages.dm-search-switcher";
         text: I18n.t("Search DMs with the quick switcher", "Искать ЛС через быстрый переход");
         description: I18n.t("Clicking the search box above the DM list opens the Quick Switcher (Ctrl+K) instead of filtering locally.", "Нажатие на поле поиска над списком ЛС открывает Быстрый переход (Ctrl+K) вместо локальной фильтрации.");
         checked <=> root.dm-search-switcher;
         toggled => { root.preferences-changed(); }
+    }
+    Rectangle { height: 1px; background: Theme.line; }
+    SettingsAnchor {
+        key: "messages.upload-compression";
+        VerticalLayout {
+            spacing: 8px;
+            SettingsHeading { text: I18n.t("OVERSIZED UPLOADS", "СЖАТИЕ БОЛЬШИХ ФАЙЛОВ"); }
+            Choices {
+                label: I18n.t("Auto-compress oversized uploads", "Автосжатие больших файлов");
+                options: I18n.ru ? ["Спрашивать", "Автоматически", "Выкл"] : ["Ask", "Automatic", "Off"];
+                current <=> root.upload-compression;
+                chosen(index) => {
+                    root.upload-compression = index;
+                    root.preferences-changed();
+                }
+            }
+            Label {
+                text: I18n.t(
+                    "When an attached video or image exceeds the upload limit, compress it to fit (GPU NVENC with CPU fallback). Files within the limit are untouched.",
+                    "Когда прикреплённое видео или изображение превышает лимит загрузки, сжать его до лимита (GPU NVENC с откатом на CPU). Файлы в пределах лимита не изменяются."
+                );
+            }
+        }
     }
 }
 
@@ -2662,6 +3110,7 @@ export component NotificationSettings inherits VerticalLayout {
     spacing: 16px;
     SettingsTitle { text: I18n.t("Notifications", "Уведомления"); }
     SettingsSwitch {
+        search-key: "notifications.desktop";
         text: I18n.t("Show desktop notifications", "Системные уведомления");
         description: I18n.t("For new messages while Yapfast isn't in front. ", "Для новых сообщений, когда окно Yapfast не в фокусе. ")
             + (root.matrix && root.discord ? I18n.t("Each Discord server's notification settings and your Matrix notification rules decide", "Какие именно (обычно ЛС и упоминания), определяют настройки серверов Discord и правила Matrix")
@@ -2671,6 +3120,7 @@ export component NotificationSettings inherits VerticalLayout {
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "notifications.message-text";
         text: I18n.t("Show what messages say", "Показывать текст сообщений");
         description: I18n.t("Off shows only who wrote and where, for a screen others can see.", "Если выключено, в уведомлении видны только автор и канал.");
         checked <=> root.notification-text;
@@ -2678,12 +3128,14 @@ export component NotificationSettings inherits VerticalLayout {
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "notifications.flash-taskbar";
         text: I18n.t("Flash the taskbar", "Мигать иконкой на панели задач");
         description: I18n.t("For a message that notifies while Yapfast isn't in front. The window's title counts mentions and DMs waiting either way.", "При новом уведомлении, когда окно неактивно. Счётчик в заголовке работает в любом случае.");
         checked <=> root.flash-taskbar;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "notifications.taskbar-badge";
         text: I18n.t("Show unread badge on taskbar icon", "Показывать счётчик непрочитанных на иконке панели задач");
         description: I18n.t("Draws the unread count (1–9, 9+) on Yapfast's taskbar icon independently of flashing.", "Отображает счётчик непрочитанных (1–9, 9+) на иконке Yapfast в панели задач независимо от мигания.");
         checked <=> root.taskbar-unread-badge;
@@ -2722,7 +3174,9 @@ export component SoundSettings inherits VerticalLayout {
     spacing: 16px;
     SettingsTitle { text: I18n.t("Sounds", "Звуки"); }
     Label { text: I18n.t("Yapfast plays these as you and others join and leave a call, as you mute and deafen, as others start and stop streaming, as they start and stop watching your stream or the one you watch, and for messages that notify, except in the conversation in front of you. They play on the speakers chosen for calls.", "Звуки событий звонка, стримов и уведомлений (кроме открытого сейчас чата). Проигрываются через выбранные в настройках звонков динамики."); }
-    VerticalLayout {
+    SettingsAnchor {
+        key: "sounds.sound-set";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("SOUND SET", "НАБОР ЗВУКОВ"); }
         Choices {
@@ -2731,6 +3185,7 @@ export component SoundSettings inherits VerticalLayout {
             current <=> root.sound-set;
             chosen => { root.preferences-changed(); root.play(0); }
         }
+        }
     }
     VolumeSlider {
         label: I18n.t("Volume", "Громкость"); maximum: 200;
@@ -2738,6 +3193,7 @@ export component SoundSettings inherits VerticalLayout {
         committed => { root.preferences-changed(); root.play(6); }
     }
     SettingsSwitch {
+        search-key: "sounds.adjust-each";
         text: I18n.t("Adjust each sound", "Громкость каждого звука");
         description: I18n.t("Set how loud each one is, as a share of the volume above. 0% turns a sound off.", "Отдельная настройка в процентах от общей громкости. 0% отключает звук.");
         checked <=> root.adjust-each;
@@ -2755,10 +3211,13 @@ export component SoundSettings inherits VerticalLayout {
         }
     }
     Rectangle { height: 1px; background: Theme.line; }
-    VerticalLayout {
+    SettingsAnchor {
+        key: "sounds.custom-set";
+        VerticalLayout {
         spacing: 10px;
         SettingsHeading { text: I18n.t("CUSTOM SOUND SET", "СВОЙ НАБОР ЗВУКОВ"); }
         SettingsSwitch {
+            search-key: "sounds.use-custom-set";
             text: I18n.t("Use custom sound set", "Использовать свой набор звуков");
             description: I18n.t("Replaces event and ring sounds with your local WAV/OGG/MP3/FLAC files (up to 1 MiB, 4s events / 6s ringtones). Unset slots fall back to the built-in set above; turning off frees sound memory.", "Заменяет звуки событий и звонков на локальные файлы WAV/OGG/MP3/FLAC (до 1 МБ, 4с события / 6с рингтон). Пустые слоты используют стандартный набор; выключение освобождает память.");
             checked: root.custom-sound-set;
@@ -2801,6 +3260,7 @@ export component SoundSettings inherits VerticalLayout {
                 }
             }
         }
+        }
     }
 }
 
@@ -2841,12 +3301,14 @@ export component AdvancedSettings inherits VerticalLayout {
     SettingsTitle { text: I18n.t("Advanced", "Расширенные"); }
 
     if root.autostart-available: SettingsSwitch {
+        search-key: "advanced.autostart";
         text: I18n.t("Automatically open Yapfast when your computer starts up", "Автоматически открывать Yapfast при запуске компьютера");
         description: I18n.t("Yapfast starts automatically when you sign in to your computer, so messages and calls reach you.", "Yapfast запускается автоматически при входе в систему, чтобы вы не пропускали сообщения и звонки.");
         checked <=> root.start-on-sign-in;
         toggled => { root.preferences-changed(); }
     }
     if root.autostart-available: SettingsSwitch {
+        search-key: "advanced.start-minimized";
         text: I18n.t("Start Yapfast minimized", "Запускать Yapfast свёрнутым");
         description: I18n.t("Open Yapfast in the system tray when your computer starts up.", "Открывать Yapfast сразу в системный трей при автозапуске.");
         checked <=> root.start-minimized;
@@ -2860,12 +3322,14 @@ export component AdvancedSettings inherits VerticalLayout {
         color: Theme.loud;
     }
     if root.discord-links-available: SettingsSwitch {
+        search-key: "advanced.discord-links";
         text: I18n.t("Open Discord links in Yapfast", "Открывать ссылки Discord в Yapfast");
         description: I18n.t("discord:// links from other apps and shortcuts open here instead of Discord. Turning it off gives them back to the app that had them.", "Перехватывать ссылки discord:// из других приложений. Выключение вернёт обработчик по умолчанию.");
         checked <=> root.discord-links;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "advanced.close-to-tray";
         text: I18n.t("Close to tray", "Сворачивать в трей при закрытии");
         description: root.tray-available
             ? I18n.t("Closing the window keeps Yapfast running in the system tray, with any call. Quit from the tray icon's menu.", "При закрытии окна Yapfast остаётся работать в трее вместе со звонком. Полный выход — через меню в трее.")
@@ -2874,12 +3338,14 @@ export component AdvancedSettings inherits VerticalLayout {
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "advanced.multiple-windows";
         text: I18n.t("Allow multiple windows", "Разрешить несколько окон");
         description: I18n.t("Starting Yapfast while it runs opens another Yapfast, with its own window and tray icon. Off, it brings the open window forward.", "Повторный запуск открывает отдельное окно вместо активации текущего.");
         checked <=> root.multiple-windows;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "advanced.gpu-rendering";
         text: I18n.t("Render with the GPU", "Аппаратное ускорение (GPU)");
         description: I18n.t("Hardware acceleration. Off, Yapfast draws on the processor, which uses about half the memory.", "Отрисовка на видеокарте. При выключении используется процессор (примерно вдвое меньше ОЗУ).");
         checked <=> root.gpu-rendering;
@@ -2897,24 +3363,28 @@ export component AdvancedSettings inherits VerticalLayout {
         }
     }
     SettingsSwitch {
+        search-key: "advanced.gpu-encoding";
         text: I18n.t("Encode streams with the GPU", "Кодировать трансляции на GPU");
         description: I18n.t("Screen sharing uses the graphics card's video encoder, which takes almost no processor time and looks better at low bitrates. Off, or without one, Yapfast encodes on the processor.", "Демонстрация экрана использует аппаратный кодер видеокарты с минимальной нагрузкой на CPU.");
         checked <=> root.gpu-encoding;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "advanced.enhanced-preview";
         text: I18n.t("Enhanced live preview quality", "Полное качество локального предпросмотра");
         description: I18n.t("Show your own Go Live stream preview at full native stream resolution and frame rate (on by default). Turn off to use a compact 720p throttled preview when unfocused.", "Показывать свой предпросмотр Go Live в полном разрешении и FPS трансляции (включено по умолчанию). Выключение ограничивает предпросмотр до 720p и снижает FPS в фоне.");
         checked <=> root.enhanced-live-preview;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "advanced.stream-stats";
         text: I18n.t("Show stream stats overlay", "Показывать статистику стрима");
         description: I18n.t("Show codec, resolution, frame rate, and bitrate in the top-left corner of watched Go Live streams on hover.", "Показывать кодек, разрешение, FPS и битрейт в левом верхнем углу просматриваемого стрима при наведении.");
         checked <=> root.show-stream-stats;
         toggled => { root.preferences-changed(); }
     }
     SettingsSwitch {
+        search-key: "advanced.developer-mode";
         text: I18n.t("Developer Mode", "Режим разработчика");
         description: I18n.t("Menus offer Copy ID for servers, channels and people, which helps when you write apps that use the Discord API.", "Добавляет пункт «Копировать ID» в контекстные меню серверов, каналов, сообщений и пользователей.");
         checked <=> root.developer-mode;
@@ -2922,7 +3392,9 @@ export component AdvancedSettings inherits VerticalLayout {
     }
 
     if root.discord-build: Rectangle { height: 1px; background: Theme.line; }
-    if root.discord-build: VerticalLayout {
+    if root.discord-build: SettingsAnchor {
+        key: "advanced.network";
+        VerticalLayout {
         spacing: 12px;
         SettingsHeading { text: I18n.t("NETWORK", "СЕТЬ"); }
         Label {
@@ -2932,6 +3404,7 @@ export component AdvancedSettings inherits VerticalLayout {
             );
         }
         SettingsSwitch {
+            search-key: "advanced.udp-prime";
             text: I18n.t("Send packets before joining a call", "Отправлять пакеты перед подключением к звонку");
             description: I18n.t(
                 "Before voice UDP address discovery, sends short priming packets to bypass strict DPI filters on Discord voice connections.",
@@ -2986,7 +3459,9 @@ export component AdvancedSettings inherits VerticalLayout {
                 }
             }
         }
-        VerticalLayout {
+        SettingsAnchor {
+            key: "advanced.proxy";
+            VerticalLayout {
             spacing: 4px;
             Text {
                 text: I18n.t("Proxy", "Прокси");
@@ -3023,6 +3498,8 @@ export component AdvancedSettings inherits VerticalLayout {
                     clicked => { root.restart(); }
                 }
             }
+            }
+        }
         }
     }
 
@@ -3156,6 +3633,7 @@ export component GameActivitySettings inherits VerticalLayout {
     spacing: 16px;
     SettingsTitle { text: I18n.t("Game activity", "Игровая активность"); }
     SettingsSwitch {
+        search-key: "game.share-game";
         text: I18n.t("Share the game you play", "Показывать текущую игру");
         description: I18n.t("Yapfast looks for games among the programs running, and takes the Rich Presence games send. Your Discord account keeps this setting, so it's the same in Discord's apps.", "Yapfast определяет запущенные игры и принимает Rich Presence. Настройка синхронизируется с аккаунтом Discord.");
         checked: root.shown;
@@ -3237,8 +3715,17 @@ export component GameActivitySettings inherits VerticalLayout {
         }
     }
 
-    SettingsHeading { text: I18n.t("ACTIVITY PRIORITY", "ПРИОРИТЕТ АКТИВНОСТИ"); }
-    Label { text: I18n.t("Drag with the grip handle or use the move buttons to order which running game, media session, or custom activity shows first.", "Перетащите или используйте кнопки вверх/вниз, чтобы задать порядок отображения игр, медиа и своей активности."); }
+    SettingsAnchor {
+        key: "game.priority";
+        alt-key-1: !root.custom-activity-plugin ? "game.custom-activity" : "";
+        alt-key-2: !root.custom-activity-plugin ? "game.enable-custom" : "";
+        alt-key-3: !root.custom-activity-plugin ? "game.show-elapsed" : "";
+        VerticalLayout {
+            spacing: 8px;
+            SettingsHeading { text: I18n.t("ACTIVITY PRIORITY", "ПРИОРИТЕТ АКТИВНОСТИ"); }
+            Label { text: I18n.t("Drag with the grip handle or use the move buttons to order which running game, media session, or custom activity shows first.", "Перетащите или используйте кнопки вверх/вниз, чтобы задать порядок отображения игр, медиа и своей активности."); }
+        }
+    }
     if root.detected-apps.length == 0: Rectangle {
         background: Theme.raised;
         border-radius: min(6px, ThemeStyle.card-radius);
@@ -3423,11 +3910,14 @@ export component GameActivitySettings inherits VerticalLayout {
         }
     }
 
-    if root.custom-activity-plugin: VerticalLayout {
+    if root.custom-activity-plugin: SettingsAnchor {
+        key: "game.custom-activity";
+        VerticalLayout {
         spacing: 12px;
         Rectangle { height: 1px; background: Theme.line; }
         SettingsHeading { text: I18n.t("CUSTOM ACTIVITY", "СВОЯ АКТИВНОСТЬ"); }
         SettingsSwitch {
+            search-key: "game.enable-custom";
             text: I18n.t("Enable custom activity", "Включить свою активность");
             description: I18n.t("Include this custom Rich Presence in Activity Priority and send it to Discord when active.", "Добавляет пользовательский Rich Presence в список приоритета и отправляет его в Discord.");
             checked <=> root.custom-activity-enabled;
@@ -3477,6 +3967,7 @@ export component GameActivitySettings inherits VerticalLayout {
             text <=> root.custom-activity-stream-url; label: I18n.t("Stream URL", "Ссылка на стрим"); placeholder: "https://twitch.tv/channel";
         }
         SettingsSwitch {
+            search-key: "game.show-elapsed";
             text: I18n.t("Show elapsed time", "Показывать прошедшее время");
             description: I18n.t("Counts elapsed time from when this custom activity is activated.", "Отсчитывает время с момента включения этой активности.");
             checked <=> root.custom-activity-elapsed;
@@ -3517,6 +4008,7 @@ export component GameActivitySettings inherits VerticalLayout {
             }
             Rectangle { horizontal-stretch: 1; }
         }
+        }
     }
 }
 
@@ -3547,33 +4039,42 @@ export component DiscordSettings inherits VerticalLayout {
     callback show-idle-toggled(bool);
     spacing: 16px;
     SettingsTitle { text: "Discord"; }
-    if root.matrix-build: HorizontalLayout {
-        spacing: 12px;
-        Label { text: I18n.t("Unlinking signs Yapfast out of Discord on this computer.", "Отвязка выполнит выход из аккаунта Discord на этом компьютере."); vertical-alignment: center; horizontal-stretch: 1; }
-        ActionButton {
-            text: I18n.t("Unlink Discord", "Отвязать Discord"); icon: @image-url("icons/log-out.svg"); danger: true;
-            clicked => { root.unlink-discord(); }
+    if root.matrix-build: SettingsAnchor {
+        key: "discord.unlink";
+        HorizontalLayout {
+            spacing: 12px;
+            Label { text: I18n.t("Unlinking signs Yapfast out of Discord on this computer.", "Отвязка выполнит выход из аккаунта Discord на этом компьютере."); vertical-alignment: center; horizontal-stretch: 1; }
+            ActionButton {
+                text: I18n.t("Unlink Discord", "Отвязать Discord"); icon: @image-url("icons/log-out.svg"); danger: true;
+                clicked => { root.unlink-discord(); }
+            }
         }
     }
     SettingsSwitch {
+        search-key: "discord.sync-reads";
+        alt-search-key: !root.matrix-build ? "discord.unlink" : "";
         text: I18n.t("Mark messages read on Discord", "Отмечать прочитанным в Discord");
         description: I18n.t("Channels you read in Yapfast show as read in the Discord apps too.", "Каналы, прочитанные в Yapfast, будут отмечаться прочитанными во всех клиентах Discord.");
         checked: root.sync-discord-reads;
         toggled(sync) => { root.sync-discord-reads-toggled(sync); }
     }
     SettingsSwitch {
+        search-key: "discord.show-idle";
         text: I18n.t("Show me as idle when I'm away", "Ставить статус «Не активен» при бездействии");
         description: I18n.t("After 10 minutes without using Yapfast, as in Discord. Either way, your phone gets notifications while you're away.", "Через 10 минут бездействия, как в официальном Discord.");
         checked: root.show-idle;
         toggled(shown) => { root.show-idle-toggled(shown); }
     }
     SettingsSwitch {
+        search-key: "discord.hide-blocked";
+        alt-search-key: root.blocked.length == 0 ? "discord.blocked-accounts" : "";
         text: I18n.t("Hide messages from people you blocked", "Скрывать сообщения заблокированных пользователей");
         description: I18n.t("Leaves them out entirely, rather than showing a line you can open.", "Полностью убирает их вместо свёрнутой строки.");
         checked: root.hide-blocked;
         toggled(hide) => { root.hide-blocked-toggled(hide); }
     }
     SettingsSwitch {
+        search-key: "discord.hide-voice-activity";
         text: I18n.t("Hide server voice activity", "Скрывать голосовую активность на серверах");
         description: I18n.t("Hides which server voice channel friends are in from the DM list and Friends screen.", "Скрывает в списке ЛС и на экране друзей, в каком голосовом канале сервера находится пользователь.");
         checked: root.hide-voice-activity;
@@ -3581,19 +4082,23 @@ export component DiscordSettings inherits VerticalLayout {
     }
     SettingsHeading { text: I18n.t("STREAMER MODE", "РЕЖИМ СТРИМЕРА"); }
     SettingsSwitch {
+        search-key: "discord.streamer-mode";
         text: I18n.t("Enable Streamer Mode", "Включить режим стримера");
         description: I18n.t("Hides email, phone, username, and invite links, and suppresses desktop notifications and alert sounds.", "Скрывает почту, телефон, логин и ссылки-приглашения, а также отключает всплывающие уведомления и звуки.");
         checked: root.streamer-mode;
         toggled(on) => { root.streamer-mode-toggled(on); }
     }
     SettingsSwitch {
+        search-key: "discord.streamer-auto-obs";
         text: I18n.t("Automatically enable when OBS or screen share is active", "Автоматически включать при запуске OBS или демки");
         description: I18n.t("Detects OBS Studio, Streamlabs, XSplit, or active Go Live screen sharing and enables Streamer Mode automatically.", "Определяет запуск OBS Studio, Streamlabs, XSplit или включённую демку и автоматически активирует режим стримера.");
         checked: root.streamer-mode-auto-obs;
         toggled(on) => { root.streamer-mode-auto-obs-toggled(on); }
     }
     // As Discord's Ignore & Block lists them, only while there are any.
-    if root.blocked.length > 0: VerticalLayout {
+    if root.blocked.length > 0: SettingsAnchor {
+        key: "discord.blocked-accounts";
+        VerticalLayout {
         spacing: 8px;
         HorizontalLayout {
             spacing: 12px; padding-top: 8px;
@@ -3638,6 +4143,7 @@ export component DiscordSettings inherits VerticalLayout {
                 clicked => { root.blocked-shown += 5; }
             }
         }
+        }
     }
 }
 
@@ -3677,6 +4183,15 @@ export component PluginsSettings inherits VerticalLayout {
     callback extended-volume-plugin-toggled(bool);
     in property <bool> fake-deafen-plugin;
     callback fake-deafen-plugin-toggled(bool);
+    in property <bool> instant-replay-plugin;
+    callback instant-replay-plugin-toggled(bool);
+    in property <bool> translator-plugin;
+    callback translator-plugin-toggled(bool);
+    in property <[string]> translate-languages;
+    in-out property <int> translate-language-index: 0;
+    callback translate-language-chosen(int);
+    in property <bool> chat-export-plugin;
+    callback chat-export-plugin-toggled(bool);
     in property <bool> gpu-running: true;
     callback open-advanced;
     callback preferences-changed;
@@ -3686,30 +4201,32 @@ export component PluginsSettings inherits VerticalLayout {
     SettingsTitle { text: I18n.t("Plugins", "Плагины"); }
 
     // 1. Better Animations (aligned flush with sibling SettingsSwitch rows; chevron inline beside title)
-    Rectangle {
-        height: anim-col.preferred-height;
-        anim-col := VerticalLayout {
-            spacing: 4px;
-            anim-row := HorizontalLayout {
-                spacing: 12px;
-                if !ClientStyle.enabled: Middle {
-                    Rectangle {
-                        width: 40px; height: 22px;
-                        SettingsToggle { checked: Looks.better-animations; enabled: true; hovered: anim-toggle-left.has-hover; focused: anim-focus.has-focus; }
-                        anim-toggle-left := TouchArea {
-                            mouse-cursor: MouseCursor.pointer;
-                            clicked => { Looks.better-animations = !Looks.better-animations; root.preferences-changed(); }
+    SettingsAnchor {
+        key: "plugins.better-animations";
+        Rectangle {
+            height: anim-col.preferred-height;
+            anim-col := VerticalLayout {
+                spacing: 4px;
+                anim-row := HorizontalLayout {
+                    spacing: 12px;
+                    if !ClientStyle.enabled: Middle {
+                        Rectangle {
+                            width: 40px; height: 22px;
+                            SettingsToggle { checked: Looks.better-animations; enabled: true; hovered: anim-toggle-left.has-hover; focused: anim-focus.has-focus; }
+                            anim-toggle-left := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { Looks.better-animations = !Looks.better-animations; root.preferences-changed(); }
+                            }
                         }
                     }
-                }
-                HorizontalLayout {
-                    spacing: 4px; alignment: start; horizontal-stretch: 1;
-                    Rectangle {
-                        width: anim-title.preferred-width; height: max(24px, anim-title.preferred-height);
-                        anim-title := Text {
-                            text: I18n.t("Better Animations", "Расширенные анимации"); color: Theme.text; font-size: 15px;
-                            vertical-alignment: center;
-                        }
+                    HorizontalLayout {
+                        spacing: 4px; alignment: start; horizontal-stretch: 1;
+                        Rectangle {
+                            width: anim-title.preferred-width; height: max(24px, anim-title.preferred-height);
+                            anim-title := Text {
+                                text: "Better Animations"; color: Theme.text; font-size: 15px;
+                                vertical-alignment: center;
+                            }
                         anim-title-touch := TouchArea {
                             mouse-cursor: MouseCursor.pointer;
                             clicked => {
@@ -3765,7 +4282,7 @@ export component PluginsSettings inherits VerticalLayout {
         anim-focus := FocusScope {
             x: 0px; y: 0px; width: 0px; height: 0px;
             accessible-role: switch;
-            accessible-label: I18n.t("Better Animations", "Расширенные анимации");
+            accessible-label: "Better Animations";
             accessible-checkable: true;
             accessible-checked: Looks.better-animations;
             accessible-action-default => { Looks.better-animations = !Looks.better-animations; root.preferences-changed(); }
@@ -3773,6 +4290,7 @@ export component PluginsSettings inherits VerticalLayout {
                 if event.text == " " || event.text == "\n" { Looks.better-animations = !Looks.better-animations; root.preferences-changed(); return accept; }
                 return reject;
             }
+        }
         }
     }
     if Looks.better-animations && AnimConfig.settings-expanded: VerticalLayout {
@@ -4243,6 +4761,7 @@ export component PluginsSettings inherits VerticalLayout {
             }
         }
         SettingsSwitch {
+            search-key: "plugins.high-fps";
             text: I18n.t("High-FPS / Ultra-Smooth Animations", "Высокий FPS / плавные анимации");
             description: I18n.t("Run animated profile effects, GIFs, emoji and motion timers at 60–100 FPS (off by default to save CPU and GPU).", "Таймеры эффектов профиля, GIF и эмодзи на 60–100 FPS (по умолчанию выключено для экономии CPU/GPU).");
             checked <=> AnimConfig.high-fps;
@@ -4278,37 +4797,40 @@ export component PluginsSettings inherits VerticalLayout {
 
     // 2. Read All Notifications Button
     SettingsSwitch {
-        text: I18n.t("Read All Notifications Button", "Кнопка «Прочитать все уведомления»");
+        search-key: "plugins.read-all-notifications";
+        text: "Read All Notifications Button";
         description: I18n.t("Show a compact read all button in the server rail to quickly clear all server notifications.", "Добавляет компактную кнопку «прочитано» в панель серверов для быстрого сброса уведомлений.");
         checked <=> root.read-all-notifications-button;
         toggled => { root.preferences-changed(); }
     }
 
     // 3. Role Colours Everywhere (master switch + collapsible granular per-surface toggles)
-    Rectangle {
-        height: role-colors-col.preferred-height;
-        role-colors-col := VerticalLayout {
-            spacing: 4px;
-            role-colors-row := HorizontalLayout {
-                spacing: 12px;
-                if !ClientStyle.enabled: Middle {
-                    Rectangle {
-                        width: 40px; height: 22px;
-                        SettingsToggle { checked: root.role-colors-everywhere; enabled: true; hovered: rc-toggle-left.has-hover; focused: rc-focus.has-focus; }
-                        rc-toggle-left := TouchArea {
-                            mouse-cursor: MouseCursor.pointer;
-                            clicked => { root.role-colors-everywhere-toggled(!root.role-colors-everywhere); }
+    SettingsAnchor {
+        key: "plugins.role-colors";
+        Rectangle {
+            height: role-colors-col.preferred-height;
+            role-colors-col := VerticalLayout {
+                spacing: 4px;
+                role-colors-row := HorizontalLayout {
+                    spacing: 12px;
+                    if !ClientStyle.enabled: Middle {
+                        Rectangle {
+                            width: 40px; height: 22px;
+                            SettingsToggle { checked: root.role-colors-everywhere; enabled: true; hovered: rc-toggle-left.has-hover; focused: rc-focus.has-focus; }
+                            rc-toggle-left := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.role-colors-everywhere-toggled(!root.role-colors-everywhere); }
+                            }
                         }
                     }
-                }
-                HorizontalLayout {
-                    spacing: 4px; alignment: start; horizontal-stretch: 1;
-                    Rectangle {
-                        width: rc-title.preferred-width; height: max(24px, rc-title.preferred-height);
-                        rc-title := Text {
-                            text: I18n.t("Role colours everywhere", "Цвета ролей во всём интерфейсе"); color: Theme.text; font-size: 15px;
-                            vertical-alignment: center;
-                        }
+                    HorizontalLayout {
+                        spacing: 4px; alignment: start; horizontal-stretch: 1;
+                        Rectangle {
+                            width: rc-title.preferred-width; height: max(24px, rc-title.preferred-height);
+                            rc-title := Text {
+                                text: "Role colours everywhere"; color: Theme.text; font-size: 15px;
+                                vertical-alignment: center;
+                            }
                         rc-title-touch := TouchArea {
                             mouse-cursor: MouseCursor.pointer;
                             clicked => { root.role-colors-everywhere-toggled(!root.role-colors-everywhere); }
@@ -4361,7 +4883,7 @@ export component PluginsSettings inherits VerticalLayout {
         rc-focus := FocusScope {
             x: 0px; y: 0px; width: 0px; height: 0px;
             accessible-role: switch;
-            accessible-label: I18n.t("Role colours everywhere", "Цвета ролей во всём интерфейсе");
+            accessible-label: "Role colours everywhere";
             accessible-checkable: true;
             accessible-checked: root.role-colors-everywhere;
             accessible-action-default => { root.role-colors-everywhere-toggled(!root.role-colors-everywhere); }
@@ -4369,6 +4891,7 @@ export component PluginsSettings inherits VerticalLayout {
                 if event.text == " " || event.text == "\n" { root.role-colors-everywhere-toggled(!root.role-colors-everywhere); return accept; }
                 return reject;
             }
+        }
         }
     }
     if root.role-colors-everywhere && RoleColorConfig.settings-expanded: VerticalLayout {
@@ -4419,84 +4942,98 @@ export component PluginsSettings inherits VerticalLayout {
             }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-messages";
             text: I18n.t("Messages & system notices", "Сообщения и системные уведомления");
             description: I18n.t("Author names in channels and threads, system notices, slash command authors, and edit history.", "Имена авторов в каналах и ветках, системные уведомления, авторы slash-команд и история правок.");
             checked <=> RoleColorConfig.messages;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-replies";
             text: I18n.t("Reply previews", "Превью ответов (реплаи)");
             description: I18n.t("Author names in quoted reply headers above messages.", "Имена авторов в заголовках ответов над сообщениями.");
             checked <=> RoleColorConfig.replies;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-mentions";
             text: I18n.t("Mentions, topics & guidelines", "Упоминания, темы и правила каналов");
             description: I18n.t("Role and user mentions inside message text, search/pin previews, channel topics, forum guidelines, and composer highlights.", "Цвет упоминаний в тексте сообщений, поиске, закреплённых, темах и правилах каналов, а также подсветка @ в поле ввода.");
             checked <=> RoleColorConfig.mentions;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-autocomplete";
             text: I18n.t("Composer @ autocomplete", "Подсказки @ в поле ввода");
             description: I18n.t("Member names in the @ mention autocomplete popup above the composer.", "Имена участников в выпадающем списке автодополнения @.");
             checked <=> RoleColorConfig.mention-suggestions;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-members";
             text: I18n.t("Member list & role members", "Список участников и участники ролей");
             description: I18n.t("Server member sidebar, role card member list, and Server Settings → Members.", "Правая панель участников, список участников в карточке роли и Настройки сервера → Участники.");
             checked <=> RoleColorConfig.member-list;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-activity";
             text: I18n.t("Activity cards", "Карточки активности");
             description: I18n.t("Member names in the server Activity panel.", "Имена участников в панели активности сервера.");
             checked <=> RoleColorConfig.activity-panel;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-voice-sidebar";
             text: I18n.t("Voice channels in sidebar", "Участники в голосовых каналах (сайдбар)");
             description: I18n.t("Member names listed under voice channels in the channel sidebar.", "Имена участников, отображаемых под голосовыми каналами в левом списке.");
             checked <=> RoleColorConfig.voice-sidebar;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-voice-call";
             text: I18n.t("Active voice call", "Активный голосовой звонок");
             description: I18n.t("Participant names under your active voice channel in the sidebar and call banner.", "Имена участников в текущем голосовом канале в сайдбаре и баннере звонка.");
             checked <=> RoleColorConfig.voice-call;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-voice-stage";
             text: I18n.t("Voice stage & stream tiles", "Сцена звонка и плитки стримов");
             description: I18n.t("Participant names on voice stage tiles and Go Live stream badges.", "Имена участников на плитках сцены звонка и плашках Go Live стримов.");
             checked <=> RoleColorConfig.voice-stage;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-profiles";
             text: I18n.t("Profile cards & popouts", "Карточки и окна профилей");
             description: I18n.t("Member names inside profile popouts and full profile dialogs opened in a server.", "Имена участников в всплывающих и полных карточках профиля на сервере.");
             checked <=> RoleColorConfig.profiles;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-search-pins";
             text: I18n.t("Search, pins & channel peek", "Поиск, закреплённые и предпросмотр канала");
             description: I18n.t("Author names in search results, search filter suggestions, pinned messages, thread starters, and channel hover peek.", "Имена авторов в результатах поиска, подсказках фильтров, закреплённых, стартовых сообщениях веток и предпросмотре канала.");
             checked <=> RoleColorConfig.search-pins-peek;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-threads-forums";
             text: I18n.t("Threads & forum posts", "Ветки и публикации форумов");
             description: I18n.t("Author names in the Threads browser and Forum post cards.", "Имена авторов в списке веток и карточках публикаций форумов.");
             checked <=> RoleColorConfig.threads-forums;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-typing";
             text: I18n.t("Typing indicator", "Индикатор набора текста");
             description: I18n.t("Names of server members currently typing above the composer.", "Имена участников сервера в строке «печатает...» над полем ввода.");
             checked <=> RoleColorConfig.typing;
             toggled => { root.role-colors-changed(); }
         }
         SettingsSwitch {
+            search-key: "plugins.role-colors-gradients";
             text: I18n.t("Role colour gradients", "Градиенты ролей");
             description: I18n.t("Multi-stop enhanced role gradients in messages, replies, and the member list. Off falls back to the role's primary solid colour.", "Многоцветные градиенты ролей в сообщениях, ответах и списке участников. При выключении используется основной сплошной цвет роли.");
             checked <=> RoleColorConfig.gradients;
@@ -4506,7 +5043,8 @@ export component PluginsSettings inherits VerticalLayout {
 
     // 4. Message Logger
     SettingsSwitch {
-        text: I18n.t("Message logger", "Журнал сообщений");
+        search-key: "plugins.message-logger";
+        text: "Message logger";
         description: I18n.t("Retain deleted messages in subtle red and keep up to five previous versions of edited messages in memory. No message contents are ever written to disk.", "Сохраняет удалённые сообщения (с красной подсветкой) и до пяти версий отредактированных сообщений только в памяти.");
         checked: root.message-logger;
         toggled(on) => { root.message-logger-toggled(on); }
@@ -4540,7 +5078,8 @@ export component PluginsSettings inherits VerticalLayout {
 
     // 5. Show Hidden Channels
     SettingsSwitch {
-        text: I18n.t("Show Hidden Channels", "Показывать скрытые каналы");
+        search-key: "plugins.show-hidden-channels";
+        text: "Show Hidden Channels";
         description: I18n.t("Show channels you do not have permission to view as locked channels.", "Показывать скрытые каналы без доступа как заблокированные.");
         checked: root.show-hidden-channels;
         toggled(shown) => { root.show-hidden-channels-toggled(shown); }
@@ -4548,7 +5087,8 @@ export component PluginsSettings inherits VerticalLayout {
 
     // 6. Don't Show When You're Typing
     SettingsSwitch {
-        text: I18n.t("Don't Show When You're Typing", "Скрывать индикатор набора текста");
+        search-key: "plugins.dont-show-typing";
+        text: "Don't Show When You're Typing";
         description: I18n.t("Prevent Discord from showing \"typing...\" to others while you write. Others still show here when they type.", "Не отправлять Discord индикатор «печатает...» при наборе сообщения.");
         checked <=> root.dont-show-typing;
         toggled => { root.preferences-changed(); }
@@ -4556,7 +5096,8 @@ export component PluginsSettings inherits VerticalLayout {
 
     // 7. Custom Activity
     SettingsSwitch {
-        text: I18n.t("Custom Activity", "Своя активность");
+        search-key: "plugins.custom-activity";
+        text: "Custom Activity";
         description: I18n.t("Build a custom Rich Presence activity (Playing, Listening, Watching, Competing, or Streaming) and order its priority in Game activity.", "Создаёт пользовательский Rich Presence («Играет», «Слушает», «Смотрит», «Соревнуется», «Стримит») и управляет его приоритетом.");
         checked: root.custom-activity-plugin;
         controlled: true;
@@ -4565,7 +5106,8 @@ export component PluginsSettings inherits VerticalLayout {
 
     // 8. Server Member Count
     SettingsSwitch {
-        text: I18n.t("Server Member Count", "Число участников сервера");
+        search-key: "plugins.member-count";
+        text: "Server Member Count";
         description: I18n.t("Shows the online and total member counts cleanly at the top of the server member list.", "Показывает количество участников в сети и всего участников вверху списка участников сервера.");
         checked: root.member-count-plugin;
         controlled: true;
@@ -4574,23 +5116,76 @@ export component PluginsSettings inherits VerticalLayout {
 
     // 9. Extended Volume
     SettingsSwitch {
-        text: I18n.t("Extended Volume", "Расширенная регулировка громкости");
+        search-key: "plugins.extended-volume";
+        text: "Extended Volume";
         description: I18n.t("Unlock volume boost up to 400% for voice participants and screen-share streams (default limit is 200%).", "Открывает усиление громкости собеседников и трансляций экрана до 400% (по умолчанию лимит 200%).");
         checked: root.extended-volume-plugin;
         controlled: true;
         toggled(on) => { root.extended-volume-plugin-toggled(on); }
     }
 
-    Rectangle { height: 1px; background: Theme.line; }
-    SettingsHeading { text: I18n.t("Experimental", "Экспериментальные"); }
-
-    // 10. Fake Deafen (Experimental)
+    // 10. Fake Deafen
     SettingsSwitch {
-        text: I18n.t("Fake Deafen", "Ложное заглушение");
-        description: I18n.t("Experimental. Adds a Fake Deafen toggle to Discord call controls that shows you as deafened to everyone while keeping your audio and microphone active.", "Экспериментальный плагин. Добавляет кнопку ложного заглушения в звонках: остальные видят вас с выкл. звуком и микрофоном, но вы слышите и говорите.");
+        search-key: "plugins.fake-deafen";
+        text: "Fake Deafen";
+        description: I18n.t("Adds a Fake Deafen toggle to Discord call controls that shows you as deafened to everyone while keeping your audio and microphone active.", "Добавляет кнопку ложного заглушения в звонках: остальные видят вас с выкл. звуком и микрофоном, но вы слышите и говорите.");
         checked: root.fake-deafen-plugin;
         controlled: true;
         toggled(on) => { root.fake-deafen-plugin-toggled(on); }
+    }
+
+    // 11. Stream Clips
+    SettingsSwitch {
+        search-key: "plugins.stream-clips";
+        text: "Stream Clips";
+        description: I18n.t("Keep a rolling 30-second Instant Replay buffer on active Go Live streams and add Save Clip buttons to stream controls. Turning this off uses zero extra memory.", "Хранит кольцевой 30-секундный буфер Instant Replay для активных трансляций и добавляет кнопки сохранения клипа. В выключенном состоянии не потребляет лишнюю память.");
+        checked: root.instant-replay-plugin;
+        controlled: true;
+        toggled(on) => { root.instant-replay-plugin-toggled(on); }
+    }
+
+    // 12. Message Translator
+    SettingsSwitch {
+        search-key: "plugins.message-translator";
+        text: "Message Translator";
+        description: I18n.t("Adds 1-click Translate to message context menus and optional per-channel auto-translate.", "Добавляет перевод в один клик в контекстное меню сообщений и опциональный автоперевод каналов.");
+        checked: root.translator-plugin;
+        controlled: true;
+        toggled(on) => { root.translator-plugin-toggled(on); }
+    }
+    if root.translator-plugin: SettingsAnchor {
+        key: "plugins.message-translator-language";
+        VerticalLayout {
+            padding-left: 16px;
+            padding-bottom: 4px;
+            spacing: 8px;
+            SettingsHeading { text: I18n.t("TARGET LANGUAGE", "ЦЕЛЕВОЙ ЯЗЫК"); }
+            Picker {
+                model: root.translate-languages;
+                chosen: root.translate-language-index;
+                accessible-label: I18n.t("Message translation target language", "Целевой язык перевода сообщений");
+                selected => {
+                    root.translate-language-index = self.current-index;
+                    root.translate-language-chosen(self.current-index);
+                }
+            }
+            Label {
+                text: I18n.t(
+                    "Target language for 1-click Translate in the message context menu and optional channel auto-translate.",
+                    "Целевой язык для перевода в один клик из контекстного меню сообщения и автоперевода каналов."
+                );
+            }
+        }
+    }
+
+    // 13. Chat Export
+    SettingsSwitch {
+        search-key: "plugins.chat-export";
+        text: "Chat Export";
+        description: I18n.t("Adds Export Chat (HTML / Markdown) to channel headers, threads, and channel/DM context menus with full dates and complete history.", "Добавляет экспорт чата (HTML / Markdown) в шапку каналов, веток и контекстное меню каналов/ЛС с полными датами и всей историей.");
+        checked: root.chat-export-plugin;
+        controlled: true;
+        toggled(on) => { root.chat-export-plugin-toggled(on); }
     }
 }
 
@@ -4643,6 +5238,7 @@ export component AboutSettings inherits VerticalLayout {
     }
 
     SettingsSwitch {
+        search-key: "about.auto-update";
         text: I18n.t("Automatically check for updates", "Автоматически проверять обновления");
         description: I18n.t("Checks GitHub Releases on startup and every 6 hours in the background. Updates never download or restart Yapfast without your click.", "Проверяет GitHub Releases при запуске и каждые 6 часов в фоне. Установка начинается только по вашему нажатию.");
         checked: root.auto-update;
@@ -4844,7 +5440,9 @@ export component AccessibilitySettings inherits VerticalLayout {
         }
     }
 
-    VerticalLayout {
+    SettingsAnchor {
+        key: "accessibility.font-size";
+        VerticalLayout {
         spacing: 8px;
         HorizontalLayout {
             spacing: 8px;
@@ -4871,11 +5469,14 @@ export component AccessibilitySettings inherits VerticalLayout {
             }
         }
         Label { text: I18n.t("Choose any size from 12 px to 24 px. Small/Default/Large presets in Messages stay in sync.", "Выберите размер от 12 px до 24 px. Пресеты в разделе «Сообщения» синхронизируются автоматически."); font-size: 12px; color: Theme.muted; }
+        }
     }
 
     Rectangle { height: 1px; background: Theme.line; }
 
-    VerticalLayout {
+    SettingsAnchor {
+        key: "accessibility.scroll-speed";
+        VerticalLayout {
         spacing: 8px;
         HorizontalLayout {
             spacing: 8px;
@@ -4894,14 +5495,18 @@ export component AccessibilitySettings inherits VerticalLayout {
             ActionButton { width: 76px; text: I18n.t("Reset", "Сброс"); small: true; ghost: true; enabled: root.scroll-speed != 100; clicked => { root.set-scroll(100); } }
         }
         Label { text: I18n.t("Multiplies mouse wheel scroll speed across chat, channel lists and panels (50%–300%).", "Множитель скорости колёсика мыши в чате, списке каналов и панелях (50%–300%)."); font-size: 12px; color: Theme.muted; }
+        }
     }
 
     Rectangle { height: 1px; background: Theme.line; }
 
-    VerticalLayout {
+    SettingsAnchor {
+        key: "accessibility.reduced-motion";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("REDUCED MOTION", "УМЕНЬШЕНИЕ ДВИЖЕНИЯ"); }
         SettingsSwitch {
+            search-key: "accessibility.sync-reduced-motion";
             text: I18n.t("Sync with computer setting", "Синхронизировать с настройкой системы");
             description: root.os-reduced-motion
                 ? I18n.t("Reduced Motion is on in your system.", "В системе включено уменьшение движения.")
@@ -4910,17 +5515,21 @@ export component AccessibilitySettings inherits VerticalLayout {
             toggled => { root.preferences-changed(); }
         }
         SettingsSwitch {
+            search-key: "accessibility.enable-reduced-motion";
             text: I18n.t("Enable Reduced Motion", "Включить уменьшение движения");
             description: I18n.t("Disables UI transitions, hover motion, smooth caret glide and Better Animations without erasing your saved animation presets.", "Отключает переходы интерфейса, движение при наведении, плавный курсор и расширенные анимации без сброса сохранённых пресетов.");
             checked <=> root.reduced-motion;
             enabled: !root.sync-reduced-motion;
             toggled => { root.preferences-changed(); }
         }
+        }
     }
 
     Rectangle { height: 1px; background: Theme.line; }
 
-    VerticalLayout {
+    SettingsAnchor {
+        key: "accessibility.play-gifs";
+        VerticalLayout {
         spacing: 8px;
         SettingsHeading { text: I18n.t("PLAY GIFS, EMOJI AND STICKERS", "АНИМАЦИЯ GIF, ЭМОДЗИ И СТИКЕРОВ"); }
         Choices {
@@ -4932,6 +5541,7 @@ export component AccessibilitySettings inherits VerticalLayout {
         Label {
             text: I18n.t("While focused plays animations only in the active window. Even without focus also plays them in a visible background window. A minimized or paused window always holds them still.", "Первая настройка воспроизводит анимации только в активном окне. «Даже без фокуса» также воспроизводит их в видимом фоновом окне. В свёрнутом или приостановленном окне анимации всегда останавливаются.");
             font-size: 12px; color: Theme.muted;
+        }
         }
     }
 }

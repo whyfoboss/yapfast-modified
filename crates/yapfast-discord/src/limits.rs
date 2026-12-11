@@ -148,6 +148,33 @@ struct Inner {
     buckets: HashMap<String, Bucket>,
     /// Every route waits until then.
     global_until: Option<Instant>,
+    last_prune: Option<Instant>,
+}
+
+const PRUNE_AFTER: Duration = Duration::from_secs(60);
+const PRUNE_THRESHOLD: usize = 256;
+
+impl Inner {
+    fn prune_expired(&mut self, now: Instant) {
+        let over_threshold =
+            self.buckets.len() >= PRUNE_THRESHOLD || self.buckets_by_route.len() >= PRUNE_THRESHOLD;
+        let due = self.last_prune.is_some_and(|prev| {
+            now.checked_duration_since(prev)
+                .is_some_and(|elapsed| elapsed >= PRUNE_AFTER)
+        });
+        if self.last_prune.is_none() {
+            self.last_prune = Some(now);
+            if !over_threshold {
+                return;
+            }
+        } else if !over_threshold && !due {
+            return;
+        }
+        self.buckets.retain(|_, bucket| bucket.reset > now);
+        self.buckets_by_route
+            .retain(|_, key| self.buckets.contains_key(key));
+        self.last_prune = Some(now);
+    }
 }
 
 struct Bucket {
@@ -198,6 +225,7 @@ impl Limits {
     /// takes one of its bucket's remaining requests.
     fn reserve(&self, route: &str, now: Instant) -> Duration {
         let mut inner = self.lock();
+        inner.prune_expired(now);
         if let Some(until) = inner.global_until {
             if until > now {
                 return until - now;
@@ -256,6 +284,7 @@ impl Limits {
         let reset = header_seconds("x-ratelimit-reset-after");
         let remaining = text("x-ratelimit-remaining").and_then(|value| value.parse().ok());
         let mut inner = self.lock();
+        inner.prune_expired(now);
         let key = match text("x-ratelimit-bucket") {
             Some(name) => format!("{name}{}", major(route)),
             // A route Discord named no bucket for counts on its own.
@@ -614,5 +643,48 @@ mod tests {
         );
         refusals.unauthorized();
         assert_eq!(refusals.check(), Err(Stopped::Unauthorized));
+    }
+
+    #[test]
+    fn prunes_expired_buckets_and_stale_routes() {
+        let limits = Limits::default();
+        let start = Instant::now();
+        limits.update_at(
+            "POST /channels/1/messages",
+            StatusCode::OK,
+            &headers(&[
+                ("x-ratelimit-bucket", "short"),
+                ("x-ratelimit-remaining", "2"),
+                ("x-ratelimit-reset-after", "5"),
+            ]),
+            &Value::Null,
+            start,
+        );
+        limits.update_at(
+            "POST /channels/2/messages",
+            StatusCode::OK,
+            &headers(&[
+                ("x-ratelimit-bucket", "long"),
+                ("x-ratelimit-remaining", "2"),
+                ("x-ratelimit-reset-after", "120"),
+            ]),
+            &Value::Null,
+            start,
+        );
+        let later = start + PRUNE_AFTER + Duration::from_secs(1);
+        assert_eq!(limits.reserve("GET /users/@me", later), Duration::ZERO);
+        let inner = limits.lock();
+        assert!(
+            !inner
+                .buckets_by_route
+                .contains_key("POST /channels/1/messages")
+        );
+        assert!(!inner.buckets.contains_key("short/channels/1"));
+        assert!(
+            inner
+                .buckets_by_route
+                .contains_key("POST /channels/2/messages")
+        );
+        assert!(inner.buckets.contains_key("long/channels/2"));
     }
 }

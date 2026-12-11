@@ -27,7 +27,7 @@ use yapfast_discord::api::FilePart;
 
 use crate::{
     chat::{Video, VideoCommand},
-    stream_worker::{Control, Report, WATCH_HEIGHT, WATCH_WIDTH, Worker},
+    stream_worker::{Control, PLAY_HEIGHT, PLAY_WIDTH, Report, Worker},
     video_player::Ranges,
 };
 
@@ -183,7 +183,9 @@ impl Playback {
                 | Report::ReconnectWatch { .. }
                 | Report::Preview { .. }
                 | Report::Screen { .. }
-                | Report::Watching(_),
+                | Report::Watching(_)
+                | Report::ClipSaved { .. }
+                | Report::ClipFailed { .. },
             )) => {}
         }
         true
@@ -218,8 +220,8 @@ impl Playback {
             }
             // Pictures larger than the frames file holds wouldn't show.
             VideoCommand::Size { width, height } => Control::Size {
-                width: width.min(WATCH_WIDTH),
-                height: height.min(WATCH_HEIGHT),
+                width: width.min(PLAY_WIDTH),
+                height: height.min(PLAY_HEIGHT),
             },
             VideoCommand::Mute(muted) => {
                 self.video.muted = muted;

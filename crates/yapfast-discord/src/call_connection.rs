@@ -28,6 +28,7 @@ use crate::{
     voice::{FRAME, Listener, MOVE_GRACE, Surplus},
     voice_connection::{
         Closed, Connection, Identity, is_transient_udp_error, lock, receive, recv_udp, send_json,
+        send_udp,
     },
 };
 
@@ -104,6 +105,7 @@ pub(crate) enum Order {
 /// first connection succeeded.
 pub(crate) fn start(
     identity: Identity,
+    decode_codecs: Vec<rtp::Codec>,
     listener: Arc<dyn Listener>,
     sending: Arc<Mutex<Option<Sending>>>,
     video: VideoSink,
@@ -126,7 +128,14 @@ pub(crate) fn start(
                 }
             };
             runtime.block_on(run(
-                identity, listener, sending, video, stats, ordered, ready,
+                identity,
+                decode_codecs,
+                listener,
+                sending,
+                video,
+                stats,
+                ordered,
+                ready,
             ));
         })?;
     Ok((orders, connected))
@@ -139,21 +148,59 @@ enum Ended {
     Dropped(anyhow::Error),
 }
 
+/// Runs `future` while continuing to handle call orders so leaves and server
+/// moves immediately interrupt a stuck reconnect or handshake.
+async fn race_orders<T>(
+    future: impl std::future::Future<Output = T>,
+    media: &mut Media,
+    video_ssrc: u32,
+    orders: &mut mpsc::UnboundedReceiver<Order>,
+) -> std::result::Result<T, Ended> {
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            order = orders.recv() => match order {
+                None | Some(Order::Leave) => return Err(Ended::Left),
+                Some(Order::Move(newer, reply)) => return Err(Ended::Moved(newer, reply)),
+                Some(Order::Film(camera)) => {
+                    media.filming = camera.map(|camera| call_video::Sending::new(camera, video_ssrc));
+                }
+                Some(Order::Want(wants)) => media.watching.want(wants),
+                Some(Order::RequestKeyframe(user, ssrc, request)) => {
+                    media.watching.request_keyframe(user, ssrc, request);
+                }
+            },
+            result = &mut future => return Ok(result),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run(
     mut identity: Identity,
+    decode_codecs: Vec<rtp::Codec>,
     listener: Arc<dyn Listener>,
     sending: Arc<Mutex<Option<Sending>>>,
     video: VideoSink,
     stats: Arc<CallStats>,
     mut orders: mpsc::UnboundedReceiver<Order>,
-    ready: oneshot::Sender<Result<()>>,
+    mut ready: oneshot::Sender<Result<()>>,
 ) {
-    let mut connection = match Connection::open(&identity, codecs(), &[]).await {
-        Ok(connection) => {
-            let _ = ready.send(Ok(()));
+    let offered = codecs_for(&decode_codecs);
+    let opened = tokio::select! {
+        _ = ready.closed() => None,
+        opened = Connection::open(&identity, offered.clone(), &[]) => Some(opened),
+    };
+    let mut connection = match opened {
+        None => return,
+        Some(Ok(mut connection)) => {
+            if ready.send(Ok(())).is_err() {
+                let _ = connection.ws.close(None).await;
+                return;
+            }
             connection
         }
-        Err(error) => {
+        Some(Err(error)) => {
             let _ = ready.send(Err(error));
             return;
         }
@@ -188,46 +235,28 @@ async fn run(
                 }
                 Ended::Moved(to, reply) => {
                     let _ = connection.ws.close(None).await;
-                    let opened = {
-                        let opening = async {
-                            let open = || {
-                                tokio::time::timeout(
-                                    super::voice_connection::HANDSHAKE,
-                                    Connection::open(&to, codecs(), &[]),
-                                )
-                            };
-                            if let Ok(Ok(opened)) = open().await {
-                                return Ok(opened);
-                            }
-                            open().await?
+                    let opening = async {
+                        let open = || {
+                            tokio::time::timeout(
+                                super::voice_connection::HANDSHAKE,
+                                Connection::open(&to, offered.clone(), &[]),
+                            )
                         };
-                        tokio::pin!(opening);
-                        loop {
-                            tokio::select! {
-                                order = orders.recv() => match order {
-                                    None | Some(Order::Leave) => return,
-                                    Some(Order::Move(newer, reply)) => {
-                                    break Err(Ended::Moved(newer, reply));
-                                    }
-                                    Some(Order::Film(camera)) => {
-                                        media.filming = camera.map(|camera| call_video::Sending::new(camera, connection.video));
-                                    }
-                                    Some(Order::Want(wants)) => media.watching.want(wants),
-                                    Some(Order::RequestKeyframe(user, ssrc, request)) => {
-                                        media.watching.request_keyframe(user, ssrc, request);
-                                    }
-                                },
-                            result = &mut opening => break Ok(result),
+                        if let Ok(Ok(opened)) = open().await {
+                            return Ok(opened);
+                        }
+                        open().await?
+                    };
+                    let opened =
+                        match race_orders(opening, &mut media, connection.video, &mut orders).await
+                        {
+                            Ok(result) => result,
+                            Err(Ended::Left) => return,
+                            Err(newer) => {
+                                ended = newer;
+                                continue;
                             }
-                        }
-                    };
-                    let opened = match opened {
-                        Ok(result) => result,
-                        Err(newer) => {
-                            ended = newer;
-                            continue;
-                        }
-                    };
+                        };
                     match opened {
                         Ok(moved) => {
                             connection = moved;
@@ -263,22 +292,41 @@ async fn run(
                     );
                     // The first try goes at once, so a blip passes unheard; the
                     // rest wait longer each time, rather than hammering a voice
-                    // server that's struggling.
-                    tokio::time::sleep(RESUME_WAIT * (drops - 1)).await;
-                    if let Err(resume) = connection.resume(&identity).await {
-                        tracing::info!(
-                            error = format!("{resume:#}"),
-                            "couldn't resume the call; connecting again"
-                        );
-                        match Connection::open(&identity, codecs(), &[]).await {
-                            Ok(again) => {
-                                connection = again;
-                                media.reset();
+                    // server that's struggling. Keep listening for Leave/Move so a
+                    // voice server migration never stalls behind a dead-server retry.
+                    let video_ssrc = connection.video;
+                    let wait = RESUME_WAIT * (drops - 1);
+                    let recovered = {
+                        let reconnect = async {
+                            tokio::time::sleep(wait).await;
+                            match connection.resume(&identity).await {
+                                Ok(()) => Ok(None),
+                                Err(resume) => {
+                                    tracing::info!(
+                                        error = format!("{resume:#}"),
+                                        "couldn't resume the call; connecting again"
+                                    );
+                                    Connection::open(&identity, offered.clone(), &[])
+                                        .await
+                                        .map(Some)
+                                }
                             }
-                            Err(again) => {
-                                listener.disconnected(&format!("{error:#}; then {again:#}"));
-                                return;
-                            }
+                        };
+                        race_orders(reconnect, &mut media, video_ssrc, &mut orders).await
+                    };
+                    match recovered {
+                        Ok(Ok(None)) => media.watching.on_resumed(),
+                        Ok(Ok(Some(again))) => {
+                            connection = again;
+                            media.reset();
+                        }
+                        Ok(Err(again)) => {
+                            listener.disconnected(&format!("{error:#}; then {again:#}"));
+                            return;
+                        }
+                        Err(newer) => {
+                            ended = newer;
+                            continue;
                         }
                     }
                 }
@@ -295,18 +343,30 @@ fn closed(error: &anyhow::Error) -> Option<u16> {
         .and_then(|closed| closed.code)
 }
 
-/// What a call offers: Opus, H264 for the camera both ways, and VP8 and AV1 to
-/// receive.
+/// What a call offers: Opus, H264 for the camera both ways, and VP8, AV1,
+/// plus optional H265 (when built with an HEVC decoder) to receive.
+fn codecs_for(decode_codecs: &[rtp::Codec]) -> Value {
+    let mut list = vec![
+        json!({"name": "opus", "type": "audio", "priority": 1000, "payload_type": rtp::OPUS}),
+        json!({"name": "H264", "type": "video", "priority": 1000, "payload_type": rtp::H264,
+               "rtx_payload_type": rtp::H264_RTX, "encode": true, "decode": true}),
+        json!({"name": "VP8", "type": "video", "priority": 2000, "payload_type": rtp::VP8,
+               "rtx_payload_type": rtp::VP8_RTX, "encode": false, "decode": true}),
+        json!({"name": "AV1", "type": "video", "priority": 3000, "payload_type": rtp::AV1,
+               "rtx_payload_type": rtp::AV1_RTX, "encode": false, "decode": true}),
+    ];
+    if decode_codecs.contains(&rtp::Codec::H265) {
+        list.push(json!({
+            "name": "H265", "type": "video", "priority": 4000, "payload_type": rtp::H265,
+            "rtx_payload_type": rtp::H265_RTX, "encode": false, "decode": true
+        }));
+    }
+    Value::Array(list)
+}
+
+#[cfg(test)]
 fn codecs() -> Value {
-    json!([
-        {"name": "opus", "type": "audio", "priority": 1000, "payload_type": rtp::OPUS},
-        {"name": "H264", "type": "video", "priority": 1000, "payload_type": rtp::H264,
-         "rtx_payload_type": rtp::H264_RTX, "encode": true, "decode": true},
-        {"name": "VP8", "type": "video", "priority": 2000, "payload_type": rtp::VP8,
-         "rtx_payload_type": rtp::VP8_RTX, "encode": false, "decode": true},
-        {"name": "AV1", "type": "video", "priority": 3000, "payload_type": rtp::AV1,
-         "rtx_payload_type": rtp::AV1_RTX, "encode": false, "decode": true},
-    ])
+    codecs_for(&[rtp::Codec::H264, rtp::Codec::Vp8, rtp::Codec::Av1])
 }
 
 /// The call's audio and video, kept across moves and reconnections.
@@ -397,6 +457,7 @@ impl Media {
         // measures this often.
         let interval = connection.interval.min(PING_EVERY);
         let mut heartbeat = tokio::time::interval_at(Instant::now() + interval, interval);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut ticks = tokio::time::interval(Duration::from_millis(20));
         // Windows wakes timers on its 15.6 ms clock, so a 20 ms tick often
         // comes at 31 ms. Catching up on the ticks missed keeps 50 frames a
@@ -405,7 +466,7 @@ impl Media {
         let mut keepalive = tokio::time::interval(KEEPALIVE);
         let mut twcc_tick = tokio::time::interval(TWCC_INTERVAL);
         twcc_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut datagram = vec![0u8; 2048];
+        let mut datagram = vec![0u8; 4096];
         let result: Result<Ended> = async {
             // A new connection hears about the camera again, and what's
             // wanted of others'.
@@ -482,7 +543,7 @@ impl Media {
                             std::time::Instant::now(),
                         ) {
                             connection.transport.seal(&mut feedback, rtp::RTCP_CLEAR)?;
-                            connection.udp.send(&feedback).await?;
+                            send_udp(&connection.udp, &feedback).await?;
                         }
                     }
                     _ = heartbeat.tick() => {
@@ -492,7 +553,7 @@ impl Media {
                     _ = keepalive.tick() => {
                         let mut packet = [0u8; 8];
                         packet[..4].copy_from_slice(&connection.ssrc.to_be_bytes());
-                        connection.udp.send(&packet).await?;
+                        send_udp(&connection.udp, &packet).await?;
                     }
                     message = receive(&mut connection.ws, &mut connection.seq) => {
                         let handled = connection.handle(message?).await?;
@@ -708,7 +769,7 @@ impl Media {
         self.sequence = self.sequence.wrapping_add(1);
         let clear = rtp::rtp_clear_len(&packet).unwrap_or(packet.len());
         connection.transport.seal(&mut packet, clear)?;
-        connection.udp.send(&packet).await?;
+        send_udp(&connection.udp, &packet).await?;
         Ok(())
     }
 
@@ -761,6 +822,9 @@ impl Media {
         let arrived = Instant::now();
         self.record_transport(&plain, packet.ssrc, arrived.into_std());
         if packet.payload_type != rtp::OPUS {
+            if packet.ssrc == connection.video || packet.ssrc == connection.rtx {
+                return Ok(false);
+            }
             return Ok(self.watching.receive(&packet, connection.codec, arrived));
         }
         // DAVE keys each sender's frames by who they are, which only the
@@ -1307,6 +1371,23 @@ mod tests {
         assert_eq!(find("AV1")["priority"], 3000);
         assert_eq!(find("AV1")["payload_type"], rtp::AV1);
         assert_eq!(find("AV1")["rtx_payload_type"], rtp::AV1_RTX);
+        let with_hevc = codecs_for(&[
+            rtp::Codec::H264,
+            rtp::Codec::Vp8,
+            rtp::Codec::Av1,
+            rtp::Codec::H265,
+        ]);
+        let h265 = with_hevc
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|codec| codec["name"] == "H265")
+            .unwrap();
+        assert_eq!(h265["encode"], false);
+        assert_eq!(h265["decode"], true);
+        assert_eq!(h265["priority"], 4000);
+        assert_eq!(h265["payload_type"], rtp::H265);
+        assert_eq!(h265["rtx_payload_type"], rtp::H265_RTX);
     }
 
     /// Plays `seconds` of someone talking without a pause, their packets
@@ -1433,5 +1514,31 @@ mod tests {
             speaker.waiting.front().map(|(sequence, _)| *sequence),
             Some(10)
         );
+    }
+
+    #[tokio::test]
+    async fn race_orders_interrupts_stalled_reconnect_on_move_and_leave() {
+        let mut media = Media::new(Arc::default(), Arc::default()).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let identity = Identity {
+            endpoint: "voice.example".into(),
+            server_id: "1".into(),
+            user_id: "2".into(),
+            session_id: "s".into(),
+            token: "t".into(),
+            streams: json!([]),
+            user: 2,
+            group: 3,
+        };
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        tx.send(Order::Want(HashMap::from([(9, (100, 1280 * 720))])))
+            .unwrap();
+        tx.send(Order::Move(identity, reply_tx)).unwrap();
+        let outcome = race_orders(std::future::pending::<()>(), &mut media, 42, &mut rx).await;
+        assert!(matches!(outcome, Err(Ended::Moved(id, _)) if id.endpoint == "voice.example"));
+
+        tx.send(Order::Leave).unwrap();
+        let outcome = race_orders(std::future::pending::<()>(), &mut media, 42, &mut rx).await;
+        assert!(matches!(outcome, Err(Ended::Left)));
     }
 }

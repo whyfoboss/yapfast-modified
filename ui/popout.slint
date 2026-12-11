@@ -7,10 +7,12 @@ export struct OverlayPersonRow {
     name: string,
     initial: string,
     tint: color,
-    picture-url: string,
+    picture: image,
     speaking: bool,
     muted: bool,
     deafened: bool,
+    camera: bool,
+    streaming: bool,
 }
 
 /// Standalone resizable window for watching a Go Live stream or own screen
@@ -20,10 +22,21 @@ export component StreamPopoutWindow inherits Window {
     in property <image> frame;
     in property <string> status;
     in property <string> stats;
+    in property <bool> is-sharing: false;
+    in property <bool> can-save-clip: false;
+    in property <string> clip-notice;
+    in property <bool> clip-notice-error: false;
     in-out property <bool> pinned-top: false;
     callback toggle-pinned(bool);
     callback stop-watching;
+    callback save-clip;
     callback closed;
+
+    changed can-save-clip => {
+        if !root.can-save-clip {
+            top-bar.clip-hovered = false;
+        }
+    }
 
     title: root.streamer-name != "" ? (root.streamer-name + " — Yapfast") : "Yapfast Stream";
     preferred-width: 960px;
@@ -64,13 +77,14 @@ export component StreamPopoutWindow inherits Window {
             }
         }
 
-        // Hover top bar with streamer name, Always-on-Top pin, and close/stop.
+        // Hover top bar with streamer name, Instant Replay, Always-on-Top pin, and close/stop.
         top-bar := Rectangle {
+            property <bool> clip-hovered: false;
             y: 0px;
             width: parent.width;
             height: 44px;
             background: @linear-gradient(180deg, #000000cc 0%, #00000000 100%);
-            opacity: touch.has-hover || pin-btn.hovered || close-btn.hovered ? 1.0 : 0.0;
+            opacity: touch.has-hover || (root.can-save-clip && (root.frame.width > 0 || root.is-sharing) && self.clip-hovered) || pin-btn.hovered || stop-btn.hovered || close-btn.hovered ? 1.0 : 0.0;
             visible: self.opacity > 0.01;
             animate opacity { duration: 140ms; easing: ease-out; }
 
@@ -107,6 +121,19 @@ export component StreamPopoutWindow inherits Window {
                         }
                     }
                 }
+                if root.can-save-clip && (root.frame.width > 0 || root.is-sharing): Middle {
+                    IconButton {
+                        icon: @image-url("icons/scissors.svg");
+                        label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)");
+                        tint: #ffffff;
+                        fill: #00000099;
+                        size: 28px;
+                        glyph: 15px;
+                        radius: 14px;
+                        changed hovered => { top-bar.clip-hovered = self.hovered; }
+                        clicked => { root.save-clip(); }
+                    }
+                }
                 Middle {
                     pin-btn := IconButton {
                         icon: root.pinned-top ? @image-url("icons/pin-off.svg") : @image-url("icons/pin.svg");
@@ -123,6 +150,18 @@ export component StreamPopoutWindow inherits Window {
                     }
                 }
                 Middle {
+                    stop-btn := IconButton {
+                        icon: @image-url("icons/screen-share-off.svg");
+                        label: root.is-sharing ? I18n.t("Stop sharing", "Остановить показ") : I18n.t("Stop watching", "Прекратить просмотр");
+                        tint: #ffffff;
+                        fill: Theme.call-danger;
+                        size: 28px;
+                        glyph: 15px;
+                        radius: 14px;
+                        clicked => { root.stop-watching(); }
+                    }
+                }
+                Middle {
                     close-btn := IconButton {
                         icon: @image-url("icons/x.svg");
                         label: I18n.t("Close popout", "Закрыть окно");
@@ -136,75 +175,223 @@ export component StreamPopoutWindow inherits Window {
                 }
             }
         }
+
+        if root.clip-notice != "": Rectangle {
+            x: max(12px, (parent.width - self.width) / 2);
+            y: parent.height - self.height - 14px;
+            width: min(parent.width - 24px, clip-toast-row.preferred-width);
+            height: 34px;
+            border-radius: 17px;
+            background: root.clip-notice-error ? #3a191cee : #111318ee;
+            border-width: 1px;
+            border-color: root.clip-notice-error ? #ed4245aa : #ffffff2e;
+            clip-toast-row := HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: center;
+                Middle {
+                    Image {
+                        width: 14px;
+                        height: 14px;
+                        source: @image-url("icons/scissors.svg");
+                        image-fit: contain;
+                        colorize: root.clip-notice-error ? #ff7a7d : #23a55a;
+                    }
+                }
+                Text {
+                    text: root.clip-notice;
+                    color: #ffffff;
+                    font-size: 13px;
+                    font-weight: 600;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+            }
+        }
     }
 }
 
 /// Lightweight borderless click-through voice overlay (disabled by default).
+///
+/// Normal in-game mode draws ONLY the floating circular avatars and compact
+/// dark translucent pills (no outer rectangle or dashed border). Adjust Position
+/// (`edit-mode`) wraps the rows in a translucent dark rounded box with a dashed
+/// vector border and enables drag-to-reposition.
 export component VoiceOverlayWindow inherits Window {
     in property <[OverlayPersonRow]> people;
+    in property <bool> edit-mode: false;
+    in property <float> overlay-opacity: 0.72;
+    in property <float> overlay-scale: 1.0;
+    in property <string> dash-path;
+    in property <float> dash-w: 280;
+    in property <float> dash-h: 120;
+    callback drag-start();
+    callback drag-move();
+    callback drag-end();
+
+    private property <float> s: max(0.7, min(1.5, root.overlay-scale));
+    private property <int> row-count: max(1, min(10, root.people.length));
 
     title: "Yapfast Voice Overlay";
     no-frame: true;
     always-on-top: true;
     background: transparent;
-    width: 240px;
-    height: max(36px, min(420px, root.people.length * 36px + 12px));
+    width: round(280 * root.s) * 1px;
+    height: max(
+        round(56 * root.s) * 1px,
+        min(
+            round(480 * root.s) * 1px,
+            round((root.row-count * 32 + (root.row-count - 1) * 6 + 24) * root.s) * 1px
+        )
+    );
 
-    VerticalLayout {
-        padding: 6px;
-        spacing: 4px;
-        alignment: start;
-        for person in root.people: Rectangle {
-            height: 32px;
-            border-radius: 8px;
-            background: person.speaking ? #181a20e6 : #111215bf;
-            border-width: 1px;
-            border-color: person.speaking ? #23a55a : #ffffff1a;
-            HorizontalLayout {
-                padding-left: 6px;
-                padding-right: 8px;
-                spacing: 8px;
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 14px * root.s;
+        background: root.edit-mode ? #262a3474 : transparent;
+
+        if root.edit-mode && root.dash-path != "": Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: root.dash-w;
+            viewbox-height: root.dash-h;
+            commands: root.dash-path;
+            stroke: #ffffff88;
+            stroke-width: max(1.2px, 1.5px * root.s);
+        }
+
+        VerticalLayout {
+            width: parent.width;
+            height: parent.height;
+            padding: 12px * root.s;
+            spacing: 6px * root.s;
+            alignment: start;
+            opacity: max(0.25, min(1.0, root.overlay-opacity));
+
+            for person in root.people: HorizontalLayout {
+                height: 32px * root.s;
+                spacing: 8px * root.s;
+                alignment: start;
+
                 Middle {
+                    horizontal-stretch: 0;
                     Rectangle {
-                        width: 24px;
-                        height: 24px;
-                        border-radius: 12px;
-                        border-width: person.speaking ? 2px : 0px;
-                        border-color: #23a55a;
+                        width: 30px * root.s;
+                        height: 30px * root.s;
+                        border-radius: 15px * root.s;
+                        border-width: person.speaking ? max(1.5px, 2px * root.s) : 0px;
+                        border-color: Theme.live;
+                        background: transparent;
                         Avatar {
-                            x: 1px;
-                            y: 1px;
-                            size: 22px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            size: 26px * root.s;
+                            corner: 13px * root.s;
                             initial: person.initial;
                             tint: person.tint;
-                            picture-url: person.picture-url;
+                            picture: person.picture;
                         }
                     }
                 }
-                Text {
-                    text: person.name;
-                    color: person.speaking ? #ffffff : #d0d3d9;
-                    font-size: 13px;
-                    font-weight: person.speaking ? 700 : 500;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 1;
-                }
-                if person.deafened: Middle {
-                    Image {
-                        source: @image-url("icons/headphone-off.svg");
-                        width: 14px;
-                        height: 14px;
-                        colorize: #f23f43;
+
+                Middle {
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        height: 26px * root.s;
+                        width: min(max(44px * root.s, root.width - 62px * root.s), pill-content.preferred-width);
+                        border-radius: self.height / 2;
+                        background: #0e1014e0;
+                        border-width: 1px;
+                        border-color: #ffffff1f;
+                        pill-content := HorizontalLayout {
+                            width: parent.width;
+                            height: parent.height;
+                            padding-left: 10px * root.s;
+                            padding-right: person.streaming ? 5px * root.s : 9px * root.s;
+                            spacing: 5px * root.s;
+                            alignment: start;
+
+                            Text {
+                                text: person.name;
+                                color: person.speaking ? #ffffff : #f2f3f5eb;
+                                font-size: 13px * root.s;
+                                font-weight: person.speaking ? 700 : 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                            }
+                            if person.muted: Middle {
+                                horizontal-stretch: 0;
+                                Image {
+                                    source: @image-url("icons/mic-off.svg");
+                                    width: 13px * root.s;
+                                    height: 13px * root.s;
+                                    image-fit: contain;
+                                    colorize: #ffffffcc;
+                                }
+                            }
+                            if person.deafened: Middle {
+                                horizontal-stretch: 0;
+                                Image {
+                                    source: @image-url("icons/headphone-off.svg");
+                                    width: 13px * root.s;
+                                    height: 13px * root.s;
+                                    image-fit: contain;
+                                    colorize: #ffffffcc;
+                                }
+                            }
+                            if person.camera: Middle {
+                                horizontal-stretch: 0;
+                                Image {
+                                    source: @image-url("icons/video.svg");
+                                    width: 14px * root.s;
+                                    height: 14px * root.s;
+                                    image-fit: contain;
+                                    colorize: #ffffffcc;
+                                }
+                            }
+                            if person.streaming: Middle {
+                                horizontal-stretch: 0;
+                                Rectangle {
+                                    height: 17px * root.s;
+                                    width: live-label.preferred-width + 12px * root.s;
+                                    border-radius: self.height / 2;
+                                    background: Theme.call-danger;
+                                    live-label := Text {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        text: "LIVE";
+                                        color: Theme.on-danger;
+                                        font-size: 10px * root.s;
+                                        font-weight: 800;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                if !person.deafened && person.muted: Middle {
-                    Image {
-                        source: @image-url("icons/mic-off.svg");
-                        width: 14px;
-                        height: 14px;
-                        colorize: #f23f43;
-                    }
+            }
+        }
+
+        if root.edit-mode: TouchArea {
+            width: parent.width;
+            height: parent.height;
+            mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+            pointer-event(event) => {
+                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                    root.drag-start();
+                } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                    root.drag-end();
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.drag-move();
                 }
             }
         }

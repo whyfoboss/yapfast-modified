@@ -218,6 +218,7 @@ impl Application {
         item: String,
         index: usize,
         path: PathBuf,
+        fallback: Option<SaveFallback>,
     ) -> Vec<Effect> {
         if self.state.preview {
             return vec![];
@@ -243,18 +244,47 @@ impl Application {
             .as_ref()
             .filter(|viewer| viewer.item == item)
             .map(|viewer| viewer.room.as_str());
-        let Some((room, message)) = self.state.attachment_message(hint, &item) else {
-            return vec![];
-        };
-        if index >= message.attachments.len() {
-            return vec![];
+        if let Some((room, message)) = self.state.attachment_message(hint, &item)
+            && let Some(attachment) = message.attachments.get(index)
+        {
+            return vec![Effect::Backend(Command::SaveAttachment {
+                room,
+                item,
+                index,
+                path,
+                fallback_url: attachment.url.as_deref().map(str::to_owned),
+            })];
         }
-        vec![Effect::Backend(Command::SaveAttachment {
-            room,
-            item,
-            index,
-            path,
-        })]
+        if let Some(snapshot) = fallback {
+            if snapshot.standalone
+                && let Some(url) = snapshot.url
+            {
+                return vec![Effect::Backend(Command::Discord(
+                    DiscordCommand::SavePicture {
+                        room: snapshot.room,
+                        url,
+                        path,
+                    },
+                ))];
+            }
+            if !snapshot.room.is_empty() {
+                return vec![Effect::Backend(Command::SaveAttachment {
+                    room: snapshot.room,
+                    item,
+                    index,
+                    path,
+                    fallback_url: snapshot.url,
+                })];
+            }
+        }
+        self.state.notice = Some(
+            if crate::clock::language() == crate::clock::Language::Russian {
+                "Вложение больше недоступно для сохранения.".into()
+            } else {
+                "That attachment is no longer available to save.".into()
+            },
+        );
+        vec![]
     }
 
     pub(super) fn copy_attachment(&mut self, item: String, index: usize) -> Vec<Effect> {

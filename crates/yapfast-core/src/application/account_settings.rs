@@ -432,9 +432,9 @@ impl Application {
             }
             return vec![];
         }
-        settings.mfa = None;
+        let mfa = settings.mfa.take();
         let Some(editor) = settings.editor.as_mut() else {
-            return vec![];
+            return mfa.map(|id| self.cancel_mfa_id(id)).unwrap_or_default();
         };
         match result {
             Err(error) => {
@@ -472,7 +472,7 @@ impl Application {
             },
             Ok(AccountOutcome::AccountClosed | AccountOutcome::Refreshed(_)) => {}
         }
-        vec![]
+        mfa.map(|id| self.cancel_mfa_id(id)).unwrap_or_default()
     }
 }
 
@@ -859,5 +859,27 @@ mod tests {
         assert!(app.state.account_settings.totp_uri("alice").is_none());
         app.account_settings_action(Input::Visible(false));
         assert!(app.state.account_settings.editor.is_none());
+    }
+
+    #[test]
+    fn account_edited_error_clears_dangling_mfa_prompt() {
+        let mut app = account();
+        app.account_settings_action(Input::Open(Username));
+        let (req_id, _) = submit(&mut app, ["alice_new", "password", ""]);
+        app.account_mfa_required(req_id, 77, vec![chat::MfaMethod::App]);
+        assert_eq!(app.state.mfa.len(), 1);
+        let effects = app.account_edited(
+            req_id,
+            Err(AccountError {
+                message: "request failed".into(),
+                captcha: false,
+            }),
+        );
+        assert!(app.state.mfa.is_empty());
+        assert!(app.state.account_settings.mfa.is_none());
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Backend(Command::Discord(DiscordCommand::CancelMfa(77)))
+        )));
     }
 }

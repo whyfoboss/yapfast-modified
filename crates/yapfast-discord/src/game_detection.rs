@@ -6,10 +6,14 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    cmp::Reverse,
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -159,6 +163,212 @@ pub fn scan_streaming_software() -> bool {
     running
 }
 
+/// A currently running real game eligible to display the in-game voice overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveOverlayGame {
+    pub pid: u32,
+    pub name: Box<str>,
+    pub exe_path: Option<Box<str>>,
+}
+
+static ACTIVE_DISCORD_DETECTORS: AtomicUsize = AtomicUsize::new(0);
+
+fn discord_detector_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+struct DiscordDetectorGuard;
+
+impl DiscordDetectorGuard {
+    fn enter() -> Self {
+        ACTIVE_DISCORD_DETECTORS.fetch_add(1, Ordering::AcqRel);
+        discord_detector_notify().notify_waiters();
+        Self
+    }
+}
+
+impl Drop for DiscordDetectorGuard {
+    fn drop(&mut self) {
+        ACTIVE_DISCORD_DETECTORS.fetch_sub(1, Ordering::AcqRel);
+        discord_detector_notify().notify_waiters();
+    }
+}
+
+fn overlay_games_channel() -> &'static watch::Sender<Arc<[ActiveOverlayGame]>> {
+    static OVERLAY_GAMES: std::sync::OnceLock<watch::Sender<Arc<[ActiveOverlayGame]>>> =
+        std::sync::OnceLock::new();
+    OVERLAY_GAMES.get_or_init(|| watch::channel(Arc::from([])).0)
+}
+
+fn publish_overlay_games(games: &[ActiveOverlayGame]) {
+    overlay_games_channel().send_if_modified(|prev| {
+        if prev.as_ref() == games {
+            false
+        } else {
+            *prev = Arc::from(games);
+            true
+        }
+    });
+}
+
+/// Subscribes to currently running real games eligible for the in-game voice overlay.
+pub fn subscribe_overlay_games() -> watch::Receiver<Arc<[ActiveOverlayGame]>> {
+    overlay_games_channel().subscribe()
+}
+
+/// Returns the currently running real games eligible for the in-game voice overlay.
+pub fn active_overlay_games() -> Arc<[ActiveOverlayGame]> {
+    overlay_games_channel().borrow().clone()
+}
+
+/// Starts a lightweight local game-detection fallback for the voice overlay.
+///
+/// Sleeps completely idle when `wanted` is `false` or when Discord's main
+/// game detector (`start`) is already active, so there are zero duplicate scans.
+/// Only when `wanted` is `true` and Discord game detection is inactive (for
+/// example when Discord game status sharing is turned off or unlinked) does it
+/// scan locally using the cached game catalog, Steam manifests, and custom games.
+pub fn start_overlay_monitor(mut wanted: watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        let disabled = std::env::var_os("YAPFAST_DISCORD_GAME_DETECTION").is_some_and(|v| v == "0")
+            || crate::client::test_server().is_some();
+        if disabled || !sysinfo::IS_SUPPORTED_SYSTEM {
+            return;
+        }
+        loop {
+            if !*wanted.borrow_and_update() {
+                if ACTIVE_DISCORD_DETECTORS.load(Ordering::Acquire) == 0 {
+                    publish_overlay_games(&[]);
+                }
+                if wanted.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            if ACTIVE_DISCORD_DETECTORS.load(Ordering::Acquire) > 0 {
+                let notified = discord_detector_notify().notified();
+                tokio::pin!(notified);
+                tokio::select! {
+                    changed = wanted.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = &mut notified => {}
+                }
+                continue;
+            }
+            if run_overlay_local(&mut wanted).await.is_err() {
+                return;
+            }
+        }
+    });
+}
+
+async fn run_overlay_local(wanted: &mut watch::Receiver<bool>) -> Result<()> {
+    let custom = std::env::var_os("YAPFAST_DISCORD_GAMES_FILE").map(PathBuf::from);
+    let cache = std::env::var_os("YAPFAST_DISCORD_GAMES_CACHE")
+        .map(PathBuf::from)
+        .or_else(crate::cache::games_file);
+    let path = custom.or(cache);
+    let initial = tokio::task::spawn_blocking(move || {
+        path.as_ref()
+            .and_then(|p| Catalog::read(p).ok())
+            .unwrap_or_default()
+    })
+    .await?;
+    let mut detector = Detector::new(initial, steam::roots());
+    let mut custom_games = custom_games::subscribe();
+    detector.set_executables(&custom_games.borrow_and_update());
+    let mut disabled = custom_games::subscribe_disabled();
+    detector.set_disabled(&disabled.borrow_and_update());
+    let mut ticks = tokio::time::interval(interval());
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut exit_checks = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
+    exit_checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let trigger_debounce = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(trigger_debounce);
+    let mut trigger_pending = false;
+    loop {
+        if !*wanted.borrow() || ACTIVE_DISCORD_DETECTORS.load(Ordering::Acquire) > 0 {
+            if ACTIVE_DISCORD_DETECTORS.load(Ordering::Acquire) == 0 {
+                publish_overlay_games(&[]);
+            }
+            return Ok(());
+        }
+        let detector_started = discord_detector_notify().notified();
+        tokio::pin!(detector_started);
+        tokio::select! {
+            biased;
+            changed = wanted.changed() => {
+                if changed.is_err() {
+                    if ACTIVE_DISCORD_DETECTORS.load(Ordering::Acquire) == 0 {
+                        publish_overlay_games(&[]);
+                    }
+                    return Err(anyhow::anyhow!("overlay monitor channel closed"));
+                }
+                if !*wanted.borrow_and_update() {
+                    if ACTIVE_DISCORD_DETECTORS.load(Ordering::Acquire) == 0 {
+                        publish_overlay_games(&[]);
+                    }
+                    return Ok(());
+                }
+            }
+            () = &mut detector_started => {
+                if ACTIVE_DISCORD_DETECTORS.load(Ordering::Acquire) > 0 {
+                    return Ok(());
+                }
+            }
+            result = custom_games.changed() => {
+                if result.is_err() { return Ok(()); }
+                detector.set_executables(&custom_games.borrow_and_update());
+                ticks.reset_immediately();
+            }
+            result = disabled.changed() => {
+                if result.is_err() { return Ok(()); }
+                detector.set_disabled(&disabled.borrow_and_update());
+                ticks.reset_immediately();
+            }
+            _ = scan_trigger().notified() => {
+                if !trigger_pending {
+                    trigger_debounce
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_millis(150));
+                    trigger_pending = true;
+                }
+            }
+            _ = &mut trigger_debounce, if trigger_pending => {
+                trigger_pending = false;
+                ticks.reset_immediately();
+            }
+            _ = exit_checks.tick(), if detector.has_active() => {
+                let scanned = tokio::task::spawn_blocking(move || {
+                    let ended = detector.check_active_exit();
+                    (detector, ended)
+                }).await?;
+                detector = scanned.0;
+                if scanned.1 {
+                    publish_overlay_games(detector.overlay_games());
+                    ticks.reset_immediately();
+                }
+            }
+            _ = ticks.tick() => {
+                trigger_pending = false;
+                let scanned = tokio::task::spawn_blocking(move || {
+                    let _ = detector.scan(crate::service::now_ms());
+                    detector
+                }).await?;
+                detector = scanned;
+                publish_overlay_games(detector.overlay_games());
+            }
+        }
+    }
+}
+
 pub(crate) fn start(api: Arc<Api>) -> watch::Receiver<Option<Arc<Value>>> {
     let (shown, receiver) = watch::channel(None);
     tokio::spawn(async move {
@@ -170,10 +380,12 @@ pub(crate) fn start(api: Arc<Api>) -> watch::Receiver<Option<Arc<Value>>> {
             shown.closed().await;
             return;
         }
+        let _guard = DiscordDetectorGuard::enter();
         if let Err(error) = run(api, custom, &shown, custom_games::subscribe()).await {
             tracing::warn!(%error, "automatic game detection stopped");
         }
         shown.send_replace(None);
+        publish_overlay_games(&[]);
     });
     receiver
 }
@@ -219,6 +431,9 @@ async fn run(
     let mut refresh = Box::pin(catalog::refresh(&api, cache.clone(), cached));
     let mut next_refresh =
         Instant::now() + age.map_or(catalog::MAX_AGE, |age| catalog::MAX_AGE.saturating_sub(age));
+    let trigger_debounce = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(trigger_debounce);
+    let mut trigger_pending = false;
     loop {
         tokio::select! {
             biased;
@@ -247,19 +462,30 @@ async fn run(
                 next_refresh = Instant::now() + if success { catalog::MAX_AGE } else { Duration::from_secs(3600) };
             }
             _ = scan_trigger().notified() => {
+                if !trigger_pending {
+                    trigger_debounce
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_millis(150));
+                    trigger_pending = true;
+                }
+            }
+            _ = &mut trigger_debounce, if trigger_pending => {
+                trigger_pending = false;
                 ticks.reset_immediately();
             }
-            _ = exit_checks.tick(), if detector.selection.active.is_some() => {
+            _ = exit_checks.tick(), if detector.has_active() => {
                 let scanned = tokio::task::spawn_blocking(move || {
                     let ended = detector.check_active_exit();
                     (detector, ended)
                 }).await?;
                 detector = scanned.0;
                 if scanned.1 {
+                    publish_overlay_games(detector.overlay_games());
                     ticks.reset_immediately();
                 }
             }
             _ = ticks.tick() => {
+                trigger_pending = false;
                 if custom.is_none() && !due && Instant::now() >= next_refresh {
                     refresh = Box::pin(catalog::refresh(&api, cache.clone(), cached));
                     due = true;
@@ -269,6 +495,7 @@ async fn run(
                     (detector, activity)
                 }).await?;
                 detector = scanned.0;
+                publish_overlay_games(detector.overlay_games());
                 shown.send_if_modified(|previous| {
                     if *previous == scanned.1 { false } else { *previous = scanned.1; true }
                 });
@@ -287,6 +514,7 @@ struct Known {
     started: u64,
     fingerprint: u64,
     game: Option<Arc<GameInfo>>,
+    exe_path: Option<Box<str>>,
     generation: u64,
 }
 
@@ -358,15 +586,21 @@ impl Selection {
 struct Detector {
     /// How many processes the last scan saw.
     seen: usize,
+    /// Reused across scans so `UpdateKind::OnlyIfNotSet` avoids re-querying
+    /// unchanged process tokens/SIDs on every tick.
+    system: System,
     catalog: Catalog,
     steam: steam::Steam,
     steam_roots: Vec<PathBuf>,
     next_steam: Instant,
     known: HashMap<u32, Known>,
     selection: Selection,
+    overlay_games: Vec<ActiveOverlayGame>,
+    overlay_misses: u8,
     generation: u64,
     executables: Vec<(String, Arc<GameInfo>)>,
     disabled: Vec<String>,
+    builtin_fallbacks: bool,
 }
 
 fn custom_match(
@@ -430,6 +664,388 @@ fn is_wine(process: &sysinfo::Process) -> bool {
             .ends_with(".exe")
 }
 
+fn normalize_blacklist_path(path: &str) -> String {
+    let mut normalized = path.replace('\\', "/").to_lowercase();
+    if normalized.starts_with("//?/unc/") {
+        normalized.replace_range(..8, "//");
+    } else if normalized.starts_with("//?/") {
+        normalized.drain(..4);
+    }
+    normalized
+}
+
+fn path_basename(normalized: &str) -> &str {
+    normalized.rsplit('/').next().unwrap_or(normalized)
+}
+
+fn is_java_runtime(path: &str) -> bool {
+    let file = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    matches!(file.as_str(), "javaw.exe" | "java.exe" | "javaw" | "java")
+}
+
+/// Recognizes Minecraft Java launched via Official Minecraft, Prism, MultiMC,
+/// Modrinth, CurseForge, or TLauncher, as well as Minecraft Bedrock.
+///
+/// Rejects launcher GUIs themselves (such as TLauncher's launcher JVM) and
+/// non-Minecraft Java tools.
+fn minecraft_match(path: &str, args: &[std::ffi::OsString]) -> Option<Arc<GameInfo>> {
+    let file = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    if file == "minecraft.windows.exe" {
+        return Some(Arc::new(GameInfo {
+            id: None,
+            name: "Minecraft".into(),
+        }));
+    }
+    if !is_java_runtime(path) || args.is_empty() {
+        return None;
+    }
+    let mut has_client_entry = false;
+    let mut has_game_dir = false;
+    let mut has_asset_index = false;
+    let mut has_mc_hint = false;
+    let mut is_tlauncher_gui = false;
+
+    for raw in args {
+        let arg = raw.to_string_lossy().to_ascii_lowercase();
+        if arg == "--gamedir" || arg.starts_with("--gamedir=") {
+            has_game_dir = true;
+        }
+        if arg == "--assetindex" || arg.starts_with("--assetindex=") {
+            has_asset_index = true;
+        }
+        if arg.contains("org.tlauncher.tlauncher.rmo.tlauncher") {
+            is_tlauncher_gui = true;
+        }
+        if arg.contains("net.minecraft.client.main.main")
+            || arg.contains("net.minecraft.launchwrapper.launch")
+            || arg.contains("org.prismlauncher.entrypoint")
+            || arg.contains("org.multimc.entrypoint")
+            || arg.contains("net.fabricmc.loader.impl.launch.knot.knotclient")
+            || arg.contains("org.quiltmc.loader.impl.launch.knot.knotclient")
+            || arg.contains("cpw.mods.bootstraplauncher.bootstraplauncher")
+            || arg.contains("cpw.mods.modlauncher.launcher")
+            || arg.contains("net.neoforged.fml.startupclient")
+        {
+            has_client_entry = true;
+        }
+        if arg.contains("lwjgl")
+            || arg.contains("net.minecraft")
+            || arg.contains("com.mojang")
+            || arg.contains("minecraft")
+            || arg.contains("prismlauncher")
+            || arg.contains("multimc")
+            || arg.contains("modrinth")
+            || arg.contains("curseforge")
+        {
+            has_mc_hint = true;
+        }
+    }
+
+    if has_client_entry || (!is_tlauncher_gui && has_game_dir && (has_asset_index || has_mc_hint)) {
+        Some(Arc::new(GameInfo {
+            id: None,
+            name: "Minecraft".into(),
+        }))
+    } else {
+        None
+    }
+}
+
+/// Lightweight fallback for well-known unambiguous game executables when
+/// neither Discord's cached game catalogue nor Steam manifests have loaded yet
+/// (for example on a cold start before catalog sync or non-Steam installs).
+fn known_game_fallback(path: &str) -> Option<Arc<GameInfo>> {
+    let file = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    let name = match file.as_str() {
+        "dota2.exe" => "Dota 2",
+        "cs2.exe" => "Counter-Strike 2",
+        "csgo.exe" => "Counter-Strike: Global Offensive",
+        "subnautica.exe" => "Subnautica",
+        "subnauticazero.exe" => "Subnautica: Below Zero",
+        "robloxplayerbeta.exe" => "Roblox",
+        "fortniteclient-win64-shipping.exe" => "Fortnite",
+        "fnaf9-win64-shipping.exe" => "Five Nights at Freddy's: Security Breach",
+        "valorant-win64-shipping.exe" => "VALORANT",
+        "league of legends.exe" => "League of Legends",
+        "r5apex.exe" | "r5apex_dx12.exe" => "Apex Legends",
+        "overwatch.exe" => "Overwatch 2",
+        "genshinimpact.exe" => "Genshin Impact",
+        "gta5.exe" | "gta5_enhanced.exe" => "Grand Theft Auto V",
+        "cyberpunk2077.exe" => "Cyberpunk 2077",
+        "eldenring.exe" => "Elden Ring",
+        "baldursgate3.exe" | "bg3.exe" | "bg3_dx11.exe" => "Baldur's Gate 3",
+        "rustclient.exe" => "Rust",
+        "deadlock.exe" => "Deadlock",
+        _ => return None,
+    };
+    Some(Arc::new(GameInfo {
+        id: None,
+        name: name.into(),
+    }))
+}
+
+/// Explicit blacklist of non-game applications that must NEVER trigger the
+/// in-game voice overlay (Wallpaper Engine, browsers, OBS/ShareX/capture tools,
+/// Discord/Yapfast/chat apps, Windows system processes, and launcher GUIs).
+///
+/// Game processes launched by launchers (e.g., `javaw.exe` for Minecraft via
+/// Official, Prism, MultiMC, Modrinth, CurseForge, or TLauncher) are NOT blocked.
+pub fn is_overlay_blacklisted(path: Option<&str>, name: &str) -> bool {
+    let lower_name = name.trim().to_ascii_lowercase();
+    if custom_games::activity_key(name) == "wallpaper engine"
+        || lower_name == "wallpaper engine"
+        || crate::activity::browser_media_source(name)
+        || matches!(
+            lower_name.as_str(),
+            "obs"
+                | "obs studio"
+                | "streamlabs"
+                | "streamlabs obs"
+                | "streamlabs desktop"
+                | "xsplit"
+                | "sharex"
+                | "medal"
+                | "overwolf"
+                | "nvidia overlay"
+                | "geforce experience"
+                | "discord"
+                | "discord ptb"
+                | "discord canary"
+                | "yapfast"
+                | "vesktop"
+                | "telegram"
+                | "ayugram"
+                | "viber"
+                | "microsoft teams"
+                | "slack"
+                | "skype"
+                | "windows explorer"
+                | "task manager"
+                | "windows terminal"
+                | "powershell"
+                | "command prompt"
+                | "steam"
+                | "epic games launcher"
+                | "riot client"
+                | "battle.net"
+                | "ea app"
+                | "ubisoft connect"
+                | "gog galaxy"
+                | "minecraft launcher"
+                | "prism launcher"
+                | "multimc"
+                | "modrinth app"
+                | "curseforge"
+                | "tlauncher"
+        )
+    {
+        return true;
+    }
+
+    let Some(raw_path) = path else {
+        return false;
+    };
+    let norm = normalize_blacklist_path(raw_path);
+    let file = path_basename(&norm);
+
+    if ignored(raw_path) || is_streaming_exe(file) {
+        return true;
+    }
+
+    // Wallpaper Engine (any executable or launcher inside its folder, or its known binaries).
+    if norm.contains("/wallpaper_engine/")
+        || norm.starts_with("wallpaper_engine/")
+        || norm.contains("/wallpaper engine/")
+        || norm.starts_with("wallpaper engine/")
+        || matches!(
+            file,
+            "wallpaper32.exe"
+                | "wallpaper64.exe"
+                | "webwallpaper32.exe"
+                | "wallpaperui.exe"
+                | "ui32.exe"
+                | "ui64.exe"
+                | "wallpaper32"
+                | "wallpaper64"
+                | "webwallpaper32"
+                | "wallpaperui"
+        )
+    {
+        return true;
+    }
+
+    // Windows system directory executables (never UWP games in Program Files/WindowsApps).
+    if norm.contains(":/windows/") {
+        return true;
+    }
+
+    // Discord / Yapfast updater helpers.
+    if file == "update.exe" && (norm.contains("/discord") || norm.contains("/yapfast")) {
+        return true;
+    }
+
+    // Browsers, capture utilities, chat clients, Windows system utilities, and launcher GUIs.
+    // Note: `javaw.exe`/`java.exe` are deliberately excluded so Minecraft launched by any
+    // launcher (Official, Prism, MultiMC, Modrinth, CurseForge, TLauncher) works cleanly.
+    matches!(
+        file,
+        // Browsers
+        "chrome.exe"
+            | "chrome"
+            | "chromium.exe"
+            | "chromium"
+            | "msedge.exe"
+            | "msedge"
+            | "msedgewebview2.exe"
+            | "firefox.exe"
+            | "firefox"
+            | "brave.exe"
+            | "brave"
+            | "opera.exe"
+            | "opera_gx.exe"
+            | "opera"
+            | "vivaldi.exe"
+            | "vivaldi"
+            | "waterfox.exe"
+            | "librewolf.exe"
+            | "arc.exe"
+            | "zen.exe"
+            | "yandex.exe"
+            | "browser.exe"
+            | "tor.exe"
+            | "iexplore.exe"
+            | "floorp.exe"
+            | "thorium.exe"
+            | "palemoon.exe"
+            // Capture / screenshot / overlay utilities
+            | "sharex.exe"
+            | "lightshot.exe"
+            | "greenshot.exe"
+            | "snippingtool.exe"
+            | "screenclippinghost.exe"
+            | "nvcontainer.exe"
+            | "nvidia share.exe"
+            | "nvidia overlay.exe"
+            | "geforce experience.exe"
+            | "medal.exe"
+            | "medalencoder.exe"
+            | "overwolf.exe"
+            | "overwolfbrowser.exe"
+            | "fraps.exe"
+            | "bandicam.exe"
+            | "action.exe"
+            | "bandicut.exe"
+            | "flameshot.exe"
+            | "gyazo.exe"
+            | "picpick.exe"
+            // Discord / Yapfast / chat clients
+            | "discord.exe"
+            | "discordptb.exe"
+            | "discordcanary.exe"
+            | "discorddevelopment.exe"
+            | "discord"
+            | "yapfast.exe"
+            | "yapfast"
+            | "vesktop.exe"
+            | "vesktop"
+            | "armcord.exe"
+            | "telegram.exe"
+            | "ayugram.exe"
+            | "viber.exe"
+            | "teams.exe"
+            | "ms-teams.exe"
+            | "slack.exe"
+            | "skype.exe"
+            | "element.exe"
+            | "teamspeak.exe"
+            | "ts3client_win64.exe"
+            | "ts3client_win32.exe"
+            | "mumble.exe"
+            // Windows system & desktop utilities
+            | "explorer.exe"
+            | "dwm.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "svchost.exe"
+            | "sihost.exe"
+            | "taskhostw.exe"
+            | "taskmgr.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "searchui.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+            | "applicationframehost.exe"
+            | "runtimebroker.exe"
+            | "textinputhost.exe"
+            | "ctfmon.exe"
+            | "conhost.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "windowsterminal.exe"
+            | "wt.exe"
+            | "rundll32.exe"
+            | "dllhost.exe"
+            | "msiexec.exe"
+            | "smartscreen.exe"
+            | "lockapp.exe"
+            | "logonui.exe"
+            | "audiodg.exe"
+            | "fontdrvhost.exe"
+            | "spoolsv.exe"
+            | "systemsettings.exe"
+            | "mmc.exe"
+            | "regedit.exe"
+            | "notepad.exe"
+            | "calc.exe"
+            | "calculatorapp.exe"
+            | "mspaint.exe"
+            | "mstsc.exe"
+            | "widgets.exe"
+            | "widgetservice.exe"
+            | "phoneexperiencehost.exe"
+            | "windhawk.exe"
+            | "parsec.exe"
+            | "parsecd.exe"
+            // Standalone launcher GUIs (not the games they launch)
+            | "epicgameslauncher.exe"
+            | "epicwebhelper.exe"
+            | "riotclientservices.exe"
+            | "riotclientux.exe"
+            | "riotclientuxrender.exe"
+            | "battle.net.exe"
+            | "agent.exe"
+            | "eadesktop.exe"
+            | "eabackgroundservice.exe"
+            | "upc.exe"
+            | "ubisoftconnect.exe"
+            | "gog galaxy.exe"
+            | "galaxyclient.exe"
+            | "minecraftlauncher.exe"
+            | "prismlauncher.exe"
+            | "multimc.exe"
+            | "modrinth app.exe"
+            | "curseforge.exe"
+            | "tlauncher.exe"
+    )
+}
+
 fn ignored(path: &str) -> bool {
     let file = path
         .rsplit(['/', '\\'])
@@ -481,16 +1097,34 @@ impl Detector {
         sysinfo::set_open_files_limit(0);
         Self {
             seen: 0,
+            system: System::new(),
             catalog,
             steam: steam::Steam::default(),
             steam_roots,
             next_steam: Instant::now(),
             known: HashMap::new(),
             selection: Selection::default(),
+            overlay_games: Vec::new(),
+            overlay_misses: 0,
             generation: 0,
             executables: Vec::new(),
             disabled: Vec::new(),
+            builtin_fallbacks: true,
         }
+    }
+
+    #[cfg(test)]
+    fn without_builtin_fallbacks(mut self) -> Self {
+        self.builtin_fallbacks = false;
+        self
+    }
+
+    fn has_active(&self) -> bool {
+        self.selection.active.is_some() || !self.overlay_games.is_empty()
+    }
+
+    fn overlay_games(&self) -> &[ActiveOverlayGame] {
+        &self.overlay_games
     }
 
     fn replace_catalog(&mut self, catalog: Catalog) {
@@ -517,6 +1151,8 @@ impl Detector {
             .collect();
         self.generation = self.generation.wrapping_add(1);
         self.selection = Selection::default();
+        self.overlay_games.clear();
+        self.overlay_misses = 0;
     }
 
     fn set_disabled(&mut self, names: &[String]) {
@@ -529,37 +1165,71 @@ impl Detector {
         {
             self.selection.active = None;
         }
+        // NOTE: Disabling a game in Discord Activity rules only hides it from
+        // Discord Rich Presence status; real games remain eligible for the
+        // in-game voice overlay unless rejected by `is_overlay_blacklisted`.
     }
 
-    /// A cheap check of the displayed game between full catalogue scans.
+    /// A cheap check of the displayed game and active overlay games between full catalogue scans.
     fn check_active_exit(&mut self) -> bool {
-        let Some(active) = self.selection.active.as_mut() else {
+        let mut pids: Vec<sysinfo::Pid> = Vec::new();
+        if let Some(active) = self.selection.active.as_ref() {
+            pids.push(sysinfo::Pid::from_u32(active.found.identity.pid));
+        }
+        for game in &self.overlay_games {
+            let pid = sysinfo::Pid::from_u32(game.pid);
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+        if pids.is_empty() {
             return false;
-        };
-        let identity = active.found.identity;
-        let pid = sysinfo::Pid::from_u32(identity.pid);
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[pid]),
+        }
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pids),
             true,
             ProcessRefreshKind::nothing().without_tasks(),
         );
-        if system.process(pid).is_some_and(|process| {
-            let started = process.start_time();
-            started == 0 || identity.started == 0 || started == identity.started
-        }) {
-            active.exit_misses = 0;
-            return false;
+
+        let mut ended = false;
+        if let Some(active) = self.selection.active.as_mut() {
+            let identity = active.found.identity;
+            let pid = sysinfo::Pid::from_u32(identity.pid);
+            if self.system.process(pid).is_some_and(|process| {
+                let started = process.start_time();
+                started == 0 || identity.started == 0 || started == identity.started
+            }) {
+                active.exit_misses = 0;
+            } else {
+                // A process snapshot can miss a live process. Confirm its absence
+                // before clearing the activity and looking for a replacement.
+                active.exit_misses += 1;
+                if active.exit_misses >= 2 {
+                    self.selection.active = None;
+                    ended = true;
+                }
+            }
         }
 
-        // A process snapshot can miss a live process. Confirm its absence
-        // before clearing the activity and looking for a replacement.
-        active.exit_misses += 1;
-        if active.exit_misses < 2 {
-            return false;
+        if !self.overlay_games.is_empty() {
+            let any_alive = self.overlay_games.iter().any(|game| {
+                self.system
+                    .process(sysinfo::Pid::from_u32(game.pid))
+                    .is_some()
+            });
+            if any_alive {
+                self.overlay_misses = 0;
+            } else {
+                self.overlay_misses += 1;
+                if self.overlay_misses >= 2 {
+                    self.overlay_games.clear();
+                    self.overlay_misses = 0;
+                    ended = true;
+                }
+            }
         }
-        self.selection.active = None;
-        true
+
+        ended
     }
 
     fn scan(&mut self, now_ms: u64) -> Option<Arc<Value>> {
@@ -570,10 +1240,7 @@ impl Detector {
             }
             self.next_steam = Instant::now() + STEAM_INTERVAL;
         }
-        // A table of every process for this scan only: what lasts between
-        // scans is what Yapfast learned of each, in `known`.
-        let mut system = System::new();
-        system.refresh_processes_specifics(
+        self.system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
             ProcessRefreshKind::nothing()
@@ -584,7 +1251,8 @@ impl Detector {
                 .with_user(UpdateKind::OnlyIfNotSet),
         );
         // Populates streaming-software detection at zero extra scan cost.
-        let obs_running = system
+        let obs_running = self
+            .system
             .processes()
             .values()
             .any(|proc| is_streaming_exe(&proc.name().to_string_lossy()));
@@ -598,12 +1266,13 @@ impl Detector {
         });
         let me = sysinfo::get_current_pid()
             .ok()
-            .and_then(|pid| system.process(pid))
+            .and_then(|pid| self.system.process(pid))
             .and_then(|p| p.user_id())
             .cloned();
         // Fetch command lines only for new Wine processes or catalogue rules
         // that explicitly require arguments. Never read process environments.
-        let arguments: Vec<_> = system
+        let arguments: Vec<_> = self
+            .system
             .processes()
             .iter()
             .filter_map(|(pid, process)| {
@@ -626,14 +1295,15 @@ impl Detector {
                     return None;
                 }
                 let needs = is_wine(process)
-                    || process
-                        .exe()
-                        .is_some_and(|path| self.catalog.needs_arguments(&path.to_string_lossy()));
+                    || process.exe().is_some_and(|path| {
+                        let text = path.to_string_lossy();
+                        is_java_runtime(&text) || self.catalog.needs_arguments(&text)
+                    });
                 needs.then_some(*pid)
             })
             .collect();
         if !arguments.is_empty() {
-            system.refresh_processes_specifics(
+            self.system.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&arguments),
                 false,
                 ProcessRefreshKind::nothing()
@@ -643,7 +1313,7 @@ impl Detector {
             );
         }
         self.known.retain(|pid, _| {
-            system
+            self.system
                 .process(sysinfo::Pid::from_u32(*pid))
                 .is_some_and(|process| {
                     me.as_ref()
@@ -654,8 +1324,8 @@ impl Detector {
         // The processes new or changed since the last scan, and what each
         // runs: for Wine, the Windows program in its command line.
         let mut due = Vec::new();
-        self.seen = system.processes().len();
-        for (pid, process) in system.processes() {
+        self.seen = self.system.processes().len();
+        for (pid, process) in self.system.processes() {
             if me
                 .as_ref()
                 .zip(process.user_id())
@@ -690,7 +1360,7 @@ impl Detector {
                     .map(|path| (path, *wine || windows))
             }));
         for (pid, started, fingerprint, wine, path) in due {
-            let Some(process) = system.process(pid) else {
+            let Some(process) = self.system.process(pid) else {
                 continue;
             };
             let game = path.as_deref().and_then(|path| {
@@ -705,6 +1375,16 @@ impl Detector {
                             let cwd = process.cwd().filter(|_| wine)?;
                             self.steam.matches(&cwd.to_string_lossy())
                         })
+                        .or_else(|| {
+                            self.builtin_fallbacks
+                                .then(|| minecraft_match(path, process.cmd()))
+                                .flatten()
+                        })
+                        .or_else(|| {
+                            self.builtin_fallbacks
+                                .then(|| known_game_fallback(path))
+                                .flatten()
+                        })
                 })
             });
             if let (Some(exe), Some(matched)) = (path.as_deref(), game.as_ref()) {
@@ -716,9 +1396,43 @@ impl Detector {
                     started,
                     fingerprint,
                     game,
+                    exe_path: path.map(String::into_boxed_str),
                     generation: self.generation,
                 },
             );
+        }
+        let mut overlay_candidates: Vec<(u64, ActiveOverlayGame)> = self
+            .known
+            .iter()
+            .filter_map(|(&pid, known)| {
+                let game = known.game.as_ref()?;
+                if is_overlay_blacklisted(known.exe_path.as_deref(), &game.name) {
+                    return None;
+                }
+                Some((
+                    known.started,
+                    ActiveOverlayGame {
+                        pid,
+                        name: game.name.clone(),
+                        exe_path: known.exe_path.clone(),
+                    },
+                ))
+            })
+            .collect();
+        overlay_candidates.sort_by_key(|(started, game)| (Reverse(*started), game.pid));
+        let next_overlay: Vec<ActiveOverlayGame> = overlay_candidates
+            .into_iter()
+            .map(|(_, game)| game)
+            .collect();
+        if !next_overlay.is_empty() {
+            self.overlay_games = next_overlay;
+            self.overlay_misses = 0;
+        } else if !self.overlay_games.is_empty() {
+            self.overlay_misses += 1;
+            if self.overlay_misses >= 2 {
+                self.overlay_games.clear();
+                self.overlay_misses = 0;
+            }
         }
         self.selection.update(
             self.known.iter().filter_map(|(&pid, known)| {
@@ -877,7 +1591,254 @@ mod tests {
             assert!(ignored(path), "{path}");
         }
         assert!(!ignored("/games/Game/game.exe"));
-        assert!(!ignored("/games/Factorio/bin/x64/factorio"));
+        assert!(
+            !ignored("/games/Factorio/bin/x64/factorio"),
+            "real native game must not be ignored"
+        );
+    }
+
+    #[test]
+    fn overlay_blacklist_rejects_wallpaper_engine_browsers_utilities_and_system_processes() {
+        let blocked = [
+            // Wallpaper Engine binaries & folder
+            (
+                Some(
+                    r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\wallpaper32.exe",
+                ),
+                "Wallpaper Engine",
+            ),
+            (
+                Some(
+                    r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe",
+                ),
+                "Wallpaper Engine",
+            ),
+            (
+                Some(
+                    r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\bin\webwallpaper32.exe",
+                ),
+                "Wallpaper Engine",
+            ),
+            (
+                Some(
+                    r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\bin\ui32.exe",
+                ),
+                "UI",
+            ),
+            (
+                Some(
+                    r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\launcher.exe",
+                ),
+                "Launcher",
+            ),
+            (None, "Wallpaper Engine"),
+            // Browsers
+            (
+                Some(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+                "Firefox",
+            ),
+            (
+                Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                "Google Chrome",
+            ),
+            (
+                Some(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+                "Microsoft Edge",
+            ),
+            // Capture / screen utilities
+            (
+                Some(r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"),
+                "OBS Studio",
+            ),
+            (Some(r"C:\Program Files\ShareX\ShareX.exe"), "ShareX"),
+            // Discord / Yapfast / chat
+            (
+                Some(r"C:\Users\user\AppData\Local\Discord\app-1.0\Discord.exe"),
+                "Discord",
+            ),
+            (Some(r"C:\Dev\yapfast\yapfast.exe"), "Yapfast"),
+            // Windows system processes
+            (Some(r"C:\Windows\explorer.exe"), "Explorer"),
+            (Some(r"C:\Windows\System32\svchost.exe"), "Service Host"),
+            (Some(r"C:\Windows\System32\Taskmgr.exe"), "Task Manager"),
+            (Some(r"C:\Windows\System32\dwm.exe"), "DWM"),
+            // Standalone launcher GUIs (not games)
+            (
+                Some(r"C:\Program Files\PrismLauncher\prismlauncher.exe"),
+                "Prism Launcher",
+            ),
+            (Some(r"C:\Program Files (x86)\Steam\steam.exe"), "Steam"),
+        ];
+        for (path, name) in blocked {
+            assert!(
+                is_overlay_blacklisted(path, name),
+                "expected blacklisted: path={path:?}, name={name}"
+            );
+        }
+
+        let allowed = [
+            (
+                Some(
+                    r"C:\Program Files (x86)\Steam\steamapps\common\dota 2 beta\game\bin\win64\dota2.exe",
+                ),
+                "Dota 2",
+            ),
+            (
+                Some(
+                    r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe",
+                ),
+                "Counter-Strike 2",
+            ),
+            (
+                Some(
+                    r"C:\Program Files\WindowsApps\Microsoft.MinecraftUWP_1.21\Minecraft.Windows.exe",
+                ),
+                "Minecraft",
+            ),
+            (
+                Some(r"C:\Users\whyfo\AppData\Roaming\PrismLauncher\java\bin\javaw.exe"),
+                "Minecraft",
+            ),
+            (
+                Some(r"C:\Users\whyfo\AppData\Roaming\.tlauncher\jvms\jre\bin\javaw.exe"),
+                "Minecraft",
+            ),
+            (
+                Some(r"C:\Games\CustomIndie\my_game.exe"),
+                "Custom Indie Game",
+            ),
+        ];
+        for (path, name) in allowed {
+            assert!(
+                !is_overlay_blacklisted(path, name),
+                "real game must NOT be blacklisted: path={path:?}, name={name}"
+            );
+        }
+    }
+
+    #[test]
+    fn minecraft_java_recognized_across_launchers_and_rejects_non_game_jvms() {
+        let to_args = |items: &[&str]| {
+            items
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+
+        // Official Minecraft Launcher
+        assert_eq!(
+            minecraft_match(
+                r"C:\Program Files (x86)\Minecraft Launcher\runtime\java-runtime-delta\bin\javaw.exe",
+                &to_args(&[
+                    "javaw.exe",
+                    "-Xmx4G",
+                    "net.minecraft.client.main.Main",
+                    "--version",
+                    "1.21.4",
+                    "--gameDir",
+                    r"C:\Users\whyfo\AppData\Roaming\.minecraft",
+                    "--assetIndex",
+                    "19",
+                ]),
+            )
+            .as_deref()
+            .map(|g| g.name.as_ref()),
+            Some("Minecraft")
+        );
+
+        // Prism Launcher
+        assert!(
+            minecraft_match(
+                r"C:\Users\whyfo\AppData\Roaming\PrismLauncher\java\bin\javaw.exe",
+                &to_args(&[
+                    "javaw.exe",
+                    "-cp",
+                    "NewLaunch.jar",
+                    "org.prismlauncher.EntryPoint",
+                ]),
+            )
+            .is_some()
+        );
+
+        // MultiMC
+        assert!(
+            minecraft_match(
+                r"C:\Games\MultiMC\java\bin\javaw.exe",
+                &to_args(&["javaw.exe", "org.multimc.EntryPoint"]),
+            )
+            .is_some()
+        );
+
+        // Modrinth (Fabric)
+        assert!(
+            minecraft_match(
+                r"C:\Users\whyfo\AppData\Roaming\ModrinthApp\meta\java_versions\zulu21\bin\javaw.exe",
+                &to_args(&[
+                    "javaw.exe",
+                    "net.fabricmc.loader.impl.launch.knot.KnotClient",
+                    "--gameDir",
+                    r"C:\Users\whyfo\AppData\Roaming\ModrinthApp\profiles\SMP",
+                ]),
+            )
+            .is_some()
+        );
+
+        // CurseForge (Forge / BootstrapLauncher)
+        assert!(
+            minecraft_match(
+                r"C:\Users\whyfo\curseforge\minecraft\Install\runtime\bin\javaw.exe",
+                &to_args(&[
+                    "javaw.exe",
+                    "cpw.mods.bootstraplauncher.BootstrapLauncher",
+                    "--launchTarget",
+                    "forgeclient",
+                ]),
+            )
+            .is_some()
+        );
+
+        // TLauncher launched game (must match!)
+        assert!(
+            minecraft_match(
+                r"C:\Users\whyfo\AppData\Roaming\.tlauncher\jvms\jre\bin\javaw.exe",
+                &to_args(&[
+                    "javaw.exe",
+                    "net.minecraft.client.main.Main",
+                    "--gameDir",
+                    r"C:\Users\whyfo\AppData\Roaming\.minecraft",
+                    "--assetIndex",
+                    "17",
+                ]),
+            )
+            .is_some()
+        );
+
+        // TLauncher's own launcher GUI JVM (must NOT match as a running game!)
+        assert!(
+            minecraft_match(
+                r"C:\Users\whyfo\AppData\Roaming\.tlauncher\jvms\jre\bin\javaw.exe",
+                &to_args(&["javaw.exe", "org.tlauncher.tlauncher.rmo.TLauncher"]),
+            )
+            .is_none()
+        );
+
+        // Unrelated Java tool (Gradle / IDE) must NOT match
+        assert!(
+            minecraft_match(
+                r"C:\Program Files\Java\jdk-21\bin\java.exe",
+                &to_args(&["java.exe", "-jar", "gradle-wrapper.jar", "build"]),
+            )
+            .is_none()
+        );
+
+        // Bedrock UWP
+        assert!(
+            minecraft_match(
+                r"C:\Program Files\WindowsApps\Microsoft.MinecraftUWP_1.21\Minecraft.Windows.exe",
+                &[],
+            )
+            .is_some()
+        );
     }
 
     #[test]
@@ -950,7 +1911,8 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let mut detector = Detector::new(Catalog::default(), Vec::new());
+        let mut detector =
+            Detector::new(Catalog::default(), Vec::new()).without_builtin_fallbacks();
         assert!(detector.scan(crate::service::now_ms()).is_none());
         // A weekly catalogue update can add argument-dependent rules for a
         // process that was already cached before its game became recognizable.
@@ -958,8 +1920,16 @@ mod tests {
         let shown = detector.scan(crate::service::now_ms()).unwrap();
         assert_eq!(shown["name"], "Native Fixture");
         assert_eq!(shown["application_id"], "42");
+        assert_eq!(detector.overlay_games().len(), 1);
+        assert_eq!(&*detector.overlay_games()[0].name, "Native Fixture");
+        assert_eq!(detector.overlay_games()[0].pid, child.0.id());
+        // Disabling a real game in Discord Activity rules hides it from Discord
+        // Rich Presence status, while keeping it eligible for the in-game voice overlay.
         detector.set_disabled(&["native fixture".into()]);
         assert!(detector.scan(crate::service::now_ms()).is_none());
+        assert_eq!(detector.overlay_games().len(), 1);
+        assert_eq!(&*detector.overlay_games()[0].name, "Native Fixture");
+        assert_eq!(detector.overlay_games()[0].pid, child.0.id());
         detector.set_disabled(&[]);
         assert_eq!(
             detector.scan(crate::service::now_ms()).unwrap()["name"],
@@ -990,8 +1960,103 @@ mod tests {
             detector.check_active_exit(),
             "two checks confirm the game exited"
         );
+        assert!(detector.overlay_games().is_empty());
         assert!(detector.scan(crate::service::now_ms()).is_none());
         assert!(!detector.check_active_exit(), "nothing to check after exit");
+    }
+
+    #[test]
+    fn disabled_discord_activity_rule_keeps_dota2_in_overlay_and_known_fallback_matches() {
+        for (path, expected) in [
+            (
+                r"C:\Program Files (x86)\Steam\steamapps\common\dota 2 beta\game\bin\win64\dota2.exe",
+                Some("Dota 2"),
+            ),
+            (
+                r"D:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe",
+                Some("Counter-Strike 2"),
+            ),
+            (r"C:\Games\Subnautica\Subnautica.exe", Some("Subnautica")),
+            (
+                r"C:\Users\whyfo\AppData\Local\Roblox\Versions\version-abc\RobloxPlayerBeta.exe",
+                Some("Roblox"),
+            ),
+            (
+                r"C:\Program Files\Epic Games\Fortnite\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe",
+                Some("Fortnite"),
+            ),
+            (r"C:\Program Files\Mozilla Firefox\firefox.exe", None),
+            (
+                r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe",
+                None,
+            ),
+            (r"C:\Program Files (x86)\Steam\steam.exe", None),
+        ] {
+            let got = known_game_fallback(path).map(|g| g.name.to_string());
+            assert_eq!(got.as_deref(), expected, "path={path}");
+        }
+
+        // Simulate a running Dota 2 process with "dota 2" disabled in Discord Activity rules:
+        // Discord status (`selection`) must stay None, while `overlay_games` MUST include Dota 2.
+        let mut detector = Detector::new(Catalog::default(), Vec::new());
+        detector.set_disabled(&["dota 2".into(), "dota2.exe".into()]);
+        detector.known.insert(
+            7777,
+            Known {
+                started: 1234,
+                fingerprint: 1,
+                game: known_game_fallback(
+                    r"C:\Program Files (x86)\Steam\steamapps\common\dota 2 beta\game\bin\win64\dota2.exe",
+                ),
+                exe_path: Some(
+                    r"C:\Program Files (x86)\Steam\steamapps\common\dota 2 beta\game\bin\win64\dota2.exe"
+                        .into(),
+                ),
+                generation: detector.generation,
+            },
+        );
+        // Verify overlay candidate filtering directly without killing live process list.
+        let mut overlay_candidates: Vec<ActiveOverlayGame> = detector
+            .known
+            .iter()
+            .filter_map(|(&pid, known)| {
+                let game = known.game.as_ref()?;
+                if is_overlay_blacklisted(known.exe_path.as_deref(), &game.name) {
+                    return None;
+                }
+                Some(ActiveOverlayGame {
+                    pid,
+                    name: game.name.clone(),
+                    exe_path: known.exe_path.clone(),
+                })
+            })
+            .collect();
+        assert_eq!(overlay_candidates.len(), 1);
+        assert_eq!(&*overlay_candidates[0].name, "Dota 2");
+        assert_eq!(overlay_candidates[0].pid, 7777);
+        detector.overlay_games = std::mem::take(&mut overlay_candidates);
+        // Calling `set_disabled` again must NOT evict Dota 2 from `overlay_games`.
+        detector.set_disabled(&["dota 2".into(), "minecraft".into()]);
+        assert_eq!(detector.overlay_games().len(), 1);
+        assert_eq!(&*detector.overlay_games()[0].name, "Dota 2");
+        // Discord status selection still respects `disabled`.
+        let status = detector.selection.update(
+            detector.known.iter().filter_map(|(&pid, known)| {
+                known
+                    .game
+                    .as_ref()
+                    .filter(|game| !custom_games::is_disabled(&detector.disabled, &game.name))
+                    .map(|game| Found {
+                        identity: Identity {
+                            pid,
+                            started: known.started,
+                        },
+                        game: game.clone(),
+                    })
+            }),
+            2_000_000,
+        );
+        assert!(status.is_none());
     }
 
     #[test]

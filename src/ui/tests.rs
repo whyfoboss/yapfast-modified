@@ -4007,6 +4007,7 @@ fn forwarding_and_frequent_reactions_reach_the_window() {
         glyphs(window.get_menu_reactions()),
         ["🍕", "👍", "❤️", "😂"]
     );
+    adapter.borrow_mut().flush_layout();
     assert_eq!(Layout::read(directory.path()).reactions.get("🍕"), Some(&1));
 
     window.invoke_start_forward(message.item.clone());
@@ -13060,7 +13061,7 @@ fn choices_separate_date_and_status_options() {
     window.set_settings_open(true);
     window.set_settings_section(2);
     window.set_date_format(0);
-    let check_segments = |labels: &[&str]| {
+    let check_segments = |labels: &[&str], expected_border: f32, expected_radius: Option<f32>| {
         let mut previous_right = None;
         for label in labels {
             let item =
@@ -13073,7 +13074,15 @@ fn choices_separate_date_and_status_options() {
                 .apply_pin(face.as_pin_ref())
                 .get()
                 .get();
-            assert_eq!(border, 1.0, "{label}");
+            assert_eq!(border, expected_border, "{label}");
+            if let Some(radius) = expected_radius {
+                let actual_radius = BasicBorderRectangle::FIELD_OFFSETS
+                    .border_radius()
+                    .apply_pin(face.as_pin_ref())
+                    .get()
+                    .get();
+                assert_eq!(actual_radius, radius, "{label}");
+            }
             let (text_item, text) = item
                 .visit_descendants(|child| {
                     if let Some(text) = child.clone().downcast::<ComplexText>() {
@@ -13105,18 +13114,31 @@ fn choices_separate_date_and_status_options() {
         theme::style_for(Some(theme_name), &[]).apply(&window);
         theme::find(theme_name).unwrap().theme.apply(&window);
         settle(&window);
-        check_segments(&[
-            "День/Месяц/Год, выбрано",
-            "Месяц/День/Год",
-            "Год-Месяц-День",
-        ]);
+        let (expected_border, expected_radius) = if theme_name == "system24" {
+            (2.0, Some(0.0))
+        } else {
+            (1.0, None)
+        };
+        check_segments(
+            &[
+                "День/Месяц/Год, выбрано",
+                "Месяц/День/Год",
+                "Год-Месяц-День",
+            ],
+            expected_border,
+            expected_radius,
+        );
     }
     window.set_settings_open(false);
     window.set_status_open(true);
     window.set_status_clear_after(0);
     theme::style_for(Some("system24"), &[]).apply(&window);
     settle(&window);
-    check_segments(&["Никогда, выбрано", "30 мин", "1 час", "4 часа", "Сегодня"]);
+    check_segments(
+        &["Никогда, выбрано", "30 мин", "1 час", "4 часа", "Сегодня"],
+        2.0,
+        Some(0.0),
+    );
 }
 
 #[test]
@@ -15064,6 +15086,19 @@ fn smooth_typing_caret_tracks_focus_selection_and_idle() {
     window.window().dispatch_event(WindowEvent::KeyReleased {
         text: Key::RightArrow.into(),
     });
+    settle(&window);
+    assert_eq!(caret_item.geometry().size.width, 2.0);
+
+    // Losing OS window focus collapses SmoothCaret so unfocused windows never
+    // run caret blink timers or trigger D3D12/software idle redraws.
+    window.global::<Motion>().set_window_focused(false);
+    settle(&window);
+    assert_eq!(
+        caret_item.geometry().size.width,
+        0.0,
+        "SmoothCaret must collapse when OS window loses focus"
+    );
+    window.global::<Motion>().set_window_focused(true);
     settle(&window);
     assert_eq!(caret_item.geometry().size.width, 2.0);
 
@@ -24480,7 +24515,7 @@ fn wave5_i18n_persistence_live_switch_and_plugins_invariant() {
         .unwrap();
     assert_ne!(default_card.tagline, "Native Discord client layout");
 
-    // Verify all 9 top-level Plugins toggle titles remain strictly in English even while UI translates.
+    // Verify all 13 top-level Plugins toggle titles remain strictly in English even while UI translates.
     let settings_slint = include_str!("../../ui/settings.slint");
     for title in [
         "Better Animations",
@@ -24491,7 +24526,11 @@ fn wave5_i18n_persistence_live_switch_and_plugins_invariant() {
         "Don't Show When You're Typing",
         "Custom Activity",
         "Server Member Count",
+        "Extended Volume",
         "Fake Deafen",
+        "Stream Clips",
+        "Message Translator",
+        "Chat Export",
     ] {
         let exact = format!("text: \"{title}\";");
         assert!(
@@ -24501,8 +24540,14 @@ fn wave5_i18n_persistence_live_switch_and_plugins_invariant() {
     }
     assert!(settings_slint.contains("SettingsTitle { text: I18n.t(\"Plugins\", \"Плагины\"); }"));
     assert!(
-        settings_slint
-            .contains("SettingsHeading { text: I18n.t(\"Experimental\", \"Экспериментальные\"); }")
+        !settings_slint
+            .contains("SettingsHeading { text: I18n.t(\"Experimental\", \"Экспериментальные\"); }"),
+        "Experimental section heading must be removed from Plugins"
+    );
+    assert!(
+        !settings_slint.contains("Experimental. ")
+            && !settings_slint.contains("Экспериментальный плагин"),
+        "Fake Deafen description must no longer carry Experimental wording"
     );
 
     // Cold reload in a second window verifies persisted Russian language applies before theme cards.
@@ -24978,6 +25023,9 @@ fn block_c_marketplace_trial_rolls_back_without_persisting_and_keep_persists() {
 
     let baseline_accent = window.global::<yapfast_ui::Theme>().get_accent();
     let baseline_panel_gap = window.global::<ThemeStyle>().get_panel_gap();
+
+    // Appearance/Marketplace models initialize lazily when Appearance opens.
+    window.invoke_appearance_opened();
 
     // Starting 30s trial updates live window without persisting layout.json.
     assert_eq!(
@@ -29239,4 +29287,2005 @@ fn granular_role_colors_toggle_messages_commands_replies_mentions_gradients_and_
     let typing_on = super::messages::typing_styled(&[("Bob", Some(0x3498db))], true);
     let typing_off = super::messages::typing_styled(&[("Bob", Some(0x3498db))], false);
     assert_ne!(typing_on, typing_off);
+}
+
+#[test]
+fn batch3_appearance_installed_tab_renders_ui_themes_and_switches_all_six() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.set_workspace(true);
+    window.set_settings_open(true);
+    window.set_settings_section(7);
+    window.set_appearance_tab(0);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
+    slint::platform::update_timers_and_animations();
+
+    assert!(
+        find_accessible_item(&window, "UI themes").is_some(),
+        "Settings -> Appearance -> Installed must render the UI themes list"
+    );
+    for ui in theme::UI_THEMES {
+        let plain = format!("{} UI theme", ui.name);
+        let chosen = format!("{} UI theme, chosen", ui.name);
+        assert!(
+            find_accessible_item(&window, &plain).is_some()
+                || find_accessible_item(&window, &chosen).is_some(),
+            "UI theme tile '{}' missing from Installed tab",
+            ui.name
+        );
+        window.invoke_choose_ui_theme(ui.id.into());
+        assert_eq!(window.get_ui_theme_id(), ui.id);
+    }
+    adapter.borrow_mut().flush_layout();
+    let saved = Layout::read(directory.path());
+    assert_eq!(
+        saved.ui_theme.as_deref(),
+        Some(theme::UI_THEMES.last().unwrap().id)
+    );
+    window.hide().unwrap();
+}
+
+#[test]
+fn batch3_popout_has_no_idle_stream_tick_timer_and_syncs_theme() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    window.show().unwrap();
+
+    let ticks = Rc::new(Cell::new(0));
+    let observed = ticks.clone();
+    window.on_stream_tick(move || observed.set(observed.get() + 1));
+
+    let run_window = || {
+        for _ in 0..2 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+            slint::platform::update_timers_and_animations();
+        }
+        let before = ticks.get();
+        for _ in 0..4 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(25));
+            slint::platform::update_timers_and_animations();
+        }
+        ticks.get() - before
+    };
+
+    window.set_video_active(false);
+    window.set_popout_active(true);
+    assert_eq!(
+        run_window(),
+        0,
+        "popout-active must not drive an idle 125 Hz stream-tick timer"
+    );
+
+    window.set_video_active(true);
+    assert!(
+        run_window() >= 2,
+        "active file video must keep ticking while visible"
+    );
+    window.global::<Motion>().set_surface_paused(true);
+    assert_eq!(run_window(), 0, "surface-paused must pause stream-tick");
+    window.global::<Motion>().set_surface_paused(false);
+    window.set_video_active(false);
+    window.set_popout_active(false);
+
+    // Popout window receives synced Theme tokens and sharing flag.
+    let nord = theme::find("nord").unwrap().theme;
+    nord.apply(&window);
+    let adapter_rc = adapter.clone();
+    adapter.borrow_mut().popout.open(
+        &window,
+        adapter_rc,
+        "__local__".into(),
+        "Your screen".into(),
+    );
+    assert!(window.get_popout_active());
+    adapter.borrow().popout.sync_status("Live", "1080p60");
+    adapter.borrow_mut().popout.close(&window);
+    assert!(!window.get_popout_active());
+    window.hide().unwrap();
+}
+
+#[test]
+fn batch3_per_stream_watch_viewers_are_isolated_per_stream() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    let participant = |id: &str, name: &str, streaming: bool| voice::Participant {
+        id: id.into(),
+        user: name.into(),
+        person: id.into(),
+        local: false,
+        muted: false,
+        deafened: false,
+        server_muted: false,
+        server_deafened: false,
+        speaking: false,
+        connected: true,
+        problem: None,
+        streaming,
+        video: None,
+        avatar: None,
+        color: None,
+    };
+
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice = voice::State {
+            phase: Phase::Connected,
+            room: Some("discord:1:2".into()),
+            participants: vec![
+                participant("s1", "StreamerOne", true),
+                participant("s2", "StreamerTwo", true),
+                participant("v1", "Alice", false),
+                participant("v2", "Bob", false),
+            ],
+            watching: vec![
+                voice::Watching {
+                    user: "s1".into(),
+                    name: "StreamerOne".into(),
+                    opening: false,
+                    frames: None,
+                    viewers: vec!["s1".into(), "v1".into()],
+                },
+                voice::Watching {
+                    user: "s2".into(),
+                    name: "StreamerTwo".into(),
+                    opening: false,
+                    frames: None,
+                    viewers: vec!["s2".into(), "v2".into()],
+                },
+            ],
+            ..Default::default()
+        };
+        ad.show_voice(&window);
+    }
+
+    let per_stream = window.get_watch_stream_viewers();
+    assert_eq!(per_stream.row_count(), 2);
+    let first = per_stream.row_data(0).unwrap();
+    let second = per_stream.row_data(1).unwrap();
+    assert_eq!(first.viewers.row_count(), 1);
+    assert_eq!(first.viewers.row_data(0).unwrap().name, "Alice");
+    assert!(first.names.contains("Alice") && !first.names.contains("Bob"));
+    assert_eq!(second.viewers.row_count(), 1);
+    assert_eq!(second.viewers.row_data(0).unwrap().name, "Bob");
+    assert!(second.names.contains("Bob") && !second.names.contains("Alice"));
+}
+
+#[test]
+fn batch3_attachment_error_notice_over_viewer_thread_label_and_one_shot_earlier() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.set_workspace(true);
+    window.set_room_selected(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+
+    // 1. Attachment save errors surface locally in AttachmentErrors and clear on dismiss.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.pending_saves
+            .push_back(("report.pdf".into(), "report.pdf".into(), "msg-1".into(), 2));
+        let _ = ad.apply(Event::Saved {
+            room: "r1".into(),
+            name: "report.pdf".into(),
+            result: Err("Could not write file."),
+        });
+    }
+    let errors = window.global::<AttachmentErrors>();
+    assert_eq!(errors.get_item(), "msg-1");
+    assert_eq!(errors.get_index(), 2);
+    assert_eq!(errors.get_message(), "Could not write file.");
+    window.invoke_dismiss_notice();
+    assert_eq!(errors.get_message(), "");
+    assert_eq!(errors.get_index(), -1);
+
+    // 2. Notice banner remains rendered above fullscreen ImageViewer.
+    window.set_viewer_open(true);
+    window.set_notice("Save failed in viewer.".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
+    slint::platform::update_timers_and_animations();
+    assert!(
+        find_accessible_item(&window, "Dismiss").is_some(),
+        "Notice Banner must stay accessible above fullscreen ImageViewer"
+    );
+    window.set_viewer_open(false);
+    window.set_notice(SharedString::default());
+
+    // 3. ThreadPanel accessible-label ordering in EN and RU.
+    window.set_aside_open(true);
+    window.set_aside_name("Design".into());
+    window.global::<I18n>().set_ru(false);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
+    slint::platform::update_timers_and_animations();
+    assert!(find_accessible_item(&window, "Design thread").is_some());
+    assert!(find_accessible_item(&window, " threadDesign").is_none());
+    window.global::<I18n>().set_ru(true);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
+    slint::platform::update_timers_and_animations();
+    assert!(find_accessible_item(&window, "Ветка Design").is_some());
+    window.global::<I18n>().set_ru(false);
+    window.set_aside_open(false);
+
+    // 4. One-shot earlier timer stops polling after triggering once.
+    let asked = Rc::new(Cell::new(0));
+    window.on_earlier({
+        let asked = asked.clone();
+        move || asked.set(asked.get() + 1)
+    });
+    let short_rows: Vec<MessageRow> = (0..3)
+        .map(|index| MessageRow {
+            id: format!("m{index}").into(),
+            item: format!("i{index}").into(),
+            author: "Bob".into(),
+            body: format!("Message {index}").into(),
+            first: true,
+            ..Default::default()
+        })
+        .collect();
+    window.set_room_ready(true);
+    window.set_messages(ModelRc::new(VecModel::from(short_rows)));
+    for _ in 0..6 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    assert_eq!(
+        asked.get(),
+        1,
+        "one-shot debounced earlier timer must fire once instead of polling at 20 Hz"
+    );
+    window.hide().unwrap();
+}
+
+#[test]
+fn settings_search_jump_switches_subtabs_expands_subgroups_and_fades_highlight() {
+    use i_slint_core::accessibility::AccessibilityAction;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.global::<ClientStyle>().set_enabled(true);
+    window.global::<I18n>().set_ru(false);
+    window.set_settings_open(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    settle(&window);
+
+    // 1. Typing in settings search & clicking a hit switches section, lights SettingsJump, and clears after ~1.85s.
+    let search_input = find_accessible_item(&window, "Search settings")
+        .expect("settings search input must be accessible");
+    let pos = search_input.map_to_window(search_input.geometry().center());
+    let position = slint::LogicalPosition::new(pos.x, pos.y);
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+    // Enable Message Translator so its nested target language picker mounts in Plugins.
+    window.invoke_translator_plugin_toggled(true);
+    settle(&window);
+    for ch in "Message translation".chars() {
+        let text: SharedString = ch.to_string().into();
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    }
+    settle(&window);
+    let hits = adapter.borrow().models.settings_search_hits.clone();
+    let hit = hits
+        .iter()
+        .find(|h| h.key == "plugins.message-translator-language")
+        .expect("Message translation search hit must carry its stable jump key");
+    let hit_btn = find_accessible_item(&window, hit.title.as_str())
+        .expect("search hit button must be accessible");
+    hit_btn.accessible_action(&AccessibilityAction::Default);
+    settle(&window);
+    assert_eq!(window.get_settings_section(), 9);
+    let jump = window.global::<SettingsJump>();
+    assert_eq!(jump.get_active_key(), "plugins.message-translator-language");
+    assert!(jump.get_lit());
+
+    // Mount and lay out the newly selected PluginsSettings section (matching a live frame draw),
+    // then advance past the 24ms settle timer so SettingsAnchor locates and auto-scrolls to it.
+    assert!(
+        find_accessible_item(&window, "Message translation target language").is_some(),
+        "PluginsSettings translation picker must mount after jumping to section 9"
+    );
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+    settle(&window);
+    assert!(jump.get_located_tick() > 0);
+    assert!(jump.get_target_y() > 0.0);
+
+    // Advance past 1100ms hold and 1850ms clear timers so highlight cleanly fades out.
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1200));
+    settle(&window);
+    assert!(!jump.get_lit());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(900));
+    settle(&window);
+    assert_eq!(jump.get_active_key(), "");
+
+    // When Message Translator is OFF, jumping to its target-language anchor falls back to the plugin toggle.
+    window.invoke_translator_plugin_toggled(false);
+    window.invoke_jump_setting(9, "plugins.message-translator-language".into());
+    assert_eq!(jump.get_active_key(), "plugins.message-translator");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(2000));
+    settle(&window);
+
+    // 2. Appearance sub-tabs and Theme Editor open automatically for their target keys.
+    window.invoke_jump_setting(7, "appearance.import-share".into());
+    assert_eq!(window.get_appearance_tab(), 2);
+    assert!(!window.get_theme_editor());
+    window.invoke_jump_setting(7, "appearance.compact-density".into());
+    assert!(window.get_theme_editor());
+    window.invoke_jump_setting(7, "appearance.colour-palette".into());
+    assert!(!window.get_theme_editor());
+    assert_eq!(window.get_appearance_tab(), 0);
+
+    // 3. Plugin sub-options expand when enabled, or fall back to their parent toggle when disabled.
+    window.global::<Looks>().set_better_animations(false);
+    jump.set_active_key("plugins.high-fps".into());
+    window.invoke_jump_setting(9, "plugins.high-fps".into());
+    assert_eq!(jump.get_active_key(), "plugins.better-animations");
+
+    window.global::<Looks>().set_better_animations(true);
+    window.global::<AnimConfig>().set_settings_expanded(false);
+    jump.set_active_key("plugins.high-fps".into());
+    window.invoke_jump_setting(9, "plugins.high-fps".into());
+    assert!(window.global::<AnimConfig>().get_settings_expanded());
+    assert_eq!(jump.get_active_key(), "plugins.high-fps");
+
+    window.set_role_colors_everywhere(false);
+    jump.set_active_key("plugins.role-colors-replies".into());
+    window.invoke_jump_setting(9, "plugins.role-colors-replies".into());
+    assert_eq!(jump.get_active_key(), "plugins.role-colors");
+
+    window.set_role_colors_everywhere(true);
+    window
+        .global::<RoleColorConfig>()
+        .set_settings_expanded(false);
+    jump.set_active_key("plugins.role-colors-replies".into());
+    window.invoke_jump_setting(9, "plugins.role-colors-replies".into());
+    assert!(window.global::<RoleColorConfig>().get_settings_expanded());
+    assert_eq!(jump.get_active_key(), "plugins.role-colors-replies");
+
+    window.hide().unwrap();
+}
+
+#[test]
+fn system24_choices_use_square_2px_borders_without_affecting_other_themes() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    let style = window.global::<ThemeStyle>();
+
+    theme::style_for(Some("system24"), &[]).apply(&window);
+    assert!(style.get_tui_chrome());
+    assert_eq!(style.get_choice_radius(), 0.0);
+    assert_eq!(style.get_choice_item_radius(), 0.0);
+    assert_eq!(style.get_choice_border_width(), 2.0);
+
+    for other in [
+        "default",
+        "onyx",
+        "dark-plus",
+        "discord-night",
+        "spotify-discord",
+        "midnight",
+    ] {
+        theme::style_for(Some(other), &[]).apply(&window);
+        assert!(
+            !style.get_tui_chrome(),
+            "{other} must not enable tui-chrome"
+        );
+        assert_eq!(
+            style.get_choice_radius(),
+            8.0,
+            "{other} must preserve default Choices outer radius"
+        );
+        assert_eq!(
+            style.get_choice_item_radius(),
+            6.0,
+            "{other} must preserve default Choices segment radius"
+        );
+        assert_eq!(
+            style.get_choice_border_width(),
+            1.0,
+            "{other} must preserve 1px Choices border width"
+        );
+    }
+
+    let settings_slint = include_str!("../../ui/settings.slint");
+    assert!(settings_slint.contains("border-radius: ThemeStyle.choice-radius;"));
+    assert!(settings_slint.contains("border-width: ThemeStyle.choice-border-width;"));
+    let channel_settings_slint = include_str!("../../ui/channel_settings.slint");
+    assert!(channel_settings_slint.contains("ThemeStyle.choice-border-width"));
+}
+
+#[test]
+fn message_translation_rows_menus_and_layout_persistence_work_in_en_and_ru() {
+    use yapfast_core::translate::{MessageTranslation, TranslationStatus};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    // 1. MessageRow translation rendering states in EN and RU (without mutating global language).
+    let mut row = MessageRow::default();
+    messages::apply_translation_for_lang(
+        &mut row,
+        Some(&MessageTranslation {
+            room: "r1".into(),
+            status: TranslationStatus::Loading,
+            visible: true,
+            source_text: "Hello".into(),
+        }),
+        false,
+    );
+    assert!(row.has_translation && row.translation_loading && !row.translation_error);
+    assert_eq!(row.translation, "Translating…");
+
+    messages::apply_translation_for_lang(
+        &mut row,
+        Some(&MessageTranslation {
+            room: "r1".into(),
+            status: TranslationStatus::Ready {
+                text: "Привет".into(),
+                source_lang: Some("en".into()),
+                target_lang: "ru".into(),
+            },
+            visible: true,
+            source_text: "Hello".into(),
+        }),
+        false,
+    );
+    assert!(row.has_translation && !row.translation_loading && !row.translation_error);
+    assert_eq!(row.translation, "Привет");
+    assert_eq!(row.translation_meta, "Translated · EN → RU");
+
+    messages::apply_translation_for_lang(
+        &mut row,
+        Some(&MessageTranslation {
+            room: "r1".into(),
+            status: TranslationStatus::Ready {
+                text: "Привет".into(),
+                source_lang: Some("en".into()),
+                target_lang: "ru".into(),
+            },
+            visible: true,
+            source_text: "Hello".into(),
+        }),
+        true,
+    );
+    assert_eq!(row.translation_meta, "Переведено · EN → RU");
+
+    // Hidden or deleted messages never render inline translation.
+    messages::apply_translation_for_lang(
+        &mut row,
+        Some(&MessageTranslation {
+            room: "r1".into(),
+            status: TranslationStatus::Error("timeout".into()),
+            visible: false,
+            source_text: "Hello".into(),
+        }),
+        false,
+    );
+    assert!(!row.has_translation);
+
+    row.deleted = true;
+    messages::apply_translation_for_lang(
+        &mut row,
+        Some(&MessageTranslation {
+            room: "r1".into(),
+            status: TranslationStatus::Ready {
+                text: "Привет".into(),
+                source_lang: Some("en".into()),
+                target_lang: "ru".into(),
+            },
+            visible: true,
+            source_text: "Hello".into(),
+        }),
+        false,
+    );
+    assert!(!row.has_translation);
+
+    // 2. All 3 new plugins default OFF -> header menu empty & tools hidden; toggling ON persists across restarts.
+    assert!(!window.get_instant_replay_plugin());
+    assert!(!window.get_translator_plugin());
+    assert!(!window.get_chat_export_plugin());
+    window.invoke_explore_preview();
+    let room_id = adapter
+        .borrow()
+        .app
+        .state
+        .rooms
+        .iter()
+        .find(|r| !r.voice && !r.forum && !r.locked)
+        .expect("preview must contain a text room")
+        .id
+        .clone();
+    window.invoke_prepare_menu(format!("channel-header:{room_id}").into(), false);
+    assert_eq!(
+        window.get_menu_rows().row_count(),
+        0,
+        "header tools menu must be empty when both Message Translator and Chat Export are OFF"
+    );
+
+    // Enable Chat Export alone -> only export-chat without a leading separator.
+    window.invoke_chat_export_plugin_toggled(true);
+    window.invoke_prepare_menu(format!("channel-header:{room_id}").into(), false);
+    let export_only: Vec<MenuRow> = window.get_menu_rows().iter().collect();
+    assert_eq!(export_only.len(), 1);
+    assert_eq!(export_only[0].id.as_str(), "export-chat");
+    assert!(!export_only[0].separated);
+
+    // Enable Message Translator + target language picker + Stream Clips -> persist to layout.json.
+    window.invoke_translator_plugin_toggled(true);
+    window.invoke_instant_replay_plugin_toggled(true);
+    window.invoke_translate_language_chosen(2); // "ru"
+    assert_eq!(adapter.borrow().app.state.translate_target_lang, "ru");
+    window.invoke_prepare_menu(format!("channel-header:{room_id}").into(), false);
+    let header_ids: Vec<String> = window
+        .get_menu_rows()
+        .iter()
+        .map(|r| r.id.to_string())
+        .collect();
+    assert_eq!(header_ids, ["auto-translate", "export-chat"]);
+    assert_eq!(
+        menus::chat_tool_labels(false),
+        ("Auto-translate channel", "Export Chat")
+    );
+    assert_eq!(
+        menus::chat_tool_labels(true),
+        ("Автоперевод канала", "Экспортировать чат")
+    );
+    window.invoke_choose_menu(
+        format!("channel-header:{room_id}").into(),
+        false,
+        "auto-translate".into(),
+    );
+    assert!(
+        adapter
+            .borrow()
+            .app
+            .state
+            .auto_translate_rooms
+            .contains(&room_id)
+    );
+
+    // Cold reload restores all 3 plugin toggles, translate_target_lang, and auto_translate_rooms.
+    window.hide().unwrap();
+    let window2 = classic_window();
+    let adapter2 = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window2,
+    )
+    .unwrap();
+    assert!(window2.get_instant_replay_plugin());
+    assert!(window2.get_translator_plugin());
+    assert!(window2.get_chat_export_plugin());
+    assert!(adapter2.borrow().app.state.translator_plugin);
+    assert!(adapter2.borrow().app.state.chat_export_plugin);
+    assert_eq!(adapter2.borrow().app.state.translate_target_lang, "ru");
+    assert_eq!(window2.get_translate_language_index(), 2);
+    assert!(
+        adapter2
+            .borrow()
+            .app
+            .state
+            .auto_translate_rooms
+            .contains(&room_id)
+    );
+    window2.hide().unwrap();
+
+    // 3. Anti-clutter & plugin-gating UI invariants.
+    let messages_slint = include_str!("../../ui/messages.slint");
+    let yapfast_slint = include_str!("../../ui/yapfast.slint");
+    let thread_slint = include_str!("../../ui/thread.slint");
+    assert_eq!(
+        messages_slint.matches("root.translate-message(").count(),
+        1,
+        "Translate action must live only inside MessageMenu, never as a persistent per-message button"
+    );
+    assert!(messages_slint.contains("root.translator-enabled &&"));
+    assert!(yapfast_slint.contains("(root.translator-plugin || root.chat-export-plugin)"));
+    assert!(yapfast_slint.contains("always-on-top: false;"));
+    assert!(thread_slint.contains("if root.chat-export-enabled:"));
+}
+
+#[test]
+fn translate_and_export_async_delivery_never_double_borrows_adapter() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    window.invoke_translator_plugin_toggled(true);
+    window.invoke_translate_language_chosen(2); // "ru"
+    window.invoke_explore_preview();
+    let (room_id, item_id) = {
+        let ad = adapter.borrow();
+        let room_id = ad
+            .app
+            .state
+            .selected
+            .clone()
+            .expect("preview selects a text room");
+        let item_id = ad
+            .app
+            .state
+            .messages
+            .iter()
+            .find(|m| !m.deleted && !m.body.trim().is_empty())
+            .expect("preview room has a translatable message")
+            .item
+            .clone();
+        (room_id, item_id)
+    };
+
+    // Clicking Translate queues request_id 1 and marks the row as Loading.
+    window.invoke_translate_message(item_id.as_str().into());
+    {
+        let ad = adapter.borrow();
+        assert!(matches!(
+            ad.app.state.translations.get(&item_id).map(|t| &t.status),
+            Some(yapfast_core::translate::TranslationStatus::Loading)
+        ));
+    }
+
+    // Delivering the async result via Weak<RefCell<Adapter>> must NEVER panic with BorrowMutError.
+    let weak = Rc::downgrade(&adapter);
+    Adapter::deliver_translation(
+        &weak,
+        1,
+        room_id,
+        item_id.clone(),
+        "ru".into(),
+        Ok(("Привет из теста".into(), Some("en".into()))),
+    );
+    let rendered = window
+        .get_messages()
+        .iter()
+        .find(|row| row.item.as_str() == item_id.as_str())
+        .expect("translated row must remain in timeline model");
+    assert!(rendered.has_translation);
+    assert!(!rendered.translation_loading);
+    assert!(!rendered.translation_error);
+    assert_eq!(rendered.translation, "Привет из теста");
+
+    // Delivering export completion notices via Weak<RefCell<Adapter>> must also never double-borrow.
+    Adapter::deliver_export_notice(&weak, std::path::Path::new("general.html"), Ok(()));
+    assert!(
+        window.get_notice().as_str().contains("general.html"),
+        "expected export success notice, got {:?}",
+        window.get_notice()
+    );
+    Adapter::deliver_export_notice(
+        &weak,
+        std::path::Path::new("general.html"),
+        Err("disk full".into()),
+    );
+    assert!(
+        window.get_notice().as_str().contains("disk full"),
+        "expected export error notice, got {:?}",
+        window.get_notice()
+    );
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn channel_and_dm_menus_offer_export_chat_and_skip_voice_or_categories() {
+    use yapfast_core::yapfast_discord::service::{Conversation, Snapshot, Status};
+    let (window, adapter, _directory) = discord_server_window();
+    let ids = |window: &YapfastWindow| -> Vec<String> {
+        window
+            .get_menu_rows()
+            .iter()
+            .map(|r| r.id.to_string())
+            .collect()
+    };
+    let assert_chat_tools_with_icons = |window: &YapfastWindow, label: &str| {
+        let rows: Vec<MenuRow> = window.get_menu_rows().iter().collect();
+        for tool in ["auto-translate", "export-chat"] {
+            let row = rows
+                .iter()
+                .find(|r| r.id.as_str() == tool)
+                .unwrap_or_else(|| panic!("{label} menu must include {tool}"));
+            assert!(
+                row.icon.size().width > 0,
+                "{label} menu item {tool} must keep a visible icon"
+            );
+        }
+    };
+
+    // Plugins OFF by default -> text channel menu omits both tools and ExportChat no-ops.
+    window.invoke_prepare_menu("discord:10:11".into(), false);
+    let off_menu = ids(&window);
+    assert!(!off_menu.contains(&"export-chat".to_string()));
+    assert!(!off_menu.contains(&"auto-translate".to_string()));
+    window.invoke_export_chat("discord:10:11".into());
+    assert!(
+        adapter.borrow().app.state.notice.is_none(),
+        "Export Chat must no-op when Chat Export plugin is OFF"
+    );
+
+    // Enable Message Translator + Chat Export plugins.
+    window.invoke_translator_plugin_toggled(true);
+    window.invoke_chat_export_plugin_toggled(true);
+
+    // Text channel offers Auto-translate + Export Chat with visible icons.
+    window.invoke_prepare_menu("discord:10:11".into(), false);
+    assert_chat_tools_with_icons(&window, "text channel");
+
+    // Voice channel and category sidebar menus must NOT show text chat export or auto-translate.
+    window.invoke_prepare_menu("discord:10:14".into(), false);
+    let voice_menu = ids(&window);
+    assert!(!voice_menu.contains(&"export-chat".to_string()));
+    assert!(!voice_menu.contains(&"auto-translate".to_string()));
+
+    // Opening a voice channel's text chat enables channel-header tools for it.
+    adapter.borrow_mut().app.state.voice_chat = true;
+    window.invoke_prepare_menu("channel-header:discord:10:14".into(), false);
+    assert_chat_tools_with_icons(&window, "voice text chat header");
+    adapter.borrow_mut().app.state.voice_chat = false;
+
+    window.invoke_prepare_menu("discord:10:4".into(), false);
+    let cat_menu = ids(&window);
+    assert!(!cat_menu.contains(&"export-chat".to_string()));
+
+    // Exporting via context menu OR direct header callback surfaces a safe notice on empty rooms.
+    window.invoke_choose_menu("discord:10:11".into(), false, "export-chat".into());
+    assert!(
+        adapter.borrow().app.state.notice.is_some(),
+        "Exporting an empty channel must surface a safe notice"
+    );
+    adapter.borrow_mut().app.state.notice = None;
+    window.invoke_export_chat("discord:10:11".into());
+    assert!(
+        adapter.borrow().app.state.notice.is_some(),
+        "Direct header Export Chat button must dispatch Action::ExportChat"
+    );
+
+    // Unjoined/left thread open in aside (absent from state.rooms) still offers chat tools.
+    {
+        let mut ad = adapter.borrow_mut();
+        let mut thread_room = yapfast_core::chat::ChatRoom::clone(
+            ad.app
+                .state
+                .rooms
+                .iter()
+                .find(|r| r.id == "discord:10:11")
+                .expect("text channel must exist"),
+        );
+        thread_room.id = "discord:10:999".into();
+        thread_room.name = "Forum Post".into();
+        thread_room.parent = Some("discord:10:11".into());
+        ad.app.state.rooms.push(Arc::new(thread_room));
+        ad.action(&window, Action::OpenAside("discord:10:999".into()));
+        ad.app.state.rooms.retain(|r| r.id != "discord:10:999");
+    }
+    window.invoke_prepare_menu("thread-sidebar:discord:10:999".into(), false);
+    assert_chat_tools_with_icons(&window, "unjoined aside thread");
+    adapter.borrow_mut().app.state.aside = None;
+
+    // 1-on-1 DM and Group DM right-click menus both expose Auto-translate + Export Chat with icons.
+    adapter
+        .borrow_mut()
+        .app
+        .apply(Event::Discord(Arc::new(Snapshot {
+            status: Status::Online,
+            user_id: Some("1".into()),
+            conversations: vec![
+                Arc::new(Conversation {
+                    id: "30".into(),
+                    name: "Sam".into(),
+                    group: false,
+                    people: 2,
+                    person: Some("2".into()),
+                    ..Default::default()
+                }),
+                Arc::new(Conversation {
+                    id: "31".into(),
+                    name: "Hikers".into(),
+                    group: true,
+                    people: 3,
+                    ..Default::default()
+                }),
+            ],
+            ..Default::default()
+        })));
+    window.invoke_prepare_menu("discord:@me:30".into(), false);
+    assert_chat_tools_with_icons(&window, "1-on-1 DM");
+    window.invoke_prepare_menu("discord:@me:31".into(), false);
+    assert_chat_tools_with_icons(&window, "Group DM");
+}
+
+#[test]
+fn voice_overlay_game_only_gate_positioning_mode_and_layout_persistence_work() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    // Seed legacy corner = 3 (bottom-right) to verify one-way migration.
+    std::fs::write(
+        directory.path().join(LAYOUT),
+        br#"{"voice_overlay_corner":3}"#,
+    )
+    .unwrap();
+
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    // Default disabled, opacity=72, scale=100, migrated corner (1.0, 1.0).
+    assert!(!window.get_voice_overlay_enabled());
+    assert_eq!(window.get_voice_overlay_opacity(), 72);
+    assert_eq!(window.get_voice_overlay_scale(), 100);
+    assert!(!window.get_voice_overlay_positioning());
+    assert_eq!(adapter.borrow().layout.voice_overlay_pos(), (1.0, 1.0));
+    assert!(!adapter.borrow().overlay.is_visible());
+
+    // Cannot enter positioning while disabled.
+    window.invoke_toggle_voice_overlay_positioning(true);
+    assert!(!window.get_voice_overlay_positioning());
+    assert!(!adapter.borrow().overlay.is_visible());
+
+    // Enable overlay + join voice WITHOUT a running real game -> MUST remain hidden!
+    window.set_voice_overlay_enabled(true);
+    window.set_voice_overlay_opacity(65);
+    window.set_voice_overlay_scale(120);
+    window.invoke_preferences_changed();
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.participants = vec![yapfast_core::voice::Participant {
+            id: "u1".into(),
+            user: "Streamer".into(),
+            person: "u1".into(),
+            local: false,
+            muted: true,
+            deafened: true,
+            server_muted: false,
+            server_deafened: false,
+            speaking: false,
+            connected: true,
+            problem: None,
+            streaming: true,
+            video: None,
+            avatar: None,
+            color: None,
+        }];
+        ad.sync_overlay(&window);
+        assert!(
+            !ad.overlay.is_visible(),
+            "overlay must NOT appear when no real game is running"
+        );
+    }
+
+    // Adjust Position immediately shows overlay even outside voice/game (with demo rows when not in voice).
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Disconnected;
+        ad.app.state.voice.participants.clear();
+    }
+    window.set_settings_open(true);
+    settle(&window);
+    window.invoke_toggle_voice_overlay_positioning(true);
+    assert!(window.get_voice_overlay_positioning());
+    {
+        let ad = adapter.borrow();
+        assert!(ad.overlay.is_visible());
+        let rows = ad.overlay.rows();
+        assert!(
+            rows.len() >= 2,
+            "demo rows must be populated in Adjust Position"
+        );
+        assert!(rows.iter().any(|r| r.streaming && r.camera && r.speaking));
+        assert!(rows.iter().any(|r| r.streaming && r.muted && r.deafened));
+    }
+
+    // Closing Settings exits positioning mode and hides overlay cleanly.
+    window.set_settings_open(false);
+    settle(&window);
+    assert!(!window.get_voice_overlay_positioning());
+    assert!(!adapter.borrow().overlay.is_visible());
+
+    // Disabling overlay while positioning exits positioning mode immediately.
+    window.set_settings_open(true);
+    settle(&window);
+    window.invoke_toggle_voice_overlay_positioning(true);
+    assert!(window.get_voice_overlay_positioning());
+    window.set_voice_overlay_enabled(false);
+    window.invoke_preferences_changed();
+    assert!(!window.get_voice_overlay_positioning());
+    assert!(!adapter.borrow().overlay.is_visible());
+
+    // Re-enable overlay + real game PID + voice Connected -> overlay shows real participant rows!
+    window.set_voice_overlay_enabled(true);
+    window.invoke_preferences_changed();
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.participants = vec![yapfast_core::voice::Participant {
+            id: "u1".into(),
+            user: "not stinky".into(),
+            person: "u1".into(),
+            local: false,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            speaking: true,
+            connected: true,
+            problem: None,
+            streaming: true,
+            video: None,
+            avatar: None,
+            color: None,
+        }];
+        ad.overlay_game_pids = vec![4242];
+        ad.sync_overlay(&window);
+        assert!(ad.overlay.is_visible());
+        assert!(ad.overlay.needs_game_tracking());
+        let rows = ad.overlay.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "not stinky");
+        assert!(rows[0].speaking && rows[0].streaming);
+
+        // When the game exits, overlay hides immediately and stops game tracking.
+        ad.overlay_game_pids.clear();
+        ad.sync_overlay(&window);
+        assert!(!ad.overlay.is_visible());
+        assert!(!ad.overlay.needs_game_tracking());
+    }
+
+    // Persist normalized position + secondary monitor rect via `save_overlay_position`
+    // (both direct AND deferred while `Adapter` is borrowed) and verify cold reload.
+    save_overlay_position(
+        Rc::downgrade(&adapter),
+        0.25,
+        0.75,
+        Some([1920, 0, 3840, 1080]),
+    );
+    assert_eq!(adapter.borrow().layout.voice_overlay_pos(), (0.25, 0.75));
+    assert_eq!(
+        adapter.borrow().layout.voice_overlay_monitor_rect,
+        Some([1920, 0, 3840, 1080])
+    );
+    {
+        let _held = adapter.borrow_mut();
+        save_overlay_position(
+            Rc::downgrade(&adapter),
+            0.42,
+            0.58,
+            Some([0, 0, 1920, 1080]),
+        );
+    }
+    slint::platform::update_timers_and_animations();
+    assert_eq!(adapter.borrow().layout.voice_overlay_pos(), (0.42, 0.58));
+    assert_eq!(
+        adapter.borrow().layout.voice_overlay_monitor_rect,
+        Some([0, 0, 1920, 1080])
+    );
+
+    // Headless (closed-to-tray) game PID update still activates the overlay.
+    #[cfg(feature = "discord")]
+    {
+        {
+            let mut ad = adapter.borrow_mut();
+            ad.window = slint::Weak::default();
+            ad.app.state.voice.phase = Phase::Connected;
+        }
+        apply_overlay_game_pids(Rc::downgrade(&adapter), vec![9090]);
+        assert!(
+            adapter.borrow().overlay.is_visible(),
+            "overlay must appear over running games even when main window is closed to tray"
+        );
+        apply_overlay_game_pids(Rc::downgrade(&adapter), Vec::new());
+        assert!(!adapter.borrow().overlay.is_visible());
+    }
+    window.hide().unwrap();
+
+    let window2 = classic_window();
+    let adapter2 = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window2,
+    )
+    .unwrap();
+    assert!(window2.get_voice_overlay_enabled());
+    assert_eq!(window2.get_voice_overlay_opacity(), 65);
+    assert_eq!(window2.get_voice_overlay_scale(), 120);
+    assert_eq!(adapter2.borrow().layout.voice_overlay_pos(), (0.42, 0.58));
+    assert_eq!(
+        adapter2.borrow().layout.voice_overlay_monitor_rect,
+        Some([0, 0, 1920, 1080])
+    );
+    window2.hide().unwrap();
+
+    // Strict exclusions & visual invariants on Slint markup.
+    let settings_slint = include_str!("../../ui/settings.slint");
+    assert!(
+        !settings_slint.contains("Overlay monitor"),
+        "overlay must never expose a manual monitor picker setting"
+    );
+    let popout_slint = include_str!("../../ui/popout.slint");
+    assert!(
+        popout_slint.contains("root.edit-mode ? #262a3474 : transparent"),
+        "outer container background must appear ONLY in edit-mode"
+    );
+    assert!(
+        popout_slint.contains("background: #0e1014e0;"),
+        "overlay user pill must use distinct deep dark translucent backing"
+    );
+    assert!(
+        popout_slint.contains("if root.edit-mode && root.dash-path != \"\": Path"),
+        "dashed border must appear ONLY in edit-mode"
+    );
+}
+
+#[test]
+fn global_keybind_actions_toggle_overlay_fake_deafen_and_stream_popout() {
+    use crate::keybinds::Action as KeyAction;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    // 1. ToggleVoiceOverlay flips voice_overlay_enabled and persists to Layout.
+    assert!(!window.get_voice_overlay_enabled());
+    keybinds::toggled(&window, KeyAction::ToggleVoiceOverlay);
+    assert!(window.get_voice_overlay_enabled());
+    assert!(adapter.borrow().layout.voice_overlay_enabled);
+    keybinds::toggled(&window, KeyAction::ToggleVoiceOverlay);
+    assert!(!window.get_voice_overlay_enabled());
+    assert!(!adapter.borrow().layout.voice_overlay_enabled);
+
+    // 2. ToggleFakeDeafen safely no-ops when Fake Deafen plugin is disabled.
+    window.set_fake_deafen_plugin(false);
+    keybinds::toggled(&window, KeyAction::ToggleFakeDeafen);
+    assert!(!window.get_fake_deafened());
+
+    // 3. ToggleStreamPopout no-ops without an active stream, then toggles open/closed when watching.
+    assert!(!window.get_popout_active());
+    keybinds::toggled(&window, KeyAction::ToggleStreamPopout);
+    assert!(!window.get_popout_active());
+
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app
+            .state
+            .voice
+            .watching
+            .push(yapfast_core::voice::Watching {
+                user: "streamer-1".into(),
+                name: "Streamer".into(),
+                opening: false,
+                frames: None,
+                viewers: Vec::new(),
+            });
+    }
+    keybinds::toggled(&window, KeyAction::ToggleStreamPopout);
+    assert!(window.get_popout_active());
+    assert_eq!(adapter.borrow().popout.active_target(), Some("streamer-1"));
+
+    keybinds::toggled(&window, KeyAction::ToggleStreamPopout);
+    assert!(!window.get_popout_active());
+    assert_eq!(adapter.borrow().popout.active_target(), None);
+
+    // 4. KeybindSettings picker exposes all 9 actions in EN and RU.
+    let settings_slint = include_str!("../../ui/settings.slint");
+    assert!(settings_slint.contains("\"Toggle Voice Overlay\""));
+    assert!(settings_slint.contains("\"Toggle Fake Deafen\""));
+    assert!(settings_slint.contains("\"Toggle Stream Popout\""));
+    assert!(settings_slint.contains("\"Вкл/выкл голосовой оверлей\""));
+    assert!(settings_slint.contains("\"Вкл/выкл ложное заглушение\""));
+    assert!(settings_slint.contains("\"Открыть/закрыть окно стрима\""));
+
+    window.hide().unwrap();
+}
+
+#[test]
+fn upload_compression_mode_persists_and_prompt_only_triggers_over_limit() {
+    use yapfast_core::chat::{ChatRoom, Reacts};
+    use yapfast_core::compress::CompressionMode;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    // 1. Default mode is Ask (0), and changing via preferences persists in Layout.
+    assert_eq!(window.get_upload_compression(), 0);
+    window.set_upload_compression(CompressionMode::Auto.to_index());
+    window.invoke_preferences_changed();
+    assert_eq!(
+        adapter.borrow().layout.upload_compression,
+        CompressionMode::Auto
+    );
+    assert_eq!(
+        Layout::read(directory.path()).upload_compression,
+        CompressionMode::Auto
+    );
+    window.set_upload_compression(CompressionMode::Ask.to_index());
+    window.invoke_preferences_changed();
+
+    // Prepare a writable room with a 512 KiB upload limit.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.rooms = vec![Arc::new(ChatRoom {
+            id: "r-compress".into(),
+            network: Network::Discord,
+            capabilities: Network::Discord.capabilities(),
+            name: "general".into(),
+            direct: false,
+            voice: false,
+            encrypted: false,
+            members: 2,
+            user_limit: 0,
+            unread: 0,
+            mentions: 0,
+            muted: false,
+            last_read: None,
+            locked: false,
+            join_locked: false,
+            read_only: false,
+            reacts: Reacts::Any,
+            slowed: false,
+            timed_out_until: None,
+            category: String::new(),
+            category_id: None,
+            request: false,
+            person: None,
+            participants: vec![],
+            people: vec![],
+            ringing: Vec::new(),
+            incoming: false,
+            avatar: None,
+            decoration: None,
+            nameplate: None,
+            style: None,
+            upload_limit: 512 * 1024,
+            presence: None,
+            activity: None,
+            activities: Default::default(),
+            parent: None,
+            forum: false,
+            mark: Default::default(),
+            unlisted: false,
+            tag: None,
+            official: false,
+            empty: false,
+            preview: None,
+        })];
+        ad.app.state.selected = Some("r-compress".into());
+        ad.app.state.room_ready = true;
+        ad.app.state.discord_online = true;
+        assert!(ad.app.state.can_attach());
+    }
+
+    // 2. File <= limit stages directly with ZERO compression UI.
+    let small_png = directory.path().join("small.png");
+    let small_img = image::RgbImage::from_pixel(32, 32, image::Rgb([80, 120, 200]));
+    small_img.save(&small_png).unwrap();
+    assert!(std::fs::metadata(&small_png).unwrap().len() <= 512 * 1024);
+
+    adapter
+        .borrow_mut()
+        .stage_or_compress(&window, vec![small_png.clone()], false);
+    assert!(!window.get_compression_prompt_open());
+    assert!(!window.get_compression_active());
+    assert_eq!(adapter.borrow().app.state.staged().len(), 1);
+
+    // 3. Oversized image > limit in Ask mode opens the compact prompt bar and dismisses cleanly.
+    let big_png = directory.path().join("big_photo.png");
+    let mut big_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    big_bytes.resize(600 * 1024, 0x5A);
+    std::fs::write(&big_png, &big_bytes).unwrap();
+
+    adapter
+        .borrow_mut()
+        .stage_or_compress(&window, vec![big_png.clone()], false);
+    assert!(window.get_compression_prompt_open());
+    assert_eq!(
+        window.get_compression_prompt_file().as_str(),
+        "big_photo.png"
+    );
+    assert!(!window.get_compression_prompt_detail().is_empty());
+
+    window.invoke_dismiss_compression();
+    assert!(!window.get_compression_prompt_open());
+    assert!(adapter.borrow().pending_compression.is_none());
+
+    // 4. In Off mode, oversized files bypass compression prompt completely.
+    window.set_upload_compression(CompressionMode::Off.to_index());
+    window.invoke_preferences_changed();
+    adapter
+        .borrow_mut()
+        .stage_or_compress(&window, vec![big_png], false);
+    assert!(!window.get_compression_prompt_open());
+    assert!(!window.get_compression_active());
+
+    window.hide().unwrap();
+}
+
+#[test]
+fn upload_compression_routes_aside_panel_and_cancels_on_room_switch() {
+    use yapfast_core::chat::{ChatRoom, Reacts};
+    use yapfast_core::compress::CompressControl;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.global::<I18n>().set_ru(false);
+    window.set_workspace(true);
+    window.set_room_selected(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+
+    let make_room = |id: &str, name: &str, forum: bool, parent: Option<&str>| {
+        Arc::new(ChatRoom {
+            id: id.into(),
+            network: Network::Discord,
+            capabilities: Network::Discord.capabilities(),
+            name: name.into(),
+            direct: !forum && parent.is_none(),
+            voice: false,
+            encrypted: false,
+            members: 2,
+            user_limit: 0,
+            unread: 0,
+            mentions: 0,
+            muted: false,
+            last_read: None,
+            locked: false,
+            join_locked: false,
+            read_only: false,
+            reacts: Reacts::Any,
+            slowed: false,
+            timed_out_until: None,
+            category: String::new(),
+            category_id: None,
+            request: false,
+            person: None,
+            participants: vec![],
+            people: vec![],
+            ringing: Vec::new(),
+            incoming: false,
+            avatar: None,
+            decoration: None,
+            nameplate: None,
+            style: None,
+            upload_limit: 512 * 1024,
+            presence: None,
+            activity: None,
+            activities: Default::default(),
+            parent: parent.map(str::to_owned),
+            forum,
+            mark: Default::default(),
+            unlisted: false,
+            tag: None,
+            official: false,
+            empty: false,
+            preview: None,
+        })
+    };
+
+    // 1. Forum channel (main composer hidden) + open post thread in ThreadPanel (`aside == true`).
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.rooms = vec![
+            make_room("r-forum", "help", true, None),
+            make_room("r-post", "post-1", false, Some("r-forum")),
+            make_room("r-text-a", "general", false, None),
+            make_room("r-text-b", "random", false, None),
+        ];
+        ad.app.state.selected = Some("r-forum".into());
+        ad.app.state.room_ready = true;
+        ad.app.state.discord_online = true;
+        ad.action(&window, Action::OpenAside("r-post".into()));
+        if let Some(aside) = ad.app.state.aside.as_mut() {
+            aside.ready = true;
+        }
+        ad.refresh(&window);
+    }
+    settle(&window);
+    assert!(window.get_room_forum());
+    assert!(window.get_aside_open());
+
+    let big_png = directory.path().join("forum_clip.png");
+    let mut big_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    big_bytes.resize(600 * 1024, 0x5A);
+    std::fs::write(&big_png, &big_bytes).unwrap();
+
+    adapter
+        .borrow_mut()
+        .stage_or_compress(&window, vec![big_png], true);
+    settle(&window);
+    assert!(window.get_compression_prompt_open());
+    assert!(window.get_compression_aside());
+    assert!(
+        find_accessible_item(&window, "Compress file to fit the upload limit").is_some(),
+        "CompressionPromptBar must render visibly inside ThreadPanel even when main forum composer is hidden"
+    );
+
+    // 2. Closing the aside thread immediately dismisses the aside compression prompt.
+    adapter.borrow_mut().action(&window, Action::CloseAside);
+    assert!(!window.get_compression_prompt_open());
+    assert!(!window.get_compression_aside());
+    assert!(adapter.borrow().pending_compression.is_none());
+
+    // 3. Switching channels mid-compression cancels active CompressControl & prevents wrong-room staging.
+    let control = Arc::new(CompressControl::new());
+    let before_run;
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.selected = Some("r-text-a".into());
+        ad.compression_control = Some(control.clone());
+        ad.compression_target = Some((false, "r-text-a".into()));
+        before_run = ad.compression_run;
+        window.set_compression_aside(false);
+        window.set_compression_active(true);
+    }
+    adapter
+        .borrow_mut()
+        .action(&window, Action::SelectRoom("r-text-b".into()));
+    assert!(
+        control.is_cancelled(),
+        "switching channels must cancel in-flight compression for the previous room"
+    );
+    assert!(!window.get_compression_active());
+    assert!(adapter.borrow().compression_target.is_none());
+    assert_ne!(adapter.borrow().compression_run, before_run);
+
+    window.hide().unwrap();
+}
+
+#[test]
+fn instant_replay_clip_notice_and_ui_wiring_work() {
+    use yapfast_core::voice::ClipNotice;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    // 1. Pure EN & RU formatting (no global language mutation -> parallel-test safe).
+    let user_clip = ClipNotice {
+        id: 40,
+        ok: true,
+        path: Some(PathBuf::from(
+            r"C:\Users\whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4",
+        )),
+        duration_ms: 28_400,
+        error: None,
+    };
+    let forward_user_clip = ClipNotice {
+        id: 44,
+        ok: true,
+        path: Some(PathBuf::from(
+            "C:/Users/whyfo/Videos/Yapfast Clips/clip-20261210-131927.mp4",
+        )),
+        duration_ms: 28_400,
+        error: None,
+    };
+    let saved_clip = ClipNotice {
+        id: 41,
+        ok: true,
+        path: Some(PathBuf::from("C:/Videos/Yapfast Clips/clip-20261210.mp4")),
+        duration_ms: 28_400,
+        error: None,
+    };
+    let failed_clip = ClipNotice {
+        id: 42,
+        ok: false,
+        path: None,
+        duration_ms: 0,
+        error: Some("no keyframe".into()),
+    };
+    let plain_clip = ClipNotice {
+        id: 43,
+        ok: true,
+        path: Some(PathBuf::from("clip-plain.webm")),
+        duration_ms: 10_100,
+        error: None,
+    };
+    assert_eq!(
+        refresh::format_clip_notice(&user_clip, false),
+        r"Saved 28s clip: whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4"
+    );
+    assert_eq!(
+        refresh::format_clip_notice(&user_clip, true),
+        r"Клип сохранён (28с): whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4"
+    );
+    assert_eq!(
+        refresh::format_clip_notice(&forward_user_clip, false),
+        r"Saved 28s clip: whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4"
+    );
+    assert_eq!(
+        refresh::format_clip_notice(&saved_clip, false),
+        r"Saved 28s clip: Videos\Yapfast Clips\clip-20261210.mp4"
+    );
+    assert_eq!(
+        refresh::format_clip_notice(&saved_clip, true),
+        r"Клип сохранён (28с): Videos\Yapfast Clips\clip-20261210.mp4"
+    );
+    assert_eq!(
+        refresh::format_clip_notice(&plain_clip, false),
+        "Saved 10s clip: clip-plain.webm"
+    );
+    assert_eq!(
+        refresh::format_clip_notice(&plain_clip, true),
+        "Клип сохранён (10с): clip-plain.webm"
+    );
+    assert_eq!(
+        refresh::format_clip_notice(&failed_clip, false),
+        "Could not save clip: no keyframe"
+    );
+    assert_eq!(
+        refresh::format_clip_notice(&failed_clip, true),
+        "Не удалось сохранить клип: no keyframe"
+    );
+
+    // 2. Saved clip notice surfaces via show_voice, survives show_account, mirrors to open own-share popout, and clears on dismiss.
+    let share_frames = Arc::new(yapfast_core::frames::Frames::create_i420(16, 16).unwrap());
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.sharing = Some(yapfast_core::voice::Sharing {
+            phase: yapfast_core::voice::SharePhase::Live,
+            frames: share_frames,
+            viewers: vec![],
+        });
+    }
+    window.invoke_popout_stream("__local__".into());
+    assert!(window.get_popout_active());
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.clip_notice = Some(user_clip);
+        ad.show_voice(&window);
+        assert!(
+            window
+                .get_notice()
+                .as_str()
+                .contains(r"whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4"),
+            "unexpected clip notice: {:?}",
+            window.get_notice()
+        );
+        // Unrelated account refresh must not wipe the transient clip notice.
+        ad.show_account(&window);
+        assert!(
+            window
+                .get_notice()
+                .as_str()
+                .contains(r"whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4")
+        );
+    }
+    window.invoke_dismiss_notice();
+    assert_eq!(window.get_notice().as_str(), "");
+
+    // 3. Save Clip button is gated by Stream Clips plugin toggle (hidden when OFF, visible when ON
+    // even with hide_stream_preview enabled, and hidden again when not sharing/watching).
+    window.global::<I18n>().set_ru(false);
+    window.set_voice_active(true);
+    window.set_voice_visible(true);
+    window.set_voice_room(true);
+    window.set_voice_here(true);
+    window.set_voice_ready(true);
+    window.set_hide_stream_preview(true);
+    window.set_sharing(true);
+    window.set_share_live(true);
+    window.set_watching(false);
+    window.set_instant_replay_plugin(false);
+    settle(&window);
+    assert!(
+        find_accessible_item(&window, "Save Clip (30s)").is_none(),
+        "Save Clip (30s) must stay hidden while Stream Clips plugin is disabled"
+    );
+    window.set_instant_replay_plugin(true);
+    settle(&window);
+    assert!(
+        find_accessible_item(&window, "Save Clip (30s)").is_some(),
+        "Save Clip (30s) must be visible when Stream Clips plugin is enabled and sharing live"
+    );
+    window.set_sharing(false);
+    window.set_share_live(false);
+    settle(&window);
+    assert!(
+        find_accessible_item(&window, "Save Clip (30s)").is_none(),
+        "Save Clip (30s) must be hidden when neither sharing nor watching"
+    );
+
+    // 4. UI markup invariants for Stream Clips (VoiceDock alignment, CallControls removal, popout gating) and SmoothCaret D3D12 fix.
+    let voice_slint = include_str!("../../ui/voice.slint");
+    let popout_slint = include_str!("../../ui/popout.slint");
+    let yapfast_slint = include_str!("../../ui/yapfast.slint");
+    let controls_slint = include_str!("../../ui/controls.slint");
+    assert!(voice_slint.contains("Save Clip (30s)"));
+    assert!(voice_slint.contains("Сохранить клип (30с)"));
+    assert!(voice_slint.contains("can-save-clip: root.instant-replay-enabled && root.share-live;"));
+    assert!(voice_slint.contains("save-clip => { root.save-stream-clip(\"__local__\"); }"));
+    let call_controls_start = voice_slint
+        .find("export component CallControls")
+        .expect("CallControls component");
+    let call_controls_end = voice_slint[call_controls_start..]
+        .find("export component IncomingCall")
+        .map(|off| call_controls_start + off)
+        .unwrap_or(voice_slint.len());
+    let call_controls_block = &voice_slint[call_controls_start..call_controls_end];
+    assert!(
+        !call_controls_block.contains("icons/scissors.svg")
+            && !call_controls_block.contains("Save Clip (30s)"),
+        "CallControls must not render a Save Clip scissors button"
+    );
+    let voice_dock_start = voice_slint
+        .find("export component VoiceDock")
+        .expect("VoiceDock component");
+    let voice_dock_end = voice_slint[voice_dock_start..]
+        .find("export component CallInvite")
+        .map(|off| voice_dock_start + off)
+        .unwrap_or(voice_slint.len());
+    let voice_dock_block = &voice_slint[voice_dock_start..voice_dock_end];
+    assert!(voice_dock_block.contains("if root.instant-replay-enabled && root.share-live:"));
+    assert!(
+        !voice_dock_block.contains("spacing: 2px;\n                alignment: center;"),
+        "VoiceDock right action rows must shrink-wrap instead of alignment: center"
+    );
+    assert!(popout_slint.contains("Save Clip (30s)"));
+    assert!(popout_slint.contains("Сохранить клип (30с)"));
+    assert!(popout_slint.contains("in property <bool> can-save-clip: false;"));
+    assert!(
+        popout_slint
+            .contains("if root.can-save-clip && (root.frame.width > 0 || root.is-sharing):")
+    );
+    assert!(popout_slint.contains("in property <string> clip-notice;"));
+    assert!(yapfast_slint.contains("root.viewer-open || root.stage-full-active"));
+    let caret_start = controls_slint
+        .find("export component SmoothCaret")
+        .expect("SmoothCaret component");
+    let caret_end = controls_slint[caret_start..]
+        .find("export component TextField")
+        .map(|off| caret_start + off)
+        .unwrap_or(controls_slint.len());
+    let caret_block = &controls_slint[caret_start..caret_end];
+    assert!(caret_block.contains("Motion.window-focused"));
+    assert!(
+        !caret_block.contains("animate opacity"),
+        "SmoothCaret must not run idle opacity fade animations"
+    );
+    assert!(
+        !caret_block.contains("drop-shadow-blur"),
+        "SmoothCaret must not allocate GPU drop-shadow blur targets"
+    );
+
+    window.hide().unwrap();
+}
+
+#[test]
+fn voice_overlay_and_popout_stay_live_during_low_memory_defer_hidden_update() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    // Enable overlay, join voice with a real game running, and open stream popout.
+    window.set_voice_overlay_enabled(true);
+    window.invoke_preferences_changed();
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.participants = vec![yapfast_core::voice::Participant {
+            id: "u1".into(),
+            user: "Alex".into(),
+            person: "u1".into(),
+            local: false,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            speaking: false,
+            connected: true,
+            problem: None,
+            streaming: false,
+            video: None,
+            avatar: Some("https://cdn.example/alex.png".into()),
+            color: None,
+        }];
+        ad.app
+            .state
+            .voice
+            .watching
+            .push(yapfast_core::voice::Watching {
+                user: "u1".into(),
+                name: "Alex".into(),
+                opening: false,
+                frames: None,
+                viewers: Vec::new(),
+            });
+        ad.overlay_game_pids = vec![7777];
+        ad.sync_overlay(&window);
+    }
+    window.invoke_popout_stream("u1".into());
+    assert!(window.get_popout_active());
+    assert!(adapter.borrow().overlay.is_visible());
+
+    // Enter real Phase::LowMemory (occluded behind fullscreen game / minimized).
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.visibility
+            .set_test_hidden(Some(visibility::Hidden::Minimized));
+        ad.refresh_visibility(&window);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(700));
+    slint::platform::update_timers_and_animations();
+    assert!(adapter.borrow().visibility.is_low_memory());
+
+    let rev_before = window.global::<PictureStore>().get_revision();
+
+    // While in LowMemory: participant starts speaking + goes LIVE + avatar arrives.
+    {
+        let mut ad = adapter.borrow_mut();
+        let p = &mut ad.app.state.voice.participants[0];
+        p.speaking = true;
+        p.streaming = true;
+        ad.app.state.pictures.insert(
+            "https://cdn.example/alex.png".into(),
+            Arc::new(Picture {
+                width: 2,
+                height: 2,
+                rgba: yapfast_core::chat::Pixels::new(2, 2, vec![255; 16]),
+                ..Default::default()
+            }),
+        );
+        ad.app.state.picture_changes += 1;
+        ad.defer_hidden_update(&window);
+        assert!(ad.overlay.is_visible());
+        let rows = ad.overlay.rows();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].speaking);
+        assert!(rows[0].streaming);
+        assert_eq!(rows[0].picture.size().width, 2);
+        // Main-window Slint PictureStore.revision must NOT be touched while in LowMemory.
+        assert_eq!(window.global::<PictureStore>().get_revision(), rev_before);
+    }
+
+    // While in LowMemory: watched stream ends -> popout closes cleanly.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.watching.clear();
+        ad.defer_hidden_update(&window);
+        assert!(!window.get_popout_active());
+        assert_eq!(ad.popout.active_target(), None);
+    }
+
+    // While in LowMemory: voice disconnects -> overlay immediately hides & tears down.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Disconnected;
+        ad.app.state.voice.participants.clear();
+        ad.defer_hidden_update(&window);
+        assert!(!ad.overlay.is_visible());
+        assert!(!ad.overlay.is_allocated());
+    }
+
+    window.hide().unwrap();
+}
+
+#[test]
+fn voice_overlay_speaking_only_suspends_without_swapchain_teardown() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    window.set_voice_overlay_enabled(true);
+    window.set_voice_overlay_speaking_only(true);
+    window.invoke_preferences_changed();
+
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.participants = vec![yapfast_core::voice::Participant {
+            id: "u1".into(),
+            user: "Alex".into(),
+            person: "u1".into(),
+            local: false,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            speaking: false,
+            connected: true,
+            problem: None,
+            streaming: false,
+            video: None,
+            avatar: None,
+            color: None,
+        }];
+        ad.overlay_game_pids = vec![8888];
+
+        // 1. Nobody speaking yet: suspended without premature window creation.
+        ad.sync_overlay(&window);
+        assert!(!ad.overlay.is_visible());
+        assert!(ad.overlay.is_suspended_empty());
+        assert!(!ad.overlay.is_allocated());
+        assert_eq!(ad.overlay.creation_count(), 0);
+
+        // 2. Participant starts speaking: creates overlay window once.
+        ad.app.state.voice.participants[0].speaking = true;
+        ad.sync_overlay(&window);
+        assert!(ad.overlay.is_visible());
+        assert!(!ad.overlay.is_suspended_empty());
+        assert!(ad.overlay.is_allocated());
+        assert_eq!(ad.overlay.creation_count(), 1);
+        assert_eq!(ad.overlay.rows().len(), 1);
+
+        // 3. Pause between sentences: hides visually while preserving window/swapchain.
+        ad.app.state.voice.participants[0].speaking = false;
+        ad.sync_overlay(&window);
+        assert!(!ad.overlay.is_visible());
+        assert!(ad.overlay.is_suspended_empty());
+        assert!(ad.overlay.is_allocated());
+        assert!(!ad.overlay.needs_game_tracking());
+        assert_eq!(ad.overlay.creation_count(), 1);
+        assert!(ad.overlay.rows().is_empty());
+
+        // 4. Speaks again: reuses existing window with ZERO swapchain recreation.
+        ad.app.state.voice.participants[0].speaking = true;
+        ad.sync_overlay(&window);
+        assert!(ad.overlay.is_visible());
+        assert!(!ad.overlay.is_suspended_empty());
+        assert!(ad.overlay.is_allocated());
+        assert_eq!(ad.overlay.creation_count(), 1);
+        assert_eq!(ad.overlay.rows().len(), 1);
+
+        // 5. Voice disconnect performs full teardown (frees window/swapchain).
+        ad.app.state.voice.phase = Phase::Disconnected;
+        ad.app.state.voice.participants.clear();
+        ad.sync_overlay(&window);
+        assert!(!ad.overlay.is_visible());
+        assert!(!ad.overlay.is_suspended_empty());
+        assert!(!ad.overlay.is_allocated());
+        assert_eq!(ad.overlay.creation_count(), 1);
+    }
+
+    window.hide().unwrap();
+}
+
+#[test]
+fn voice_overlay_hides_on_alt_tab_without_teardown_and_allows_edit_mode() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+
+    window.set_voice_overlay_enabled(true);
+    window.invoke_preferences_changed();
+
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.participants = vec![yapfast_core::voice::Participant {
+            id: "u1".into(),
+            user: "Alex".into(),
+            person: "u1".into(),
+            local: false,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            speaking: true,
+            connected: true,
+            problem: None,
+            streaming: false,
+            video: None,
+            avatar: None,
+            color: None,
+        }];
+        ad.overlay_game_pids = vec![8888];
+
+        // 1. Game running in background (desktop/browser/Yapfast focused):
+        // stay hidden without creating the native window, while arming the
+        // foreground hook and keeping game tracking off.
+        ad.overlay.set_test_game_focused(Some(false));
+        ad.sync_overlay(&window);
+        assert!(!ad.overlay.is_visible());
+        assert!(ad.overlay.is_suspended_unfocused());
+        assert!(!ad.overlay.is_allocated());
+        assert_eq!(ad.overlay.creation_count(), 0);
+        assert!(!ad.overlay.needs_game_tracking());
+        assert!(ad.overlay.is_foreground_hook_installed());
+
+        // 2. User focuses the game: creates overlay window once and shows it.
+        ad.overlay.set_test_game_focused(Some(true));
+        ad.sync_overlay(&window);
+        assert!(ad.overlay.is_visible());
+        assert!(!ad.overlay.is_suspended_unfocused());
+        assert!(ad.overlay.is_allocated());
+        assert_eq!(ad.overlay.creation_count(), 1);
+        assert!(ad.overlay.needs_game_tracking());
+        assert!(ad.overlay.is_foreground_hook_installed());
+        assert_eq!(ad.overlay.rows().len(), 1);
+
+        // 3. Alt+Tab away from game: hides visually (suspended_unfocused) with
+        // ZERO window teardown, stops periodic tracking, keeps hook armed.
+        ad.overlay.set_test_game_focused(Some(false));
+        ad.sync_overlay(&window);
+        assert!(!ad.overlay.is_visible());
+        assert!(ad.overlay.is_suspended_unfocused());
+        assert!(ad.overlay.is_allocated());
+        assert_eq!(ad.overlay.creation_count(), 1);
+        assert!(!ad.overlay.needs_game_tracking());
+        assert!(ad.overlay.is_foreground_hook_installed());
+
+        // 4. Alt+Tab back into game: reappears immediately without recreating.
+        ad.overlay.set_test_game_focused(Some(true));
+        ad.sync_overlay(&window);
+        assert!(ad.overlay.is_visible());
+        assert!(!ad.overlay.is_suspended_unfocused());
+        assert!(ad.overlay.is_allocated());
+        assert_eq!(ad.overlay.creation_count(), 1);
+        assert!(ad.overlay.needs_game_tracking());
+
+        // 5. Return to unfocused state before testing Adjust Position mode.
+        ad.overlay.set_test_game_focused(Some(false));
+        ad.sync_overlay(&window);
+        assert!(!ad.overlay.is_visible());
+        assert!(ad.overlay.is_suspended_unfocused());
+    }
+
+    // 6. Edit mode (Adjust Position) stays visible even when no game is focused
+    // and disarms the game foreground hook while positioning.
+    window.invoke_toggle_voice_overlay_positioning(true);
+    assert!(window.get_voice_overlay_positioning());
+    {
+        let ad = adapter.borrow();
+        assert!(ad.overlay.is_visible());
+        assert!(!ad.overlay.is_suspended_unfocused());
+        assert_eq!(ad.overlay.creation_count(), 1);
+        assert!(!ad.overlay.is_foreground_hook_installed());
+        assert!(!ad.overlay.needs_game_tracking());
+    }
+
+    // 7. Leaving edit mode while still unfocused immediately re-suspends.
+    window.invoke_toggle_voice_overlay_positioning(false);
+    assert!(!window.get_voice_overlay_positioning());
+    {
+        let mut ad = adapter.borrow_mut();
+        assert!(!ad.overlay.is_visible());
+        assert!(ad.overlay.is_suspended_unfocused());
+        assert!(ad.overlay.is_foreground_hook_installed());
+        assert!(!ad.overlay.needs_game_tracking());
+
+        // 8. Game exits: performs full teardown and unhooks foreground events.
+        ad.overlay_game_pids.clear();
+        ad.sync_overlay(&window);
+        assert!(!ad.overlay.is_visible());
+        assert!(!ad.overlay.is_allocated());
+        assert!(!ad.overlay.is_suspended_unfocused());
+        assert!(!ad.overlay.is_foreground_hook_installed());
+        assert_eq!(ad.overlay.creation_count(), 1);
+    }
+
+    window.hide().unwrap();
 }

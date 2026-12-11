@@ -481,11 +481,19 @@ component VideoControls inherits Rectangle {
     }
 }
 
+/// The latest attachment save error, shown locally on the matching FileCard.
+export global AttachmentErrors {
+    in-out property <string> item;
+    in-out property <int> index: -1;
+    in-out property <string> message;
+}
+
 // A video in a gallery: its poster with a play button, then the video with
 // its controls, which show while the pointer is over it or it's paused.
 component VideoCell inherits Rectangle {
     in property <string> item;
     in property <ImageCell> cell;
+    in property <length> radius: 0px;
     /// A right click, at this place in the window.
     callback menu(length, length);
     property <bool> active: VideoPlayer.item == root.item && VideoPlayer.index == root.cell.index;
@@ -494,6 +502,7 @@ component VideoCell inherits Rectangle {
     accessible-label: (root.active && VideoPlayer.playing ? I18n.t("Pause ", "Пауза: ") : I18n.t("Play ", "Воспроизвести ")) + root.cell.name;
     accessible-action-default => { pointer.clicked(); }
     if root.active && VideoPlayer.has-frame: Rectangle {
+        border-radius: root.radius; clip: root.radius > 0px;
         background: #000000;
         Image { width: parent.width; height: parent.height; source: VideoPlayer.frame; image-fit: contain; }
     }
@@ -511,7 +520,11 @@ component VideoCell inherits Rectangle {
         }
         if root.active && !root.failed && !VideoPlayer.loading && (pointer.has-hover || !VideoPlayer.playing): Rectangle {
             y: parent.height - self.height; height: 36px;
-            background: @linear-gradient(0deg, #000000cc 0%, #00000000 100%);
+            Rectangle {
+                width: 100%; height: 100%;
+                border-bottom-left-radius: root.radius; border-bottom-right-radius: root.radius;
+                background: @linear-gradient(0deg, #000000cc 0%, #00000000 100%);
+            }
             // Between the controls, a click leaves the video be.
             TouchArea { mouse-cursor: MouseCursor.default; }
             VideoControls { }
@@ -1095,6 +1108,8 @@ export struct MessageRow {
     /// didn't respond (`timed-out`), as Discord's client gives up.
     thinking: bool,
     timed-out: bool,
+    /// Inline message translation displayed compactly beneath the message body.
+    translation: string, translation-meta: string, translation-loading: bool, translation-error: bool, has-translation: bool,
 }
 
 // The card a click on an emoji in a message's text opens, as Discord's shows
@@ -1515,7 +1530,7 @@ export component EmojiPicker inherits Rectangle {
                 // The heading in view is marked, unless a search shows matches.
                 PickerRail {
                     sections: root.rail-sections; scrolled: root.scrolled; font: root.emoji-font;
-                    jump(top) => { grid.content-y = -top; }
+                    jump(top) => { root.jump(top); }
                     hovered(icon) => { root.emoji-hover = icon; }
                 }
                 VerticalLayout {
@@ -1698,6 +1713,7 @@ export component MessageMenu inherits Rectangle {
     callback start-thread(string);
     callback view-thread(string);
     in property <bool> can-view-reactions: root.composer-enabled;
+    in property <bool> translator-enabled: false;
     callback view-reactions(string);
     callback copy-image(string, int);
     callback save-attachment(string, int);
@@ -1705,6 +1721,8 @@ export component MessageMenu inherits Rectangle {
     callback view-edit-history(string);
     callback hide-deleted-message(string);
     callback hide-all-deleted-messages();
+    callback translate-message(string);
+    callback hide-translation(string);
     property <float> enter-amount: Looks.better-animations ? 0 : 1;
     init => { self.enter-amount = 1; }
     animate enter-amount { duration: Popup.menu-enter; easing: Popup.staged-menu ? linear : AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo; }
@@ -1813,6 +1831,16 @@ export component MessageMenu inherits Rectangle {
             text: I18n.t("Copy selection", "Копировать выделенное"); icon: @image-url("icons/text-select.svg");
             clicked => { root.copy-text(root.selection); }
         }
+        if root.translator-enabled && !root.menu-message.deleted && root.menu-message.body != "" && !root.menu-message.has-translation: MenuItem {
+            build: root.enter-amount; build-position: (self.absolute-position.y - menu-content.absolute-position.y) / max(1px, menu-content.height - self.height); build-above: root.opens-above;
+            text: I18n.t("Translate", "Перевести"); icon: @image-url("icons/languages.svg");
+            clicked => { root.translate-message(root.menu-message.item); }
+        }
+        if root.translator-enabled && !root.menu-message.deleted && root.menu-message.has-translation: MenuItem {
+            build: root.enter-amount; build-position: (self.absolute-position.y - menu-content.absolute-position.y) / max(1px, menu-content.height - self.height); build-above: root.opens-above;
+            text: I18n.t("Hide translation", "Скрыть перевод"); icon: @image-url("icons/eye-off.svg");
+            clicked => { root.hide-translation(root.menu-message.item); }
+        }
         if !root.menu-message.deleted && root.menu-message.has-poll && root.menu-message.poll.can-end: MenuItem {
             build: root.enter-amount; build-position: (self.absolute-position.y - menu-content.absolute-position.y) / max(1px, menu-content.height - self.height); build-above: root.opens-above;
             text: I18n.t("End Poll Now", "Завершить опрос"); icon: @image-url("icons/circle-stop.svg");
@@ -1915,33 +1943,39 @@ export component MessageGallery inherits HorizontalLayout {
     Rectangle {
         width: root.gallery-width * 1px; height: root.gallery-height * 1px;
         for cell in root.images: Rectangle {
+            property <length> cell-radius: ThemeStyle.subtle-control-borders ? ThemeStyle.card-radius : 8px;
             x: cell.x * 1px; y: cell.y * 1px; width: cell.width * 1px; height: cell.height * 1px;
-            border-radius: ThemeStyle.subtle-control-borders ? ThemeStyle.card-radius : 8px; clip: true;
-            // Discord draws a transparent picture straight on the message background.
-            background: ClientStyle.enabled && !cell.loading ? transparent : Theme.sunken;
-            if cell.loading: Skeleton { width: parent.width; height: parent.height; }
-            if !cell.loading: Picture { animation-viewport: root.animation-viewport; animate-picture: !cell.spoiler; still: cell.image; frames: cell.frames; delays: cell.delays; width: parent.width; height: parent.height; image-fit: cover; accessible-role: image; accessible-label: cell.spoiler ? I18n.t("Spoiler", "Спойлер") : cell.description != "" ? cell.description : cell.name; }
-            if cell.spoiler: SpoilerCover {}
-            cell-touch := TouchArea {
-                mouse-cursor: MouseCursor.pointer;
-                clicked => {
-                    if cell.spoiler { root.reveal-attachment(root.item, cell.index); } else { root.view-image(root.item, cell.index); }
-                }
-                pointer-event(event) => {
-                    if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
-                        root.media-menu(root.item, cell.index, cell.video, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            z: cell.video && VideoPlayer.item == root.item && VideoPlayer.index == cell.index ? 2 : 0;
+            // Clip only the media surface so VideoControls' rising volume slider is not truncated.
+            Rectangle {
+                width: 100%; height: 100%;
+                border-radius: parent.cell-radius; clip: true;
+                // Discord draws a transparent picture straight on the message background.
+                background: ClientStyle.enabled && !cell.loading ? transparent : Theme.sunken;
+                if cell.loading: Skeleton { width: parent.width; height: parent.height; }
+                if !cell.loading: Picture { animation-viewport: root.animation-viewport; animate-picture: !cell.spoiler; still: cell.image; frames: cell.frames; delays: cell.delays; width: parent.width; height: parent.height; image-fit: cover; accessible-role: image; accessible-label: cell.spoiler ? I18n.t("Spoiler", "Спойлер") : cell.description != "" ? cell.description : cell.name; }
+                if cell.spoiler: SpoilerCover {}
+                cell-touch := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => {
+                        if cell.spoiler { root.reveal-attachment(root.item, cell.index); } else { root.view-image(root.item, cell.index); }
                     }
-                }
-                // Inside the touch area, so the pointer on it still hovers the GIF.
-                if cell.gif != "" && !cell.spoiler && !root.preview && root.delivery == "": FavoriteStar {
-                    x: 8px; y: 8px;
-                    on: GifFavorites.is-favorite(cell.gif, GifFavorites.revision);
-                    shown: cell-touch.has-hover;
-                    clicked => { GifFavorites.toggle(root.item, cell.index); }
+                    pointer-event(event) => {
+                        if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                            root.media-menu(root.item, cell.index, cell.video, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                    // Inside the touch area, so the pointer on it still hovers the GIF.
+                    if cell.gif != "" && !cell.spoiler && !root.preview && root.delivery == "": FavoriteStar {
+                        x: 8px; y: 8px;
+                        on: GifFavorites.is-favorite(cell.gif, GifFavorites.revision);
+                        shown: cell-touch.has-hover;
+                        clicked => { GifFavorites.toggle(root.item, cell.index); }
+                    }
                 }
             }
             if cell.video && !cell.spoiler && !cell.loading && !root.preview: VideoCell {
-                width: parent.width; height: parent.height; item: root.item; cell: cell;
+                width: parent.width; height: parent.height; radius: parent.cell-radius; item: root.item; cell: cell;
                 menu(x, y) => { root.media-menu(root.item, cell.index, true, x, y); }
             }
             if root.active-item == root.item && !root.preview && root.delivery == "" && !cell.spoiler: Rectangle {
@@ -1990,94 +2024,119 @@ export component FileCard inherits HorizontalLayout {
     in property <string> item;
     property <bool> playable: root.file.voice || root.file.audio;
     property <bool> active: self.playable && VideoPlayer.item == root.item && VideoPlayer.index == root.file.index;
+    property <bool> has-save-error: AttachmentErrors.message != "" && AttachmentErrors.item == root.item && AttachmentErrors.index == root.file.index;
+    property <string> local-error: (root.active && VideoPlayer.error != "") ? VideoPlayer.error : root.has-save-error ? AttachmentErrors.message : "";
     in property <bool> preview;
     /// The message's delivery state, empty once it's sent.
     in property <string> delivery;
     callback save;
     padding-top: 4px;
     Rectangle {
-        min-height: file-card.preferred-height; max-width: 432px; horizontal-stretch: 100;
+        min-height: card-col.preferred-height; max-width: 432px; horizontal-stretch: 100;
         background: ThemeStyle.subtle-control-borders && ThemeStyle.message-cards ? Theme.raised.darker(0.14)
             : ThemeStyle.subtle-control-borders ? Theme.raised : Theme.sidebar;
         border-color: ThemeStyle.subtle-control-borders ? Theme.outline : Theme.edge;
         border-width: ThemeStyle.border-width;
         border-radius: ThemeStyle.subtle-control-borders ? ThemeStyle.card-radius : 8px;
-        file-card := HorizontalLayout {
-            padding: 12px; padding-right: 8px; spacing: 12px;
-            if !root.playable: Image { source: @image-url("icons/file.svg"); width: 30px; image-fit: contain; colorize: Theme.accent; }
-            if root.playable: IconButton {
-                icon: root.active && VideoPlayer.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
-                label: root.file.voice
-                    ? (root.active && VideoPlayer.playing ? I18n.t("Pause voice message", "Пауза голосового сообщения") : I18n.t("Play voice message", "Воспроизвести голосовое сообщение"))
-                    : (root.active && VideoPlayer.playing ? I18n.t("Pause audio", "Пауза аудио") : I18n.t("Play audio", "Воспроизвести аудио"));
-                enabled: !root.preview && root.delivery == "";
-                clicked => {
-                    if root.active && !VideoPlayer.ended && VideoPlayer.error == "" { VideoPlayer.toggle(); }
-                    else { VideoPlayer.play(root.item, root.file.index, 1px, 1px); }
+        card-col := VerticalLayout {
+            spacing: 0px;
+            file-card := HorizontalLayout {
+                padding: 12px; padding-right: 8px; spacing: 12px;
+                if !root.playable: Image { source: @image-url("icons/file.svg"); width: 30px; image-fit: contain; colorize: Theme.accent; }
+                if root.playable: IconButton {
+                    icon: root.active && VideoPlayer.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+                    label: root.file.voice
+                        ? (root.active && VideoPlayer.playing ? I18n.t("Pause voice message", "Пауза голосового сообщения") : I18n.t("Play voice message", "Воспроизвести голосовое сообщение"))
+                        : (root.active && VideoPlayer.playing ? I18n.t("Pause audio", "Пауза аудио") : I18n.t("Play audio", "Воспроизвести аудио"));
+                    enabled: !root.preview && root.delivery == "";
+                    clicked => {
+                        if root.active && !VideoPlayer.ended && VideoPlayer.error == "" { VideoPlayer.toggle(); }
+                        else { VideoPlayer.play(root.item, root.file.index, 1px, 1px); }
+                    }
                 }
-            }
-            if root.active && !VideoPlayer.ended && VideoPlayer.error == "": IconButton {
-                icon: @image-url("icons/circle-stop.svg");
-                label: root.file.voice ? I18n.t("Stop voice message", "Остановить голосовое сообщение") : I18n.t("Stop audio", "Остановить аудио");
-                clicked => { VideoPlayer.stop(); }
-            }
-            VerticalLayout {
-                alignment: center; horizontal-stretch: 1; spacing: root.file.audio ? 4px : 0px;
-                Text { text: root.file.name; color: Theme.text; font-weight: 500; overflow: elide; }
-                if root.playable: waveform := Rectangle {
-                    height: root.file.voice ? 24px : 16px;
-                    property <float> played: root.active ? VideoPlayer.progress : 0;
-                    if root.file.waveform.length == 0: Rectangle {
-                        y: parent.height / 2 - (root.file.audio ? 2px : 1px);
-                        height: root.file.audio ? 4px : 2px;
-                        border-radius: root.file.audio ? 2px : 0px;
-                        background: root.file.audio ? Theme.field : Theme.muted;
-                        Rectangle {
-                            x: 0px; width: parent.width * waveform.played; height: parent.height;
-                            border-radius: parent.border-radius;
-                            background: root.file.audio ? Theme.accent : Theme.text;
+                if root.active && !VideoPlayer.ended && VideoPlayer.error == "": IconButton {
+                    icon: @image-url("icons/circle-stop.svg");
+                    label: root.file.voice ? I18n.t("Stop voice message", "Остановить голосовое сообщение") : I18n.t("Stop audio", "Остановить аудио");
+                    clicked => { VideoPlayer.stop(); }
+                }
+                VerticalLayout {
+                    alignment: center; horizontal-stretch: 1; spacing: root.file.audio ? 4px : 0px;
+                    Text { text: root.file.name; color: Theme.text; font-weight: 500; overflow: elide; }
+                    if root.playable: waveform := Rectangle {
+                        height: root.file.voice ? 24px : 16px;
+                        property <float> played: root.active ? VideoPlayer.progress : 0;
+                        if root.file.waveform.length == 0: Rectangle {
+                            y: parent.height / 2 - (root.file.audio ? 2px : 1px);
+                            height: root.file.audio ? 4px : 2px;
+                            border-radius: root.file.audio ? 2px : 0px;
+                            background: root.file.audio ? Theme.field : Theme.muted;
+                            Rectangle {
+                                x: 0px; width: parent.width * waveform.played; height: parent.height;
+                                border-radius: parent.border-radius;
+                                background: root.file.audio ? Theme.accent : Theme.text;
+                            }
+                        }
+                        if root.file.waveform.length > 0: HorizontalLayout {
+                            spacing: 2px;
+                            for sample[index] in root.file.waveform: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    height: max(2px, sample * 24px); border-radius: 2px;
+                                    background: (index + 0.5) / root.file.waveform.length <= waveform.played ? Theme.text : Theme.muted;
+                                }
+                            }
+                        }
+                        TouchArea {
+                            enabled: root.active && VideoPlayer.duration > 0 && VideoPlayer.error == "";
+                            mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+                            clicked => { VideoPlayer.seek(clamp(self.mouse-x / self.width, 0, 1)); }
                         }
                     }
-                    if root.file.waveform.length > 0: HorizontalLayout {
-                        spacing: 2px;
-                        for sample[index] in root.file.waveform: VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                height: max(2px, sample * 24px); border-radius: 2px;
-                                background: (index + 0.5) / root.file.waveform.length <= waveform.played ? Theme.text : Theme.muted;
+                    if root.playable: Label {
+                        text: root.active && VideoPlayer.error == ""
+                            ? (VideoPlayer.loading ? I18n.t("Loading…", "Загрузка…") : VideoPlayer.time)
+                            : root.file.voice ? root.file.duration : root.file.detail;
+                    }
+                    if root.active && VideoPlayer.sound && VideoPlayer.error == "": VolumeSlider {
+                        label: root.file.voice ? I18n.t("Voice message volume", "Громкость голосового сообщения") : I18n.t("Audio volume", "Громкость аудио");
+                        maximum: 100;
+                        value: VideoPlayer.muted ? 0 : round(VideoPlayer.volume * 100);
+                        changed(value) => { VideoPlayer.change-volume(value / 100.0); }
+                    }
+                    if !root.playable && root.file.detail != "": Label { text: root.file.detail; }
+                }
+                if root.active && VideoPlayer.error == "": IconButton {
+                    icon: VideoPlayer.muted ? @image-url("icons/volume-x.svg") : @image-url("icons/volume-2.svg");
+                    label: root.file.voice
+                        ? (VideoPlayer.muted ? I18n.t("Unmute voice message", "Включить звук голосового") : I18n.t("Mute voice message", "Выключить звук голосового"))
+                        : (VideoPlayer.muted ? I18n.t("Unmute audio", "Включить звук аудио") : I18n.t("Mute audio", "Выключить звук аудио"));
+                    clicked => { VideoPlayer.mute(!VideoPlayer.muted); }
+                }
+                IconButton {
+                    icon: @image-url("icons/download.svg"); label: I18n.t("Save ", "Сохранить ") + root.file.name;
+                    enabled: !root.preview && root.delivery == "";
+                    clicked => { root.save(); }
+                }
+            }
+            if root.local-error != "": HorizontalLayout {
+                padding-left: 10px; padding-right: 10px; padding-bottom: 10px;
+                Rectangle {
+                    border-radius: 6px;
+                    background: Theme.danger.with-alpha(0.14);
+                    border-width: 1px; border-color: Theme.danger.with-alpha(0.45);
+                    HorizontalLayout {
+                        padding-left: 8px; padding-right: 6px; padding-top: 5px; padding-bottom: 5px; spacing: 6px;
+                        Middle { Image { source: @image-url("icons/triangle-alert.svg"); width: 14px; height: 14px; image-fit: contain; colorize: Theme.danger; } }
+                        Text { text: root.local-error; color: Theme.danger-text; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+                        if root.has-save-error && !(root.active && VideoPlayer.error != ""): Middle {
+                            IconButton {
+                                icon: @image-url("icons/x.svg"); size: 22px; glyph: 12px;
+                                label: I18n.t("Dismiss error", "Скрыть ошибку");
+                                clicked => { AttachmentErrors.item = ""; AttachmentErrors.index = -1; AttachmentErrors.message = ""; }
                             }
                         }
                     }
-                    TouchArea {
-                        enabled: root.active && VideoPlayer.duration > 0 && VideoPlayer.error == "";
-                        mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
-                        clicked => { VideoPlayer.seek(clamp(self.mouse-x / self.width, 0, 1)); }
-                    }
                 }
-                if root.playable: Label {
-                    text: root.active
-                        ? (VideoPlayer.error != "" ? VideoPlayer.error : VideoPlayer.loading ? I18n.t("Loading…", "Загрузка…") : VideoPlayer.time)
-                        : root.file.voice ? root.file.duration : root.file.detail;
-                }
-                if root.active && VideoPlayer.sound && VideoPlayer.error == "": VolumeSlider {
-                    label: root.file.voice ? I18n.t("Voice message volume", "Громкость голосового сообщения") : I18n.t("Audio volume", "Громкость аудио");
-                    maximum: 100;
-                    value: VideoPlayer.muted ? 0 : round(VideoPlayer.volume * 100);
-                    changed(value) => { VideoPlayer.change-volume(value / 100.0); }
-                }
-                if !root.playable && root.file.detail != "": Label { text: root.file.detail; }
-            }
-            if root.active && VideoPlayer.error == "": IconButton {
-                icon: VideoPlayer.muted ? @image-url("icons/volume-x.svg") : @image-url("icons/volume-2.svg");
-                label: root.file.voice
-                    ? (VideoPlayer.muted ? I18n.t("Unmute voice message", "Включить звук голосового") : I18n.t("Mute voice message", "Выключить звук голосового"))
-                    : (VideoPlayer.muted ? I18n.t("Unmute audio", "Включить звук аудио") : I18n.t("Mute audio", "Выключить звук аудио"));
-                clicked => { VideoPlayer.mute(!VideoPlayer.muted); }
-            }
-            IconButton {
-                icon: @image-url("icons/download.svg"); label: I18n.t("Save ", "Сохранить ") + root.file.name;
-                enabled: !root.preview && root.delivery == "";
-                clicked => { root.save(); }
             }
         }
     }
@@ -2226,10 +2285,15 @@ export component EmbedView inherits HorizontalLayout {
         max-width: 432px; horizontal-stretch: 100;
         background: ThemeStyle.subtle-control-borders && ThemeStyle.message-cards ? Theme.raised.darker(0.14)
             : ThemeStyle.subtle-control-borders ? Theme.raised : Theme.sidebar;
-        border-radius: ThemeStyle.subtle-control-borders ? ThemeStyle.card-radius : 4px; clip: true;
+        border-radius: ThemeStyle.subtle-control-borders ? ThemeStyle.card-radius : 4px;
         border-width: ThemeStyle.github-headers || ThemeStyle.subtle-control-borders ? 1px : 0px;
         border-color: ThemeStyle.subtle-control-borders ? Theme.outline : Theme.line;
-        Rectangle { x: 0px; width: 4px; background: root.embed.has-color ? root.embed.color : ThemeStyle.accent-headings ? Theme.accent : Theme.edge; }
+        // Clip only the left accent bar to the card corners so embedded VideoControls can rise unclipped.
+        Rectangle {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            border-radius: parent.border-radius; clip: true;
+            Rectangle { x: 0px; width: 4px; background: root.embed.has-color ? root.embed.color : ThemeStyle.accent-headings ? Theme.accent : Theme.edge; }
+        }
         embed-body := HorizontalLayout {
             padding: 12px; padding-left: 16px; padding-right: 16px; spacing: 16px;
             VerticalLayout {
@@ -2284,32 +2348,36 @@ export component EmbedView inherits HorizontalLayout {
                         width: root.embed.gallery-width * 1px; height: root.embed.gallery-height * 1px;
                         for cell in root.embed.images: Rectangle {
                             x: cell.x * 1px; y: cell.y * 1px; width: cell.width * 1px; height: cell.height * 1px;
-                            border-radius: 4px; clip: true; background: ClientStyle.enabled && !cell.loading ? transparent : Theme.sunken;
-                            if cell.loading: Skeleton { width: parent.width; height: parent.height; }
-                            if !cell.loading: Picture { animation-viewport: root.animation-viewport; animate-picture: !cell.spoiler; still: cell.image; frames: cell.frames; delays: cell.delays; width: parent.width; height: parent.height; image-fit: cover; accessible-role: image; accessible-label: cell.spoiler ? I18n.t("Spoiler", "Спойлер") : cell.name; }
-                            if cell.spoiler: SpoilerCover {}
-                            if root.embed.video && !cell.spoiler && !cell.video: Rectangle {
-                                width: 48px; height: 48px; border-radius: 24px; background: #000000b3;
-                                Path {
-                                    width: 18px; height: 20px; x: 17px; y: 14px;
-                                    commands: "M 0 0 L 18 10 L 0 20 Z"; fill: #ffffff;
+                            z: cell.video && VideoPlayer.item == root.item && VideoPlayer.index == cell.index ? 2 : 0;
+                            Rectangle {
+                                width: 100%; height: 100%;
+                                border-radius: 4px; clip: true; background: ClientStyle.enabled && !cell.loading ? transparent : Theme.sunken;
+                                if cell.loading: Skeleton { width: parent.width; height: parent.height; }
+                                if !cell.loading: Picture { animation-viewport: root.animation-viewport; animate-picture: !cell.spoiler; still: cell.image; frames: cell.frames; delays: cell.delays; width: parent.width; height: parent.height; image-fit: cover; accessible-role: image; accessible-label: cell.spoiler ? I18n.t("Spoiler", "Спойлер") : cell.name; }
+                                if cell.spoiler: SpoilerCover {}
+                                if root.embed.video && !cell.spoiler && !cell.video: Rectangle {
+                                    width: 48px; height: 48px; border-radius: 24px; background: #000000b3;
+                                    Path {
+                                        width: 18px; height: 20px; x: 17px; y: 14px;
+                                        commands: "M 0 0 L 18 10 L 0 20 Z"; fill: #ffffff;
+                                    }
                                 }
-                            }
-                            TouchArea {
-                                mouse-cursor: MouseCursor.pointer;
-                                clicked => {
-                                    if cell.spoiler { root.reveal-attachment(root.item, cell.index); }
-                                    else if root.embed.video { root.open-link(root.embed.url); } else { root.view-image(root.item, cell.index); }
-                                }
-                                pointer-event(event) => {
-                                    if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
-                                        root.media-menu(root.item, cell.index, cell.video, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                TouchArea {
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => {
+                                        if cell.spoiler { root.reveal-attachment(root.item, cell.index); }
+                                        else if root.embed.video { root.open-link(root.embed.url); } else { root.view-image(root.item, cell.index); }
+                                    }
+                                    pointer-event(event) => {
+                                        if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                                            root.media-menu(root.item, cell.index, cell.video, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                        }
                                     }
                                 }
                             }
                             // A video file the media proxy has plays here; others open in the browser.
                             if cell.video && !cell.spoiler && !cell.loading: VideoCell {
-                                width: parent.width; height: parent.height; item: root.item; cell: cell;
+                                width: parent.width; height: parent.height; radius: 4px; item: root.item; cell: cell;
                                 menu(x, y) => { root.media-menu(root.item, cell.index, true, x, y); }
                             }
                         }
@@ -3364,6 +3432,30 @@ export component MessageContent inherits VerticalLayout {
                 font-italic: !message.timed-out; wrap: word-wrap;
             }
             if message.edited && !message.deleted: Text { text: I18n.t("(edited)", "(изменено)"); color: Theme.muted; font-size: 12px; }
+            if message.has-translation: HorizontalLayout {
+                padding-top: 4px; padding-bottom: 2px; spacing: 8px;
+                Rectangle {
+                    width: 2px; border-radius: ThemeStyle.tui-chrome ? 0px : 1px;
+                    background: message.translation-error ? Theme.danger-text : Theme.accent.with-alpha(0.75);
+                }
+                VerticalLayout {
+                    spacing: 2px; horizontal-stretch: 1; min-width: 0px;
+                    if message.translation-meta != "": Text {
+                        text: message.translation-meta;
+                        color: message.translation-error ? Theme.danger-text : Theme.muted;
+                        font-size: max(11px, root.message-font-size - 4px);
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    if message.translation != "": Text {
+                        text: message.translation;
+                        color: message.translation-error ? Theme.danger-text : Theme.secondary;
+                        font-size: max(12px, root.message-font-size - 1px);
+                        font-italic: message.translation-loading;
+                        wrap: word-wrap;
+                    }
+                }
+            }
             // Fixed-size children sit beside a spacer, so they do not cap the column's width.
             if message.images.length > 0: MessageGallery {
                 animation-viewport: root.animation-viewport;

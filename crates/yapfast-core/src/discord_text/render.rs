@@ -300,7 +300,7 @@ pub(super) async fn with_previews(
     previews: &SharedPreviews,
     messages: &[Message],
     found: &mut [ChatMessage],
-) {
+) -> bool {
     use futures_util::StreamExt;
     let mut wanted = Vec::new();
     for (at, (message, found)) in messages.iter().zip(&*found).enumerate() {
@@ -318,6 +318,9 @@ pub(super) async fn with_previews(
                 })
                 .take(crate::chat::FOUND_PICTURES),
         );
+    }
+    if wanted.is_empty() {
+        return false;
     }
     let cached = |url: &str| {
         previews
@@ -342,11 +345,13 @@ pub(super) async fn with_previews(
         .buffer_unordered(4)
         .collect()
         .await;
+    let changed = !came.is_empty();
     for (at, index, picture) in came {
         let attachment = &mut found[at].attachments[index];
         attachment.preview_failed = picture.is_none();
         attachment.preview = picture;
     }
+    changed
 }
 
 /// A picture downloaded and decoded at the timeline's preview size.

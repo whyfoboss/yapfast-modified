@@ -319,13 +319,15 @@ impl Application {
         {
             window.loading = false;
             match &result {
-                Ok(people) => window.people.extend(
-                    people
-                        .iter()
-                        .filter(|person| !window.people.iter().any(|known| known.id == person.id))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                ),
+                Ok(people) => {
+                    let mut seen: HashSet<String> =
+                        window.people.iter().map(|known| known.id.clone()).collect();
+                    for person in people {
+                        if seen.insert(person.id.clone()) {
+                            window.people.push(person.clone());
+                        }
+                    }
+                }
                 Err(error) => window.error = Some(error.clone()),
             }
             window.ended = result

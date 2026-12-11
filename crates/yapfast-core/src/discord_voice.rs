@@ -448,7 +448,15 @@ fn connect<'a>(
     hearing: Arc<Hearing>,
 ) -> Joining<'a> {
     Box::pin(async move {
-        match DiscordCall::connect(&server, guild, &channel, hearing).await {
+        match DiscordCall::connect_with_codecs(
+            &server,
+            guild,
+            &channel,
+            crate::decode::DECODES.to_vec(),
+            hearing,
+        )
+        .await
+        {
             Ok(call) => Ok((server, call)),
             Err(error) => Err((Step::Connecting, error)),
         }
@@ -585,8 +593,8 @@ impl Watch {
 
     /// Shows the stream from `server`, in place of a worker showing it from
     /// the server it was on before.
-    fn open(&mut self, server: &StreamServer, state: &mut State) -> Result<()> {
-        let volume = crate::volume::heard(crate::volume::Kind::Stream, &self.user);
+    fn open(&mut self, server: &StreamServer, state: &mut State, duck: f32) -> Result<()> {
+        let volume = crate::volume::heard(crate::volume::Kind::Stream, &self.user) * duck;
         let (worker, frames, reports) =
             Worker::watch(server, state.speaker.clone(), false, volume, self.paused)?;
         self.opening = None;
@@ -735,7 +743,11 @@ pub(crate) async fn call(
                 Some(Command::Speaker(id)) => state.speaker = Some(id),
                 Some(Command::Camera(id)) => state.camera = Some(id),
                 Some(Command::Devices) => { let _ = devices(state); }
-                _ => {}
+                Some(command) => {
+                    if apply_joining_command(state, &hearing, command) {
+                        snapshots.send_replace(state.clone());
+                    }
+                }
             },
             () = &mut deadline => {
                 tracing::warn!(kind = kind(guild), "Discord voice took too long to connect");
@@ -830,6 +842,22 @@ pub(crate) async fn call(
         Chosen::write(remembered, state);
         state.can_film = cfg!(any(target_os = "linux", windows));
         state.phase = Phase::Connected;
+        if !state.muted {
+            match open_discord_microphone(state, &reverse, &microphone, &track, &microphone_thread) {
+                Ok(opened) => {
+                    capture = Some(opened);
+                    state.error = None;
+                }
+                Err(error) => {
+                    state.muted = true;
+                    state.report_error(Some(error.to_string()));
+                }
+            }
+        }
+        if !state.muted || state.deafened || state.fake_deafen {
+            send_self_state(discord, guild, &channel, state);
+        }
+        snapshots.send_replace(state.clone());
         let shared_stats = Arc::new(std::sync::RwLock::new(call.stats()));
         state.link = Some(Link::new({
             let (stats_lock, sending) = (shared_stats.clone(), sending.clone());
@@ -1052,24 +1080,10 @@ pub(crate) async fn call(
                                 hearing.set_deafened(false);
                             }
                             state.muted_before_deafen = false;
-                            match open_discord_microphone(state, &reverse, &microphone, &track, &microphone_thread) {
-                                Ok(opened) => {
-                                    capture = Some(opened);
-                                    state.muted = false;
-                                    state.error = None;
-                                }
-                                Err(error) => {
-                                    state.muted = true;
-                                    state.report_error(Some(error.to_string()));
-                                }
-                            }
-                        }
-                        Some(Command::Deafen(deafened)) => {
-                            if deafened {
-                                capture = None;
-                            }
-                            let should_unmute = apply_deafen_command(state, &hearing, deafened);
-                            if should_unmute {
+                            if capture.is_some() {
+                                state.muted = false;
+                                state.error = None;
+                            } else {
                                 match open_discord_microphone(state, &reverse, &microphone, &track, &microphone_thread) {
                                     Ok(opened) => {
                                         capture = Some(opened);
@@ -1079,6 +1093,30 @@ pub(crate) async fn call(
                                     Err(error) => {
                                         state.muted = true;
                                         state.report_error(Some(error.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                        Some(Command::Deafen(deafened)) => {
+                            if deafened {
+                                capture = None;
+                            }
+                            let should_unmute = apply_deafen_command(state, &hearing, deafened);
+                            if should_unmute {
+                                if capture.is_some() {
+                                    state.muted = false;
+                                    state.error = None;
+                                } else {
+                                    match open_discord_microphone(state, &reverse, &microphone, &track, &microphone_thread) {
+                                        Ok(opened) => {
+                                            capture = Some(opened);
+                                            state.muted = false;
+                                            state.error = None;
+                                        }
+                                        Err(error) => {
+                                            state.muted = true;
+                                            state.report_error(Some(error.to_string()));
+                                        }
                                     }
                                 }
                             }
@@ -1105,6 +1143,17 @@ pub(crate) async fn call(
                                 let _ = going.worker.hide_preview(hide);
                             }
                         }
+                        Some(Command::SetInstantReplay(enabled)) => {
+                            stream_worker::set_instant_replay(enabled);
+                            if let Some(going) = share.as_mut() {
+                                let _ = going.worker.set_replay_enabled(enabled);
+                            }
+                            for watched in watches.iter_mut() {
+                                if let Some((worker, _)) = watched.worker.as_mut() {
+                                    let _ = worker.set_replay_enabled(enabled);
+                                }
+                            }
+                        }
                         Some(Command::Devices) => { let _ = devices(state); }
                         Some(Command::Microphone(id)) => {
                             state.microphone = Some(id);
@@ -1122,6 +1171,10 @@ pub(crate) async fn call(
                         Some(Command::Speaker(id)) => {
                             state.speaker = Some(id);
                             Chosen::write(remembered, state);
+                            if let Some(old) = speakers.as_ref() {
+                                old.stop();
+                            }
+                            hearing.set_output(None);
                             speakers = None;
                             match open_discord_speakers(state, &played, &hearing) {
                                 Ok(opened) => speakers = Some(opened),
@@ -1129,11 +1182,22 @@ pub(crate) async fn call(
                             }
                         }
                         Some(Command::Camera(id)) => {
-                            if let Some(filming) = &mut filming {
-                                opening = Some(Box::pin(filming.open(Some(&id))));
+                            let same = state.camera.as_deref() == Some(id.as_str())
+                                || filming
+                                    .as_ref()
+                                    .is_some_and(|filming| filming.active_id() == Some(id.as_str()));
+                            if state.camera.as_deref() != Some(id.as_str()) {
+                                state.camera = Some(id.clone());
+                                Chosen::write(remembered, state);
                             }
-                            state.camera = Some(id);
-                            Chosen::write(remembered, state);
+                            if !same
+                                && let Some(filming) = &mut filming
+                            {
+                                drop(opening.take());
+                                opening = Some(Box::pin(filming.open(Some(&id))));
+                                state.camera_phase = CameraPhase::Starting;
+                                state.error = None;
+                            }
                         }
                         Some(Command::Video(true)) => {
                             if filming.is_none() {
@@ -1249,6 +1313,61 @@ pub(crate) async fn call(
                         }
                         Some(Command::FocusStream(target)) => {
                             focused_stream = target;
+                        }
+                        Some(Command::SaveClip { user, path }) => {
+                            if !stream_worker::instant_replay() {
+                                state.report_clip_failed(
+                                    crate::clock::tr(
+                                        "Enable the Stream Clips plugin in Settings → Plugins first.",
+                                        "Сначала включите плагин Stream Clips в Настройки → Плагины.",
+                                    )
+                                    .into(),
+                                );
+                                snapshots.send_replace(state.clone());
+                                continue;
+                            }
+                            let own_target =
+                                user == "__local__" || (!me.is_empty() && user == me);
+                            let result = if own_target {
+                                share.as_mut().map(|going| going.worker.save_clip(path))
+                            } else if user.is_empty() {
+                                let watch_idx = focused_stream
+                                    .as_deref()
+                                    .and_then(|u| watches.iter().position(|w| w.user == u))
+                                    .or_else(|| (!watches.is_empty()).then_some(0));
+                                if let Some(idx) = watch_idx {
+                                    watches[idx]
+                                        .worker
+                                        .as_mut()
+                                        .map(|(worker, _)| worker.save_clip(path))
+                                } else {
+                                    share.as_mut().map(|going| going.worker.save_clip(path))
+                                }
+                            } else {
+                                watches
+                                    .iter()
+                                    .position(|w| w.user == user)
+                                    .and_then(|idx| watches[idx].worker.as_mut())
+                                    .map(|(worker, _)| worker.save_clip(path))
+                            };
+                            match result {
+                                Some(Ok(())) => {}
+                                Some(Err(error)) => {
+                                    state.report_clip_failed(format!("{error:#}"));
+                                    snapshots.send_replace(state.clone());
+                                }
+                                None => {
+                                    state.report_clip_failed(
+                                        crate::clock::tr(
+                                            "Stream isn't ready to save a clip yet.",
+                                            "Стрим ещё не готов для сохранения клипа.",
+                                        )
+                                        .into(),
+                                    );
+                                    snapshots.send_replace(state.clone());
+                                }
+                            }
+                            continue;
                         }
                         // Played here at once, as Discord's client does,
                         // which leaves out the effect Discord sends back.
@@ -1382,7 +1501,13 @@ pub(crate) async fn call(
                                 Some((std::time::Instant::now(), stats));
                             continue;
                         }
-                        // Only a video's worker reports these.
+                        Some(Report::ClipSaved { path, duration_ms }) => {
+                            state.report_clip_saved(path, duration_ms);
+                        }
+                        Some(Report::ClipFailed { error }) => {
+                            state.report_clip_failed(error);
+                        }
+                        // Only a video's or watch worker reports these.
                         Some(
                             Report::Opened { .. }
                             | Report::Needs { .. }
@@ -1550,7 +1675,7 @@ pub(crate) async fn call(
                         WatchEvent::Opened(idx, generation, Ok(server)) => {
                             if idx < watches.len()
                                 && watches[idx].generation == generation
-                                && let Err(error) = watches[idx].open(&server, state)
+                                && let Err(error) = watches[idx].open(&server, state, last_duck)
                             {
                                 tracing::warn!(error = format!("{error:#}"), "could not watch the stream");
                                 reconnect_if_live(
@@ -1635,6 +1760,20 @@ pub(crate) async fn call(
                                     &mut stop_idx,
                                     idx,
                                 );
+                            }
+                        }
+                        WatchEvent::Report(
+                            idx,
+                            generation,
+                            Some(Report::ClipSaved { path, duration_ms }),
+                        ) => {
+                            if idx < watches.len() && watches[idx].generation == generation {
+                                state.report_clip_saved(path, duration_ms);
+                            }
+                        }
+                        WatchEvent::Report(idx, generation, Some(Report::ClipFailed { error })) => {
+                            if idx < watches.len() && watches[idx].generation == generation {
+                                state.report_clip_failed(error);
                             }
                         }
                         WatchEvent::Report(idx, generation, Some(Report::Ended { error })) => {
@@ -1914,7 +2053,7 @@ pub(crate) async fn call(
                                     if !state.reconnecting_watches.iter().any(|u| u == &w.user) {
                                         state.reconnecting_watches.push(w.user.clone());
                                     }
-                                    if let Err(error) = w.open(&next, state) {
+                                    if let Err(error) = w.open(&next, state, last_duck) {
                                         tracing::warn!(error = format!("{error:#}"), "could not reopen moved stream");
                                         w.schedule_reconnect(discord, state, Duration::from_secs(1));
                                     }
@@ -2014,9 +2153,9 @@ pub(crate) async fn call(
                         Ok((next, mut next_call)) => {
                             let (next_mic, input) = live_microphone();
                             let next_track = next_call.play(input);
-                            if state.muted || capture.is_none() {
-                                let _ = next_track.pause();
-                            }
+                            // Always start paused so `discord_audio::capture` opens the gate
+                            // only on real speech / push-to-talk instead of hot-micing.
+                            let _ = next_track.pause();
                             microphone = next_mic;
                             track = next_track;
                             if !state.muted && capture.is_some() {
@@ -2151,6 +2290,10 @@ pub(crate) async fn call(
                 _ = ticks.tick() => {}
             }
         }
+        if let Some(old) = speakers.as_ref() {
+            old.stop();
+        }
+        hearing.set_output(None);
         drop(speakers);
         Ok(())
     }
@@ -2479,11 +2622,54 @@ pub(crate) fn apply_deafen_command(state: &mut State, hearing: &Hearing, deafene
     }
 }
 
+pub(crate) fn apply_joining_command(
+    state: &mut State,
+    hearing: &Hearing,
+    command: Command,
+) -> bool {
+    match command {
+        Command::Mute(true) => {
+            state.muted = true;
+            if state.deafened {
+                state.muted_before_deafen = true;
+            }
+            true
+        }
+        Command::Mute(false) => {
+            if state.deafened {
+                state.deafened = false;
+                hearing.set_deafened(false);
+            }
+            state.muted_before_deafen = false;
+            state.muted = false;
+            true
+        }
+        Command::Deafen(deafened) => {
+            if apply_deafen_command(state, hearing, deafened) {
+                state.muted = false;
+            }
+            true
+        }
+        Command::DeafenOnJoin { muted_before } => {
+            state.muted_before_deafen = muted_before;
+            state.fake_deafen = false;
+            state.muted = true;
+            state.deafened = true;
+            hearing.set_deafened(true);
+            true
+        }
+        Command::FakeDeafen(enabled) => {
+            apply_fake_deafen_command(state, hearing, enabled);
+            true
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn apply_fake_deafen_command(state: &mut State, hearing: &Hearing, enabled: bool) {
     state.fake_deafen = enabled;
     if enabled && state.deafened {
         state.deafened = false;
-        state.muted_before_deafen = false;
         hearing.set_deafened(false);
     }
 }

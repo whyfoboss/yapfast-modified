@@ -169,6 +169,10 @@ impl Application {
         let reset_version = self.state.reset_version.wrapping_add(1);
         let reaction_uses = std::mem::take(&mut self.reaction_uses);
         let pinned = std::mem::take(&mut self.state.pinned);
+        let translator_plugin = self.state.translator_plugin;
+        let chat_export_plugin = self.state.chat_export_plugin;
+        let translate_target_lang = std::mem::take(&mut self.state.translate_target_lang);
+        let auto_translate_rooms = std::mem::take(&mut self.state.auto_translate_rooms);
         let search_request = self.search_request.wrapping_add(1);
         let next_report_request = self.next_report_request.wrapping_add(1);
         *self = Self::default();
@@ -176,6 +180,10 @@ impl Application {
         self.next_report_request = next_report_request;
         self.reaction_uses = reaction_uses;
         self.state.pinned = pinned;
+        self.state.translator_plugin = translator_plugin;
+        self.state.chat_export_plugin = chat_export_plugin;
+        self.state.translate_target_lang = translate_target_lang;
+        self.state.auto_translate_rooms = auto_translate_rooms;
         self.state.selection_version = selection_version;
         self.state.reset_version = reset_version;
     }

@@ -2798,6 +2798,394 @@ fn local_stream_sounds_once_when_live_and_at_stop() {
 }
 
 #[test]
+fn calls_leaving_voice_with_active_stream_plays_leave_sound() {
+    let frames = std::sync::Arc::new(crate::frames::Frames::create(2, 2).unwrap());
+    let person = |id: &str, local: bool, streaming: bool| voice::Participant {
+        id: id.into(),
+        user: id.into(),
+        person: id.into(),
+        local,
+        muted: false,
+        deafened: false,
+        server_muted: false,
+        server_deafened: false,
+        speaking: false,
+        connected: true,
+        problem: None,
+        streaming,
+        video: None,
+        avatar: None,
+        color: None,
+    };
+    let share = |phase: voice::SharePhase| voice::Sharing {
+        phase,
+        frames: frames.clone(),
+        viewers: vec!["sam".into()],
+    };
+    let watch = || voice::Watching {
+        user: "sam".into(),
+        name: "sam".into(),
+        opening: false,
+        frames: None,
+        viewers: vec!["me".into(), "kim".into()],
+    };
+    let make_state = |phase: Phase,
+                      room: Option<&str>,
+                      sharing: Option<voice::SharePhase>,
+                      watching: bool,
+                      sam_streaming: bool| voice::State {
+        phase,
+        room: room.map(str::to_owned),
+        name: room.unwrap_or_default().into(),
+        participants: if phase == Phase::Disconnected {
+            vec![]
+        } else {
+            vec![
+                person("me", true, sharing.is_some()),
+                person("sam", false, sam_streaming),
+            ]
+        },
+        sharing: sharing.map(&share),
+        watching: watching.then(watch).into_iter().collect(),
+        ..Default::default()
+    };
+
+    // 1. Own screen share Live -> leave voice (Connected -> Leaving -> Disconnected).
+    let mut app = connected();
+    app.apply(Event::Voice(make_state(
+        Phase::Connected,
+        Some("lounge"),
+        Some(voice::SharePhase::Live),
+        false,
+        false,
+    )));
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(
+            Phase::Leaving,
+            Some("lounge"),
+            None,
+            false,
+            false,
+        )))
+        .as_slice(),
+        [Effect::Sound(Sound::Leave)]
+    ));
+    assert!(
+        app.apply(Event::Voice(make_state(
+            Phase::Disconnected,
+            None,
+            None,
+            false,
+            false,
+        )))
+        .is_empty()
+    );
+
+    // 2. Own screen share Reconnecting -> leave voice, plus coalesced Connected -> Disconnected.
+    let mut app = connected();
+    app.apply(Event::Voice(make_state(
+        Phase::Reconnecting,
+        Some("lounge"),
+        Some(voice::SharePhase::Reconnecting),
+        false,
+        false,
+    )));
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(
+            Phase::Leaving,
+            Some("lounge"),
+            None,
+            false,
+            false,
+        )))
+        .as_slice(),
+        [Effect::Sound(Sound::Leave)]
+    ));
+    app.apply(Event::Voice(make_state(
+        Phase::Connected,
+        Some("lounge"),
+        Some(voice::SharePhase::Live),
+        false,
+        false,
+    )));
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(
+            Phase::Disconnected,
+            None,
+            None,
+            false,
+            false,
+        )))
+        .as_slice(),
+        [Effect::Sound(Sound::Leave)]
+    ));
+
+    // 3. Watching a remote stream -> leave voice (both Leaving and coalesced Disconnected).
+    let mut app = connected();
+    app.apply(Event::Voice(make_state(
+        Phase::Connected,
+        Some("lounge"),
+        None,
+        true,
+        true,
+    )));
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(
+            Phase::Leaving,
+            Some("lounge"),
+            None,
+            false,
+            true,
+        )))
+        .as_slice(),
+        [Effect::Sound(Sound::Leave)]
+    ));
+    assert!(
+        app.apply(Event::Voice(make_state(
+            Phase::Disconnected,
+            None,
+            None,
+            false,
+            false,
+        )))
+        .is_empty()
+    );
+    app.apply(Event::Voice(make_state(
+        Phase::Connected,
+        Some("lounge"),
+        None,
+        true,
+        true,
+    )));
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(
+            Phase::Disconnected,
+            None,
+            None,
+            false,
+            false,
+        )))
+        .as_slice(),
+        [Effect::Sound(Sound::Leave)]
+    ));
+
+    // 4. Sharing own screen AND watching a remote stream -> leave voice.
+    let mut app = connected();
+    app.apply(Event::Voice(make_state(
+        Phase::Connected,
+        Some("lounge"),
+        Some(voice::SharePhase::Live),
+        true,
+        true,
+    )));
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(
+            Phase::Leaving,
+            Some("lounge"),
+            None,
+            false,
+            true,
+        )))
+        .as_slice(),
+        [Effect::Sound(Sound::Leave)]
+    ));
+    assert!(
+        app.apply(Event::Voice(make_state(
+            Phase::Disconnected,
+            None,
+            None,
+            false,
+            false,
+        )))
+        .is_empty()
+    );
+
+    // 5. Switching or being moved to another voice channel while sharing own screen.
+    let mut app = connected();
+    app.apply(Event::Voice(make_state(
+        Phase::Connected,
+        Some("lounge"),
+        Some(voice::SharePhase::Live),
+        false,
+        false,
+    )));
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(
+            Phase::Connected,
+            Some("stage"),
+            None,
+            false,
+            false,
+        )))
+        .as_slice(),
+        [Effect::Sound(Sound::Join)]
+    ));
+    app.apply(Event::Voice(make_state(
+        Phase::Connected,
+        Some("stage"),
+        Some(voice::SharePhase::Live),
+        false,
+        false,
+    )));
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(
+            Phase::Joining,
+            Some("lounge"),
+            None,
+            false,
+            false,
+        )))
+        .as_slice(),
+        [Effect::Sound(Sound::Leave)]
+    ));
+
+    // 6. Leaving while share is still Choosing or Starting also emits Sound::Leave.
+    for phase in [voice::SharePhase::Choosing, voice::SharePhase::Starting] {
+        let mut app = connected();
+        app.apply(Event::Voice(make_state(
+            Phase::Connected,
+            Some("lounge"),
+            Some(phase),
+            false,
+            false,
+        )));
+        assert!(matches!(
+            app.apply(Event::Voice(make_state(
+                Phase::Leaving,
+                Some("lounge"),
+                None,
+                false,
+                false,
+            )))
+            .as_slice(),
+            [Effect::Sound(Sound::Leave)]
+        ));
+    }
+
+    // 7. Preview-mode Command::Leave while sharing emits Sound::Leave.
+    let mut app = connected();
+    app.state.preview = true;
+    app.state.voice = make_state(
+        Phase::Connected,
+        Some("lounge"),
+        Some(voice::SharePhase::Live),
+        false,
+        false,
+    );
+    assert!(matches!(
+        app.dispatch(Action::Voice(voice::Command::Leave))
+            .as_slice(),
+        [Effect::Sound(Sound::Leave)]
+    ));
+}
+
+#[test]
+fn calls_staying_in_voice_still_plays_stream_stop_sounds() {
+    let frames = std::sync::Arc::new(crate::frames::Frames::create(2, 2).unwrap());
+    let person = |id: &str, local: bool, streaming: bool| voice::Participant {
+        id: id.into(),
+        user: id.into(),
+        person: id.into(),
+        local,
+        muted: false,
+        deafened: false,
+        server_muted: false,
+        server_deafened: false,
+        speaking: false,
+        connected: true,
+        problem: None,
+        streaming,
+        video: None,
+        avatar: None,
+        color: None,
+    };
+    let make_state =
+        |sharing: Option<voice::SharePhase>, watching: bool, sam_streaming: bool| voice::State {
+            phase: Phase::Connected,
+            room: Some("lounge".into()),
+            name: "Lounge".into(),
+            participants: vec![
+                person("me", true, sharing.is_some()),
+                person("sam", false, sam_streaming),
+            ],
+            sharing: sharing.map(|phase| voice::Sharing {
+                phase,
+                frames: frames.clone(),
+                viewers: vec![],
+            }),
+            watching: watching
+                .then(|| voice::Watching {
+                    user: "sam".into(),
+                    name: "sam".into(),
+                    opening: false,
+                    frames: None,
+                    viewers: vec!["me".into()],
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+
+    let mut app = connected();
+    app.apply(Event::Voice(make_state(None, false, false)));
+
+    // Stopping own Live share while staying in voice still emits OwnStreamSound(StreamStop).
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(
+            Some(voice::SharePhase::Live),
+            false,
+            false,
+        )))
+        .as_slice(),
+        [Effect::OwnStreamSound(Sound::StreamStart)]
+    ));
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(None, false, false)))
+            .as_slice(),
+        [Effect::OwnStreamSound(Sound::StreamStop)]
+    ));
+
+    // Stopping own Reconnecting share while staying in voice still emits OwnStreamSound(StreamStop).
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(
+            Some(voice::SharePhase::Reconnecting),
+            false,
+            false,
+        )))
+        .as_slice(),
+        [Effect::OwnStreamSound(Sound::StreamStart)]
+    ));
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(None, false, false)))
+            .as_slice(),
+        [Effect::OwnStreamSound(Sound::StreamStop)]
+    ));
+
+    // Remote streamer ending their stream while watched still emits Sound(StreamStop).
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(None, true, true)))
+            .as_slice(),
+        [Effect::Sound(Sound::StreamStart)]
+    ));
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(None, false, false)))
+            .as_slice(),
+        [Effect::Sound(Sound::StreamStop)]
+    ));
+
+    // Stopping watching a remote stream that remains live while staying in voice plays no sound.
+    assert!(matches!(
+        app.apply(Event::Voice(make_state(None, true, true)))
+            .as_slice(),
+        [Effect::Sound(Sound::StreamStart)]
+    ));
+    assert!(
+        app.apply(Event::Voice(make_state(None, false, true)))
+            .is_empty()
+    );
+}
+
+#[test]
 fn calls_sound_as_people_come_and_go_but_not_while_reconnecting_or_ringing() {
     let mut app = connected();
     let person = |id: &str, local: bool, connected: bool| voice::Participant {
@@ -16307,6 +16695,11 @@ fn view_profile_avatar_opens_standalone_viewer_and_handles_save_and_copy() {
         item: "avatar:77".into(),
         index: 0,
         path: PathBuf::from("Alice.gif"),
+        fallback: Some(SaveFallback {
+            room: String::new(),
+            url: Some(expected_url.to_owned()),
+            standalone: true,
+        }),
     });
     assert!(matches!(
         save.as_slice(),
@@ -16317,4 +16710,286 @@ fn view_profile_avatar_opens_standalone_viewer_and_handles_save_and_copy() {
     app.dispatch(Action::CloseImage);
     assert!(app.state.viewer.is_none());
     assert!(app.state.profile.is_some());
+
+    // Closing the viewer while the Save dialog was open still saves via snapshot.
+    let save_after_close = app.dispatch(Action::SaveAttachment {
+        item: "avatar:77".into(),
+        index: 0,
+        path: PathBuf::from("Alice2.gif"),
+        fallback: Some(SaveFallback {
+            room: String::new(),
+            url: Some(expected_url.to_owned()),
+            standalone: true,
+        }),
+    });
+    assert!(matches!(
+        save_after_close.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::SavePicture { url, path, .. }))]
+            if url == expected_url && path == std::path::Path::new("Alice2.gif")
+    ));
+
+    // Truly missing attachment without a snapshot surfaces an explicit notice instead of silent no-op.
+    app.state.notice = None;
+    let missing = app.dispatch(Action::SaveAttachment {
+        item: "missing:99".into(),
+        index: 0,
+        path: PathBuf::from("gone.png"),
+        fallback: None,
+    });
+    assert!(missing.is_empty());
+    assert!(app.state.notice.is_some());
+}
+
+#[test]
+fn switching_rooms_clears_server_typing_colors_while_keeping_dm_colors() {
+    let mut app = connected();
+    let dm_id = app
+        .state
+        .rooms
+        .iter()
+        .find(|r| r.direct)
+        .expect("connected fixture has a DM room")
+        .id
+        .clone();
+    let server_rooms: Vec<String> = app
+        .state
+        .rooms
+        .iter()
+        .filter(|r| !r.direct && !r.voice)
+        .map(|r| r.id.clone())
+        .collect();
+    assert!(server_rooms.len() >= 2);
+    let server_id = app.state.servers[0].id.clone();
+    let (ch1, ch2) = (&server_rooms[0], &server_rooms[1]);
+    app.dispatch(Action::Navigate(Navigation::Server(server_id)));
+    app.dispatch(Action::SelectRoom(ch1.clone()));
+    app.apply(Event::Typing {
+        room: dm_id.clone(),
+        names: vec!["Alice".into()],
+    });
+    app.apply(Event::TypingColors {
+        room: dm_id.clone(),
+        colors: vec![("Alice".into(), 0x112233)],
+    });
+    app.apply(Event::Typing {
+        room: ch1.clone(),
+        names: vec!["Bob".into()],
+    });
+    app.apply(Event::TypingColors {
+        room: ch1.clone(),
+        colors: vec![("Bob".into(), 0x445566)],
+    });
+
+    app.dispatch(Action::SelectRoom(ch2.clone()));
+    assert!(app.state.typing.contains_key(&dm_id));
+    assert!(app.state.typing_colors.contains_key(&dm_id));
+    assert!(!app.state.typing.contains_key(ch1));
+    assert!(
+        !app.state.typing_colors.contains_key(ch1),
+        "server channel typing_colors must be cleared with typing on room switch"
+    );
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn menu_command_runs_for_message_in_aside_thread() {
+    use yapfast_discord::{
+        commands::CommandIndex,
+        ready::{self, permission},
+        service::{Snapshot, Status},
+    };
+    let bits = (permission::VIEW_CHANNEL
+        | permission::SEND_MESSAGES
+        | permission::SEND_MESSAGES_IN_THREADS)
+        .to_string();
+    let server = ready::server(&serde_json::json!({
+        "id": "10", "owner_id": "99", "properties": {"name": "Test"},
+        "roles": [{"id": "10", "name": "@everyone", "position": 0, "permissions": bits}],
+        "channels": [{"id": "11", "type": 0, "name": "general", "position": 0}],
+        "threads": [{
+            "id": "22", "type": 11, "name": "side", "parent_id": "11", "guild_id": "10",
+            "thread_metadata": {"archived": false, "locked": false}
+        }],
+    }))
+    .unwrap();
+    let mut app = Application::default();
+    app.apply(discord_event(Snapshot {
+        status: Status::Online,
+        user_id: Some("1".into()),
+        servers: vec![MarkedServer::marked(server, ServerMarks::default(), |_| {
+            ChannelMarks::default()
+        })],
+        ..Default::default()
+    }));
+    app.dispatch(Action::Navigate(Navigation::Server("discord:10".into())));
+    app.dispatch(Action::SelectRoom("discord:10:11".into()));
+    app.dispatch(Action::OpenAside("discord:10:22".into()));
+    app.apply(Event::Timeline {
+        room: "discord:10:22".into(),
+        messages: vec![Arc::new(ChatMessage {
+            id: "d:777".into(),
+            item: "d:777".into(),
+            sender: "discord:2".into(),
+            author: "Bob".into(),
+            ..Default::default()
+        })],
+    });
+    app.dispatch(Action::AskAppCommands);
+    let index = CommandIndex::parse(
+        &serde_json::json!({
+            "applications": [{"id": "8", "name": "Notes", "flags": "0"}],
+            "application_commands": [
+                {"id": "4", "type": 3, "application_id": "8", "name": "Save note", "description": "",
+                 "integration_types": [1], "contexts": [0, 1, 2], "version": "1"}
+            ],
+        }),
+        true,
+    );
+    app.apply(Event::CommandIndex {
+        room: "discord:10:11".into(),
+        index: Ok(Arc::new(index)),
+    });
+
+    let effects = app.dispatch(Action::RunAppCommand {
+        command: "4".into(),
+        target: Some("d:777".into()),
+    });
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Backend(Command::Discord(DiscordCommand::RunCommand(run)))
+                if run.room == "discord:10:22" && run.target.as_deref() == Some("777")
+        )),
+        "message Apps command must target the aside thread room and message id"
+    );
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn forum_tag_and_sort_changes_fetch_starters_for_revealed_posts() {
+    use yapfast_discord::{
+        ready::{self, permission},
+        service::{Snapshot, Status},
+    };
+    let bits = (permission::VIEW_CHANNEL
+        | permission::SEND_MESSAGES
+        | permission::READ_MESSAGE_HISTORY
+        | permission::SEND_MESSAGES_IN_THREADS)
+        .to_string();
+    let posts: Vec<serde_json::Value> = (1..=30)
+        .map(|i| {
+            let (id, last) = if i == 1 {
+                ("1001".to_owned(), "1001".to_owned())
+            } else if i == 2 {
+                // Newest by creation (1999), but no replies so past top 25 by recent activity.
+                ("1999".to_owned(), "1999".to_owned())
+            } else {
+                ((1000 + i).to_string(), (3000 + i).to_string())
+            };
+            let tags: Vec<&str> = if i == 1 { vec!["tag-rare"] } else { vec![] };
+            serde_json::json!({
+                "id": id, "type": 11, "name": format!("Post {i}"), "parent_id": "15",
+                "guild_id": "10", "last_message_id": last, "applied_tags": tags,
+                "message_count": 1, "thread_metadata": {"archived": false, "locked": false},
+            })
+        })
+        .collect();
+    let server = ready::server(&serde_json::json!({
+        "id": "10", "owner_id": "99", "properties": {"name": "Test"},
+        "roles": [{"id": "10", "name": "@everyone", "position": 0, "permissions": bits}],
+        "channels": [{
+            "id": "15", "type": 15, "name": "ideas", "position": 0,
+            "available_tags": [{"id": "tag-rare", "name": "Rare", "emoji_id": null, "emoji_name": null}],
+        }],
+        "threads": posts,
+    }))
+    .unwrap();
+    let mut app = Application::default();
+    app.apply(discord_event(Snapshot {
+        status: Status::Online,
+        user_id: Some("1".into()),
+        servers: vec![MarkedServer::marked(server, ServerMarks::default(), |_| {
+            ChannelMarks::default()
+        })],
+        ..Default::default()
+    }));
+    app.dispatch(Action::Navigate(Navigation::Server("discord:10".into())));
+    let ideas = "discord:10:15".to_owned();
+    let mut pending_effects = app.dispatch(Action::SelectRoom(ideas.clone()));
+    // Drain all initial starter batches for the first 25 visible posts; post 1001 ("tag-rare") is past 25.
+    while let Some(asked) = pending_effects.into_iter().find_map(|effect| match effect {
+        Effect::Backend(Command::Discord(DiscordCommand::Posts { posts, .. })) => Some(posts),
+        _ => None,
+    }) {
+        let answers = asked
+            .into_iter()
+            .map(|room| (room, Some(chat::PostStarter::default())))
+            .collect();
+        pending_effects = app.apply(Event::Posts {
+            room: ideas.clone(),
+            result: Ok(answers),
+        });
+    }
+
+    let tag_effects = app.dispatch(Action::ToggleForumTag("tag-rare".into()));
+    assert!(
+        tag_effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Backend(Command::Discord(DiscordCommand::Posts { room, posts }))
+                if *room == ideas && posts.iter().any(|p| p == "discord:10:1001")
+        )),
+        "toggling a forum tag must ask starters for newly revealed posts"
+    );
+
+    // Answer the tag-triggered starter batch, clear the tag, then sort by creation
+    // so post 1999 rises into view and triggers a starter fetch.
+    app.apply(Event::Posts {
+        room: ideas.clone(),
+        result: Ok(vec![(
+            "discord:10:1001".into(),
+            Some(chat::PostStarter::default()),
+        )]),
+    });
+    app.dispatch(Action::ToggleForumTag("tag-rare".into()));
+    let sort_effects = app.dispatch(Action::SetForumSort(true));
+    assert!(
+        sort_effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Backend(Command::Discord(DiscordCommand::Posts { room, posts }))
+                if *room == ideas && posts.iter().any(|p| p == "discord:10:1999")
+        )),
+        "changing forum sort must ask starters for revealed posts"
+    );
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn discord_accounts_after_unlink_does_not_corrupt_discord_user() {
+    use yapfast_discord::token::SavedAccount;
+
+    let mut app = connected();
+    app.state.discord_linked = true;
+    app.state.discord_user = Some("100".into());
+    app.state.switching_account = true;
+
+    app.apply(Event::DiscordUnlinked);
+    assert!(!app.state.discord_linked);
+    assert!(app.state.discord_user.is_none());
+    assert!(!app.state.switching_account);
+
+    let bob = SavedAccount {
+        id: "200".into(),
+        name: "Bob".into(),
+        username: "bob".into(),
+        avatar: None,
+    };
+    app.apply(Event::DiscordAccounts {
+        accounts: vec![bob],
+        active: Some("200".into()),
+    });
+    assert_eq!(app.state.discord_accounts.len(), 1);
+    assert!(
+        app.state.discord_user.is_none(),
+        "unlinked state must not adopt another saved account as active discord_user"
+    );
 }

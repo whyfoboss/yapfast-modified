@@ -639,13 +639,56 @@ pub mod winrt {
     const STOP: u8 = 8;
     const ASYNC: u8 = 16;
     const COMMAND: u8 = 32;
+    const PEER_CHANGE: u8 = 64;
+
+    const WEBVIEW_HOST_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+    #[derive(Default)]
+    pub(super) struct WebViewHostCache {
+        raw_ids: Vec<String>,
+        host: Option<String>,
+        resolved_at: Option<Instant>,
+    }
+
+    impl WebViewHostCache {
+        pub(super) fn resolve(
+            &mut self,
+            raw_ids: &[String],
+            now: Instant,
+            force: bool,
+            resolver: impl FnOnce() -> Option<String>,
+        ) -> Option<String> {
+            let same_sessions = self.raw_ids.as_slice() == raw_ids;
+            let reuse = same_sessions
+                && !force
+                && match (&self.host, self.resolved_at) {
+                    (Some(_), _) => true,
+                    (None, Some(at)) => now.saturating_duration_since(at) < WEBVIEW_HOST_RETRY,
+                    (None, None) => false,
+                };
+            if reuse {
+                return self.host.clone();
+            }
+            self.raw_ids.clear();
+            self.raw_ids.extend(raw_ids.iter().cloned());
+            self.host = resolver();
+            self.resolved_at = Some(now);
+            self.host.clone()
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.raw_ids.clear();
+            self.host = None;
+            self.resolved_at = None;
+        }
+    }
 
     const SOUNDCLOUD_CONTROL_PIPE: &str = r"\\.\pipe\soundcloud-rs-control";
     const MODE_CMD_GRACE: std::time::Duration = std::time::Duration::from_millis(800);
     const MAX_BRIDGE_LINE_BYTES: usize = 4096;
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    struct BridgeSnapshot {
+    pub(super) struct BridgeSnapshot {
         connected: bool,
         has_state: bool,
         repeat: RepeatMode,
@@ -773,10 +816,35 @@ pub mod winrt {
         async fn run(
             pipe_name: String,
             state: Arc<std::sync::Mutex<BridgeSnapshot>>,
+            cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+            shutdown_rx: watch::Receiver<bool>,
+            wake: Wake,
+        ) {
+            Self::run_with(
+                pipe_name,
+                state,
+                cmd_rx,
+                shutdown_rx,
+                wake,
+                |client, data| Box::pin(Self::write_all(client, data)),
+            )
+            .await;
+        }
+
+        async fn run_with<F>(
+            pipe_name: String,
+            state: Arc<std::sync::Mutex<BridgeSnapshot>>,
             mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
             mut shutdown_rx: watch::Receiver<bool>,
             wake: Wake,
-        ) {
+            mut write_fn: F,
+        ) where
+            F: for<'a> FnMut(
+                &'a tokio::net::windows::named_pipe::NamedPipeClient,
+                &'a [u8],
+            )
+                -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>>,
+        {
             use std::io::ErrorKind;
             use std::time::Duration;
             use tokio::net::windows::named_pipe::ClientOptions;
@@ -821,8 +889,31 @@ pub mod winrt {
                 wake.notify(PLAYBACK);
 
                 if let Some(bytes) = pending_cmd.take()
-                    && Self::write_all(&client, &bytes).await.is_err()
+                    && write_fn(&client, &bytes).await.is_err()
                 {
+                    pending_cmd = Some(bytes);
+                    let changed = state.lock().is_ok_and(|mut s| {
+                        if s.connected || s.has_state {
+                            s.connected = false;
+                            s.has_state = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if changed {
+                        wake.notify(PLAYBACK);
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = shutdown_rx.changed() => break,
+                        cmd = cmd_rx.recv() => {
+                            match cmd {
+                                Some(next) => pending_cmd = Some(next),
+                                None => break,
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -835,7 +926,7 @@ pub mod winrt {
                             let Some(bytes) = cmd else {
                                 return;
                             };
-                            if Self::write_all(&client, &bytes).await.is_err() {
+                            if write_fn(&client, &bytes).await.is_err() {
                                 pending_cmd = Some(bytes);
                                 break;
                             }
@@ -904,6 +995,37 @@ pub mod winrt {
         }
     }
 
+    #[cfg(test)]
+    pub(super) async fn run_bridge_for_test_with_first_write_fail(
+        pipe_name: String,
+        state: Arc<std::sync::Mutex<BridgeSnapshot>>,
+        cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        shutdown_rx: watch::Receiver<bool>,
+        wake: Wake,
+    ) {
+        let mut fail_once = true;
+        SoundCloudBridgeClient::run_with(
+            pipe_name,
+            state,
+            cmd_rx,
+            shutdown_rx,
+            wake,
+            move |client, data| {
+                if fail_once {
+                    fail_once = false;
+                    return Box::pin(async {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "simulated write failure after handshake",
+                        ))
+                    });
+                }
+                Box::pin(SoundCloudBridgeClient::write_all(client, data))
+            },
+        )
+        .await;
+    }
+
     impl Drop for SoundCloudBridgeClient {
         fn drop(&mut self) {
             let _ = self.shutdown_tx.send(true);
@@ -920,12 +1042,19 @@ pub mod winrt {
     }
 
     #[derive(Clone, Debug)]
-    struct Wake {
+    pub(super) struct Wake {
         pending: Arc<AtomicU8>,
         thread: Thread,
     }
 
     impl Wake {
+        #[cfg(test)]
+        pub(super) fn for_test() -> Self {
+            Self {
+                pending: Arc::new(AtomicU8::new(0)),
+                thread: thread::current(),
+            }
+        }
         fn notify(&self, event: u8) {
             self.pending.fetch_or(event, Ordering::Release);
             self.thread.unpark();
@@ -968,7 +1097,17 @@ pub mod winrt {
         }
 
         fn session_watcher(session: Session, wake: &Wake) -> windows::core::Result<Self> {
-            Self::with_events(session, wake, SESSION, SESSION)
+            let mut sub = Self {
+                session,
+                media: None,
+                playback: None,
+                timeline: None,
+            };
+            sub.playback = Some(
+                sub.session
+                    .PlaybackInfoChanged(&wake.handler(PEER_CHANGE))?,
+            );
+            Ok(sub)
         }
 
         fn with_events(
@@ -1119,6 +1258,7 @@ pub mod winrt {
         if result.is_ok() {
             let mut subscription: Option<Subscription> = None;
             let mut peer_watchers: Vec<Subscription> = Vec::new();
+            let mut webview_host_cache = WebViewHostCache::default();
             let mut state = MediaSessionState::new();
             let mut metadata_dirty = true;
             let mut last_timeline: Option<TimelineSample> = None;
@@ -1163,7 +1303,8 @@ pub mod winrt {
                 }
 
                 let received = Instant::now();
-                if events & SESSION != 0 {
+                if events & (SESSION | PEER_CHANGE) != 0 {
+                    let sessions_changed = events & SESSION != 0;
                     let reported = manager.GetCurrentSession().ok();
                     let all_sessions: Vec<Session> = manager
                         .GetSessions()
@@ -1201,20 +1342,35 @@ pub mod winrt {
                         .enumerate()
                         .filter(|(_, c)| clean_source_name(&c.raw_id) == "WebView2")
                         .map(|(i, _)| i);
-                    if let (Some(idx), None) = (webviews.next(), webviews.next())
-                        && let Some(host) = resolve_webview_music_host()
-                    {
-                        candidates[idx].raw_id = host;
+                    if let (Some(idx), None) = (webviews.next(), webviews.next()) {
+                        let raw_ids: Vec<String> =
+                            candidates.iter().map(|c| c.raw_id.clone()).collect();
+                        if let Some(host) = webview_host_cache.resolve(
+                            &raw_ids,
+                            received,
+                            false,
+                            resolve_webview_music_host,
+                        ) {
+                            candidates[idx].raw_id = host;
+                        }
+                    } else {
+                        webview_host_cache.clear();
                     }
                     let chosen_idx = pick_preferred_session(&candidates);
                     let source = chosen_idx.map(|idx| std::mem::take(&mut candidates[idx].raw_id));
                     let current = chosen_idx.and_then(|idx| all_sessions.get(idx).cloned());
-                    peer_watchers = all_sessions
-                        .into_iter()
-                        .filter(|session| current.as_ref() != Some(session))
-                        .take(8)
-                        .filter_map(|session| Subscription::session_watcher(session, &wake).ok())
-                        .collect();
+                    let chosen_changed =
+                        current.as_ref() != subscription.as_ref().map(|sub| &sub.session);
+                    if sessions_changed || chosen_changed {
+                        peer_watchers = all_sessions
+                            .into_iter()
+                            .filter(|session| current.as_ref() != Some(session))
+                            .take(8)
+                            .filter_map(|session| {
+                                Subscription::session_watcher(session, &wake).ok()
+                            })
+                            .collect();
+                    }
                     let prior_source = clean_source_name(&state.source_id);
                     if current.is_none()
                         && matches!(prior_source.as_str(), "SoundCloud" | "WebView2")
@@ -2019,5 +2175,98 @@ mod tests {
             RepeatMode::All
         );
         assert!(grace.is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn webview_host_cache_avoids_repeated_resolutions_for_unchanged_sessions() {
+        use std::time::{Duration, Instant};
+
+        let mut cache = winrt::WebViewHostCache::default();
+        let t0 = Instant::now();
+        let ids = vec!["msedgewebview2.exe".to_owned(), "firefox.exe".to_owned()];
+        let mut calls = 0;
+
+        let first = cache.resolve(&ids, t0, false, || {
+            calls += 1;
+            Some("soundcloud-rs.exe".to_owned())
+        });
+        assert_eq!(first.as_deref(), Some("soundcloud-rs.exe"));
+        assert_eq!(calls, 1);
+
+        // Background peer events with the same session list must reuse the cached host.
+        for ms in [10, 50, 500, 5_000] {
+            let next = cache.resolve(&ids, t0 + Duration::from_millis(ms), false, || {
+                calls += 1;
+                Some("other.exe".to_owned())
+            });
+            assert_eq!(next.as_deref(), Some("soundcloud-rs.exe"));
+        }
+        assert_eq!(calls, 1);
+
+        // Changing the session list triggers a fresh resolution.
+        let ids2 = vec!["msedgewebview2.exe".to_owned()];
+        let changed = cache.resolve(&ids2, t0 + Duration::from_secs(6), false, || {
+            calls += 1;
+            Some("soundcloud-rs.exe".to_owned())
+        });
+        assert_eq!(changed.as_deref(), Some("soundcloud-rs.exe"));
+        assert_eq!(calls, 2);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn soundcloud_bridge_preserves_pending_cmd_and_backs_off_on_write_error() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let pipe_name = format!(r"\\.\pipe\yapfast-sc-bridge-test-{}", std::process::id());
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let state = Arc::new(std::sync::Mutex::new(winrt::BridgeSnapshot::default()));
+        let wake = winrt::Wake::for_test();
+
+        let pipe_for_client = pipe_name.clone();
+        let client_task = tokio::spawn(winrt::run_bridge_for_test_with_first_write_fail(
+            pipe_for_client,
+            state,
+            cmd_rx,
+            shutdown_rx,
+            wake,
+        ));
+
+        // Let client enter the disconnected wait branch first, then create the first
+        // server instance and queue a command so `pending_cmd` is populated before connect.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first_server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe_name)
+            .unwrap();
+        let payload = b"{\"cmd\":\"set_shuffle\",\"active\":true}\n".to_vec();
+        cmd_tx.send(payload.clone()).unwrap();
+
+        first_server.connect().await.unwrap();
+        drop(first_server);
+
+        // Client's pending_cmd write fails -> preserves payload and backs off 2s before retry.
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let second_server = ServerOptions::new().create(&pipe_name).unwrap();
+        second_server.connect().await.unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "bridge must back off after write failure instead of tight-looping"
+        );
+        let mut received = vec![0u8; payload.len()];
+        let mut reader = second_server;
+        let n = tokio::time::timeout(Duration::from_secs(2), reader.read(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&received[..n], payload.as_slice());
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
     }
 }

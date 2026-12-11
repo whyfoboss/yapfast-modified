@@ -363,8 +363,50 @@ pub fn obu_elements(frame: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(elements)
 }
 
-/// A shown keyframe in a live AV1 sequence, after DAVE decryption.
+/// Zero-allocation check for whether an AV1 temporal unit contains an
+/// `OBU_SEQUENCE_HEADER` (type 1), even when the RTP `N` flag was not set.
+pub fn av1_has_sequence_header(mut rest: &[u8]) -> bool {
+    while let Some(&header) = rest.first() {
+        if header & 0x81 != 0 {
+            return false;
+        }
+        let header_size = if header & OBU_EXTENSION != 0 { 2 } else { 1 };
+        let Some(headers) = rest.get(..header_size) else {
+            return false;
+        };
+        if headers
+            .get(1)
+            .is_some_and(|extension| extension & 0x07 != 0)
+        {
+            return false;
+        }
+        rest = &rest[header_size..];
+        let payload_size = if header & OBU_HAS_SIZE != 0 {
+            let Some((size, used)) = read_leb128(rest) else {
+                return false;
+            };
+            rest = &rest[used..];
+            size
+        } else {
+            rest.len()
+        };
+        if rest.len() < payload_size {
+            return false;
+        }
+        if (header >> 3) & 0x0f == OBU_SEQUENCE_HEADER {
+            return true;
+        }
+        rest = &rest[payload_size..];
+    }
+    false
+}
+
+/// A recovery keyframe in a live AV1 sequence, after DAVE decryption.
+/// Accepts shown or hidden `KEY_FRAME`s (including K-SVC base layers and
+/// delayed random-access frames), `reduced_still_picture_header` frames, and
+/// shown `INTRA_ONLY_FRAME`s emitted by encoders on PLI recovery.
 pub(crate) fn av1_recovery_keyframe(mut unit: &[u8]) -> bool {
+    let mut reduced_still_picture = false;
     while let Some(&header) = unit.first() {
         let header_size = if header & OBU_EXTENSION != 0 { 2 } else { 1 };
         let Some(mut payload) = unit.get(header_size..) else {
@@ -382,9 +424,25 @@ pub(crate) fn av1_recovery_keyframe(mut unit: &[u8]) -> bool {
         let Some((obu, rest)) = payload.split_at_checked(size) else {
             return false;
         };
-        if matches!((header >> 3) & 0x0f, 3 | 6) {
-            // show_existing_frame = 0, frame_type = KEY_FRAME, show_frame = 1.
-            return obu.first().is_some_and(|byte| byte & 0xf0 == 0x10);
+        match (header >> 3) & 0x0f {
+            OBU_SEQUENCE_HEADER => {
+                reduced_still_picture = obu.first().is_some_and(|&byte| byte & 0x08 != 0);
+            }
+            3 | 6 => {
+                if reduced_still_picture {
+                    return true;
+                }
+                let Some(&byte) = obu.first() else {
+                    return false;
+                };
+                if byte & 0xe0 == 0x00 || byte & 0xf0 == 0x50 {
+                    return true;
+                }
+                if byte & 0x80 == 0 {
+                    return false;
+                }
+            }
+            _ => {}
         }
         unit = rest;
     }
@@ -677,6 +735,13 @@ impl Assembler {
         self.waiting = true;
     }
 
+    /// Marks the assembler synced once a post-decryption recovery keyframe has
+    /// been verified (used for AV1, where keyframe type is encrypted inside the
+    /// frame header).
+    pub(crate) fn confirm_keyframe(&mut self) {
+        self.waiting = false;
+    }
+
     /// Discards any partially assembled frame and waits for a fresh keyframe.
     pub fn reset(&mut self) {
         self.frame.clear();
@@ -739,8 +804,8 @@ impl Assembler {
             // cleanly starts a recovery/keyframe boundary, or (during live
             // playback) the intact first slice of a new picture.
             let starts_sequence = starts_clean_keyframe(self.codec, packet.payload);
-            let starts_live =
-                continue_playback && starts_clean_live_picture(self.codec, packet.payload);
+            let starts_live = (continue_playback || keyframe_after_decryption)
+                && starts_clean_live_picture(self.codec, packet.payload);
             self.awaiting_key_after_prefix =
                 gap && !starts_sequence && is_prefix_only_access_unit(self.codec, packet.payload);
             self.damaged = gap && !starts_sequence && !starts_live;
@@ -750,7 +815,8 @@ impl Assembler {
             self.awaiting_key_after_prefix = false;
         } else if self.awaiting_key_after_prefix {
             if starts_clean_keyframe(self.codec, packet.payload)
-                || (continue_playback && starts_clean_live_picture(self.codec, packet.payload))
+                || ((continue_playback || keyframe_after_decryption)
+                    && starts_clean_live_picture(self.codec, packet.payload))
             {
                 self.damaged = false;
                 self.awaiting_key_after_prefix = false;
@@ -800,7 +866,9 @@ impl Assembler {
                 lost: true,
             };
         }
-        self.waiting = false;
+        if !keyframe_after_decryption || self.keyframe {
+            self.waiting = false;
+        }
         Pushed {
             frame: Some(Assembled {
                 data,
@@ -1263,11 +1331,14 @@ fn starts_clean_live_picture(codec: Codec, payload: &[u8]) -> bool {
     }
     match codec {
         Codec::H265 => {
+            // Under DAVE E2EE only the 2-byte H265 VCL NAL header is unencrypted;
+            // byte 2 (`first_slice_segment_in_pic_flag`) is AES-GCM ciphertext and
+            // MUST be verified after decryption via `starts_at_first_slice`.
             let Some(&[first, _]) = payload.first_chunk::<2>() else {
                 return false;
             };
             match (first >> 1) & 0x3f {
-                0..=31 => payload.get(2).is_some_and(|&b| b & 0x80 != 0),
+                0..=31 => payload.len() >= 3,
                 48 => {
                     let mut rest = &payload[2..];
                     while rest.len() >= 2 {
@@ -1283,7 +1354,7 @@ fn starts_clean_live_picture(codec: Codec, payload: &[u8]) -> bool {
                             return true;
                         }
                         if kind <= 31 {
-                            return nal.get(2).is_some_and(|&b| b & 0x80 != 0);
+                            return nal.len() >= 3;
                         }
                         if !h265_is_prefix_nal(kind) {
                             return false;
@@ -1298,17 +1369,20 @@ fn starts_clean_live_picture(codec: Codec, payload: &[u8]) -> bool {
                     };
                     let start = fu & 0x80 != 0;
                     let kind = fu & 0x3f;
-                    start && kind <= 31 && payload.get(3).is_some_and(|&b| b & 0x80 != 0)
+                    start && kind <= 31 && payload.len() >= 4
                 }
                 _ => false,
             }
         }
         Codec::H264 => {
+            // Under DAVE E2EE only the 1-byte H264 NAL header is unencrypted;
+            // byte 1 (`first_mb_in_slice`) is AES-GCM ciphertext and MUST be
+            // verified after decryption via `starts_at_first_slice`.
             let Some(&indicator) = payload.first() else {
                 return false;
             };
             match indicator & 0x1f {
-                1..=5 => payload.get(1).is_some_and(|&b| b & 0x80 != 0),
+                1..=5 => payload.len() >= 2,
                 24 => {
                     let mut rest = &payload[1..];
                     while rest.len() >= 2 {
@@ -1324,7 +1398,7 @@ fn starts_clean_live_picture(codec: Codec, payload: &[u8]) -> bool {
                             return true;
                         }
                         if (1..=5).contains(&kind) {
-                            return nal.get(1).is_some_and(|&b| b & 0x80 != 0);
+                            return nal.len() >= 2;
                         }
                         if !h264_is_prefix_nal(kind) {
                             return false;
@@ -1339,9 +1413,7 @@ fn starts_clean_live_picture(codec: Codec, payload: &[u8]) -> bool {
                     };
                     let start = fu & 0x80 != 0;
                     let kind = fu & 0x1f;
-                    start
-                        && (1..=5).contains(&kind)
-                        && payload.get(2).is_some_and(|&b| b & 0x80 != 0)
+                    start && (1..=5).contains(&kind) && payload.len() >= 3
                 }
                 _ => false,
             }
@@ -1349,7 +1421,67 @@ fn starts_clean_live_picture(codec: Codec, payload: &[u8]) -> bool {
         Codec::Vp8 => payload
             .first()
             .is_some_and(|&descriptor| descriptor & 0x10 != 0 && descriptor & 0x07 == 0),
-        Codec::Av1 => false,
+        Codec::Av1 => {
+            let Some((&agg, rest)) = payload.split_first() else {
+                return false;
+            };
+            // Z=1 continues an OBU element from a preceding lost packet.
+            if agg & 0x80 != 0 {
+                return false;
+            }
+            let count = (agg >> 4) & 0x03;
+            let obu = if count == 1 {
+                rest
+            } else {
+                let Some((size, used)) = read_leb128(rest) else {
+                    return false;
+                };
+                if size == 0 {
+                    return false;
+                }
+                let Some(obu) = rest.get(used..).and_then(|tail| tail.get(..size)) else {
+                    return false;
+                };
+                obu
+            };
+            obu.first()
+                .is_some_and(|&header| matches!((header >> 3) & 0x0f, 1 | 2 | 3 | 6))
+        }
+    }
+}
+
+/// Verifies on a decrypted Annex B frame that its first coded VCL slice begins
+/// at the start of the picture (`first_slice_segment_in_pic_flag == 1` for H265,
+/// `first_mb_in_slice == 0` for H264). Used after a preceding RTP packet gap so
+/// unencrypted multi-slice trailing slices are rejected without touching DAVE
+/// ciphertext pre-decryption.
+pub(crate) fn starts_at_first_slice(codec: Codec, frame: &[u8]) -> bool {
+    match codec {
+        Codec::H265 => {
+            for nal in nal_units(frame) {
+                let Some(&header) = nal.first() else {
+                    continue;
+                };
+                let kind = (header >> 1) & 0x3f;
+                if kind <= 31 {
+                    return (16..=21).contains(&kind) || nal.get(2).is_some_and(|&b| b & 0x80 != 0);
+                }
+            }
+            false
+        }
+        Codec::H264 => {
+            for nal in nal_units(frame) {
+                let Some(&header) = nal.first() else {
+                    continue;
+                };
+                let kind = header & 0x1f;
+                if (1..=5).contains(&kind) {
+                    return kind == 5 || nal.get(1).is_some_and(|&b| b & 0x80 != 0);
+                }
+            }
+            false
+        }
+        Codec::Av1 | Codec::Vp8 => true,
     }
 }
 
@@ -1587,15 +1719,18 @@ impl Transport {
         Ok(())
     }
 
-    /// Decrypts a sealed packet, returning its clear part and plaintext.
-    pub fn open(&self, packet: &[u8], clear: usize) -> Option<Vec<u8>> {
+    /// Decrypts a sealed packet into `out`, reusing its heap allocation on hot
+    /// UDP receive paths. Returns `false` when the packet is truncated or fails
+    /// authentication.
+    pub fn open_into(&self, packet: &[u8], clear: usize, out: &mut Vec<u8>) -> bool {
         if packet.len() < clear + TAG + 4 {
-            return None;
+            return false;
         }
         let (rest, counter) = packet.split_at(packet.len() - 4);
         let (sealed, tag) = rest.split_at(rest.len() - TAG);
-        let mut whole = sealed.to_vec();
-        let (header, body) = whole.split_at_mut(clear);
+        out.clear();
+        out.extend_from_slice(sealed);
+        let (header, body) = out.split_at_mut(clear);
         let opened = match &self.cipher {
             Cipher::Aes(cipher) => {
                 let mut nonce = aes_gcm::Nonce::default();
@@ -1608,8 +1743,17 @@ impl Transport {
                 cipher.decrypt_in_place_detached(&nonce, header, body, tag.into())
             }
         };
-        opened.ok()?;
-        Some(whole)
+        if opened.is_err() {
+            out.clear();
+            return false;
+        }
+        true
+    }
+
+    /// Decrypts a sealed packet, returning its clear part and plaintext.
+    pub fn open(&self, packet: &[u8], clear: usize) -> Option<Vec<u8>> {
+        let mut whole = Vec::new();
+        self.open_into(packet, clear, &mut whole).then_some(whole)
     }
 }
 
@@ -1819,6 +1963,17 @@ impl TwccFeedback {
         }
         self.new_min_seq = Some(self.new_min_seq.map_or(unwrapped, |m| m.min(unwrapped)));
         self.new_max_seq = Some(self.new_max_seq.map_or(unwrapped, |m| m.max(unwrapped)));
+    }
+
+    /// Resets stored arrival history after a synchronous local stall (such as an
+    /// MLS commit) while keeping `fb_pkt_count` monotonic, preventing bunched
+    /// kernel-buffered reads from looking like network congestion or packet loss.
+    pub fn reset_after_local_stall(&mut self) {
+        self.received.clear();
+        self.highest_seq = None;
+        self.next_base_seq = None;
+        self.new_min_seq = None;
+        self.new_max_seq = None;
     }
 
     fn prune_older_than(&mut self, now: std::time::Instant) {
@@ -2097,20 +2252,19 @@ impl Held {
 /// How long a missing packet is waited for, how often it's asked for again,
 /// and how many times, before the frames after it go to the assembler
 /// without it. Discord's servers are a few tens of milliseconds away.
-const GIVE_UP: std::time::Duration = std::time::Duration::from_millis(200);
-/// Repair window during live playback: leaves room for NACK + RTX on typical
-/// links without holding subsequent frames long enough to cause ~0.3 s freezes
-/// when a packet is unrecoverable.
-const LIVE_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(100);
-const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(25);
-const ASKS: u32 = 4;
-/// Packets held at most while one is missing, about a second at 9 Mbit/s.
+const GIVE_UP: std::time::Duration = std::time::Duration::from_millis(250);
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(40);
+const ASKS: u32 = 6;
+/// Packets held at most while one is missing (~0.35-1.0 s across 9-25 Mbit/s).
 const HELD: usize = 1000;
 /// Missing packets waited for at most, and asked for at once: a sender
 /// skipping far ahead again and again would otherwise run up thousands, and
 /// a request too large to send.
 const MAX_MISSING: usize = HELD;
 const MAX_ASKED: usize = 256;
+/// Fast-retransmit threshold: once this many higher-sequence packets arrive
+/// past a gap, request NACK immediately without waiting for `reorder_grace`.
+const FAST_NACK_GAP: u64 = 3;
 
 /// How long a reorder buffer tolerates consecutive backward-looking packets
 /// after forward progress stops before treating the sequence space as jumped.
@@ -2134,10 +2288,14 @@ pub struct Reorder {
     last_progress: Option<std::time::Instant>,
     consecutive_late: u32,
     resyncs: u64,
+    last_recovery_rtt: Option<std::time::Duration>,
+    last_arrival: Option<(std::time::Instant, u32)>,
+    jitter: f64,
 }
 
 struct Missing {
     since: std::time::Instant,
+    first_asked: Option<std::time::Instant>,
     asked: Option<std::time::Instant>,
     asks: u32,
 }
@@ -2198,23 +2356,51 @@ impl Reorder {
         self.consecutive_late = 0;
         self.last_progress = Some(now);
         self.received += 1;
-        let recovered = self.missing.remove(&sequence).is_some();
+        let recovered_entry = self.missing.remove(&sequence);
+        let recovered = recovered_entry.is_some();
+        if let Some(entry) = recovered_entry {
+            if let Some(first_asked) = entry.first_asked {
+                let sample = now.saturating_duration_since(first_asked);
+                if sample >= std::time::Duration::from_millis(2)
+                    && sample <= std::time::Duration::from_secs(2)
+                {
+                    self.last_recovery_rtt = Some(sample);
+                }
+            }
+        } else if !packet.payload.is_empty() {
+            // RFC 3550 interarrival jitter estimator (90 kHz video RTP clock).
+            if let Some((prev_at, prev_ts)) = self.last_arrival {
+                let arrival_ticks = now.saturating_duration_since(prev_at).as_secs_f64() * 90_000.0;
+                let ts_delta = i64::from(packet.timestamp.wrapping_sub(prev_ts) as i32) as f64;
+                let transit_diff = (arrival_ticks - ts_delta).abs();
+                if transit_diff < 90_000.0 * 5.0 {
+                    self.jitter += (transit_diff - self.jitter) / 16.0;
+                }
+            }
+            self.last_arrival = Some((now, packet.timestamp));
+        }
         match self.highest {
-            // Far ahead: the sender started again, so start with it.
+            // Far ahead: the sender started again, so start with it and reset
+            // reception report counters to avoid reporting phantom packet loss.
             Some(highest) if sequence > highest + HELD as u64 => {
                 self.held.clear();
                 self.missing.clear();
                 self.next = Some(sequence);
+                self.first = Some(sequence);
+                self.received = 1;
+                self.last_arrival = None;
+                self.jitter = 0.0;
+                self.resyncs += 1;
             }
-            Some(highest)
-                if sequence > highest + 1
-                    && self.missing.len() + (sequence - highest - 1) as usize <= MAX_MISSING =>
-            {
-                for gap in highest + 1..sequence {
+            Some(highest) if sequence > highest + 1 => {
+                let budget = MAX_MISSING.saturating_sub(self.missing.len());
+                let gap_end = (highest + 1 + budget as u64).min(sequence);
+                for gap in highest + 1..gap_end {
                     self.missing.insert(
                         gap,
                         Missing {
                             since: now,
+                            first_asked: None,
                             asked: None,
                             asks: 0,
                         },
@@ -2237,10 +2423,6 @@ impl Reorder {
     /// The packets ready in sequence, and how many were given up on.
     pub fn ready(&mut self, now: std::time::Instant) -> (Vec<Held>, u64) {
         self.ready_for_playback_with(now, GIVE_UP)
-    }
-
-    pub(crate) fn ready_for_playback(&mut self, now: std::time::Instant) -> (Vec<Held>, u64) {
-        self.ready_for_playback_with(now, LIVE_GIVE_UP)
     }
 
     pub(crate) fn ready_for_playback_with(
@@ -2276,15 +2458,35 @@ impl Reorder {
     /// The missing packets to ask for now: newly missed ones, and those
     /// still missing a while after the last ask.
     pub fn to_ask(&mut self, now: std::time::Instant) -> Vec<u16> {
+        self.to_ask_with(now, ASK_AGAIN, std::time::Duration::ZERO)
+    }
+
+    /// RTT-aware variant of [`Self::to_ask`]: delays the initial NACK of tiny
+    /// 1-2 packet gaps by `reorder_grace` to avoid spamming RTX on normal UDP
+    /// reordering, while asking immediately once [`FAST_NACK_GAP`] later packets
+    /// have arrived. Subsequent retries use `retry_interval`.
+    pub fn to_ask_with(
+        &mut self,
+        now: std::time::Instant,
+        retry_interval: std::time::Duration,
+        reorder_grace: std::time::Duration,
+    ) -> Vec<u16> {
         let mut asking = vec![];
+        let highest = self.highest;
         for (&sequence, missing) in &mut self.missing {
-            let due = missing
-                .asked
-                .is_none_or(|asked| now.duration_since(asked) >= ASK_AGAIN);
+            let due = match missing.asked {
+                None => {
+                    reorder_grace.is_zero()
+                        || highest.is_some_and(|h| h >= sequence + FAST_NACK_GAP)
+                        || now.duration_since(missing.since) >= reorder_grace
+                }
+                Some(asked) => now.duration_since(asked) >= retry_interval,
+            };
             if asking.len() >= MAX_ASKED {
                 break;
             }
             if missing.asks < ASKS && due {
+                missing.first_asked.get_or_insert(now);
                 missing.asked = Some(now);
                 missing.asks += 1;
                 asking.push(sequence as u16);
@@ -2293,19 +2495,36 @@ impl Reorder {
         asking
     }
 
+    /// Returns the most recent NACK-to-recovery latency sample when a NACKed
+    /// packet arrived before timing out.
+    pub fn take_recovery_rtt(&mut self) -> Option<std::time::Duration> {
+        self.last_recovery_rtt.take()
+    }
+
+    /// Estimated RFC 3550 interarrival jitter in 90 kHz RTP clock ticks.
+    pub fn jitter(&self) -> u32 {
+        self.jitter.round().max(0.0) as u32
+    }
+
     /// Number of times this reorder buffer had to resync after a large
     /// forward sequence jump.
     pub fn resyncs(&self) -> u64 {
         self.resyncs
     }
 
-    /// Discards queued packets and gap trackers when resetting a stalled stream.
+    /// Discards queued packets, gap trackers, and reception report baselines
+    /// when resetting a stalled stream.
     pub fn clear(&mut self) {
         self.next = None;
         self.highest = None;
+        self.first = None;
+        self.received = 0;
         self.held.clear();
         self.missing.clear();
         self.consecutive_late = 0;
+        self.last_recovery_rtt = None;
+        self.last_arrival = None;
+        self.jitter = 0.0;
     }
 
     /// The highest extended sequence number received, and the packets
@@ -2327,14 +2546,26 @@ impl Reorder {
 pub fn receiver_report(
     sender: u32,
     media: u32,
+    counts: (u32, u32, u8),
+    timing: (u32, u32),
+) -> Vec<u8> {
+    receiver_report_with_jitter(sender, media, counts, 0, timing)
+}
+
+/// Like [`receiver_report`], including RFC 3550 interarrival `jitter` in the
+/// stream's RTP clock units.
+pub fn receiver_report_with_jitter(
+    sender: u32,
+    media: u32,
     (highest, lost, fraction): (u32, u32, u8),
+    jitter: u32,
     (last_report, delay): (u32, u32),
 ) -> Vec<u8> {
     let mut packet = vec![0x81, 201, 0, 7];
     packet.extend_from_slice(&sender.to_be_bytes());
     packet.extend_from_slice(&media.to_be_bytes());
     packet.extend_from_slice(&((u32::from(fraction) << 24) | lost.min(0x7f_ffff)).to_be_bytes());
-    for word in [highest, 0, last_report, delay] {
+    for word in [highest, jitter, last_report, delay] {
         packet.extend_from_slice(&word.to_be_bytes());
     }
     packet
@@ -2965,6 +3196,173 @@ mod tests {
                 index == 0 || index == 15
             );
         }
+    }
+
+    #[test]
+    fn av1_recovery_keyframe_accepts_hidden_key_intra_only_and_reduced_still() {
+        let obu = |kind: u8, payload: &[u8], sized: bool| {
+            let mut out = vec![(kind << 3) | if sized { OBU_HAS_SIZE } else { 0 }];
+            if sized {
+                write_leb128(payload.len(), &mut out);
+            }
+            out.extend_from_slice(payload);
+            out
+        };
+        // Shown KEY_FRAME (0x10).
+        assert!(av1_recovery_keyframe(&obu(6, &[0x10, 0x00], false)));
+        // Hidden / K-SVC base-layer KEY_FRAME (show_frame = 0 -> 0x00) followed by INTER_FRAME.
+        let ksvc = [obu(6, &[0x00, 0x01], true), obu(6, &[0x30, 0x02], false)].concat();
+        assert!(av1_recovery_keyframe(&ksvc));
+        // Shown INTRA_ONLY_FRAME (0x50).
+        assert!(av1_recovery_keyframe(&obu(6, &[0x50, 0x00], false)));
+        // show_existing_frame (0x80) followed by a KEY_FRAME in the same temporal unit.
+        let show_then_key = [obu(3, &[0x80], true), obu(6, &[0x10, 0x00], false)].concat();
+        assert!(av1_recovery_keyframe(&show_then_key));
+        // reduced_still_picture_header = 1 in OBU_SEQUENCE_HEADER (bit 3 = 0x08).
+        let reduced = [obu(1, &[0x18, 0x00], true), obu(6, &[0xff], false)].concat();
+        assert!(av1_recovery_keyframe(&reduced));
+        // Non-recovery frames stay rejected.
+        assert!(!av1_recovery_keyframe(&obu(6, &[0x30, 0x00], false))); // INTER_FRAME shown
+        assert!(!av1_recovery_keyframe(&obu(6, &[0x20, 0x00], false))); // INTER_FRAME hidden
+        assert!(!av1_recovery_keyframe(&obu(6, &[0x40, 0x00], false))); // INTRA_ONLY hidden
+        assert!(!av1_recovery_keyframe(&obu(6, &[0x70, 0x00], false))); // SWITCH_FRAME
+        assert!(!av1_recovery_keyframe(&obu(3, &[0x80], false))); // show_existing_frame only
+    }
+
+    #[test]
+    fn av1_starts_clean_live_picture_checks_z_bit_and_first_obu_type() {
+        // W=1, Z=0, OBU_FRAME (type 6 = 0x30).
+        assert!(starts_clean_live_picture(Codec::Av1, &[0x10, 6 << 3, 0x30]));
+        // W=1, Z=0, OBU_FRAME_HEADER (type 3).
+        assert!(starts_clean_live_picture(Codec::Av1, &[0x10, 3 << 3, 0x30]));
+        // W=2, Z=0, first element len=2, OBU_SEQUENCE_HEADER (type 1).
+        assert!(starts_clean_live_picture(
+            Codec::Av1,
+            &[0x20, 2, 1 << 3, 0x00, 6 << 3, 0x30]
+        ));
+        // Z=1 continuation fragment must be rejected.
+        assert!(!starts_clean_live_picture(
+            Codec::Av1,
+            &[0x90, 6 << 3, 0x30]
+        ));
+        // OBU_TILE_GROUP (type 4) is mid-picture, not a picture start.
+        assert!(!starts_clean_live_picture(
+            Codec::Av1,
+            &[0x10, 4 << 3, 0x00]
+        ));
+        // Empty payload rejected.
+        assert!(!starts_clean_live_picture(Codec::Av1, &[]));
+    }
+
+    #[test]
+    fn h265_live_picture_accepts_encrypted_slice_byte_and_verifies_plaintext_after_decrypt() {
+        // Under DAVE E2EE, H265 VCL byte 2 (first_slice_segment_in_pic_flag) is ciphertext
+        // and may have its MSB cleared even for a valid single-slice P-frame.
+        let encrypted_single_p = [1u8 << 1, 1, 0x00, 0xaa];
+        let encrypted_fu_start_p = [49u8 << 1, 1, 0x80 | 1, 0x00, 0xbb];
+        let fu_cont_p = [49u8 << 1, 1, 0x01, 0x80, 0xcc];
+        assert!(starts_clean_live_picture(Codec::H265, &encrypted_single_p));
+        assert!(starts_clean_live_picture(
+            Codec::H265,
+            &encrypted_fu_start_p
+        ));
+        assert!(!starts_clean_live_picture(Codec::H265, &fu_cont_p));
+
+        // After decryption, plaintext first_slice_segment_in_pic_flag separates first vs trailing slice.
+        let first_slice_annexb = [0, 0, 0, 1, 1 << 1, 1, 0x80, 0x11];
+        let trailing_slice_annexb = [0, 0, 0, 1, 1 << 1, 1, 0x00, 0x22];
+        let idr_annexb = [0, 0, 0, 1, 19 << 1, 1, 0x00, 0x33];
+        assert!(starts_at_first_slice(Codec::H265, &first_slice_annexb));
+        assert!(!starts_at_first_slice(Codec::H265, &trailing_slice_annexb));
+        assert!(starts_at_first_slice(Codec::H265, &idr_annexb));
+    }
+
+    #[test]
+    fn h264_live_picture_accepts_encrypted_slice_byte_and_verifies_plaintext_after_decrypt() {
+        // Under DAVE E2EE, H264 byte 1 (first_mb_in_slice) is ciphertext and
+        // may have its MSB cleared even for a valid single-slice P-frame.
+        let encrypted_single_p = [0x41u8, 0x00, 0xaa];
+        let encrypted_fu_start_p = [0x5cu8, 0x80 | 1, 0x00, 0xbb];
+        let fu_cont_p = [0x5cu8, 0x01, 0x80, 0xcc];
+        let encrypted_stap_p = [24u8, 0, 2, 0x41, 0x00];
+        assert!(starts_clean_live_picture(Codec::H264, &encrypted_single_p));
+        assert!(starts_clean_live_picture(
+            Codec::H264,
+            &encrypted_fu_start_p
+        ));
+        assert!(starts_clean_live_picture(Codec::H264, &encrypted_stap_p));
+        assert!(!starts_clean_live_picture(Codec::H264, &fu_cont_p));
+        assert!(!starts_clean_live_picture(Codec::H264, &[0x41]));
+
+        // After decryption, plaintext first_mb_in_slice separates first vs trailing slice.
+        let first_slice_annexb = [0, 0, 0, 1, 0x41, 0x9a, 0x11];
+        let trailing_slice_annexb = [0, 0, 0, 1, 0x41, 0x00, 0x22];
+        let idr_annexb = [0, 0, 0, 1, 0x65, 0x00, 0x33];
+        assert!(starts_at_first_slice(Codec::H264, &first_slice_annexb));
+        assert!(!starts_at_first_slice(Codec::H264, &trailing_slice_annexb));
+        assert!(starts_at_first_slice(Codec::H264, &idr_annexb));
+
+        // AV1 zero-alloc sequence header check matches OBU_SEQUENCE_HEADER with/without TD.
+        assert!(av1_has_sequence_header(&[
+            0x12,
+            0x00,
+            (1 << 3) | OBU_HAS_SIZE,
+            0x02,
+            0xaa,
+            0xbb
+        ]));
+        assert!(!av1_has_sequence_header(&[
+            0x12,
+            0x00,
+            (6 << 3) | OBU_HAS_SIZE,
+            0x01,
+            0x00
+        ]));
+    }
+
+    #[test]
+    fn reorder_grace_fast_nack_recovery_rtt_and_jump_counts() {
+        use std::time::{Duration, Instant};
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let pkt = |seq: u16, ts: u32| Held {
+            payload_type: H265,
+            marker: false,
+            sequence: seq,
+            timestamp: ts,
+            ssrc: 7,
+            payload: vec![1, 2, 3],
+        };
+        let mut reorder = Reorder::default();
+        assert_eq!(reorder.insert(pkt(10, 900), at(0)), Arrival::New);
+        // Single-packet gap waits for reorder_grace before NACKing.
+        assert_eq!(reorder.insert(pkt(12, 900), at(1)), Arrival::New);
+        assert!(
+            reorder
+                .to_ask_with(at(2), Duration::from_millis(50), Duration::from_millis(4))
+                .is_empty()
+        );
+        // Once 3+ later packets arrive past seq 11 (seq 14 >= 11 + 3), fast NACK fires immediately.
+        assert_eq!(reorder.insert(pkt(13, 900), at(2)), Arrival::New);
+        assert_eq!(reorder.insert(pkt(14, 900), at(2)), Arrival::New);
+        assert_eq!(
+            reorder.to_ask_with(at(2), Duration::from_millis(50), Duration::from_millis(4)),
+            vec![11]
+        );
+        // RTX arrives 48 ms after first NACK -> records recovery RTT sample.
+        assert_eq!(reorder.insert(pkt(11, 900), at(50)), Arrival::Recovered);
+        assert_eq!(reorder.take_recovery_rtt(), Some(Duration::from_millis(48)));
+        assert_eq!(reorder.take_recovery_rtt(), None);
+
+        // Large forward jump resets counts and increments resyncs so caller requests an IDR.
+        assert_eq!(reorder.resyncs(), 0);
+        assert_eq!(reorder.insert(pkt(5000, 90_000), at(60)), Arrival::New);
+        assert_eq!(reorder.counts(), Some((5000, 0)));
+        assert_eq!(reorder.resyncs(), 1);
+
+        // clear() resets counts too.
+        reorder.clear();
+        assert_eq!(reorder.counts(), None);
     }
 
     #[test]
@@ -4060,5 +4458,39 @@ mod tests {
         assert_eq!(decoded.base_seq, 0);
         assert_eq!(decoded.statuses.len(), 380);
         assert!(decoded.statuses.iter().all(|s| s.1.is_some()));
+    }
+
+    #[test]
+    fn av1_starts_clean_live_picture_rejects_huge_leb128_without_overflow() {
+        // Aggregation header: Z=0, W=0 (OBU size preceded by LEB128).
+        // 5-byte LEB128 encoding u32::MAX (0xffff_ffff) would overflow `used + size` on 32-bit.
+        let max_u32_leb = [0x00, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x08];
+        assert!(!starts_clean_live_picture(Codec::Av1, &max_u32_leb));
+        // 8-byte LEB128 max value (2^56 - 1).
+        let max_u56_leb = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x08];
+        assert!(!starts_clean_live_picture(Codec::Av1, &max_u56_leb));
+    }
+
+    #[test]
+    fn av1_post_gap_recovery_frame_without_n_flag_reaches_decryption() {
+        let make = |seq: u16, ts: u32, marker: bool, payload: &[u8]| {
+            let mut pkt = vec![0x80, if marker { AV1 | 0x80 } else { AV1 }];
+            pkt.extend_from_slice(&seq.to_be_bytes());
+            pkt.extend_from_slice(&ts.to_be_bytes());
+            pkt.extend_from_slice(&42u32.to_be_bytes());
+            pkt.extend_from_slice(payload);
+            pkt
+        };
+        let mut asm = Assembler::new(Codec::Av1);
+        // Prime assembler with packet seq=10, then skip seq=11 (gap).
+        let first = make(10, 100, true, &[0x18, 0x08, 0x01, 0x02]);
+        let _ = asm.push_for_decryption(&parse(&first).unwrap(), false);
+        // Intact post-gap AV1 recovery frame with Z=0, W=1, N=0 (agg=0x10) carrying OBU_FRAME (type 6 = 0x30).
+        let recovery = make(12, 200, true, &[0x10, 0x30, 0x00, 0x00]);
+        let pushed = asm.push_for_decryption(&parse(&recovery).unwrap(), false);
+        assert!(
+            pushed.frame.is_some(),
+            "post-gap AV1 recovery frame with N=0 must not be discarded before decryption"
+        );
     }
 }

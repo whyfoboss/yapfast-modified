@@ -129,6 +129,11 @@ static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_pic
   int cw = (w + 1) / 2;
   int ch = (h + 1) / 2;
   if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
+    if (!frame->data[0] || !frame->data[1] || !frame->data[2] ||
+        frame->linesize[0] < w || frame->linesize[1] < cw || frame->linesize[2] < cw) {
+      av_frame_unref(decoder->frame);
+      return -2;
+    }
     picture->width = w;
     picture->height = h;
     picture->y = frame->data[0];
@@ -140,6 +145,11 @@ static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_pic
     return recovered ? 2 : 1;
   }
   if (frame->format == AV_PIX_FMT_NV12) {
+    if (!frame->data[0] || !frame->data[1] ||
+        frame->linesize[0] < w || frame->linesize[1] < cw * 2) {
+      av_frame_unref(decoder->frame);
+      return -2;
+    }
     size_t chroma = (size_t)cw * (size_t)ch;
     unsigned char *buf = ensure_h264_conv(decoder, chroma * 2);
     if (!buf) return -3;
@@ -165,6 +175,11 @@ static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_pic
     return recovered ? 2 : 1;
   }
   if (frame->format == AV_PIX_FMT_YUV420P10LE) {
+    if (!frame->data[0] || !frame->data[1] || !frame->data[2] ||
+        frame->linesize[0] < w * 2 || frame->linesize[1] < cw * 2 || frame->linesize[2] < cw * 2) {
+      av_frame_unref(decoder->frame);
+      return -2;
+    }
     size_t luma = (size_t)w * (size_t)h;
     size_t chroma = (size_t)cw * (size_t)ch;
     unsigned char *buf = ensure_h264_conv(decoder, luma + chroma * 2);
@@ -207,7 +222,7 @@ static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_pic
 }
 
 int yapfast_decoder_receive(struct yapfast_decoder *decoder, struct yapfast_picture *picture) {
-  if (!decoder || decoder->codec != YAPFAST_H264 || !decoder->context) return 0;
+  if (!decoder || !picture || decoder->codec != YAPFAST_H264 || !decoder->context) return 0;
   av_frame_unref(decoder->frame);
   int received = avcodec_receive_frame(decoder->context, decoder->frame);
   if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) return 0;
@@ -222,8 +237,15 @@ int yapfast_decoder_receive(struct yapfast_decoder *decoder, struct yapfast_pict
  * discarded; callers drain additional queued pictures with yapfast_decoder_receive. */
 int yapfast_decoder_decode(struct yapfast_decoder *decoder, const unsigned char *data,
                            size_t size, struct yapfast_picture *picture) {
+  if (!decoder || !data || !size || !picture) return -1;
   if (size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) return -1;
   if (decoder->codec == YAPFAST_VP8) {
+    vpx_codec_stream_info_t si = {.sz = sizeof si};
+    if (vpx_codec_peek_stream_info(vpx_codec_vp8_dx(), data, (unsigned int)size, &si) ==
+            VPX_CODEC_OK &&
+        (si.w > MAX_SIDE || si.h > MAX_SIDE)) {
+      return -2;
+    }
     if (vpx_codec_decode(&decoder->vpx, data, (unsigned int)size, NULL, 0)) return -1;
     int corrupted = 0;
     if (vpx_codec_control(&decoder->vpx, VP8D_GET_FRAME_CORRUPTED, &corrupted) == VPX_CODEC_OK &&
@@ -234,7 +256,14 @@ int yapfast_decoder_decode(struct yapfast_decoder *decoder, const unsigned char 
     vpx_image_t *image = vpx_codec_get_frame(&decoder->vpx, &iter);
     if (!image) return 0;
     if (image->fmt != VPX_IMG_FMT_I420) return -2;
-    if (image->d_w > MAX_SIDE || image->d_h > MAX_SIDE) return -2;
+    if (image->d_w == 0 || image->d_h == 0 || image->d_w > MAX_SIDE || image->d_h > MAX_SIDE) {
+      return -2;
+    }
+    int cw = (int)((image->d_w + 1) / 2);
+    if (image->stride[VPX_PLANE_Y] < (int)image->d_w || image->stride[VPX_PLANE_U] < cw ||
+        image->stride[VPX_PLANE_V] < cw) {
+      return -2;
+    }
     picture->width = (int)image->d_w;
     picture->height = (int)image->d_h;
     picture->y = image->planes[VPX_PLANE_Y];
@@ -279,11 +308,18 @@ int yapfast_decoder_decode(struct yapfast_decoder *decoder, const unsigned char 
   }
   if (!got) {
     int received = avcodec_receive_frame(decoder->context, decoder->frame);
-    if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) return 0;
+    if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) {
+      return (sent == AVERROR(EAGAIN)) ? -1 : 0;
+    }
     if (received < 0) {
       av_frame_unref(decoder->frame);
       return -1;
     }
   }
-  return export_h264_frame(decoder, picture);
+  int res = export_h264_frame(decoder, picture);
+  if (sent < 0) {
+    if (res == 1) return 3;
+    if (res == 2) return 4;
+  }
+  return res;
 }

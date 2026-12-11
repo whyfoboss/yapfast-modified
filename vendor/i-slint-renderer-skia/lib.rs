@@ -38,28 +38,74 @@ type PhysicalBorderRadius = BorderRadius<f32, PhysicalPx>;
 mod cached_image;
 
 std::thread_local! {
-    /// Yapfast: set by [`yapfast_let_go_of_caches`].
+    /// Yapfast: set by [`yapfast_let_go_of_caches`] or [`SkiaRenderer::purge_caches`]
+    /// when a live surface is currently busy and must free GPU resources on the next frame.
     static YAPFAST_LET_GO: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     static LAST_SCRATCH_CLEANUP: core::cell::Cell<Option<std::time::Instant>> =
         const { core::cell::Cell::new(None) };
+    static ACTIVE_SURFACES: RefCell<Vec<Weak<dyn Surface>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn register_active_surface(surface: &Rc<dyn Surface>) {
+    let _ = ACTIVE_SURFACES.try_with(|surfaces| {
+        if let Ok(mut surfaces) = surfaces.try_borrow_mut() {
+            surfaces.retain(|entry| entry.strong_count() > 0);
+            surfaces.push(Rc::downgrade(surface));
+        }
+    });
+}
+
+fn prune_active_surfaces() {
+    let _ = ACTIVE_SURFACES.try_with(|surfaces| {
+        if let Ok(mut surfaces) = surfaces.try_borrow_mut() {
+            surfaces.retain(|entry| entry.strong_count() > 0);
+        }
+    });
 }
 
 static SKIA_CACHE_LIMITS: std::sync::Once = std::sync::Once::new();
 
 fn configure_skia_global_caches() {
     SKIA_CACHE_LIMITS.call_once(|| {
-        skia_safe::graphics::set_resource_cache_total_bytes_limit(16 * 1024 * 1024);
+        skia_safe::graphics::set_resource_cache_total_bytes_limit(24 * 1024 * 1024);
         skia_safe::graphics::set_font_cache_limit(6 * 1024 * 1024);
     });
 }
 
-/// Yapfast: the next frame drawn starts by letting go of everything Skia keeps
-/// to draw faster, its textures on the GPU and its copies of pictures, which
-/// it makes again for what it draws next. For after a view of many pictures
-/// closes, whose copies would otherwise stay until the caches fill.
+/// Yapfast: lets go of Skia's GPU textures and CPU copies immediately on every
+/// live surface on this thread, falling back to the next drawn frame only if a
+/// surface is currently busy or cannot activate its graphics context.
 pub fn yapfast_let_go_of_caches() {
-    YAPFAST_LET_GO.set(true);
+    let mut deferred = false;
+    let surfaces: Vec<Rc<dyn Surface>> = ACTIVE_SURFACES
+        .try_with(|list| {
+            if let Ok(mut list) = list.try_borrow_mut() {
+                list.retain(|entry| entry.strong_count() > 0);
+                list.iter().filter_map(Weak::upgrade).collect()
+            } else {
+                deferred = true;
+                Vec::new()
+            }
+        })
+        .unwrap_or_default();
+
+    for surface in &surfaces {
+        if !surface.try_free_gpu_resources() {
+            deferred = true;
+        }
+    }
+    if surfaces.is_empty() && !deferred {
+        let _ = crate::font_cache::FONT_CACHE.try_with(|cache| {
+            if let Ok(mut cache) = cache.try_borrow_mut() {
+                cache.clear();
+            }
+        });
+    }
     skia_safe::graphics::purge_all_caches();
+    let _ = YAPFAST_LET_GO.try_with(|flag| flag.set(deferred));
+    if !deferred {
+        let _ = LAST_SCRATCH_CLEANUP.try_with(|ts| ts.set(Some(std::time::Instant::now())));
+    }
 }
 mod font_cache;
 mod itemrenderer;
@@ -480,7 +526,7 @@ pub struct SkiaRenderer {
     text_layout_cache: sharedparley::TextLayoutCache,
     rendering_metrics_collector: RefCell<Option<Rc<RenderingMetricsCollector>>>,
     rendering_first_time: Cell<bool>,
-    surface: RefCell<Option<Box<dyn Surface>>>,
+    surface: RefCell<Option<Rc<dyn Surface>>>,
     surface_factory: SurfaceFactoryFn,
     pre_present_callback: RefCell<Option<Box<dyn FnMut()>>>,
     partial_rendering_state: Option<PartialRenderingState>,
@@ -664,6 +710,8 @@ impl SkiaRenderer {
             create_partial_renderer_state(Some(surface.as_ref())),
         );
         renderer.rendering_first_time.set(true);
+        let surface: Rc<dyn Surface> = Rc::from(surface);
+        register_active_surface(&surface);
         *renderer.surface.borrow_mut() = Some(surface);
         renderer
     }
@@ -690,7 +738,10 @@ impl SkiaRenderer {
     pub fn set_surface(&self, surface: Box<dyn Surface + 'static>) {
         self.clear_graphics_caches();
         self.rendering_first_time.set(true);
-        *self.surface.borrow_mut() = Some(surface);
+        let surface: Rc<dyn Surface> = Rc::from(surface);
+        let old = self.surface.borrow_mut().replace(surface.clone());
+        drop(old);
+        register_active_surface(&surface);
     }
 
     /// Releases the graphics caches and destroys the surface.
@@ -715,6 +766,7 @@ impl SkiaRenderer {
         }
 
         drop(surface);
+        prune_active_surfaces();
     }
 
     /// Suspends the renderer by freeing all graphics related resources as well as the underlying
@@ -762,7 +814,9 @@ impl SkiaRenderer {
 
     /// Drops the GPU resources Skia caches, so that the next frame uploads glyphs and images again.
     pub fn free_gpu_resources(&self) {
-        if let Some(surface) = self.surface.borrow().as_ref() {
+        if let Ok(guard) = self.surface.try_borrow()
+            && let Some(surface) = guard.as_ref()
+        {
             surface.free_gpu_resources();
         }
     }
@@ -1144,15 +1198,22 @@ impl i_slint_core::renderer::RendererSealed for SkiaRenderer {
         if let Some(partial_rendering_state) = self.partial_rendering_state() {
             partial_rendering_state.clear_cache();
         }
-        if let Ok(guard) = self.surface.try_borrow()
-            && let Some(surface) = guard.as_ref()
-        {
-            surface.free_gpu_resources();
+        let mut deferred = false;
+        if let Ok(guard) = self.surface.try_borrow() {
+            if let Some(surface) = guard.as_ref()
+                && !surface.try_free_gpu_resources()
+            {
+                deferred = true;
+            }
+        } else {
+            deferred = true;
         }
         crate::font_cache::FONT_CACHE.with_borrow_mut(crate::font_cache::FontCache::clear);
         skia_safe::graphics::purge_all_caches();
-        YAPFAST_LET_GO.set(false);
-        LAST_SCRATCH_CLEANUP.set(Some(std::time::Instant::now()));
+        YAPFAST_LET_GO.set(deferred);
+        if !deferred {
+            LAST_SCRATCH_CLEANUP.set(Some(std::time::Instant::now()));
+        }
     }
 
     fn set_window_adapter(&self, window_adapter: &Rc<dyn WindowAdapter>) {
@@ -1352,6 +1413,14 @@ pub trait Surface {
 
     /// Drops the GPU resources Skia caches, such as glyph atlases and uploaded images.
     fn free_gpu_resources(&self) {}
+
+    /// Like [`Self::free_gpu_resources`], returning `false` if GPU cleanup could not
+    /// run right now (for example, because the context is currently borrowed or inactive).
+    #[doc(hidden)]
+    fn try_free_gpu_resources(&self) -> bool {
+        self.free_gpu_resources();
+        true
+    }
 }
 
 pub trait SkiaRendererExt {

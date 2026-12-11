@@ -149,6 +149,25 @@ pub fn apply_icon_source(window: &yapfast_ui::YapfastWindow, source: IconSource,
     }
 }
 
+/// Applies `source` without calling `reapply_window_icon` synchronously when the
+/// caller already runs a single post-show reapply (e.g. cold startup).
+pub fn apply_icon_source_without_reapply(
+    window: &yapfast_ui::YapfastWindow,
+    source: IconSource,
+    write_disk: bool,
+) {
+    #[cfg(windows)]
+    platform::apply_icon_source_without_reapply(window, source, write_disk);
+    #[cfg(not(windows))]
+    apply_icon_source(window, source, write_disk);
+}
+
+/// Resolves Windows PowerShell strictly from System32 to prevent binary planting.
+#[cfg(windows)]
+pub fn system_powershell_path() -> anyhow::Result<std::path::PathBuf> {
+    platform::system_powershell_path()
+}
+
 /// Updates the taskbar unread counter badge (`0` clears it, `1..=9` draws the digit,
 /// `>= 10` draws `9+`). Rebuilds `ICON_BIG` only when the bucket changes.
 pub fn set_unread_badge(window: &yapfast_ui::YapfastWindow, count: u64) {
@@ -1233,10 +1252,59 @@ mod platform {
         source: super::IconSource,
         write_disk: bool,
     ) {
+        apply_icon_source_inner(window, source, write_disk, true);
+    }
+
+    pub fn apply_icon_source_without_reapply(
+        window: &yapfast_ui::YapfastWindow,
+        source: super::IconSource,
+        write_disk: bool,
+    ) {
+        apply_icon_source_inner(window, source, write_disk, false);
+    }
+
+    /// Resolves Windows PowerShell strictly under System32 without relative PATH/CWD lookup.
+    pub fn system_powershell_path() -> anyhow::Result<std::path::PathBuf> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+        }
+        let mut buf = vec![0u16; 260];
+        let dir = loop {
+            // SAFETY: `buf` is a writable UTF-16 buffer of `buf.len()` elements.
+            let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if len == 0 {
+                let root = std::env::var_os("SystemRoot")
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .ok_or_else(|| anyhow::anyhow!("could not resolve Windows system directory"))?;
+                break root.join("System32");
+            }
+            if len < buf.len() {
+                use std::os::windows::ffi::OsStringExt;
+                break std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+            }
+            buf.resize(len + 1, 0);
+        };
+        let path = dir.join(r"WindowsPowerShell\v1.0\powershell.exe");
+        if !path.is_absolute() || !path.is_file() {
+            anyhow::bail!("Windows PowerShell not found at {}", path.display());
+        }
+        Ok(path)
+    }
+
+    fn apply_icon_source_inner(
+        window: &yapfast_ui::YapfastWindow,
+        source: super::IconSource,
+        write_disk: bool,
+        reapply: bool,
+    ) {
         use std::os::windows::process::CommandExt;
 
         set_initial_source(source.clone());
-        reapply_window_icon(window);
+        if reapply {
+            reapply_window_icon(window);
+        }
         if !write_disk || cfg!(test) {
             return;
         }
@@ -1292,7 +1360,10 @@ mod platform {
             if !super::should_update_shortcuts(&applied_path, &exe, &path) {
                 return;
             }
-            let updated = std::process::Command::new("powershell.exe")
+            let Ok(powershell) = system_powershell_path() else {
+                return;
+            };
+            let updated = std::process::Command::new(powershell)
                 .args(["-NoProfile", "-NonInteractive", "-Command", script])
                 .env("YAPFAST_ICON_EXE", &exe)
                 .env("YAPFAST_ICON_PATH", &path)
@@ -1322,9 +1393,11 @@ mod platform {
                     };
                     refreshed = true;
                 }
+                // Cache (exe, ico_path) regardless of whether any `.lnk` existed so
+                // portable/dev launches do not re-spawn PowerShell on every cold start.
+                let _ = std::fs::write(&applied_path, expected_applied);
+                super::prune_old_icons(&directory, &path);
                 if refreshed {
-                    let _ = std::fs::write(&applied_path, expected_applied);
-                    super::prune_old_icons(&directory, &path);
                     // SAFETY: standard Explorer icon-cache flush notification with null IDLISTs.
                     unsafe {
                         SHChangeNotify(
@@ -1695,6 +1768,19 @@ mod tests {
         f.set_len(super::MAX_CUSTOM_ICON_BYTES + 1).unwrap();
         assert!(super::import_custom_icon(&too_big, &dest).is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), dest_before_err);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_powershell_path_resolves_absolute_system32_binary() {
+        let path = super::system_powershell_path().expect("resolve System32 powershell.exe");
+        assert!(path.is_absolute());
+        assert!(path.is_file());
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            lower.ends_with(r"\system32\windowspowershell\v1.0\powershell.exe"),
+            "unexpected powershell path: {lower}"
+        );
     }
 }
 

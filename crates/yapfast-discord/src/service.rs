@@ -57,6 +57,16 @@ pub enum Status {
     Offline(String),
 }
 
+/// One raw+parsed page fetched during full-channel export pagination.
+#[derive(Clone, Debug)]
+pub struct ExportPage {
+    pub messages: Vec<Message>,
+    /// Number of raw JSON objects returned by Discord (including types skipped by `Message::parse`).
+    pub raw_count: usize,
+    /// Smallest raw snowflake ID returned in the page, used as the next `before=` cursor.
+    pub oldest_raw_id: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoiceMember {
     pub user_id: String,
@@ -535,6 +545,8 @@ pub enum Live {
         message: Message,
     },
     Updated(Message),
+    /// A partial `MESSAGE_UPDATE` lacking `author` (e.g., embed unfurl, pin, flags).
+    Patched(crate::message::MessagePatch),
     Deleted {
         channel: String,
         id: String,
@@ -1254,6 +1266,32 @@ impl Discord {
         })
     }
 
+    /// Fetches up to `limit` (`1..=100`) messages for full-channel export,
+    /// returning parsed messages plus raw JSON cursor metadata (`raw_count`,
+    /// `oldest_raw_id`) so backward pagination never stops early or stalls on
+    /// message types skipped by [`Message::parse`].
+    pub async fn export_history_page(
+        &self,
+        guild: &str,
+        channel: &str,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<ExportPage> {
+        let values = self.api.messages_page(channel, before, limit).await?;
+        let raw_count = values.len();
+        let oldest_raw_id = values
+            .iter()
+            .filter_map(|value| value["id"].as_str()?.parse::<u64>().ok())
+            .min();
+        let (mut messages, _) = self.learn(guild, &values, false);
+        messages.sort_by_key(Message::order);
+        Ok(ExportPage {
+            messages,
+            raw_count,
+            oldest_raw_id,
+        })
+    }
+
     /// The quote of the message `id` a reply answers, learning its author,
     /// or none once it's gone.
     pub async fn original(&self, guild: &str, channel: &str, id: &str) -> Result<Option<Reply>> {
@@ -1890,7 +1928,7 @@ impl Discord {
     }
 
     /// Sends a message, or a reply in the same channel as `options` says,
-    /// with files given as their names and contents.
+    /// with files given as their names and in-memory contents.
     pub async fn send(
         &self,
         guild: &str,
@@ -1899,7 +1937,25 @@ impl Discord {
         options: crate::api::Sending<'_>,
         files: Vec<(String, Vec<u8>)>,
     ) -> Result<Message> {
-        let uploads = self.upload(channel, files).await?;
+        let files = files
+            .into_iter()
+            .map(|(name, data)| (name, crate::api::UploadSource::Bytes(data)))
+            .collect();
+        self.send_files(guild, channel, content, options, files)
+            .await
+    }
+
+    /// Sends a message with files streamed from [`crate::api::UploadSource`]
+    /// (avoiding full-file RAM buffering for disk attachments).
+    pub async fn send_files(
+        &self,
+        guild: &str,
+        channel: &str,
+        content: &str,
+        options: crate::api::Sending<'_>,
+        files: Vec<(String, crate::api::UploadSource)>,
+    ) -> Result<Message> {
+        let uploads = self.upload_sources(channel, files).await?;
         let sent = self
             .api
             .send(server(guild), channel, content, options, &uploads)
@@ -1912,28 +1968,47 @@ impl Discord {
         message::parse(&value).ok_or_else(|| anyhow!("could not understand Discord's answer"))
     }
 
-    /// Uploads files for a message in `channel`, given as their names and
-    /// contents, all at once as Discord's client does; if one fails, the
-    /// others are thrown away.
     async fn upload(
         &self,
         channel: &str,
         files: Vec<(String, Vec<u8>)>,
     ) -> Result<Vec<crate::api::Upload>> {
-        let results = futures_util::future::join_all(
-            files
-                .into_iter()
-                .map(|(name, data)| async move { self.api.upload(channel, &name, data).await }),
-        )
-        .await;
-        let mut uploads = Vec::with_capacity(results.len());
+        let sources = files
+            .into_iter()
+            .map(|(name, data)| (name, crate::api::UploadSource::Bytes(data)))
+            .collect();
+        self.upload_sources(channel, sources).await
+    }
+
+    /// Uploads files for a message in `channel` with bounded concurrency so
+    /// large multi-attachment uploads stay lean; if one fails, the others are
+    /// discarded.
+    async fn upload_sources(
+        &self,
+        channel: &str,
+        files: Vec<(String, crate::api::UploadSource)>,
+    ) -> Result<Vec<crate::api::Upload>> {
+        use futures_util::stream::{self, StreamExt};
+        const MAX_CONCURRENT_UPLOADS: usize = 3;
+
+        let indexed: Vec<_> = files.into_iter().enumerate().collect();
+        let count = indexed.len();
+        let results: Vec<(usize, Result<crate::api::Upload>)> = stream::iter(indexed)
+            .map(|(idx, (name, source))| async move {
+                (idx, self.api.upload_source(channel, &name, source).await)
+            })
+            .buffer_unordered(MAX_CONCURRENT_UPLOADS)
+            .collect()
+            .await;
+        let mut ordered: Vec<Option<crate::api::Upload>> = (0..count).map(|_| None).collect();
         let mut failed = None;
-        for result in results {
+        for (idx, result) in results {
             match result {
-                Ok(upload) => uploads.push(upload),
+                Ok(upload) => ordered[idx] = Some(upload),
                 Err(error) => failed = failed.or(Some(error)),
             }
         }
+        let uploads: Vec<_> = ordered.into_iter().flatten().collect();
         match failed {
             Some(error) => {
                 self.discard(&uploads).await;
@@ -1962,6 +2037,24 @@ impl Discord {
         content: &str,
         files: Vec<(String, Vec<u8>)>,
     ) -> Result<String> {
+        let files = files
+            .into_iter()
+            .map(|(name, data)| (name, crate::api::UploadSource::Bytes(data)))
+            .collect();
+        self.post_in_forum_files(guild, forum, title, tags, content, files)
+            .await
+    }
+
+    /// Posts in a server's forum with files streamed from [`crate::api::UploadSource`].
+    pub async fn post_in_forum_files(
+        &self,
+        guild: &str,
+        forum: &str,
+        title: &str,
+        tags: &[String],
+        content: &str,
+        files: Vec<(String, crate::api::UploadSource)>,
+    ) -> Result<String> {
         let archive_after = {
             let snapshot = self.snapshots.borrow();
             let forum = snapshot
@@ -1975,7 +2068,7 @@ impl Discord {
                 minutes => minutes,
             }
         };
-        let uploads = self.upload(forum, files).await?;
+        let uploads = self.upload_sources(forum, files).await?;
         let posted = self
             .api
             .create_post(forum, title, archive_after, tags, content, &uploads)
@@ -2259,14 +2352,17 @@ impl Discord {
                 return Err(error);
             };
             let (id, answered) = self.mfa.ask(required.ticket.clone());
-            if self
-                .live
-                .send(Live::MfaRequired {
-                    id,
-                    methods: required.methods.clone(),
-                    account_request,
-                })
-                .is_err()
+            // `kept_commands` always holds one internal `live` receiver; cancel
+            // immediately if no external UI subscriber is listening for MFA.
+            if self.live.receiver_count() <= 1
+                || self
+                    .live
+                    .send(Live::MfaRequired {
+                        id,
+                        methods: required.methods.clone(),
+                        account_request,
+                    })
+                    .is_err()
             {
                 self.cancel_mfa(id);
             }
@@ -4174,14 +4270,78 @@ impl Discord {
             return Ok(kept);
         }
         tracing::trace!(%url, queued, "fetching a Discord picture from network");
-        let data = if queued {
-            self.api.download(url, limit).await?
-        } else {
-            self.api.download_now(url, limit).await?
-        };
+        let data = self
+            .download_bytes_with_recovery(url, limit, queued)
+            .await?;
         cache::keep_picture(url, data)
             .await
             .context("the picture was lost while it was kept")
+    }
+
+    async fn download_bytes_once(&self, url: &str, limit: usize, queued: bool) -> Result<Vec<u8>> {
+        if queued {
+            self.api.download(url, limit).await
+        } else {
+            self.api.download_now(url, limit).await
+        }
+    }
+
+    async fn download_bytes_with_recovery(
+        &self,
+        initial_url: &str,
+        limit: usize,
+        queued: bool,
+    ) -> Result<Vec<u8>> {
+        let mut tried = vec![initial_url.to_owned()];
+        let mut last_error = match self.download_bytes_once(initial_url, limit, queued).await {
+            Ok(data) => return Ok(data),
+            Err(error) => error,
+        };
+        let refreshable = |error: &anyhow::Error| {
+            error
+                .downcast_ref::<crate::api::Refused>()
+                .is_some_and(crate::api::Refused::may_be_expired)
+        };
+        if !refreshable(&last_error) {
+            return Err(last_error);
+        }
+        if is_refreshable_cdn_attachment(initial_url)
+            && let Ok(Some(refreshed)) = self.api.refresh_attachment_url(initial_url).await
+            && !tried.contains(&refreshed)
+        {
+            tried.push(refreshed.clone());
+            match self.download_bytes_once(&refreshed, limit, queued).await {
+                Ok(data) => return Ok(data),
+                Err(error) => last_error = error,
+            }
+        }
+        if refreshable(&last_error) {
+            let plus_variants: Vec<String> = tried
+                .iter()
+                .filter_map(|candidate| crate::api::encode_plus_in_path(candidate))
+                .collect();
+            for variant in plus_variants {
+                if !tried.contains(&variant) {
+                    tried.push(variant.clone());
+                    match self.download_bytes_once(&variant, limit, queued).await {
+                        Ok(data) => return Ok(data),
+                        Err(error) => last_error = error,
+                    }
+                }
+                if refreshable(&last_error)
+                    && is_refreshable_cdn_attachment(&variant)
+                    && let Ok(Some(refreshed)) = self.api.refresh_attachment_url(&variant).await
+                    && !tried.contains(&refreshed)
+                {
+                    tried.push(refreshed.clone());
+                    match self.download_bytes_once(&refreshed, limit, queued).await {
+                        Ok(data) => return Ok(data),
+                        Err(error) => last_error = error,
+                    }
+                }
+            }
+        }
+        Err(last_error)
     }
 
     /// The address of an application's or game's icon, asked of Discord once.
@@ -4237,10 +4397,35 @@ impl Discord {
     pub async fn download_into(
         &self,
         url: &str,
-        file: &mut std::fs::File,
+        file: &mut tokio::fs::File,
         limit: u64,
     ) -> Result<u64> {
         self.api.download_into(url, file, limit).await
+    }
+
+    /// Requests a freshly signed CDN URL for an attachment whose download URL
+    /// expired or was rejected by Discord's CDN.
+    pub async fn refresh_attachment_url(&self, url: &str) -> Result<Option<String>> {
+        self.api.refresh_attachment_url(url).await
+    }
+
+    /// Re-fetches a single message to read the current signed URL of an
+    /// attachment, matching `hint_url` (by stable CDN path/attachment id)
+    /// before falling back to positional `index`.
+    pub async fn attachment_url(
+        &self,
+        channel: &str,
+        message_id: &str,
+        index: usize,
+        hint_url: Option<&str>,
+    ) -> Result<Option<Arc<str>>> {
+        let Some(raw) = self.api.message(channel, message_id).await? else {
+            return Ok(None);
+        };
+        let Some(parsed) = message::parse(&raw) else {
+            return Ok(None);
+        };
+        Ok(select_attachment_url(&parsed, index, hint_url))
     }
 
     /// Asks Discord's CDN for a file's bytes from `from`, up to `to`, as
@@ -4744,6 +4929,60 @@ fn overwrite_body(overwrite: &ready::Overwrite) -> Value {
     })
 }
 
+fn is_refreshable_cdn_attachment(url: &str) -> bool {
+    let base = url.split('?').next().unwrap_or(url);
+    base.contains("/attachments/") || base.contains("/ephemeral-attachments/")
+}
+
+fn normalize_attachment_key(url: &str) -> String {
+    let base = url.split('?').next().unwrap_or(url);
+    base.replace("%2B", "+").replace("%2b", "+")
+}
+
+fn attachment_path_id(url: &str) -> Option<&str> {
+    let base = url.split('?').next().unwrap_or(url);
+    let after = base
+        .split_once("/attachments/")
+        .or_else(|| base.split_once("/ephemeral-attachments/"))?
+        .1;
+    // `<channel_id>/<attachment_id>/<filename>` -> `<channel_id>/<attachment_id>`
+    let (channel_id, rest) = after.split_once('/')?;
+    let (attachment_id, _) = rest.split_once('/')?;
+    if channel_id.bytes().all(|b| b.is_ascii_digit())
+        && !channel_id.is_empty()
+        && attachment_id.bytes().all(|b| b.is_ascii_digit())
+        && !attachment_id.is_empty()
+    {
+        Some(&after[..channel_id.len() + 1 + attachment_id.len()])
+    } else {
+        None
+    }
+}
+
+fn select_attachment_url(
+    parsed: &Message,
+    index: usize,
+    hint_url: Option<&str>,
+) -> Option<Arc<str>> {
+    if let Some(hint) = hint_url {
+        let target_key = normalize_attachment_key(hint);
+        let target_id = attachment_path_id(hint);
+        let matches_url = |candidate: &str| {
+            normalize_attachment_key(candidate) == target_key
+                || (target_id.is_some() && attachment_path_id(candidate) == target_id)
+        };
+        if let Some(found) = parsed.attachments.iter().find(|att| {
+            matches_url(&att.url)
+                || att.view_url.as_deref().is_some_and(matches_url)
+                || att.preview_url.as_deref().is_some_and(matches_url)
+                || att.still_url.as_deref().is_some_and(matches_url)
+        }) {
+            return Some(found.url.clone());
+        }
+    }
+    parsed.attachments.get(index).map(|att| att.url.clone())
+}
+
 #[cfg(test)]
 mod voice_live_tests {
     use super::*;
@@ -4788,5 +5027,45 @@ mod voice_live_tests {
             Ok(Live::StreamUpdated { paused: true, .. })
         ));
         assert!(matches!(voice_rx.try_recv(), Ok(Live::StreamEnded { .. })));
+    }
+
+    #[test]
+    fn select_attachment_url_survives_deleted_preceding_attachment() {
+        // Original message had [att0 (id=10), att1 (id=20)]; att0 was deleted on edit so att1 moved to index 0.
+        let raw = json!({
+            "id": "999",
+            "channel_id": "100",
+            "author": {"id": "1", "username": "alice"},
+            "content": "",
+            "timestamp": "2026-01-01T00:00:00.000000+00:00",
+            "attachments": [
+                {
+                    "id": "20",
+                    "filename": "photo+1.png",
+                    "size": 1234,
+                    "url": "https://cdn.discordapp.com/attachments/100/20/photo+1.png?ex=new&is=new&hm=new",
+                    "proxy_url": "https://media.discordapp.net/attachments/100/20/photo+1.png?ex=new&is=new&hm=new",
+                    "content_type": "image/png",
+                    "width": 64,
+                    "height": 64
+                }
+            ]
+        });
+        let parsed = message::parse(&raw).expect("valid message");
+        // Old positional index=1 is now out of bounds, yet matching by CDN path/id finds att1!
+        let found = select_attachment_url(
+            &parsed,
+            1,
+            Some(
+                "https://media.discordapp.net/attachments/100/20/photo%2B1.png?ex=old&format=webp",
+            ),
+        );
+        assert_eq!(
+            found.as_deref(),
+            Some("https://cdn.discordapp.com/attachments/100/20/photo+1.png?ex=new&is=new&hm=new")
+        );
+        // Without a hint, falls back to positional index.
+        assert!(select_attachment_url(&parsed, 1, None).is_none());
+        assert!(select_attachment_url(&parsed, 0, None).is_some());
     }
 }

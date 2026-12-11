@@ -1040,7 +1040,7 @@ impl Connection {
                     }
                     self.write(HEARTBEAT, &json!(self.sequence)).await?;
                     self.acked = false;
-                    self.next_heartbeat += self.interval;
+                    self.next_heartbeat = Instant::now() + self.interval;
                 }
                 () = tokio::time::sleep_until(free_at), if held.is_some() => {
                     if let Some((op, data)) = held.as_ref() {
@@ -1486,17 +1486,35 @@ impl Inflater {
 }
 
 /// Inflates all of `compressed` into `out`.
-fn inflate(zlib: &mut flate2::Decompress, mut compressed: &[u8], out: &mut Vec<u8>) -> Result<()> {
+fn inflate(zlib: &mut flate2::Decompress, compressed: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    inflate_capped(zlib, compressed, out, MAX_PAYLOAD)
+}
+
+fn inflate_capped(
+    zlib: &mut flate2::Decompress,
+    mut compressed: &[u8],
+    out: &mut Vec<u8>,
+    max_payload: usize,
+) -> Result<()> {
     loop {
         if out.len() == out.capacity() {
-            if out.len() >= MAX_PAYLOAD {
+            if out.len() >= max_payload {
                 bail!("Discord's gateway sent too much at once");
             }
-            out.reserve((compressed.len() * 6).clamp(32 << 10, MAX_PAYLOAD - out.len()));
+            let remaining = max_payload - out.len();
+            let extra = compressed
+                .len()
+                .saturating_mul(6)
+                .max(32 << 10)
+                .min(remaining);
+            out.reserve_exact(extra);
         }
         let (read, written) = (zlib.total_in(), out.len());
         zlib.decompress_vec(compressed, out, flate2::FlushDecompress::Sync)
             .context("could not inflate what Discord's gateway sent")?;
+        if out.len() > max_payload {
+            bail!("Discord's gateway sent too much at once");
+        }
         let used = (zlib.total_in() - read) as usize;
         compressed = &compressed[used..];
         let room = out.len() < out.capacity();
@@ -1928,6 +1946,66 @@ mod tests {
         assert_eq!(peer.command().await["op"], RESUME);
     }
 
+    #[tokio::test]
+    async fn heartbeat_after_sleep_schedules_from_now_not_past() {
+        let discord = Discord::new().await;
+        let (socket, mut peer) = tokio::join!(open(&discord.url), discord.accept(SLOW_HEARTBEAT));
+        let (preview_tx, _preview) = watch::channel(PresencePreview::default());
+        let (_commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+
+        let interval = Duration::from_millis(150);
+        // Simulate waking up from system sleep >2 heartbeat intervals past `next_heartbeat`.
+        let connection = Connection {
+            preview: preview_tx,
+            external_pending: false,
+            socket: socket.unwrap(),
+            inflater: Inflater::default(),
+            sequence: None,
+            interval,
+            next_heartbeat: Instant::now() - interval * 2,
+            acked: true,
+            token: std::sync::Arc::new(std::sync::RwLock::new("token".into())),
+            session_id: Some("session".into()),
+            resume_url: Some(discord.url.clone()),
+            limiter: limiter(),
+            presences: Limiter::new(PRESENCE_LIMIT, presence_window()),
+            presence: None,
+            last_presence: None,
+            confirmed_presence: None,
+            server_confirmed: false,
+            awaiting_confirm: false,
+            last_op3_written: None,
+            resumes: 0,
+        };
+        let task = tokio::spawn(connection.run(commands_rx, events_tx));
+
+        // First overdue heartbeat fires immediately.
+        let heartbeat = timeout(Duration::from_secs(2), peer.socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(heartbeat.to_text().unwrap().contains(r#""op":1"#));
+        // Wait 50ms before sending ACK: with the old `+= interval`, `next_heartbeat`
+        // remained in the past and dropped the connection immediately before ACK arrived.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            events_rx.try_recv().is_err(),
+            "connection must not drop while waiting for ACK after sleep"
+        );
+        peer.send(json!({"op": HEARTBEAT_ACK})).await;
+
+        // Connection stays alive and sends the next heartbeat after the full interval.
+        let next = timeout(Duration::from_secs(2), peer.socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(next.to_text().unwrap().contains(r#""op":1"#));
+        task.abort();
+    }
+
     #[test]
     fn reconnects_wait_longer_until_a_session_holds() {
         let mut reconnects = Reconnects::default();
@@ -2168,7 +2246,7 @@ mod tests {
         let (mut gateway, mut peer) = discord.session(SLOW_HEARTBEAT, limiter()).await;
         let mut preview = gateway.presence_preview();
 
-        // 1. Cold fast cover (~180ms, inside 480ms ARTWORK_COALESCE): pending track + cover coalesce into ONE OP 3!
+        // 1. Cold fast cover (~180ms, inside ARTWORK_COALESCE): pending track + cover coalesce into ONE OP 3!
         let fast_t0 = Instant::now();
         gateway
             .update_presence(json!({
@@ -2232,7 +2310,7 @@ mod tests {
             fast_sent_ms
         );
 
-        // 2. Slow cover (>480ms): track text sends at ~480ms without cover, cover sends immediately on arrival.
+        // 2. Slow cover (>ARTWORK_COALESCE): track text sends after ARTWORK_COALESCE without cover, cover sends immediately on arrival.
         let slow_t0 = Instant::now();
         gateway
             .update_presence(json!({
@@ -2256,9 +2334,12 @@ mod tests {
             "Slow Cover Track"
         );
         assert!(text_cmd["d"]["activities"][0].get("assets").is_none());
+        let expected_min = ARTWORK_COALESCE.as_millis().saturating_sub(50);
+        let expected_max = ARTWORK_COALESCE.as_millis() + 300;
         assert!(
-            (750..1100).contains(&slow_text_ms),
-            "slow cover text must send right after 800ms window, got {slow_text_ms}ms"
+            (expected_min..expected_max).contains(&slow_text_ms),
+            "slow cover text must send right after {}ms window, got {slow_text_ms}ms",
+            ARTWORK_COALESCE.as_millis()
         );
 
         let cover_t0 = Instant::now();
@@ -2616,7 +2697,7 @@ mod tests {
             })
         };
 
-        // 1. Track change with cold cover holds for 800ms ARTWORK_COALESCE, then sends cleanly if cover didn't arrive.
+        // 1. Track change with cold cover holds for ARTWORK_COALESCE, then sends cleanly if cover didn't arrive.
         let t0 = Instant::now();
         gateway
             .update_presence(track("Track A", 1_800_000_000_000, 1_800_000_180_000, true))
@@ -2627,9 +2708,12 @@ mod tests {
             .expect("track change with cold cover must dispatch after coalesce budget");
         assert_eq!(cmd["d"]["activities"][0]["details"], "Track A");
         let cold_ms = t0.elapsed().as_millis();
+        let expected_min = ARTWORK_COALESCE.as_millis().saturating_sub(50);
+        let expected_max = ARTWORK_COALESCE.as_millis() + 300;
         assert!(
-            (750..1100).contains(&cold_ms),
-            "cold track send expected ~800ms, got {cold_ms}ms"
+            (expected_min..expected_max).contains(&cold_ms),
+            "cold track send expected ~{}ms, got {cold_ms}ms",
+            ARTWORK_COALESCE.as_millis()
         );
 
         // 2. Seek on the same track (used=1) sends immediately (< 80ms).
@@ -3130,6 +3214,26 @@ mod tests {
         assert_eq!(
             op3["d"]["activities"][0]["assets"]["large_image"],
             "mp:external/sig/https/i1.sndcdn.com/cover.jpg"
+        );
+    }
+
+    #[test]
+    fn inflate_near_max_payload_returns_error_without_clamp_panic() {
+        use flate2::{Compress, Compression, FlushCompress};
+        let mut comp = Compress::new(Compression::best(), true);
+        let input = vec![0u8; 64 * 1024];
+        let mut compressed = Vec::with_capacity(4096);
+        comp.compress_vec(&input, &mut compressed, FlushCompress::Sync)
+            .unwrap();
+        let mut zlib = flate2::Decompress::new(true);
+        // Simulate an output buffer already within <32 KiB of max_payload (where clamp(32KiB, rem) panicked).
+        let cap = 40 * 1024;
+        let mut out = Vec::with_capacity(cap - 1024);
+        out.resize(cap - 1024, 0);
+        let res = inflate_capped(&mut zlib, &compressed, &mut out, cap);
+        assert!(
+            res.is_err(),
+            "oversized inflation must return Err, not panic"
         );
     }
 }

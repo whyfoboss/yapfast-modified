@@ -10,14 +10,14 @@
 use std::{
     pin::Pin,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
 use crate::{picture::I420, voice::Device};
 
@@ -31,6 +31,10 @@ pub const FPS: u32 = 30;
 /// The test pattern's id and name, and its size.
 const TEST_PATTERN: &str = "test-pattern";
 const TEST_PATTERN_SIZE: (u32, u32) = (640, 360);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+static CAMERA_SERIAL: LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 
 /// What a camera's pictures go to, on its frame worker. The planes
 /// last until it returns.
@@ -121,7 +125,29 @@ mod native {
     }
 
     /// Adds each camera, from one look at the devices: each look opens
+    /// every video device the system has. On Windows, run on a dedicated thread
+    /// so DirectShow enters its own COM MTA apartment without hitting
+    /// `RPC_E_CHANGED_MODE` on a caller's STA thread.
+    #[cfg(windows)]
+    pub(super) fn list(devices: &mut Vec<Device>) {
+        let listed = std::thread::Builder::new()
+            .name("yapfast-camera-list".into())
+            .spawn(|| {
+                let mut found = Vec::new();
+                // SAFETY: `found` outlives the call, which calls back only during it.
+                unsafe { yapfast_camera_list(listed, std::ptr::from_mut(&mut found).cast()) };
+                found
+            })
+            .ok()
+            .and_then(|handle| handle.join().ok());
+        if let Some(found) = listed {
+            devices.extend(found);
+        }
+    }
+
+    /// Adds each camera, from one look at the devices: each look opens
     /// every video device the system has.
+    #[cfg(not(windows))]
     pub(super) fn list(devices: &mut Vec<Device>) {
         // SAFETY: the list outlives the call, which calls back only during it.
         unsafe { yapfast_camera_list(listed, std::ptr::from_mut(devices).cast()) };
@@ -188,9 +214,56 @@ pub struct Camera {
     /// The thread that films, told to stop through the flag: the test
     /// pattern's, or on Windows the one holding the native camera.
     thread: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+    id: Option<String>,
+}
+
+struct OpeningGuard {
+    camera: Option<Camera>,
+    permit: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl OpeningGuard {
+    fn into_camera(mut self) -> Camera {
+        let camera = self.camera.take().expect("camera already taken");
+        self.permit.take();
+        camera
+    }
+
+    async fn close(mut self) {
+        let camera = self.camera.take();
+        let permit = self.permit.take();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            drop(camera);
+        })
+        .await;
+    }
+}
+
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        let camera = self.camera.take();
+        let permit = self.permit.take();
+        if let Some(camera) = camera {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _permit = permit;
+                    drop(camera);
+                });
+            } else {
+                drop(camera);
+                drop(permit);
+            }
+        }
+    }
 }
 
 impl Camera {
+    /// The resolved device id this camera is filming from, if known.
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
     /// Starts filming with the camera `id`, or the first one, sending its
     /// pictures to `sink`, at a call's size: [`WIDTH`] by [`HEIGHT`] at
     /// [`FPS`].
@@ -214,16 +287,33 @@ impl Camera {
             if let Some(delay) = delay.and_then(|delay| delay.parse().ok()) {
                 std::thread::sleep(Duration::from_millis(delay));
             }
-            return Ok(Self::pattern(sink));
+            let mut camera = Self::pattern(sink);
+            camera.id = Some(device.id.clone());
+            return Ok(camera);
         }
-        Self::native(&device.id, size, sink)
+        let mut camera = Self::native(&device.id, size, sink)?;
+        camera.id = Some(device.id.clone());
+        Ok(camera)
     }
 
     /// Opens the camera `id`, or the first, as [`Self::open`] does, but on a
     /// blocking thread, once `replaced` has closed there. Resolves when the
     /// first picture has gone to `sink`, which can be a while after the
     /// camera opens. Dropped before that, it closes the camera.
-    pub async fn start(replaced: Option<Self>, id: Option<String>, mut sink: Sink) -> Result<Self> {
+    pub async fn start(replaced: Option<Self>, id: Option<String>, sink: Sink) -> Result<Self> {
+        Self::start_with(replaced, id, sink, FIRST_FRAME_TIMEOUT, Self::open).await
+    }
+
+    async fn start_with<F>(
+        replaced: Option<Self>,
+        id: Option<String>,
+        mut sink: Sink,
+        timeout: Duration,
+        open: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(Option<&str>, Sink) -> Result<Self> + Send + 'static,
+    {
         let (first, came) = tokio::sync::oneshot::channel();
         let mut first = Some(first);
         let sink: Sink = Box::new(move |picture| {
@@ -232,14 +322,37 @@ impl Camera {
                 let _ = first.send(());
             }
         });
-        let camera = tokio::task::spawn_blocking(move || {
+        let permit = CAMERA_SERIAL.clone().lock_owned().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             drop(replaced);
-            Self::open(id.as_deref(), sink)
-        })
-        .await??;
-        // The sink lasts as long as the camera, so this ends with a picture.
-        let _ = came.await;
-        Ok(camera)
+            if tx.is_closed() {
+                return;
+            }
+            let result = open(id.as_deref(), sink);
+            if let Err((Ok(camera), _permit)) = tx.send((result, _permit)) {
+                drop(camera);
+            }
+        });
+        let (result, permit) = rx
+            .await
+            .map_err(|_| anyhow!("Could not start your camera."))?;
+        let guard = OpeningGuard {
+            camera: Some(result?),
+            permit: Some(permit),
+        };
+        match tokio::time::timeout(timeout, came).await {
+            Ok(Ok(())) => Ok(guard.into_camera()),
+            Ok(Err(_)) => {
+                guard.close().await;
+                bail!("The camera stopped before producing a frame.");
+            }
+            Err(_) => {
+                guard.close().await;
+                bail!("The camera did not produce a frame in time.");
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -247,6 +360,7 @@ impl Camera {
         Ok(Self {
             _native: Some(native::Camera::open(id, size, sink)?),
             thread: None,
+            id: None,
         })
     }
 
@@ -296,6 +410,7 @@ impl Camera {
             #[cfg(target_os = "linux")]
             _native: None,
             thread: Some((stop, thread)),
+            id: None,
         })
     }
 
@@ -403,6 +518,113 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(pictures.load(Ordering::Relaxed), before, "the first closed");
         assert_eq!(received.try_recv(), Ok(TEST_PATTERN_SIZE.0));
+    }
+
+    #[tokio::test]
+    async fn start_times_out_and_closes_when_driver_produces_no_frames() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_worker = closed.clone();
+        let result = Camera::start_with(
+            None,
+            Some("silent-mock".into()),
+            Box::new(|_| {}),
+            Duration::from_millis(80),
+            move |_, _sink| {
+                // Keep `_sink` alive inside the camera thread, emitting zero frames.
+                Ok(Camera::spawn(move |stop| {
+                    let _keep_sink = _sink;
+                    while !stop.load(Ordering::Acquire) {
+                        std::thread::park();
+                    }
+                    closed_worker.store(true, Ordering::Release);
+                })?)
+            },
+        )
+        .await;
+        assert!(result.is_err(), "start must fail on first-frame timeout");
+        assert!(
+            closed.load(Ordering::Acquire),
+            "timed-out camera must be closed before returning"
+        );
+    }
+
+    #[tokio::test]
+    async fn rapid_camera_switch_serializes_open_and_drop_without_overlap() {
+        use std::sync::atomic::AtomicUsize;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+
+        let active_1 = active.clone();
+        let max_1 = max_active.clone();
+        let mut first = Box::pin(Camera::start_with(
+            None,
+            Some("cam-a".into()),
+            Box::new(|_| {}),
+            Duration::from_secs(2),
+            move |_, _sink| {
+                let now = active_1.fetch_add(1, Ordering::SeqCst) + 1;
+                max_1.fetch_max(now, Ordering::SeqCst);
+                let _ = entered_tx.send(());
+                std::thread::sleep(Duration::from_millis(100));
+                Ok(Camera::spawn(move |stop| {
+                    let _keep_sink = _sink;
+                    while !stop.load(Ordering::Acquire) {
+                        std::thread::park();
+                    }
+                    active_1.fetch_sub(1, Ordering::SeqCst);
+                })?)
+            },
+        ));
+
+        // Poll first until its blocking open closure is actively running, then drop it.
+        tokio::select! {
+            _ = &mut first => panic!("first should not finish before entering open"),
+            _ = entered_rx => {}
+        }
+        drop(first);
+
+        let active_2 = active.clone();
+        let max_2 = max_active.clone();
+        let camera = Camera::start_with(
+            None,
+            Some("cam-b".into()),
+            Box::new(|_| {}),
+            Duration::from_secs(2),
+            move |_, mut sink| {
+                let now = active_2.fetch_add(1, Ordering::SeqCst) + 1;
+                max_2.fetch_max(now, Ordering::SeqCst);
+                let y = vec![0u8; 4];
+                let u = vec![128u8; 1];
+                let v = vec![128u8; 1];
+                let picture = I420 {
+                    width: 2,
+                    height: 2,
+                    y: &y,
+                    u: &u,
+                    v: &v,
+                    strides: [2, 1, 1],
+                };
+                sink(&picture);
+                Ok(Camera::spawn(move |stop| {
+                    while !stop.load(Ordering::Acquire) {
+                        std::thread::park();
+                    }
+                    active_2.fetch_sub(1, Ordering::SeqCst);
+                })?)
+            },
+        )
+        .await
+        .expect("second camera should open cleanly after first closes");
+
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "second camera open must never overlap with cancelled first open/drop"
+        );
+        drop(camera);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 
     /// Films the first real camera for a second, or the first whose name

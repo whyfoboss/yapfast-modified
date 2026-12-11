@@ -7,16 +7,33 @@
 use std::borrow::Cow;
 
 /// Puts `file`, a picture as it was downloaded, on the clipboard.
-pub fn picture(file: Vec<u8>) {
+/// Invokes `on_error` if spawning the worker, decoding, or writing to the clipboard fails.
+pub fn picture(file: Vec<u8>, on_error: impl FnOnce(String) + Send + 'static) {
+    let on_error = std::sync::Arc::new(std::sync::Mutex::new(Some(on_error)));
+    let report = std::sync::Arc::clone(&on_error);
     let copying = std::thread::Builder::new()
         .name("copy-picture".into())
         .spawn(move || {
             if let Err(error) = copy(&file) {
                 tracing::warn!(%error, "could not copy a picture");
+                if let Some(callback) = report
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                {
+                    callback(error.to_string());
+                }
             }
         });
     if let Err(error) = copying {
         tracing::error!(%error, "could not start copying a picture");
+        if let Some(callback) = on_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            callback(error.to_string());
+        }
     }
 }
 
@@ -57,5 +74,17 @@ mod tests {
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
         super::copy(&png.into_inner()).unwrap();
+    }
+
+    #[test]
+    fn picture_reports_decode_errors_to_callback() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        super::picture(b"not a valid image".to_vec(), move |err| {
+            let _ = tx.send(err);
+        });
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("error callback must fire");
+        assert!(!err.is_empty());
     }
 }

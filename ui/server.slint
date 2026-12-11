@@ -1636,7 +1636,12 @@ component NameStyleWindow inherits Rectangle {
                             transform-scale: effect-touch.has-hover ? 1.04 : 1;
                             animate transform-scale { duration: 120ms; easing: ease-out; }
                             accessible-role: button; accessible-label: item.label;
-                            StyledName { x: (parent.width - self.preferred-width) / 2; text: item.label; font-size: 15px; font-weight: 500; styles: NameStyles.row(11, item.id, root.presets-of(item.id)[0].key, item.label); }
+                            StyledName {
+                                width: min(self.preferred-width, max(0px, parent.width - 12px));
+                                x: (parent.width - self.width) / 2;
+                                text: item.label; font-size: 15px; font-weight: 500;
+                                styles: NameStyles.row(11, item.id, root.presets-of(item.id)[0].key, item.label);
+                            }
                             effect-touch := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.pick-effect(item.id); } }
                         }
                     }
@@ -2497,7 +2502,7 @@ export component ProfileEditorDialog inherits Rectangle {
                                     Text {
                                         text: I18n.t("Click to add a note", "Нажмите, чтобы добавить заметку"); color: root.ink3; font-size: 15px; font-italic: true;
                                         HoverEdit {
-                                            x: -7px; y: (parent.height - self.height) / 2; width: 281px; height: 28px;
+                                            x: -7px; y: (parent.height - self.height) / 2; width: parent.width + 14px; height: 28px;
                                             label: I18n.t("Add a note", "Добавить заметку"); cursor: MouseCursor.text;
                                             clicked => { root.edit-note(); }
                                         }

@@ -8,6 +8,13 @@ use crate::sounds::Sound;
 /// stopping a stream. People arriving together make one sound. Reconnecting makes none,
 /// and nor do those a DM call is still ringing, until they answer.
 pub(super) fn call_sounds(before: &voice::State, after: &voice::State) -> Vec<Effect> {
+    let here = |state: &voice::State| matches!(state.phase, Phase::Connected | Phase::Reconnecting);
+    if after.phase == Phase::Connected && (!here(before) || before.room != after.room) {
+        return vec![Effect::Sound(Sound::Join)];
+    }
+    if here(before) && !here(after) {
+        return vec![Effect::Sound(Sound::Leave)];
+    }
     let sharing_started = |state: &voice::State| {
         state.sharing.as_ref().is_some_and(|share| {
             matches!(
@@ -16,12 +23,13 @@ pub(super) fn call_sounds(before: &voice::State, after: &voice::State) -> Vec<Ef
             )
         })
     };
-    match (sharing_started(before), sharing_started(after)) {
-        (false, true) => return vec![Effect::OwnStreamSound(Sound::StreamStart)],
-        (true, false) => return vec![Effect::OwnStreamSound(Sound::StreamStop)],
-        _ => {}
+    if here(before) && here(after) && before.room == after.room {
+        match (sharing_started(before), sharing_started(after)) {
+            (false, true) => return vec![Effect::OwnStreamSound(Sound::StreamStart)],
+            (true, false) => return vec![Effect::OwnStreamSound(Sound::StreamStop)],
+            _ => {}
+        }
     }
-    let here = |state: &voice::State| matches!(state.phase, Phase::Connected | Phase::Reconnecting);
     let others = |state: &voice::State| -> HashSet<String> {
         state
             .participants
@@ -30,25 +38,20 @@ pub(super) fn call_sounds(before: &voice::State, after: &voice::State) -> Vec<Ef
             .map(|person| person.id.clone())
             .collect()
     };
-    let sound =
-        if after.phase == Phase::Connected && (!here(before) || before.room != after.room) {
+    let sound = if before.phase == Phase::Connected && after.phase == Phase::Connected {
+        let (before, after) = (others(before), others(after));
+        if !after.is_subset(&before) {
             Some(Sound::Join)
-        } else if here(before) && !here(after) {
+        } else if !before.is_subset(&after) {
             Some(Sound::Leave)
-        } else if before.phase == Phase::Connected && after.phase == Phase::Connected {
-            let (before, after) = (others(before), others(after));
-            if !after.is_subset(&before) {
-                Some(Sound::Join)
-            } else if !before.is_subset(&after) {
-                Some(Sound::Leave)
-            } else {
-                None
-            }
         } else {
             None
         }
-        .or_else(|| stream_sound(before, after))
-        .or_else(|| viewer_sound(before, after));
+    } else {
+        None
+    }
+    .or_else(|| stream_sound(before, after))
+    .or_else(|| viewer_sound(before, after));
     sound.map(Effect::Sound).into_iter().collect()
 }
 
@@ -473,7 +476,6 @@ impl Application {
                 self.state.voice.fake_deafen = enabled;
                 if enabled && self.state.voice.deafened {
                     self.state.voice.deafened = false;
-                    self.state.voice.muted_before_deafen = false;
                 }
                 self.fake_deafen_desired = None;
             }

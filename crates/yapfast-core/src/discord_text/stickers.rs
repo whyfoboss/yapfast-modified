@@ -121,13 +121,15 @@ async fn sticker_picture(discord: &Discord, url: &str) -> Option<Picture> {
     };
     let lottie = yapfast_discord::ready::lottie_sticker(url);
     let size = yapfast_discord::stickers::TILE_SIZE;
+    let address = url.to_owned();
     tokio::task::spawn_blocking(move || {
         // Only a Lottie sticker's address reaches ThorVG's parser.
-        if lottie {
+        let picture = if lottie {
             crate::chat::decode_lottie(&data, size, size)
         } else {
             crate::chat::decode_picture(&data, size, size)
-        }
+        };
+        picture.map(|picture| crate::discord::read_kept(&address, picture))
     })
     .await
     .ok()

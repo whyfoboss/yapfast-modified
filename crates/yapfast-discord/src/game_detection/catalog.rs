@@ -96,10 +96,18 @@ struct Found {
     steam: HashMap<u64, Arc<GameInfo>>,
 }
 
+enum CatalogSource {
+    /// On-disk cache opened briefly on demand so atomic refresh/persist on
+    /// Windows is never blocked by an open handle (`ERROR_ACCESS_DENIED`).
+    Path(PathBuf),
+    /// Unnamed temporary file when running without a persistent cache path.
+    Temp(File),
+}
+
 #[derive(Default)]
 pub(super) struct Catalog {
     /// The compact list, read again for the names a scan finds.
-    file: Option<File>,
+    source: Option<CatalogSource>,
     /// Hashes of the lowercase file names the list has rules for, and of
     /// those whose rules need the command line; both sorted.
     names: Vec<u64>,
@@ -187,7 +195,8 @@ impl Catalog {
             catalog.learn(&game);
             Ok(())
         })?;
-        catalog.finish(file);
+        drop(file);
+        catalog.finish(CatalogSource::Path(path.to_path_buf()));
         Ok(catalog)
     }
 
@@ -205,24 +214,33 @@ impl Catalog {
         }
     }
 
-    fn finish(&mut self, file: File) {
+    fn finish(&mut self, source: CatalogSource) {
         for hashes in [&mut self.names, &mut self.with_arguments] {
             hashes.sort_unstable();
             hashes.dedup();
             hashes.shrink_to_fit();
         }
-        self.file = Some(file);
+        self.source = Some(source);
     }
 
     /// Reads the list once, for the rules of these file names and the games
     /// of these Steam ids.
     fn look_up(&self, names: &HashSet<u64>, steam: &HashSet<u64>) -> Result<Found> {
         let mut found = Found::default();
-        let Some(mut file) = self.file.as_ref() else {
-            return Ok(found);
+        let opened;
+        let reader: &File = match self.source.as_ref() {
+            None => return Ok(found),
+            Some(CatalogSource::Path(path)) => {
+                opened = open(path)?;
+                &opened
+            }
+            Some(CatalogSource::Temp(file)) => {
+                let mut f = file;
+                f.seek(SeekFrom::Start(0))?;
+                file
+            }
         };
-        file.seek(SeekFrom::Start(0))?;
-        read_games(file, |game| {
+        read_games(reader, |game| {
             let mut info = None;
             for sku in &game.third_party_skus {
                 if let Some(id) = sku.id.as_deref().and_then(|id| id.parse().ok())
@@ -531,12 +549,16 @@ fn compact(source: &Path, cache: Option<&Path>) -> Result<Catalog> {
     writer.write_all(b"]")?;
     writer.flush()?;
     drop(writer);
-    let file = match (output, cache) {
-        (Output::Named(file), Some(path)) => file.persist(path)?,
-        (Output::Named(file), None) => file.into_file(),
-        (Output::Unnamed(file), _) => file,
+    let source = match (output, cache) {
+        (Output::Named(file), Some(path)) => {
+            let persisted = file.persist(path)?;
+            drop(persisted);
+            CatalogSource::Path(path.to_path_buf())
+        }
+        (Output::Named(file), None) => CatalogSource::Temp(file.into_file()),
+        (Output::Unnamed(file), _) => CatalogSource::Temp(file),
     };
-    catalog.finish(file);
+    catalog.finish(source);
     Ok(catalog)
 }
 
@@ -582,6 +604,11 @@ mod tests {
             "the catalogue reads the cache it wrote"
         );
         assert_eq!(Catalog::read(&cache).unwrap().rule_count(), 1);
+        // Holding a live Catalog backed by `cache` must not block overwriting `cache` on Windows.
+        let live_reader = Catalog::read(&cache).unwrap();
+        let refreshed = compact(&source, Some(&cache)).unwrap();
+        assert_eq!(refreshed.rule_count(), 1);
+        drop(live_reader);
         let saved = std::fs::read(&cache).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&saved).unwrap();
         assert!(value[0].get("description").is_none());

@@ -80,9 +80,9 @@ mod win_section {
         WAIT_OBJECT_0,
     };
     use windows::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION,
-        MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW, PAGE_READWRITE,
-        UnmapViewOfFile, VirtualQuery,
+        CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_FREE, MEMORY_BASIC_INFORMATION,
+        MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW, PAGE_READWRITE, SEC_RESERVE,
+        UnmapViewOfFile, VirtualAlloc, VirtualQuery,
     };
     use windows::Win32::System::Threading::{
         CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
@@ -141,9 +141,17 @@ mod win_section {
                     CREATED.fetch_add(1, Ordering::Relaxed)
                 );
                 let wide = HSTRING::from(&name);
-                // SAFETY: pagefile-backed named section sized to `total` bytes.
+                // SAFETY: pagefile-backed named section reserved to `total` bytes;
+                // pages commit lazily per active resolution via `commit_range`.
                 let handle = unsafe {
-                    CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, high, low, &wide)
+                    CreateFileMappingW(
+                        INVALID_HANDLE_VALUE,
+                        None,
+                        PAGE_READWRITE | SEC_RESERVE,
+                        high,
+                        low,
+                        &wide,
+                    )
                 }
                 .context("could not create the video frames mapping")?;
                 // SAFETY: immediate inspection after CreateFileMappingW.
@@ -158,6 +166,7 @@ mod win_section {
                     .ok()
                     .map(HandleGuard);
                 let map = Self::map_guard(guard, ready_event, total)?;
+                map.commit_range(0, super::HEADER)?;
                 return Ok((map, name));
             }
         }
@@ -189,24 +198,45 @@ mod win_section {
             let len = if requested > 0 {
                 requested
             } else {
-                let mut info = MEMORY_BASIC_INFORMATION::default();
-                // SAFETY: queries the mapped view we just created.
-                let queried = unsafe {
-                    VirtualQuery(
-                        Some(view.Value as *const c_void),
-                        &mut info,
-                        size_of::<MEMORY_BASIC_INFORMATION>(),
-                    )
-                };
-                if queried == 0 {
-                    let err = std::io::Error::last_os_error();
-                    // SAFETY: unmap before returning error.
-                    unsafe {
-                        let _ = UnmapViewOfFile(view);
+                // `SEC_RESERVE` views mix `MEM_COMMIT` (header / active slots) and
+                // `MEM_RESERVE` sub-regions, so sum every contiguous sub-region
+                // sharing this view's `AllocationBase`.
+                let mut total_len = 0usize;
+                let mut cursor = view.Value as usize;
+                loop {
+                    let mut info = MEMORY_BASIC_INFORMATION::default();
+                    // SAFETY: queries contiguous sub-regions of the mapped view we just created.
+                    let queried = unsafe {
+                        VirtualQuery(
+                            Some(cursor as *const c_void),
+                            &mut info,
+                            size_of::<MEMORY_BASIC_INFORMATION>(),
+                        )
+                    };
+                    if queried == 0 {
+                        if total_len == 0 {
+                            let err = std::io::Error::last_os_error();
+                            // SAFETY: unmap before returning error.
+                            unsafe {
+                                let _ = UnmapViewOfFile(view);
+                            }
+                            return Err(err).context("could not measure the video frames mapping");
+                        }
+                        break;
                     }
-                    return Err(err).context("could not measure the video frames mapping");
+                    if info.AllocationBase != view.Value
+                        || info.State == MEM_FREE
+                        || info.RegionSize == 0
+                    {
+                        break;
+                    }
+                    total_len = total_len.saturating_add(info.RegionSize);
+                    match cursor.checked_add(info.RegionSize) {
+                        Some(next) => cursor = next,
+                        None => break,
+                    }
                 }
-                info.RegionSize
+                total_len
             };
             Ok(Self {
                 _handle: guard,
@@ -214,6 +244,74 @@ mod win_section {
                 view,
                 len,
             })
+        }
+
+        /// Commits backing pages covering `[offset, offset + len)` in this
+        /// `SEC_RESERVE` view, explicitly aligned to 4 KiB page boundaries so
+        /// unaligned slot starts and tails never fault.
+        pub(super) fn commit_range(&self, offset: usize, len: usize) -> Result<()> {
+            if len == 0 {
+                return Ok(());
+            }
+            let end = offset
+                .checked_add(len)
+                .filter(|&end| end <= self.len)
+                .context("video frame commit range exceeds mapping")?;
+            const PAGE_SIZE: usize = 4096;
+            let base = self.view.Value as usize;
+            let start_addr = (base + offset) & !(PAGE_SIZE - 1);
+            let end_addr = (base + end)
+                .checked_add(PAGE_SIZE - 1)
+                .context("video frame commit end overflowed")?
+                & !(PAGE_SIZE - 1);
+            let commit_size = end_addr.saturating_sub(start_addr);
+            // SAFETY: `[start_addr, end_addr)` lies entirely within the page-aligned
+            // mapped view owned by `self`.
+            let committed = unsafe {
+                VirtualAlloc(
+                    Some(start_addr as *const c_void),
+                    commit_size,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if committed.is_null() {
+                return Err(std::io::Error::last_os_error())
+                    .context("could not commit video frame pages");
+            }
+            Ok(())
+        }
+
+        #[cfg(test)]
+        pub(super) fn committed_bytes(&self) -> usize {
+            let mut committed = 0usize;
+            let mut cursor = self.view.Value as usize;
+            loop {
+                let mut info = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: queries sub-regions of this live mapped view.
+                let queried = unsafe {
+                    VirtualQuery(
+                        Some(cursor as *const c_void),
+                        &mut info,
+                        size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+                if queried == 0
+                    || info.AllocationBase != self.view.Value
+                    || info.State == MEM_FREE
+                    || info.RegionSize == 0
+                {
+                    break;
+                }
+                if info.State == MEM_COMMIT {
+                    committed = committed.saturating_add(info.RegionSize);
+                }
+                match cursor.checked_add(info.RegionSize) {
+                    Some(next) => cursor = next,
+                    None => break,
+                }
+            }
+            committed
         }
 
         pub(super) fn signal_fresh(&self) {
@@ -323,6 +421,16 @@ impl Mapping {
                 .cast_mut()
                 .add(HEADER + index as usize * self.capacity)
         }
+    }
+
+    fn commit_slot(&self, index: u32, len: usize) -> Result<()> {
+        #[cfg(windows)]
+        if let MapBacking::Section(section) = &self.map {
+            return section.commit_range(HEADER + index as usize * self.capacity, len);
+        }
+        #[cfg(not(windows))]
+        let _ = (index, len);
+        Ok(())
     }
 
     fn signal_fresh(&self) {
@@ -641,6 +749,7 @@ impl Frames {
 pub struct Writer {
     mapping: Mapping,
     back: u32,
+    slot_committed: [usize; SLOTS as usize],
 }
 
 impl Writer {
@@ -654,6 +763,7 @@ impl Writer {
             return Ok(Self {
                 mapping: Mapping::from_backing(MapBacking::Section(section))?,
                 back: 0,
+                slot_committed: [0; SLOTS as usize],
             });
         }
         let file = OpenOptions::new()
@@ -664,6 +774,7 @@ impl Writer {
         Ok(Self {
             mapping: Mapping::open(&file)?,
             back: 0,
+            slot_committed: [0; SLOTS as usize],
         })
     }
 
@@ -754,13 +865,19 @@ impl Writer {
         fill: impl FnOnce(&mut [u8]),
     ) {
         assert!(self.fits(width, height), "a frame larger than its slot");
-        // SAFETY: the back slot is the worker's alone until it's swapped in.
-        let pixels = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.mapping.slot(self.back),
-                self.mapping.frame_len(width, height),
-            )
-        };
+        let frame_len = self.mapping.frame_len(width, height);
+        let slot = self.back as usize;
+        if frame_len > self.slot_committed[slot] {
+            if let Err(error) = self.mapping.commit_slot(self.back, frame_len) {
+                tracing::warn!(%error, width, height, "could not commit video frame slot");
+                return;
+            }
+            self.slot_committed[slot] = frame_len;
+        }
+        // SAFETY: the back slot is committed through `frame_len` and owned by the
+        // worker alone until it's swapped in.
+        let pixels =
+            unsafe { std::slice::from_raw_parts_mut(self.mapping.slot(self.back), frame_len) };
         fill(pixels);
         let header = self.mapping.header();
         let [w, h] = &header.sizes[self.back as usize];
@@ -982,5 +1099,70 @@ mod tests {
             "must not sleep full timeout on pre-wait wake ({:?})",
             started.elapsed()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sec_reserve_commits_slots_lazily_across_resolutions() {
+        let frames = Frames::create_i420(3840, 2160).unwrap();
+        let path = frames.path().unwrap();
+        let committed = |f: &Frames| match &f.mapping.map {
+            MapBacking::Section(section) => section.committed_bytes(),
+            MapBacking::File(_) => unreachable!(),
+        };
+        let initial_committed = committed(&frames);
+        assert!(
+            initial_committed <= 64 * 1024,
+            "4K section should only commit header initially (got {initial_committed} B)"
+        );
+
+        let mut writer = Writer::open(&path).unwrap();
+        frames.unlink();
+
+        // Exercise 1080p -> 1440p -> 4K across all 3 triple-buffer slots with unaligned starts/ends.
+        for (idx, (w, h, marker)) in [
+            (1920u32, 1080u32, 0x11u8),
+            (1920, 1080, 0x22),
+            (1920, 1080, 0x33),
+            (2560, 1440, 0x44),
+            (2560, 1440, 0x55),
+            (3840, 2160, 0x66),
+            (3840, 2160, 0x77),
+            (3840, 2160, 0x88),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let expected_len = I420::packed_len(w, h);
+            writer.write(w, h, |buf| {
+                assert_eq!(buf.len(), expected_len);
+                buf[0] = marker;
+                buf[expected_len / 2] = marker.wrapping_add(1);
+                buf[expected_len - 1] = marker.wrapping_add(2);
+            });
+            let (rw, rh, first, mid, last) = frames
+                .take_stream(|fw, fh, pixels, pic| {
+                    assert!(pic.is_some());
+                    (
+                        fw,
+                        fh,
+                        pixels[0],
+                        pixels[pixels.len() / 2],
+                        pixels[pixels.len() - 1],
+                    )
+                })
+                .expect("written frame must be readable across mapped views");
+            assert_eq!(
+                (rw, rh, first, mid, last),
+                (w, h, marker, marker.wrapping_add(1), marker.wrapping_add(2))
+            );
+            if idx == 2 {
+                let after_1080p = committed(&frames);
+                assert!(
+                    after_1080p < 14 * 1024 * 1024,
+                    "1080p across 3 slots must stay well under 35.6 MiB full 4K commit (got {after_1080p} B)"
+                );
+            }
+        }
     }
 }

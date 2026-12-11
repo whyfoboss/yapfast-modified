@@ -157,6 +157,60 @@ fn fake_deafen_state_transitions_and_wire_self_state() {
 }
 
 #[test]
+fn joining_applies_mute_deafen_and_fake_deafen_and_preserves_muted_before_deafen() {
+    let (ended, _endings) = mpsc::unbounded_channel();
+    let hearing = Hearing::new(ended);
+    let mut state = State {
+        phase: Phase::Joining,
+        muted: true,
+        deafened: false,
+        fake_deafen: false,
+        ..State::default()
+    };
+
+    assert!(apply_joining_command(
+        &mut state,
+        &hearing,
+        Command::FakeDeafen(true)
+    ));
+    assert!(state.fake_deafen);
+    assert_eq!(wire_self_state(&state), (true, true, false));
+
+    assert!(apply_joining_command(
+        &mut state,
+        &hearing,
+        Command::DeafenOnJoin { muted_before: true }
+    ));
+    assert!(state.deafened && state.muted && !state.fake_deafen);
+    assert!(state.muted_before_deafen);
+    assert!(hearing.is_deafened());
+
+    // Transitioning Deafen -> FakeDeafen preserves `muted_before_deafen`.
+    assert!(apply_joining_command(
+        &mut state,
+        &hearing,
+        Command::FakeDeafen(true)
+    ));
+    assert!(state.fake_deafen && !state.deafened && state.muted);
+    assert!(!hearing.is_deafened());
+    assert!(state.muted_before_deafen);
+
+    assert!(apply_joining_command(
+        &mut state,
+        &hearing,
+        Command::FakeDeafen(false)
+    ));
+    assert!(!state.fake_deafen && state.muted);
+
+    assert!(apply_joining_command(
+        &mut state,
+        &hearing,
+        Command::Mute(false)
+    ));
+    assert!(!state.muted && !state.deafened);
+}
+
+#[test]
 fn undeafen_restores_microphone_only_when_it_was_unmuted_before_deafen() {
     let (ended, _endings) = mpsc::unbounded_channel();
     let hearing = Hearing::new(ended);

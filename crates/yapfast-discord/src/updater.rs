@@ -128,25 +128,46 @@ fn parse_semver(raw: &str) -> Option<SemVer<'_>> {
     })
 }
 
-fn compare_pre(a: Option<&str>, b: Option<&str>) -> Ordering {
-    match (a, b) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(a), Some(b)) => {
-            for (pa, pb) in a.split('.').zip(b.split('.')) {
-                let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
-                    (Ok(na), Ok(nb)) => na.cmp(&nb),
-                    (Ok(_), Err(_)) => Ordering::Less,
-                    (Err(_), Ok(_)) => Ordering::Greater,
-                    (Err(_), Err(_)) => pa.cmp(pb),
-                };
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            a.split('.').count().cmp(&b.split('.').count())
+fn compare_pre_identifiers(a: &str, b: &str) -> Ordering {
+    for (pa, pb) in a.split('.').zip(b.split('.')) {
+        let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => pa.cmp(pb),
+        };
+        if ord != Ordering::Equal {
+            return ord;
         }
+    }
+    a.split('.').count().cmp(&b.split('.').count())
+}
+
+fn compare_pre(a: Option<&str>, b: Option<&str>) -> Ordering {
+    // Treat the fork marker `-modified` as release-equivalent (not a pre-release
+    // below the same X.Y.Z tag) so a `vX.Y.Z` release does not loop over `X.Y.Z-modified`,
+    // while `X.Y.Z-modified.N` orders above `X.Y.Z-modified`.
+    enum Rank<'a> {
+        Pre(&'a str),
+        Release(Option<&'a str>),
+    }
+    fn rank(pre: Option<&str>) -> Rank<'_> {
+        match pre {
+            None | Some("modified") => Rank::Release(None),
+            Some(other) => match other.strip_prefix("modified.") {
+                Some(rest) if !rest.is_empty() => Rank::Release(Some(rest)),
+                _ => Rank::Pre(other),
+            },
+        }
+    }
+    match (rank(a), rank(b)) {
+        (Rank::Pre(a), Rank::Pre(b)) => compare_pre_identifiers(a, b),
+        (Rank::Pre(_), Rank::Release(_)) => Ordering::Less,
+        (Rank::Release(_), Rank::Pre(_)) => Ordering::Greater,
+        (Rank::Release(None), Rank::Release(None)) => Ordering::Equal,
+        (Rank::Release(None), Rank::Release(Some(_))) => Ordering::Less,
+        (Rank::Release(Some(_)), Rank::Release(None)) => Ordering::Greater,
+        (Rank::Release(Some(a)), Rank::Release(Some(b))) => compare_pre_identifiers(a, b),
     }
 }
 
@@ -748,6 +769,14 @@ mod tests {
         assert!(parse_semver("1.2.3-01").is_none());
         assert!(parse_semver("1.2.3+").is_none());
         assert!(parse_semver("1.2.3-rc.1+build.42").is_some());
+        // Fork `-modified` marker is release-equivalent to X.Y.Z, not below it.
+        assert!(!is_newer_version("v0.7.1", "0.7.1-modified"));
+        assert!(!is_newer_version("v0.7.1-modified", "0.7.1"));
+        assert!(!is_newer_version("v0.7.1-rc.1", "0.7.1-modified"));
+        assert!(is_newer_version("v0.7.1-modified.1", "0.7.1-modified"));
+        assert!(is_newer_version("v0.7.1-modified.2", "0.7.1-modified.1"));
+        assert!(is_newer_version("v0.7.2", "0.7.1-modified"));
+        assert!(is_newer_version("v0.7.2-modified", "0.7.1-modified"));
     }
 
     #[test]

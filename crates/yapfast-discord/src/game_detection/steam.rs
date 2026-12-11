@@ -12,6 +12,8 @@ use std::{
 
 /// Steamworks Common Redistributables, which Steam installs beside games.
 const REDISTRIBUTABLES: u64 = 228980;
+/// Wallpaper Engine on Steam — a desktop wallpaper utility, never a game.
+const WALLPAPER_ENGINE: u64 = 431960;
 
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct Steam {
@@ -79,31 +81,132 @@ fn pairs(text: &str) -> Vec<(String, String)> {
     result
 }
 
+#[cfg(target_os = "windows")]
+fn registry_steam_roots() -> Vec<PathBuf> {
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const HKEY_CURRENT_USER: isize = -2147483647;
+    const HKEY_LOCAL_MACHINE: isize = -2147483646;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const ERROR_SUCCESS: u32 = 0;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: *mut std::ffi::c_void,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut std::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> u32;
+    }
+
+    fn read_reg_sz(root: isize, subkey: &str, value: &str) -> Option<PathBuf> {
+        let subkey_w: Vec<u16> = OsStr::new(subkey)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let value_w: Vec<u16> = OsStr::new(value)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut bytes: u32 = 0;
+        // SAFETY: querying the required UTF-16 byte length with NUL-terminated keys and null output buffer.
+        let status = unsafe {
+            RegGetValueW(
+                root as *mut std::ffi::c_void,
+                subkey_w.as_ptr(),
+                value_w.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if status != ERROR_SUCCESS || !(2..=64 * 1024).contains(&bytes) {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        let mut out_bytes = (buf.len() * 2) as u32;
+        // SAFETY: `buf` is a live writable UTF-16 buffer of `out_bytes` bytes.
+        let status = unsafe {
+            RegGetValueW(
+                root as *mut std::ffi::c_void,
+                subkey_w.as_ptr(),
+                value_w.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut out_bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let text = OsString::from_wide(&buf[..end]);
+        let trimmed = text.to_string_lossy().trim().to_owned();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    }
+
+    [
+        (HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Valve\Steam",
+            "InstallPath",
+        ),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+    ]
+    .into_iter()
+    .filter_map(|(root, subkey, value)| read_reg_sz(root, subkey, value))
+    .collect()
+}
+
 pub(super) fn roots() -> Vec<PathBuf> {
     if let Some(root) = std::env::var_os("YAPFAST_STEAM_DIR") {
         return vec![root.into()];
     }
-    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
-        return Vec::new();
-    };
-    let home = PathBuf::from(home);
-    if cfg!(target_os = "windows") {
-        [
+    #[cfg(target_os = "windows")]
+    {
+        let mut found: Vec<PathBuf> = registry_steam_roots();
+        for env_dir in [
             std::env::var_os("ProgramFiles(x86)"),
             std::env::var_os("ProgramFiles"),
         ]
         .into_iter()
         .flatten()
-        .map(|path| PathBuf::from(path).join("Steam"))
-        .collect()
-    } else if cfg!(target_os = "macos") {
-        vec![home.join("Library/Application Support/Steam")]
-    } else {
-        vec![
-            home.join(".local/share/Steam"),
-            home.join(".steam/steam"),
-            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
-        ]
+        {
+            found.push(PathBuf::from(env_dir).join("Steam"));
+        }
+        let mut seen = HashSet::new();
+        found.retain(|path| {
+            let key = normalize(&path.to_string_lossy(), true)
+                .trim_end_matches('/')
+                .to_owned();
+            !key.is_empty() && seen.insert(key)
+        });
+        found
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            return Vec::new();
+        };
+        let home = PathBuf::from(home);
+        if cfg!(target_os = "macos") {
+            vec![home.join("Library/Application Support/Steam")]
+        } else {
+            vec![
+                home.join(".local/share/Steam"),
+                home.join(".steam/steam"),
+                home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+            ]
+        }
     }
 }
 
@@ -142,7 +245,11 @@ impl Steam {
                 else {
                     continue;
                 };
-                let Some(id) = id.parse::<u64>().ok().filter(|&id| id != REDISTRIBUTABLES) else {
+                let Some(id) = id
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&id| id != REDISTRIBUTABLES && id != WALLPAPER_ENGINE)
+                else {
                     continue;
                 };
                 let Some(content) = read_small(&file.path()) else {
@@ -278,6 +385,11 @@ mod tests {
             r#""AppState" { "name" "Steamworks Common Redistributables" "installdir" "Steamworks Shared" }"#,
         )
         .unwrap();
+        fs::write(
+            dir.path().join("steamapps/appmanifest_431960.acf"),
+            r#""AppState" { "name" "Wallpaper Engine" "installdir" "wallpaper_engine" }"#,
+        )
+        .unwrap();
         let steam =
             Steam::load(&[dir.path().into()], &Catalog::default(), &Steam::default()).unwrap();
         assert!(
@@ -318,6 +430,17 @@ mod tests {
                         .to_string_lossy()
                 )
                 .is_none()
+        );
+        assert!(
+            steam
+                .matches(
+                    &common
+                        .join("wallpaper_engine")
+                        .join("wallpaper64.exe")
+                        .to_string_lossy()
+                )
+                .is_none(),
+            "Wallpaper Engine (Steam 431960) must never match as a Steam game"
         );
     }
 }

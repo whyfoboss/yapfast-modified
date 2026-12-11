@@ -301,6 +301,8 @@ impl MemberList {
                 })
                 .collect();
         }
+        let mut updated = false;
+        let mut invalidated = false;
         for op in ops {
             let index = op["index"].as_u64().map(|index| index as usize);
             let range = op["range"].as_array().and_then(|range| {
@@ -314,6 +316,7 @@ impl MemberList {
                     if start >= MAX_ROWS || start > end {
                         continue;
                     }
+                    updated = true;
                     let max_items = MAX_ROWS - start;
                     let raw_items = op["items"].as_array().map_or(&[][..], Vec::as_slice);
                     let items: Vec<Row> = raw_items
@@ -337,26 +340,37 @@ impl MemberList {
                     self.rows.extend(tail);
                 }
                 (Some("INSERT"), Some(index), _) if index < MAX_ROWS => {
+                    updated = true;
                     let row = row(&self.guild, &op["item"], names, &mut self.people);
                     self.rows.insert(index.min(self.rows.len()), row);
                 }
                 (Some("UPDATE"), Some(index), _) if index < self.rows.len() => {
+                    updated = true;
                     let row = row(&self.guild, &op["item"], names, &mut self.people);
                     if let Some(slot) = self.rows.get_mut(index) {
                         *slot = row;
                     }
                 }
                 (Some("DELETE"), Some(index), _) if index < self.rows.len() => {
+                    updated = true;
                     self.rows.remove(index);
                 }
                 // INVALIDATE: Discord stops sending these rows, as when Yapfast
-                // subscribes to another channel's list. They stay as last
-                // sent, shown when the channel is again, until a sync.
+                // subscribes to another channel's list. Keep the last rows on
+                // screen until a fresh sync, but clear freshness so returning to
+                // this channel re-subscribes immediately instead of waiting LIST_FRESH.
+                (Some("INVALIDATE"), _, _) => {
+                    invalidated = true;
+                }
                 _ => {}
             }
         }
         self.rows.truncate(MAX_ROWS);
-        self.heard = Some(Instant::now());
+        if invalidated && !updated {
+            self.heard = None;
+        } else if updated {
+            self.heard = Some(Instant::now());
+        }
         let listed: HashSet<&str> = self
             .rows
             .iter()

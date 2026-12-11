@@ -7,6 +7,7 @@ export struct SettingsSearchHit {
     title: string,
     section-name: string,
     section-id: int,
+    key: string,
 }
 
 // Section IDs are the existing SettingsScreen contract. Only implemented pages
@@ -22,6 +23,7 @@ export component SettingsNavigation inherits Rectangle {
     in property <string> update-badge-version;
     in property <[SettingsSearchHit]> search-hits;
     callback chose(int);
+    callback chose-setting(int, string);
     callback edit-profile;
     callback search(string);
     property <string> query;
@@ -79,14 +81,17 @@ export component SettingsNavigation inherits Rectangle {
                     spacing: 2px;
                     for hit in root.search-hits: Rectangle {
                         height: hit.section-name != "" ? 46px : 38px;
-                        border-radius: 6px;
-                        background: root.selected == hit.section-id ? Theme.active : hit-touch.has-hover ? Theme.hover : transparent;
+                        border-radius: ThemeStyle.tui-chrome ? 0px : 6px;
+                        background: hit.key == "" && root.selected == hit.section-id ? Theme.active : hit-touch.has-hover ? Theme.hover : transparent;
                         animate background { duration: Theme.quick; }
+                        accessible-role: button;
+                        accessible-label: hit.title;
+                        accessible-action-default => { root.chose-setting(hit.section-id, hit.key); }
                         VerticalLayout {
                             padding-left: 10px; padding-right: 10px; alignment: center; spacing: 2px;
                             Text {
                                 text: hit.title;
-                                color: root.selected == hit.section-id || hit-touch.has-hover ? Theme.text : Theme.secondary;
+                                color: (hit.key == "" && root.selected == hit.section-id) || hit-touch.has-hover ? Theme.text : Theme.secondary;
                                 font-size: 13px; font-weight: 600; overflow: elide;
                             }
                             if hit.section-name != "": Text {
@@ -97,7 +102,7 @@ export component SettingsNavigation inherits Rectangle {
                         }
                         hit-touch := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.chose(hit.section-id); }
+                            clicked => { root.chose-setting(hit.section-id, hit.key); }
                         }
                     }
                     if root.search-hits.length == 0: HorizontalLayout {

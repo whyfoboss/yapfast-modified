@@ -459,11 +459,12 @@ impl Application {
         }
         effects.extend(self.close_aside());
         let mut body = String::new();
-        if let Some(draft) = self
-            .state
-            .drafts
-            .remove(&room)
-            .filter(|draft| !draft.is_empty())
+        if !matches!(self.state.compose.get(&room), Some(Compose::Edit { .. }))
+            && let Some(draft) = self
+                .state
+                .drafts
+                .remove(&room)
+                .filter(|draft| !draft.is_empty())
         {
             body = draft;
             effects.push(Effect::Backend(Command::SaveDraft {
@@ -618,5 +619,67 @@ impl Application {
         }
         let _ = room;
         vec![]
+    }
+}
+
+#[cfg(all(test, feature = "discord"))]
+mod batch5b_tests {
+    use super::{preview::preview_room, *};
+    use yapfast_discord::{
+        marked::MarkedServer,
+        ready::{Channel, Server},
+        service::{Snapshot, Status},
+    };
+
+    #[test]
+    fn open_new_thread_during_compose_edit_preserves_edit_draft_and_skips_save_draft() {
+        let mut app = Application::default();
+        let room = "discord:10:1".to_owned();
+        app.discord = Some(Arc::new(Snapshot {
+            user_id: Some("me".into()),
+            status: Status::Online,
+            servers: vec![MarkedServer {
+                server: Arc::new(Server {
+                    id: "10".into(),
+                    name: "Guild".into(),
+                    owner_id: Some("me".into()),
+                    text_channels: vec![Channel {
+                        id: "1".into(),
+                        name: "general".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                marks: Default::default(),
+            }],
+            ..Default::default()
+        }));
+        app.state.discord_online = true;
+        app.state.selected = Some(room.clone());
+        app.state.rooms = vec![Arc::new(preview_room(&room, "general", false, 3))];
+        app.state.compose.insert(
+            room.clone(),
+            Compose::Edit {
+                item: "d:42".into(),
+                draft: "real saved draft".into(),
+            },
+        );
+        app.state
+            .drafts
+            .insert(room.clone(), "editing message text".into());
+
+        let effects = app.open_new_thread(None, ThreadFrom::PlusButton);
+        let form = app.state.new_thread.as_ref().expect("new thread opened");
+        assert!(form.body.is_empty(), "must not steal Compose::Edit text");
+        assert_eq!(
+            app.state.drafts.get(&room).map(String::as_str),
+            Some("editing message text")
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::Backend(Command::SaveDraft { .. }))),
+            "must not wipe saved draft from disk during Compose::Edit"
+        );
     }
 }

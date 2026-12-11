@@ -7,7 +7,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -20,7 +20,7 @@ use crate::{
     congestion::Controller,
     rtp::{self, Assembler, Codec, Packetizer},
     stream_connection::{BURST, Frame, SEND_CODEC, pacing_rate, schedule, video_attributes},
-    voice_connection::{Connection, send_json},
+    voice_connection::{Connection, send_json, send_udp},
 };
 
 /// How often a receiver may ask a sender for a keyframe.
@@ -38,10 +38,59 @@ const SILENT_CAMERA_REASSERT: Duration = Duration::from_secs(3);
 const DAVE_DROP_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_CAMERA_RTT: Duration = Duration::from_millis(60);
 /// Downlink bandwidth estimate sent in RTCP REMB for active cameras.
-const REMB_BITRATE: u64 = 15_000_000;
+const REMB_BITRATE: u64 = 20_000_000;
+/// Discord reserves payload type 96 for bandwidth probe packets.
+const PROBE_PAYLOAD_TYPE: u8 = 96;
+/// How often an unrecognized video payload type or missing op 12 SSRC is logged.
+const DIAGNOSTIC_LOG_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_UNKNOWN_SSRCS: usize = 16;
+
+fn is_rtx_payload_type(payload_type: u8) -> bool {
+    matches!(
+        payload_type,
+        rtp::H264_RTX | rtp::VP8_RTX | rtp::H265_RTX | rtp::AV1_RTX
+    )
+}
 /// The camera's initial rate and cap, in bit/s.
 const CAMERA_BITRATE: u32 = 2_500_000;
 const ECHOED: usize = 4;
+/// Bound paced camera packet backlog so fresh frames keep draining during
+/// pacing bursts without growing latency unboundedly.
+const MAX_CAMERA_PENDING_PACKETS: usize = 64;
+/// Cooldown between queue-overflow keyframe requests to prevent keyframe storms
+/// when REMB temporarily lowers camera bitrate.
+const DROP_KEYFRAME_COOLDOWN_MS: u64 = 1_000;
+
+fn camera_reassert_policy(
+    user_has_emitted: bool,
+    is_silent: bool,
+    since_last_reassert: Duration,
+    stuck_reasserts: u32,
+) -> (bool, bool) {
+    let interval = if user_has_emitted && is_silent {
+        if stuck_reasserts == 0 {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_secs(15)
+        }
+    } else if stuck_reasserts >= 2 {
+        Duration::from_secs(6)
+    } else {
+        SILENT_CAMERA_REASSERT
+    };
+    if since_last_reassert < interval {
+        return (false, false);
+    }
+    let next_cycle = stuck_reasserts.saturating_add(1);
+    let should_unsub = if user_has_emitted && is_silent {
+        false
+    } else if !user_has_emitted {
+        next_cycle == 2 || next_cycle == 4
+    } else {
+        next_cycle == 3 || (next_cycle > 3 && next_cycle.is_multiple_of(6))
+    };
+    (true, should_unsub)
+}
 
 fn repair_window(round_trip: Duration) -> Duration {
     round_trip
@@ -76,13 +125,30 @@ pub struct CameraSender {
     frames: mpsc::Sender<Frame>,
     keyframe: Arc<AtomicBool>,
     bitrate: Arc<AtomicU32>,
+    started: std::time::Instant,
+    last_drop_keyframe_ms: Arc<AtomicU64>,
 }
 
 impl CameraSender {
-    /// Queues a frame. A full queue drops it and asks for a keyframe.
+    /// Queues a frame. A full queue drops it and asks for a keyframe with a
+    /// cooldown so pacing congestion cannot trigger a keyframe storm.
     pub fn send(&self, frame: Frame) {
         if self.frames.try_send(frame).is_err() {
-            self.keyframe.store(true, Ordering::Relaxed);
+            let now_ms = self
+                .started
+                .elapsed()
+                .as_millis()
+                .saturating_add(1)
+                .min(u128::from(u64::MAX)) as u64;
+            let last = self.last_drop_keyframe_ms.load(Ordering::Relaxed);
+            if (last == 0 || now_ms.saturating_sub(last) >= DROP_KEYFRAME_COOLDOWN_MS)
+                && self
+                    .last_drop_keyframe_ms
+                    .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.keyframe.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -109,6 +175,8 @@ pub fn camera(width: u32, height: u32, fps: u32) -> (CameraSender, Camera) {
             frames,
             keyframe: keyframe.clone(),
             bitrate: bitrate.clone(),
+            started: std::time::Instant::now(),
+            last_drop_keyframe_ms: Arc::new(AtomicU64::new(0)),
         },
         Camera {
             frames: receiver,
@@ -202,10 +270,21 @@ impl Sending {
 
     pub async fn next(&mut self) -> SendWork {
         if let Some(&(due, _)) = self.pending.front() {
-            if due > Instant::now() {
-                tokio::time::sleep_until(due).await;
+            if due <= Instant::now() {
+                return SendWork::Packets;
             }
-            SendWork::Packets
+            if self.pending.len() < MAX_CAMERA_PENDING_PACKETS {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(due) => SendWork::Packets,
+                    frame = self.camera.frames.recv() => {
+                        frame.map_or(SendWork::Closed, SendWork::Frame)
+                    }
+                }
+            } else {
+                tokio::time::sleep_until(due).await;
+                SendWork::Packets
+            }
         } else {
             self.camera
                 .frames
@@ -230,7 +309,9 @@ impl Sending {
             .packets(&payload, frame.timestamp, frame.keyframe);
         let bytes = packets.iter().map(Vec::len).sum();
         let rate = pacing_rate(self.pacing.target(), bytes, self.camera.fps);
-        self.pending.extend(schedule(Instant::now(), packets, rate));
+        let now = Instant::now();
+        let start_at = self.pending.back().map_or(now, |&(due, _)| due.max(now));
+        self.pending.extend(schedule(start_at, packets, rate));
         self.timestamp = frame.timestamp;
     }
 
@@ -249,10 +330,10 @@ impl Sending {
             self.packets = self.packets.wrapping_add(1);
             self.octets = self.octets.wrapping_add((packet.len() - clear) as u32);
             connection.transport.seal(&mut packet, clear)?;
-            connection.udp.send(&packet).await?;
+            send_udp(&connection.udp, &packet).await?;
             self.pacing.sent(std::time::Instant::now(), packet.len());
         }
-        if self.pending.is_empty() && self.reported.elapsed() >= SENDER_REPORTS {
+        if self.packets > 0 && self.reported.elapsed() >= SENDER_REPORTS {
             self.reported = Instant::now();
             let mut report = rtp::sender_report(
                 connection.video,
@@ -266,7 +347,7 @@ impl Sending {
                 self.next_echo = (self.next_echo + 1) % ECHOED;
             }
             connection.transport.seal(&mut report, rtp::RTCP_CLEAR)?;
-            connection.udp.send(&report).await?;
+            send_udp(&connection.udp, &report).await?;
         }
         Ok(())
     }
@@ -291,7 +372,7 @@ impl Sending {
             };
             let clear = rtp::rtp_clear_len(&again).unwrap_or(again.len());
             connection.transport.seal(&mut again, clear)?;
-            connection.udp.send(&again).await?;
+            send_udp(&connection.udp, &again).await?;
             self.pacing.sent(std::time::Instant::now(), again.len());
         }
         Ok(())
@@ -348,6 +429,13 @@ struct Incoming {
     subscribed_at: Option<Instant>,
     last_reassert: Instant,
     last_received: Option<Instant>,
+    last_emitted: Option<Instant>,
+    has_emitted: bool,
+    packets_seen: u64,
+    frames_emitted: u64,
+    last_payload_type: u8,
+    stuck_reasserts: u32,
+    unknown_pt_logged: Option<(u8, Instant)>,
     dave_drops: u32,
     last_dave_log: Option<Instant>,
     reported: Option<(u32, u32)>,
@@ -360,11 +448,19 @@ struct Incoming {
 pub(crate) struct Receiving {
     /// By video SSRC (including simulcast fallback layers).
     incoming: HashMap<u32, Incoming>,
+    /// Last primary `(media, rtx)` SSRC pair seen when Discord marked a camera's
+    /// streams inactive with `video_ssrc == 0` (e.g., sender paused encoding while
+    /// all viewers were minimized/occluded). Re-requested in op 15 and woken on arrival.
+    dormant: HashMap<u64, (u32, Option<u32>)>,
     /// Active SSRC currently supplying each filming user's video frames.
     active: HashMap<u64, u32>,
     /// The quality asked for each person's camera, 0 to 100, and the
     /// pixels it shows at.
     wants: HashMap<u64, (u8, u32)>,
+    /// When a wanted user started lacking an active `incoming` entry and when last logged.
+    missing_wants: HashMap<u64, (Instant, Option<Instant>)>,
+    /// Recent non-Opus video packets whose SSRC wasn't matched to any `incoming` entry.
+    unknown_ssrcs: HashMap<u32, (u8, u64)>,
     repair_window: Duration,
     last_upgrade_request: Instant,
     frames: VideoSink,
@@ -374,8 +470,11 @@ impl Receiving {
     pub fn new(frames: VideoSink) -> Self {
         Self {
             incoming: HashMap::new(),
+            dormant: HashMap::new(),
             active: HashMap::new(),
             wants: HashMap::new(),
+            missing_wants: HashMap::new(),
+            unknown_ssrcs: HashMap::new(),
             repair_window: repair_window(DEFAULT_CAMERA_RTT),
             last_upgrade_request: Instant::now(),
             frames,
@@ -385,9 +484,25 @@ impl Receiving {
     /// A new connection: SSRCs start over, and are announced again.
     pub fn reset(&mut self) {
         self.incoming.clear();
+        self.dormant.clear();
         self.active.clear();
+        self.missing_wants.clear();
+        self.unknown_ssrcs.clear();
         self.repair_window = repair_window(DEFAULT_CAMERA_RTT);
         self.last_upgrade_request = Instant::now();
+    }
+
+    /// Re-arms keyframe requests and stall timers after a voice WebSocket `op 7` resume.
+    pub fn on_resumed(&mut self) {
+        let now = Instant::now();
+        for incoming in self.incoming.values_mut() {
+            if incoming.asked_quality > 0 {
+                incoming.needs_pli = true;
+                incoming.asked = now - KEYFRAME_REQUESTS;
+                incoming.subscribed_at = Some(now);
+                incoming.last_reassert = now;
+            }
+        }
     }
 
     pub fn set_round_trip(&mut self, round_trip: Duration) {
@@ -414,9 +529,15 @@ impl Receiving {
         let Some(user) = data["user_id"]
             .as_str()
             .and_then(|id| id.parse::<u64>().ok())
+            .or_else(|| data["user_id"].as_u64())
         else {
             return false;
         };
+        // Audio-only op 12 updates that omit both `video_ssrc` and `streams`
+        // must not erase an active camera subscription.
+        if data.get("video_ssrc").is_none() && data.get("streams").is_none() {
+            return false;
+        }
         let ssrc = |value: &Value| {
             value
                 .as_u64()
@@ -432,10 +553,15 @@ impl Receiving {
                 let Some(media) = ssrc(&stream["ssrc"]) else {
                     continue;
                 };
-                let Some(kind) = stream["type"].as_str() else {
-                    continue;
+                let is_video = match stream["type"].as_str() {
+                    Some(kind) => matches!(kind, "video" | "screen"),
+                    None => {
+                        stream.get("rid").is_some()
+                            || stream.get("quality").is_some()
+                            || stream.get("max_resolution").is_some()
+                    }
                 };
-                if !matches!(kind, "video" | "screen") {
+                if !is_video {
                     continue;
                 }
                 let quality = stream["quality"].as_u64().unwrap_or(0);
@@ -453,9 +579,20 @@ impl Receiving {
         }
         // Keep inactive simulcast layers as fallback candidates while the camera
         // itself is active (`video_ssrc != 0` or another active stream exists),
-        // but still treat `video_ssrc == 0` with only inactive layers as camera off.
+        // but still treat `video_ssrc == 0` with only inactive layers as camera off
+        // in `incoming` (remembering the top inactive SSRC in `dormant` so `plan_ask`
+        // can wake a paused camera when the user is still wanted).
         if top_video.is_some() || !layers.is_empty() {
             layers.extend(inactive_layers);
+            self.dormant.remove(&user);
+        } else if let Some((media, rtx, _, _)) = inactive_layers
+            .iter()
+            .copied()
+            .max_by_key(|&(_, _, quality, _)| quality)
+        {
+            self.dormant.insert(user, (media, rtx));
+        } else {
+            self.dormant.remove(&user);
         }
         if layers.is_empty()
             && let Some(video) = top_video
@@ -464,10 +601,19 @@ impl Receiving {
             layers.push((video, Some(rtx), 100, true));
         }
         if layers.is_empty() {
+            let had = self.incoming.values().any(|incoming| incoming.user == user);
             self.incoming.retain(|_, incoming| incoming.user != user);
             self.active.remove(&user);
+            if had {
+                tracing::info!(
+                    user,
+                    dormant = ?self.dormant.get(&user).copied(),
+                    "remote camera cleared by op 12"
+                );
+            }
             return false;
         }
+        self.missing_wants.remove(&user);
         let primary_ssrc = layers
             .iter()
             .copied()
@@ -536,6 +682,13 @@ impl Receiving {
                         subscribed_at: None,
                         last_reassert: past_reassert,
                         last_received: None,
+                        last_emitted: None,
+                        has_emitted: false,
+                        packets_seen: 0,
+                        frames_emitted: 0,
+                        last_payload_type: 0,
+                        stuck_reasserts: 0,
+                        unknown_pt_logged: None,
                         dave_drops: 0,
                         last_dave_log: None,
                         reported: None,
@@ -544,7 +697,15 @@ impl Receiving {
                     },
                 );
             }
+            self.unknown_ssrcs.remove(&media);
         }
+        tracing::info!(
+            user,
+            primary = ?primary_ssrc,
+            layers = self.incoming.values().filter(|inc| inc.user == user).count(),
+            wanted = self.wants.get(&user).map_or(0, |&(q, _)| q),
+            "learned remote camera SSRCs from op 12"
+        );
         true
     }
 
@@ -574,8 +735,8 @@ impl Receiving {
     /// after a DAVE epoch transition updates media encryption keys).
     pub fn request_all_keyframes(&mut self) {
         let past_asked = Instant::now() - KEYFRAME_REQUESTS;
-        for incoming in self.incoming.values_mut() {
-            if incoming.asked_quality > 0 {
+        for (&ssrc, incoming) in &mut self.incoming {
+            if incoming.asked_quality > 0 || self.active.get(&incoming.user) == Some(&ssrc) {
                 if let Some(assembler) = incoming.assembler.as_mut() {
                     assembler.wait_for_keyframe();
                 }
@@ -602,34 +763,69 @@ impl Receiving {
                 asked.insert(ssrc.to_string(), json!(0));
                 incoming.asked_quality = 0;
                 incoming.subscribed_at = None;
+                incoming.last_received = None;
+                incoming.last_emitted = None;
+                incoming.has_emitted = false;
+                incoming.packets_seen = 0;
+                incoming.frames_emitted = 0;
+                incoming.stuck_reasserts = 0;
                 incoming.needs_pli = false;
                 incoming.soft_pli = false;
                 incoming.assembler = None;
                 incoming.reorder.clear();
                 incoming.reported = None;
-            } else {
-                if incoming.primary {
-                    asked.insert(ssrc.to_string(), json!(quality));
-                    pixels.insert(ssrc.to_string(), json!(shown));
-                }
+            } else if incoming.primary {
+                asked.insert(ssrc.to_string(), json!(quality));
+                pixels.insert(ssrc.to_string(), json!(shown));
                 if incoming.asked_quality == 0 {
                     // Fresh subscription starts from a keyframe, without tearing
                     // down already-active subscriptions on unrelated layout/join updates.
                     incoming.assembler = None;
                     incoming.reorder.clear();
                     incoming.reported = None;
+                    incoming.last_received = None;
+                    incoming.last_emitted = None;
+                    incoming.has_emitted = false;
+                    incoming.stuck_reasserts = 0;
                     incoming.needs_pli = true;
                     incoming.asked = now - KEYFRAME_REQUESTS;
                     incoming.subscribed_at = Some(now);
                     incoming.last_reassert = now;
-                } else if quality > incoming.asked_quality && incoming.primary {
+                } else if quality > incoming.asked_quality {
                     incoming.needs_pli = true;
                 }
                 incoming.asked_quality = quality;
+            } else {
+                incoming.asked_quality = 0;
+                if self.active.get(&incoming.user) != Some(&ssrc) {
+                    incoming.needs_pli = false;
+                }
+            }
+        }
+        for (&user, &(quality, shown)) in &self.wants {
+            if quality == 0 || self.incoming.values().any(|inc| inc.user == user) {
+                continue;
+            }
+            if let Some(&(dormant_ssrc, _)) = self.dormant.get(&user) {
+                asked.insert(dormant_ssrc.to_string(), json!(quality));
+                pixels.insert(dormant_ssrc.to_string(), json!(shown));
             }
         }
         asked.insert("pixelCounts".into(), Value::Object(pixels));
         Value::Object(asked)
+    }
+
+    fn plan_unsub_users(&self, users: &[u64]) -> Option<Value> {
+        let mut asked = Map::new();
+        asked.insert("any".into(), json!(100));
+        let mut any = false;
+        for (&ssrc, incoming) in &self.incoming {
+            if users.contains(&incoming.user) {
+                asked.insert(ssrc.to_string(), json!(0));
+                any = true;
+            }
+        }
+        any.then_some(Value::Object(asked))
     }
 
     /// Asks the server for the cameras wanted, at their quality, and none
@@ -648,37 +844,194 @@ impl Receiving {
         fallback_codec: Option<Codec>,
         now: Instant,
     ) -> bool {
-        let (ssrc, candidate) = if let Some(candidate) = self.incoming.get(&packet.ssrc) {
-            (packet.ssrc, candidate)
-        } else if let Some((&media, candidate)) = self
-            .incoming
-            .iter()
-            .find(|(_, incoming)| incoming.rtx == Some(packet.ssrc))
-        {
-            (media, candidate)
+        if packet.payload_type == PROBE_PAYLOAD_TYPE {
+            return false;
+        }
+        let found = if self.incoming.contains_key(&packet.ssrc) {
+            Some(packet.ssrc)
         } else {
+            self.incoming
+                .iter()
+                .find(|(_, incoming)| incoming.rtx == Some(packet.ssrc))
+                .map(|(&media, _)| media)
+        };
+        let ssrc = match found {
+            Some(media) => media,
+            None => {
+                // First wake a remembered dormant SSRC pair directly so >=2 dormant
+                // cameras can each resume as soon as their media/RTX packets arrive.
+                let dormant_match = self.dormant.iter().find_map(|(&user, &(media, rtx))| {
+                    let &(quality, _) = self.wants.get(&user)?;
+                    if quality == 0 || packet.payload.is_empty() {
+                        return None;
+                    }
+                    let is_media = packet.ssrc == media
+                        && Codec::from_payload_type(packet.payload_type).is_some();
+                    let is_rtx =
+                        rtx == Some(packet.ssrc) && is_rtx_payload_type(packet.payload_type);
+                    (is_media || is_rtx).then_some((user, media, rtx, quality))
+                });
+                if let Some((user, media, rtx, quality)) = dormant_match {
+                    self.dormant.remove(&user);
+                    self.incoming.insert(
+                        media,
+                        Incoming {
+                            user,
+                            rtx,
+                            primary: true,
+                            quality: 100,
+                            reorder: rtp::Reorder::default(),
+                            assembler: None,
+                            asked_quality: quality,
+                            needs_pli: true,
+                            soft_pli: false,
+                            fir_seq: 1,
+                            asked: now - KEYFRAME_REQUESTS,
+                            subscribed_at: Some(now),
+                            last_reassert: now,
+                            last_received: None,
+                            last_emitted: None,
+                            has_emitted: false,
+                            packets_seen: 0,
+                            frames_emitted: 0,
+                            last_payload_type: packet.payload_type,
+                            stuck_reasserts: 0,
+                            unknown_pt_logged: None,
+                            dave_drops: 0,
+                            last_dave_log: None,
+                            reported: None,
+                            last_report: None,
+                            report_sent: now - SENDER_REPORTS,
+                        },
+                    );
+                    self.missing_wants.remove(&user);
+                    self.unknown_ssrcs.remove(&media);
+                    tracing::info!(
+                        user,
+                        ssrc = media,
+                        payload_type = packet.payload_type,
+                        "woke dormant remote camera SSRC"
+                    );
+                    media
+                } else if !packet.payload.is_empty()
+                    && Codec::from_payload_type(packet.payload_type).is_some()
+                {
+                    // If an op 12 was missed (for example across a voice WS resume) and
+                    // exactly one wanted user has no SSRC yet, adopt a valid-codec video
+                    // SSRC as a fallback; DAVE AEAD decryption still authenticates the sender.
+                    let mut missing_users = self.wants.iter().filter_map(|(&user, &(q, _))| {
+                        (q > 0 && !self.incoming.values().any(|inc| inc.user == user))
+                            .then_some((user, q))
+                    });
+                    if let (Some((user, quality)), None) =
+                        (missing_users.next(), missing_users.next())
+                    {
+                        let rtx = Some(packet.ssrc.wrapping_add(1));
+                        self.incoming.insert(
+                            packet.ssrc,
+                            Incoming {
+                                user,
+                                rtx,
+                                primary: true,
+                                quality: 100,
+                                reorder: rtp::Reorder::default(),
+                                assembler: None,
+                                asked_quality: quality,
+                                needs_pli: true,
+                                soft_pli: false,
+                                fir_seq: 1,
+                                asked: now - KEYFRAME_REQUESTS,
+                                subscribed_at: Some(now),
+                                last_reassert: now,
+                                last_received: None,
+                                last_emitted: None,
+                                has_emitted: false,
+                                packets_seen: 0,
+                                frames_emitted: 0,
+                                last_payload_type: packet.payload_type,
+                                stuck_reasserts: 0,
+                                unknown_pt_logged: None,
+                                dave_drops: 0,
+                                last_dave_log: None,
+                                reported: None,
+                                last_report: None,
+                                report_sent: now - SENDER_REPORTS,
+                            },
+                        );
+                        self.missing_wants.remove(&user);
+                        self.unknown_ssrcs.remove(&packet.ssrc);
+                        tracing::info!(
+                            user,
+                            ssrc = packet.ssrc,
+                            payload_type = packet.payload_type,
+                            "adopted unannounced remote camera SSRC"
+                        );
+                        packet.ssrc
+                    } else {
+                        if self.unknown_ssrcs.len() < MAX_UNKNOWN_SSRCS
+                            || self.unknown_ssrcs.contains_key(&packet.ssrc)
+                        {
+                            let entry = self
+                                .unknown_ssrcs
+                                .entry(packet.ssrc)
+                                .or_insert((packet.payload_type, 0));
+                            entry.0 = packet.payload_type;
+                            entry.1 = entry.1.saturating_add(1);
+                        }
+                        return false;
+                    }
+                } else {
+                    if !packet.payload.is_empty()
+                        && !is_rtx_payload_type(packet.payload_type)
+                        && (self.unknown_ssrcs.len() < MAX_UNKNOWN_SSRCS
+                            || self.unknown_ssrcs.contains_key(&packet.ssrc))
+                    {
+                        let entry = self
+                            .unknown_ssrcs
+                            .entry(packet.ssrc)
+                            .or_insert((packet.payload_type, 0));
+                        entry.0 = packet.payload_type;
+                        entry.1 = entry.1.saturating_add(1);
+                    }
+                    return false;
+                }
+            }
+        };
+        let Some(candidate) = self.incoming.get(&ssrc) else {
             return false;
         };
-        if candidate.asked_quality == 0 {
+        if self
+            .wants
+            .get(&candidate.user)
+            .is_none_or(|&(quality, _)| quality == 0)
+        {
+            return true;
+        }
+        // Never feed RTX payload types arriving on a media SSRC into the assembler.
+        if packet.ssrc == ssrc && is_rtx_payload_type(packet.payload_type) {
             return true;
         }
         let user = candidate.user;
         let current = self.active.get(&user).copied();
         let media_packet = packet.ssrc == ssrc && !packet.payload.is_empty();
-        if current != Some(ssrc)
-            && (!media_packet
-                || current
-                    .and_then(|previous| self.incoming.get(&previous))
-                    .is_some_and(|inc| {
-                        (inc.primary, inc.quality) >= (candidate.primary, candidate.quality)
-                            && inc
-                                .last_received
-                                .is_some_and(|at| now.duration_since(at) < ACTIVE_SWITCH_QUIET)
-                    }))
+        let current_alive = current
+            .and_then(|previous| self.incoming.get(&previous))
+            .is_some_and(|inc| {
+                inc.last_received
+                    .is_some_and(|at| now.duration_since(at) < ACTIVE_SWITCH_QUIET)
+            });
+        let current_preferred_or_equal = current
+            .and_then(|previous| self.incoming.get(&previous))
+            .is_some_and(|inc| {
+                (inc.primary, inc.quality) >= (candidate.primary, candidate.quality)
+            });
+        if current != Some(ssrc) && (!media_packet || (current_alive && current_preferred_or_equal))
         {
-            // RTX and padding can arrive after a layer switch.
+            // RTX and padding can arrive after a layer switch; ignore lower/equal
+            // layers while the current active layer is still delivering packets.
             return true;
         }
+        let switch_now = current != Some(ssrc) && !current_alive;
         let held = if packet.ssrc == ssrc {
             rtp::Held::new(packet)
         } else if let Some(held) = rtp::Held::unwrap_rtx(packet, ssrc) {
@@ -686,13 +1039,26 @@ impl Receiving {
         } else {
             return true;
         };
-        let Some(codec) = Codec::from_payload_type(held.payload_type)
-            .or(fallback_codec)
-            .or_else(|| candidate.assembler.as_ref().map(Assembler::codec))
-        else {
+        let Some(codec) = Codec::from_payload_type(held.payload_type) else {
+            if let Some(inc) = self.incoming.get_mut(&ssrc) {
+                inc.last_payload_type = held.payload_type;
+                let should_log = inc.unknown_pt_logged.is_none_or(|(pt, at)| {
+                    pt != held.payload_type || now.duration_since(at) >= DIAGNOSTIC_LOG_INTERVAL
+                });
+                if should_log && !held.payload.is_empty() {
+                    inc.unknown_pt_logged = Some((held.payload_type, now));
+                    tracing::warn!(
+                        user,
+                        ssrc,
+                        payload_type = held.payload_type,
+                        ?fallback_codec,
+                        "ignoring remote camera RTP packet with unsupported payload type"
+                    );
+                }
+            }
             return true;
         };
-        if current != Some(ssrc) {
+        if switch_now {
             self.active.insert(user, ssrc);
             if let Some(previous) = current.and_then(|previous| self.incoming.get_mut(&previous)) {
                 previous.assembler = None;
@@ -713,10 +1079,13 @@ impl Receiving {
             incoming.assembler = Some(Assembler::new(codec));
             incoming.needs_pli = true;
         }
+        let pt = held.payload_type;
         let resyncs_before = incoming.reorder.resyncs();
         let arrival = incoming.reorder.insert(held, now.into_std());
         if media_packet && arrival == rtp::Arrival::New {
             incoming.last_received = Some(now);
+            incoming.packets_seen = incoming.packets_seen.saturating_add(1);
+            incoming.last_payload_type = pt;
         }
         if incoming.reorder.resyncs() != resyncs_before {
             incoming.reported = None;
@@ -735,9 +1104,16 @@ impl Receiving {
         let async_now = Instant::now();
         let mut request_upgrade = false;
         let mut reassert_wants = false;
-        // Track which filming users are actively receiving packets on any simulcast layer.
+        let mut resub_users: Vec<u64> = Vec::new();
+        // Track which filming users are actively receiving packets or emitting frames,
+        // and each active SSRC's rank so a staged higher layer promotes cleanly on IDR.
         let mut user_last_received: HashMap<u64, Instant> = HashMap::new();
-        for incoming in self.incoming.values() {
+        let mut user_last_emitted: HashMap<u64, Instant> = HashMap::new();
+        let mut active_ranks: HashMap<u64, (bool, u64)> = HashMap::new();
+        for (&ssrc, incoming) in &self.incoming {
+            if self.active.get(&incoming.user) == Some(&ssrc) {
+                active_ranks.insert(incoming.user, (incoming.primary, incoming.quality));
+            }
             if let Some(at) = incoming.last_received {
                 user_last_received
                     .entry(incoming.user)
@@ -748,10 +1124,48 @@ impl Receiving {
                     })
                     .or_insert(at);
             }
+            if let Some(at) = incoming.last_emitted {
+                user_last_emitted
+                    .entry(incoming.user)
+                    .and_modify(|latest| {
+                        if at > *latest {
+                            *latest = at;
+                        }
+                    })
+                    .or_insert(at);
+            }
+        }
+        let mut superseded: Vec<u32> = Vec::new();
+        self.missing_wants.retain(|user, _| {
+            self.wants.get(user).is_some_and(|&(q, _)| q > 0)
+                && !self.incoming.values().any(|inc| inc.user == *user)
+        });
+        for (&user, &(quality, _)) in &self.wants {
+            if quality == 0 || self.incoming.values().any(|inc| inc.user == user) {
+                continue;
+            }
+            let (since, last_log) = self.missing_wants.entry(user).or_insert((async_now, None));
+            if async_now.duration_since(*since) >= SILENT_CAMERA_REASSERT
+                && last_log.is_none_or(|at| async_now.duration_since(at) >= DIAGNOSTIC_LOG_INTERVAL)
+            {
+                *last_log = Some(async_now);
+                if self.dormant.contains_key(&user) {
+                    reassert_wants = true;
+                }
+                tracing::info!(
+                    user,
+                    quality,
+                    dormant = ?self.dormant.get(&user).copied(),
+                    unknown_ssrcs = ?self.unknown_ssrcs,
+                    dave = connection.dave.status(),
+                    "wanted remote camera has no active op 12 SSRC yet"
+                );
+            }
         }
         for (&ssrc, incoming) in &mut self.incoming {
-            let wanted = incoming.asked_quality > 0
-                || self.wants.get(&incoming.user).is_some_and(|(q, _)| *q > 0);
+            let wanted_quality = self.wants.get(&incoming.user).map_or(0, |&(q, _)| q);
+            let wanted = incoming.asked_quality > 0 || wanted_quality > 0;
+            let mut is_active = self.active.get(&incoming.user) == Some(&ssrc);
             let mut send_pli = incoming.needs_pli;
             if let Some(assembler) = incoming.assembler.as_mut() {
                 let codec = assembler.codec();
@@ -761,7 +1175,10 @@ impl Receiving {
                     .ready_for_playback_with(now, self.repair_window);
                 for held in ready {
                     let awaiting_keyframe = assembler.is_waiting();
-                    let pushed = assembler.push_for_decryption(&held.packet(), false);
+                    let continue_now = is_active
+                        && incoming.has_emitted
+                        && matches!(codec, Codec::H264 | Codec::H265 | Codec::Av1);
+                    let pushed = assembler.push_for_decryption(&held.packet(), continue_now);
                     lost |= pushed.lost;
                     let Some(frame) = pushed.frame else { continue };
                     let Some(data) = connection.dave.decrypt(incoming.user, frame.data) else {
@@ -780,11 +1197,23 @@ impl Receiving {
                                 "dropped remote camera frame during DAVE decrypt"
                             );
                         }
-                        assembler.wait_for_keyframe();
-                        lost = true;
+                        if continue_now && pushed.lost && incoming.dave_drops == 1 {
+                            incoming.soft_pli = true;
+                        } else {
+                            assembler.wait_for_keyframe();
+                            lost = true;
+                        }
                         continue;
                     };
                     incoming.dave_drops = 0;
+                    if pushed.lost
+                        && !frame.keyframe
+                        && matches!(codec, Codec::H264 | Codec::H265)
+                        && !rtp::starts_at_first_slice(codec, &data)
+                    {
+                        incoming.soft_pli = true;
+                        continue;
+                    }
                     let keyframe =
                         frame.keyframe || codec == Codec::Av1 && rtp::av1_recovery_keyframe(&data);
                     if codec == Codec::Av1 && (awaiting_keyframe || pushed.lost) && !keyframe {
@@ -792,9 +1221,33 @@ impl Receiving {
                         lost = true;
                         continue;
                     }
-                    if self.active.get(&incoming.user) == Some(&ssrc)
-                        && let Some(sink) = self.frames.get()
+                    if !is_active
+                        && keyframe
+                        && active_ranks
+                            .get(&incoming.user)
+                            .is_none_or(|&rank| (incoming.primary, incoming.quality) > rank)
                     {
+                        if let Some(previous) = self.active.insert(incoming.user, ssrc) {
+                            superseded.push(previous);
+                        }
+                        active_ranks.insert(incoming.user, (incoming.primary, incoming.quality));
+                        is_active = true;
+                    }
+                    if is_active && let Some(sink) = self.frames.get() {
+                        incoming.last_emitted = Some(async_now);
+                        incoming.has_emitted = true;
+                        incoming.stuck_reasserts = 0;
+                        incoming.frames_emitted = incoming.frames_emitted.saturating_add(1);
+                        if incoming.frames_emitted == 1 {
+                            tracing::info!(
+                                user = incoming.user,
+                                ssrc,
+                                ?codec,
+                                keyframe,
+                                packets = incoming.packets_seen,
+                                "first remote camera frame delivered to decoder"
+                            );
+                        }
                         sink(VideoFrame {
                             user: incoming.user,
                             ssrc,
@@ -808,56 +1261,92 @@ impl Receiving {
                 if !missing.is_empty() {
                     let mut request = rtp::nack(connection.ssrc, ssrc, &missing);
                     connection.transport.seal(&mut request, rtp::RTCP_CLEAR)?;
-                    connection.udp.send(&request).await?;
+                    send_udp(&connection.udp, &request).await?;
                 }
                 send_pli |= lost;
             }
             if wanted && incoming.asked_quality > 0 && incoming.primary {
+                let user_has_emitted = user_last_emitted.contains_key(&incoming.user);
                 let silent_since = user_last_received
                     .get(&incoming.user)
                     .copied()
                     .or(incoming.subscribed_at);
-                if silent_since
-                    .is_some_and(|at| async_now.duration_since(at) >= SILENT_CAMERA_REASSERT)
-                    && async_now.duration_since(incoming.last_reassert) >= SILENT_CAMERA_REASSERT
-                {
-                    incoming.last_reassert = async_now;
-                    send_pli = true;
-                    reassert_wants = true;
-                    tracing::info!(
-                        user = incoming.user,
-                        ssrc,
-                        asked_quality = incoming.asked_quality,
-                        dave = connection.dave.status(),
-                        "wanted remote camera is silent; reasserting op 15 and PLI"
+                let stalled_emit_since = user_last_emitted
+                    .get(&incoming.user)
+                    .copied()
+                    .or(incoming.subscribed_at);
+                let silent_threshold = if user_has_emitted {
+                    Duration::from_secs(6)
+                } else {
+                    SILENT_CAMERA_REASSERT
+                };
+                let is_silent =
+                    silent_since.is_some_and(|at| async_now.duration_since(at) >= silent_threshold);
+                let is_stuck_no_frame = !is_silent
+                    && stalled_emit_since
+                        .is_some_and(|at| async_now.duration_since(at) >= SILENT_CAMERA_REASSERT);
+                if is_silent || is_stuck_no_frame {
+                    let (do_reassert, do_unsub) = camera_reassert_policy(
+                        user_has_emitted,
+                        is_silent,
+                        async_now.duration_since(incoming.last_reassert),
+                        incoming.stuck_reasserts,
                     );
+                    if do_reassert {
+                        incoming.last_reassert = async_now;
+                        incoming.stuck_reasserts = incoming.stuck_reasserts.saturating_add(1);
+                        send_pli = true;
+                        reassert_wants = true;
+                        if do_unsub && !resub_users.contains(&incoming.user) {
+                            resub_users.push(incoming.user);
+                        }
+                        tracing::info!(
+                            user = incoming.user,
+                            ssrc,
+                            asked_quality = incoming.asked_quality,
+                            silent = is_silent,
+                            unsub_resub = do_unsub,
+                            packets = incoming.packets_seen,
+                            emitted = incoming.frames_emitted,
+                            last_pt = incoming.last_payload_type,
+                            waiting = incoming
+                                .assembler
+                                .as_ref()
+                                .is_some_and(Assembler::is_waiting),
+                            cycle = incoming.stuck_reasserts,
+                            dave_drops = incoming.dave_drops,
+                            dave = connection.dave.status(),
+                            "wanted remote camera not producing frames; reasserting op 15 and PLI/FIR"
+                        );
+                    }
                 }
             }
+            let ssrc_active_or_primary =
+                incoming.primary || is_active || incoming.assembler.is_some();
             if (send_pli || incoming.soft_pli)
                 && wanted
+                && ssrc_active_or_primary
                 && incoming.asked.elapsed() >= KEYFRAME_REQUESTS
             {
                 incoming.asked = async_now;
                 incoming.needs_pli = false;
                 incoming.soft_pli = false;
-                let mut request = rtp::picture_loss(connection.ssrc, ssrc);
+                let mut pli = rtp::picture_loss(connection.ssrc, ssrc);
+                connection.transport.seal(&mut pli, rtp::RTCP_CLEAR)?;
+                send_udp(&connection.udp, &pli).await?;
                 if send_pli {
-                    request.extend_from_slice(&rtp::full_intra_request(
-                        connection.ssrc,
-                        ssrc,
-                        incoming.fir_seq,
-                    ));
+                    let mut fir = rtp::full_intra_request(connection.ssrc, ssrc, incoming.fir_seq);
                     incoming.fir_seq = incoming.fir_seq.wrapping_add(1);
+                    connection.transport.seal(&mut fir, rtp::RTCP_CLEAR)?;
+                    send_udp(&connection.udp, &fir).await?;
                 }
-                connection.transport.seal(&mut request, rtp::RTCP_CLEAR)?;
-                connection.udp.send(&request).await?;
-            } else if !wanted {
+            } else if !wanted || !ssrc_active_or_primary {
                 incoming.needs_pli = false;
                 incoming.soft_pli = false;
             } else {
                 incoming.needs_pli = send_pli;
             }
-            if incoming.asked_quality > 0
+            if (incoming.asked_quality > 0 || is_active)
                 && incoming.report_sent.elapsed() >= SENDER_REPORTS
                 && let Some((highest, lost)) = incoming.reorder.counts()
             {
@@ -872,9 +1361,9 @@ impl Receiving {
                 let fraction =
                     (u64::from(missed) * 256 / u64::from(expected.max(1))).min(255) as u8;
                 request_upgrade |= !incoming.primary
-                    && u64::from(incoming.asked_quality) > incoming.quality
+                    && u64::from(wanted_quality) > incoming.quality
                     && expected > 0
-                    && self.active.get(&incoming.user) == Some(&ssrc)
+                    && is_active
                     && should_poll_upgrade(
                         async_now,
                         self.last_upgrade_request,
@@ -884,21 +1373,47 @@ impl Receiving {
                 let (middle, delay) = incoming.last_report.map_or((0, 0), |(middle, heard)| {
                     (middle, (heard.elapsed().as_secs_f64() * 65536.0) as u32)
                 });
-                let mut report = rtp::receiver_report(
+                let mut report = rtp::receiver_report_with_jitter(
                     connection.ssrc,
                     ssrc,
                     (highest, lost, fraction),
+                    incoming.reorder.jitter(),
                     (middle, delay),
                 );
                 let remb = rtp::remb_packet(connection.ssrc, &[ssrc], REMB_BITRATE);
                 report.extend_from_slice(&remb);
+                if wanted
+                    && (incoming.needs_pli
+                        || incoming
+                            .assembler
+                            .as_ref()
+                            .is_some_and(Assembler::is_waiting))
+                {
+                    report.extend_from_slice(&rtp::picture_loss(connection.ssrc, ssrc));
+                }
                 connection.transport.seal(&mut report, rtp::RTCP_CLEAR)?;
-                connection.udp.send(&report).await?;
+                send_udp(&connection.udp, &report).await?;
+            }
+        }
+        for old_ssrc in superseded {
+            if self.active.values().all(|&active| active != old_ssrc)
+                && let Some(previous) = self.incoming.get_mut(&old_ssrc)
+            {
+                previous.assembler = None;
+                previous.reorder.clear();
+                previous.reported = None;
+                previous.needs_pli = false;
+                previous.soft_pli = false;
             }
         }
         if request_upgrade || reassert_wants {
             if request_upgrade {
                 self.last_upgrade_request = async_now;
+            }
+            if !resub_users.is_empty()
+                && let Some(unsub) = self.plan_unsub_users(&resub_users)
+            {
+                send_json(&mut connection.ws, 15, unsub).await?;
             }
             self.ask(connection).await?;
         }
@@ -911,10 +1426,11 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn sending_camera_waits_for_paced_packets_without_draining_frames() {
+    async fn sending_camera_drains_frames_under_backlog_cap_and_avoids_keyframe_storm() {
         use futures_util::FutureExt;
 
         let (sender, camera) = camera(1280, 720, 30);
+        assert!(sender.take_keyframe_request());
         let mut sending = Sending::new(camera, 17);
         sender.send(Frame {
             data: Vec::new(),
@@ -934,11 +1450,47 @@ mod tests {
                 .all(|&(due, _)| due == start)
         );
         assert!(sending.pending[BURST].0 > start);
+        // Below MAX_CAMERA_PENDING_PACKETS, fresh frames are pulled while packets wait to pace out.
+        assert!(matches!(
+            sending.next().now_or_never(),
+            Some(SendWork::Frame(frame)) if frame.timestamp == 90
+        ));
+
+        // Once pending reaches MAX_CAMERA_PENDING_PACKETS, backpressure waits for paced packets.
+        while sending.pending.len() < MAX_CAMERA_PENDING_PACKETS {
+            sending.pending.push_back((start, vec![0; 1200]));
+        }
+        sender.send(Frame {
+            data: Vec::new(),
+            codec: SEND_CODEC,
+            timestamp: 180,
+            keyframe: false,
+        });
         assert!(sending.next().now_or_never().is_none());
         sending.pending[0].0 = Instant::now();
         assert!(matches!(sending.next().await, SendWork::Packets));
         sending.pending.clear();
-        assert!(matches!(sending.next().await, SendWork::Frame(frame) if frame.timestamp == 90));
+        assert!(matches!(sending.next().await, SendWork::Frame(frame) if frame.timestamp == 180));
+
+        // Simulate low REMB + 30 fps overflow burst: queue drops must not trigger a keyframe storm.
+        sending.retarget(&rtp::remb_packet(42, &[17], 150_000), 17);
+        assert!(sender.bitrate_kbps() <= 500);
+        let mut keyframe_requests = 0u32;
+        for i in 0..30u32 {
+            sender.send(Frame {
+                data: vec![0x41; 600],
+                codec: SEND_CODEC,
+                timestamp: i * 3000,
+                keyframe: false,
+            });
+            if sender.take_keyframe_request() {
+                keyframe_requests += 1;
+            }
+        }
+        assert_eq!(
+            keyframe_requests, 1,
+            "drop cooldown must limit keyframe requests to 1 per cooldown window instead of every dropped frame"
+        );
     }
 
     #[test]
@@ -1045,7 +1597,16 @@ mod tests {
         assert!(receiving.incoming[&101].assembler.is_none());
         assert!(receiving.receive(&rtx, None, now + ACTIVE_SWITCH_QUIET));
         assert_eq!(receiving.active[&7], 111);
-        assert!(receiving.receive(&high, None, now + ACTIVE_SWITCH_QUIET));
+        // Returning primary packets while fallback 111 is still active must NOT
+        // tear down 111's assembler until primary produces an IDR (or 111 goes quiet).
+        let high_p = packet(101, rtp::H264, &[0x41, 0x9a]);
+        assert!(receiving.receive(&high_p, None, now + ACTIVE_SWITCH_QUIET));
+        assert_eq!(receiving.active[&7], 111);
+        assert!(receiving.incoming[&111].assembler.is_some());
+        assert!(receiving.incoming[&101].assembler.is_some());
+        assert!(receiving.incoming[&101].needs_pli);
+        // Once fallback 111 goes quiet, primary takes over immediately.
+        assert!(receiving.receive(&high, None, now + ACTIVE_SWITCH_QUIET * 2));
         assert_eq!(receiving.active[&7], 101);
         assert!(receiving.incoming[&111].assembler.is_none());
     }
@@ -1113,6 +1674,8 @@ mod tests {
         assert_eq!(first["pixelCounts"]["101"], json!(896 * 504));
         assert!(first.get("111").is_none());
         assert!(receiving.incoming[&101].needs_pli);
+        assert!(!receiving.incoming[&111].needs_pli);
+        assert_eq!(receiving.incoming[&111].asked_quality, 0);
 
         // Simulate active decoding state; re-asking (e.g. another user joins or Go Live resizes)
         // must keep the assembler alive so the camera does not freeze waiting for an IDR frame.
@@ -1210,5 +1773,122 @@ mod tests {
                     "streams": [{"type": "video", "rid": "100", "ssrc": 201, "rtx_ssrc": 202, "active": false, "quality": 100}]})
         ));
         assert!(!receiving.incoming.contains_key(&201));
+        let wake = receiving.plan_ask();
+        assert_eq!(wake["201"], json!(100));
+        assert_eq!(wake["pixelCounts"]["201"], json!(1280 * 720));
+
+        // Explicit empty streams list drops the dormant SSRC.
+        assert!(!receiving.learn(
+            12,
+            &json!({"user_id": "8", "audio_ssrc": 200, "video_ssrc": 0, "streams": []})
+        ));
+        assert!(receiving.plan_ask().get("201").is_none());
+    }
+
+    #[test]
+    fn camera_ignores_audio_only_op12_probe_rtx_unknown_pt_and_adopts_unannounced_ssrc() {
+        let mut receiving = Receiving::new(VideoSink::default());
+        assert!(receiving.learn(
+            12,
+            &json!({"user_id": "7", "video_ssrc": 101,
+                    "streams": [{"rid": "100", "ssrc": 101, "rtx_ssrc": 102, "active": true, "quality": 100}]})
+        ));
+        // Audio-only op 12 without video fields keeps the active camera intact.
+        assert!(!receiving.learn(12, &json!({"user_id": "7", "audio_ssrc": 100})));
+        assert!(receiving.incoming.contains_key(&101));
+
+        receiving.want(HashMap::from([(7, (100, 1280 * 720))]));
+        let _ = receiving.plan_ask();
+        let now = Instant::now();
+        let mk = |ssrc, pt, payload: &'static [u8]| rtp::Packet {
+            payload_type: pt,
+            marker: true,
+            sequence: 1,
+            ssrc,
+            timestamp: 90,
+            payload,
+        };
+        // Probe PT 96, RTX PT on media SSRC, and unknown PT 109 (e.g. VP9) must not touch last_received.
+        assert!(!receiving.receive(&mk(101, 96, &[1, 2]), Some(Codec::H264), now));
+        assert!(receiving.receive(&mk(101, rtp::H264_RTX, &[0, 1, 2]), Some(Codec::H264), now));
+        assert!(receiving.receive(&mk(101, 109, &[1, 2, 3]), Some(Codec::H264), now));
+        assert!(receiving.incoming[&101].last_received.is_none());
+        assert!(receiving.incoming[&101].assembler.is_none());
+
+        // Single wanted user without an op 12 SSRC adopts a valid-codec video packet.
+        receiving.want(HashMap::from([
+            (7, (100, 1280 * 720)),
+            (9, (100, 1280 * 720)),
+        ]));
+        assert!(receiving.receive(&mk(555, rtp::H265, &[0x26, 0x01, 0xaf]), None, now));
+        assert_eq!(receiving.incoming[&555].user, 9);
+        assert_eq!(receiving.incoming[&555].rtx, Some(556));
+    }
+
+    #[test]
+    fn wakes_multiple_dormant_cameras_by_ssrc_and_avoids_silent_unsub_loop() {
+        let mut receiving = Receiving::new(VideoSink::default());
+        assert!(!receiving.learn(
+            12,
+            &json!({"user_id": "10", "video_ssrc": 0, "streams": [
+                {"type": "video", "ssrc": 401, "rtx_ssrc": 402, "active": false, "quality": 100}
+            ]})
+        ));
+        assert!(!receiving.learn(
+            12,
+            &json!({"user_id": "11", "video_ssrc": 0, "streams": [
+                {"type": "video", "ssrc": 501, "rtx_ssrc": 502, "active": false, "quality": 100}
+            ]})
+        ));
+        receiving.want(HashMap::from([
+            (10, (100, 640 * 360)),
+            (11, (100, 640 * 360)),
+        ]));
+        let wake = receiving.plan_ask();
+        assert_eq!(wake["401"], json!(100));
+        assert_eq!(wake["501"], json!(100));
+
+        let now = Instant::now();
+        let pkt = |ssrc| rtp::Packet {
+            payload_type: rtp::H264,
+            marker: true,
+            sequence: 1,
+            timestamp: 90,
+            ssrc,
+            payload: &[0x65, 1],
+        };
+        assert!(receiving.receive(&pkt(401), None, now));
+        assert!(receiving.receive(&pkt(501), None, now));
+        assert_eq!(receiving.incoming[&401].user, 10);
+        assert_eq!(receiving.incoming[&401].rtx, Some(402));
+        assert_eq!(receiving.incoming[&501].user, 11);
+        assert_eq!(receiving.incoming[&501].rtx, Some(502));
+
+        // Silent camera that has already emitted must never trigger destructive unsub/resub.
+        assert_eq!(
+            camera_reassert_policy(true, true, Duration::from_secs(3), 0),
+            (false, false)
+        );
+        assert_eq!(
+            camera_reassert_policy(true, true, Duration::from_secs(6), 0),
+            (true, false)
+        );
+        assert_eq!(
+            camera_reassert_policy(true, true, Duration::from_secs(15), 1),
+            (true, false)
+        );
+        // Startup black screen escalates to unsub/resub on cycle 2 and 4, then stops unsubbing.
+        assert_eq!(
+            camera_reassert_policy(false, true, Duration::from_secs(3), 0),
+            (true, false)
+        );
+        assert_eq!(
+            camera_reassert_policy(false, true, Duration::from_secs(3), 1),
+            (true, true)
+        );
+        assert_eq!(
+            camera_reassert_policy(false, true, Duration::from_secs(6), 5),
+            (true, false)
+        );
     }
 }

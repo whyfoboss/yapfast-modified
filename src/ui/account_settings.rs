@@ -113,16 +113,26 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
     window.on_account_settings_copy_codes(move || {
         if let (Some(adapter), Some(window)) = (adapter.upgrade(), weak.upgrade())
             && window.get_account_editor_open()
-            && let Some(editor) = &adapter.borrow().app.state.account_settings.editor
         {
-            let codes = editor
-                .backup_codes
-                .iter()
-                .filter(|code| !code.consumed)
-                .map(|code| code.code.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !codes.is_empty() {
+            let codes = adapter
+                .borrow()
+                .app
+                .state
+                .account_settings
+                .editor
+                .as_ref()
+                .map(|editor| {
+                    editor
+                        .backup_codes
+                        .iter()
+                        .filter(|code| !code.consumed)
+                        .map(|code| code.code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+            if let Some(codes) = codes
+                && !codes.is_empty()
+            {
                 window.invoke_copy_text(codes.into());
             }
         }

@@ -6,7 +6,8 @@ use std::sync::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header};
+pub use reqwest::StatusCode;
+use reqwest::{Client, Method, RequestBuilder, Response, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -184,6 +185,15 @@ pub struct Upload {
     pub uploaded_filename: String,
 }
 
+/// Source bytes for an attachment upload: either already in memory (e.g. voice
+/// messages) or streamed directly from disk in small chunks without buffering
+/// the entire file in RAM.
+#[derive(Clone, Debug)]
+pub enum UploadSource {
+    Bytes(Vec<u8>),
+    File(std::path::PathBuf),
+}
+
 /// The most files one message can carry.
 pub const MAX_FILES: usize = 10;
 
@@ -233,6 +243,18 @@ impl Refused {
     /// Whether the file isn't there any more.
     pub fn gone(&self) -> bool {
         matches!(self.0, StatusCode::NOT_FOUND | StatusCode::GONE)
+    }
+
+    /// Whether the rejection may come from an expired CDN signature or stale
+    /// attachment path that Discord can refresh.
+    pub fn may_be_expired(&self) -> bool {
+        matches!(
+            self.0,
+            StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::GONE
+        )
     }
 }
 
@@ -751,6 +773,26 @@ impl Api {
         }
     }
 
+    /// Up to `limit` (clamped to `1..=100`) messages of a channel, newest first,
+    /// optionally strictly before `before`. Inherits full bucket rate-limit pacing
+    /// and 429 retry handling from [`Self::json`].
+    pub async fn messages_page(
+        &self,
+        channel: &str,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let limit = limit.clamp(1, 100);
+        let mut path = format!("/channels/{channel}/messages?limit={limit}");
+        if let Some(id) = before {
+            path.push_str(&format!("&before={id}"));
+        }
+        match self.json(self.request(Method::GET, &path)).await? {
+            Value::Array(messages) => Ok(messages),
+            _ => bail!("could not understand Discord's answer"),
+        }
+    }
+
     /// A message of a channel, or none once it's gone. User accounts can't
     /// ask for one message by its id, so this asks as Discord's client does,
     /// for the one around it, which is another message when it's gone.
@@ -1043,14 +1085,34 @@ impl Api {
         self.empty(self.request(Method::DELETE, &path)).await
     }
 
-    /// Uploads a file to Discord's storage, as the official client does
-    /// before sending a message with it.
+    /// Uploads an in-memory buffer to Discord's storage, as the official client
+    /// does before sending a message with it.
     pub async fn upload(&self, channel: &str, filename: &str, data: Vec<u8>) -> Result<Upload> {
+        self.upload_source(channel, filename, UploadSource::Bytes(data))
+            .await
+    }
+
+    /// Uploads a file or buffer to Discord's storage, streaming disk files in
+    /// 64 KiB chunks with a stall watchdog so large attachments do not spike RAM
+    /// or hang indefinitely on a dead socket.
+    pub async fn upload_source(
+        &self,
+        channel: &str,
+        filename: &str,
+        source: UploadSource,
+    ) -> Result<Upload> {
+        let file_size = match &source {
+            UploadSource::Bytes(data) => data.len() as u64,
+            UploadSource::File(path) => tokio::fs::metadata(path)
+                .await
+                .with_context(|| format!("could not inspect {filename}"))?
+                .len(),
+        };
         let path = format!("/channels/{channel}/attachments");
         let body = json!({"files": [{
             "id": "0",
             "filename": filename,
-            "file_size": data.len(),
+            "file_size": file_size,
             "is_clip": false,
         }]});
         let answer = self
@@ -1064,20 +1126,99 @@ impl Api {
             bail!("could not understand Discord's answer");
         };
         // The upload URL is signed, so it takes no login.
-        let response = self
-            .http
-            .put(url)
-            .body(data)
-            .send()
-            .await
-            .context("Can't reach Discord's file storage.")?;
-        if !response.status().is_success() {
-            bail!("Discord's file storage answered {}.", response.status());
-        }
+        self.put_upload(url, source, file_size).await?;
         Ok(Upload {
             filename: filename.to_owned(),
             uploaded_filename: uploaded_filename.to_owned(),
         })
+    }
+
+    async fn put_upload(&self, url: &str, source: UploadSource, file_size: u64) -> Result<()> {
+        use std::sync::Arc;
+        use tokio::io::AsyncReadExt;
+
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let started = tokio::time::Instant::now();
+        let last_progress_ms = Arc::new(AtomicU64::new(0));
+        let touch = {
+            let last_progress_ms = last_progress_ms.clone();
+            move || {
+                let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                last_progress_ms.store(elapsed, Ordering::Relaxed);
+            }
+        };
+
+        let body = match source {
+            UploadSource::Bytes(data) => {
+                if data.len() <= CHUNK_BYTES {
+                    reqwest::Body::from(data)
+                } else {
+                    let stream = futures_util::stream::unfold(
+                        (data, 0usize, touch),
+                        |(data, offset, touch)| async move {
+                            if offset >= data.len() {
+                                return None;
+                            }
+                            let end = (offset + CHUNK_BYTES).min(data.len());
+                            let chunk = data[offset..end].to_vec();
+                            touch();
+                            Some((Ok::<Vec<u8>, std::io::Error>(chunk), (data, end, touch)))
+                        },
+                    );
+                    reqwest::Body::wrap_stream(stream)
+                }
+            }
+            UploadSource::File(path) => {
+                let file = tokio::fs::File::open(&path)
+                    .await
+                    .context("could not open file for upload")?;
+                let stream = futures_util::stream::try_unfold(
+                    (file, touch),
+                    |(mut file, touch)| async move {
+                        let mut buf = vec![0u8; CHUNK_BYTES];
+                        let read = file.read(&mut buf).await?;
+                        if read == 0 {
+                            return Ok::<Option<(Vec<u8>, _)>, std::io::Error>(None);
+                        }
+                        buf.truncate(read);
+                        touch();
+                        Ok(Some((buf, (file, touch))))
+                    },
+                );
+                reqwest::Body::wrap_stream(stream)
+            }
+        };
+
+        let stall = self.stall;
+        let stall_ms = stall.as_millis().max(1).min(u128::from(u64::MAX)) as u64;
+        let check_every = (stall / 4).clamp(
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(1),
+        );
+        let send = self
+            .http
+            .put(url)
+            .header(header::CONTENT_LENGTH, file_size)
+            .body(body)
+            .send();
+        let watchdog = async {
+            loop {
+                tokio::time::sleep(check_every).await;
+                let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                let last = last_progress_ms.load(Ordering::Relaxed);
+                if elapsed.saturating_sub(last) >= stall_ms {
+                    return;
+                }
+            }
+        };
+        let response = tokio::select! {
+            res = send => res.context("Can't reach Discord's file storage.")?,
+            () = watchdog => return Err(Stalled.into()),
+        };
+        if !response.status().is_success() {
+            bail!("Discord's file storage answered {}.", response.status());
+        }
+        Ok(())
     }
 
     /// Removes an uploaded file that no message used.
@@ -2629,29 +2770,72 @@ impl Api {
     }
 
     /// Downloads a file from Discord's CDN or media proxy into `file` as it
-    /// arrives, as [`Self::download`] does, returning its size.
+    /// arrives, writing asynchronously and verifying `Content-Length` on EOF.
     pub async fn download_into(
         &self,
         url: &str,
-        file: &mut std::fs::File,
+        file: &mut tokio::fs::File,
         limit: u64,
     ) -> Result<u64> {
-        use std::io::Write;
         allowed(url)?;
+        self.download_into_unchecked(url, file, limit).await
+    }
+
+    async fn download_into_unchecked(
+        &self,
+        url: &str,
+        file: &mut tokio::fs::File,
+        limit: u64,
+    ) -> Result<u64> {
+        use tokio::io::AsyncWriteExt;
         let mut response = self.get_file(url).await?;
-        if response.content_length().is_some_and(|size| size > limit) {
+        let expected = response.content_length();
+        if expected.is_some_and(|size| size > limit) {
             return Err(TooLarge.into());
         }
-        let mut size = 0;
+        let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+        let mut size = 0u64;
         while let Some(chunk) = self.next_chunk(&mut response).await? {
             size += chunk.len() as u64;
             if size > limit {
                 return Err(TooLarge.into());
             }
-            file.write_all(&chunk).context("could not keep the file")?;
+            writer
+                .write_all(&chunk)
+                .await
+                .context("could not keep the file")?;
         }
-        file.flush().context("could not keep the file")?;
+        writer.flush().await.context("could not keep the file")?;
+        if expected.is_some_and(|len| size != len) {
+            bail!("Discord stopped sending the file before it finished");
+        }
         Ok(size)
+    }
+
+    /// Asks Discord for a freshly signed CDN URL for an expired or rejected
+    /// attachment URL (`POST /attachments/refresh-urls`).
+    pub async fn refresh_attachment_url(&self, url: &str) -> Result<Option<String>> {
+        allowed(url)?;
+        let body = json!({"attachment_urls": [url]});
+        let answer = self
+            .json(with_json(
+                self.request(Method::POST, "/attachments/refresh-urls"),
+                &body,
+            ))
+            .await?;
+        let refreshed = answer["refreshed_urls"]
+            .as_array()
+            .and_then(|list| {
+                list.iter()
+                    .find(|entry| entry["original"].as_str() == Some(url))
+                    .or_else(|| list.first())
+            })
+            .and_then(|entry| entry["refreshed"].as_str())
+            .map(str::to_owned);
+        if let Some(next) = refreshed.as_deref() {
+            allowed(next)?;
+        }
+        Ok(refreshed)
     }
 
     /// Asks Discord's CDN or media proxy for a file's bytes from `from`, up
@@ -3234,6 +3418,26 @@ fn encode(segment: &str) -> String {
     encoded
 }
 
+/// Percent-encodes literal `+` characters in a URL's path segment as `%2B`
+/// without altering query parameters (`ex`, `is`, `hm`).
+pub fn encode_plus_in_path(url: &str) -> Option<String> {
+    let (base, query) = match url.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (url, None),
+    };
+    let scheme_end = base.find("://").map_or(0, |i| i + 3);
+    let path_start = base[scheme_end..].find('/').map(|i| scheme_end + i)?;
+    let (origin, path) = base.split_at(path_start);
+    if !path.contains('+') {
+        return None;
+    }
+    let encoded = path.replace('+', "%2B");
+    Some(match query {
+        Some(query) => format!("{origin}{encoded}?{query}"),
+        None => format!("{origin}{encoded}"),
+    })
+}
+
 /// Refuses a file from anywhere but Discord's CDN and media proxy, the GIF
 /// providers and games' pictures, or the test server.
 fn allowed(url: &str) -> Result<()> {
@@ -3533,6 +3737,29 @@ mod tests {
     }
 
     #[test]
+    fn encodes_literal_plus_only_in_url_path() {
+        assert_eq!(
+            super::encode_plus_in_path(
+                "https://cdn.discordapp.com/attachments/1/2/bw+sw+kp.json?ex=a&is=b&hm=c+d&"
+            )
+            .as_deref(),
+            Some("https://cdn.discordapp.com/attachments/1/2/bw%2Bsw%2Bkp.json?ex=a&is=b&hm=c+d&")
+        );
+        assert_eq!(
+            super::encode_plus_in_path(
+                "https://cdn.discordapp.com/attachments/1/2/bwswkp.json?hm=a+b"
+            ),
+            None
+        );
+        assert_eq!(
+            super::encode_plus_in_path(
+                "https://cdn.discordapp.com/attachments/1/2/bw%2Bsw%2Bkp.json"
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn refusals_carry_discords_code_and_say_what_went_wrong() {
         use super::{StatusCode, code, mfa, refusal};
         use serde_json::json;
@@ -3693,5 +3920,111 @@ mod tests {
         assert!(!is_captcha_required(&err));
         assert_eq!(code(&err), Some(UNKNOWN_MESSAGE));
         assert_eq!(status_code(&err), Some(404));
+    }
+
+    #[tokio::test]
+    async fn download_into_rejects_truncated_eof_before_content_length() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut req_buf).await;
+            let body = vec![0x42u8; 512];
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n";
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let api = super::Api::new("test-token".into()).unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut file = tokio::fs::File::create(tmp.path()).await.unwrap();
+        let url = format!("http://{addr}/truncated.bin");
+        let err = api
+            .download_into_unchecked(&url, &mut file, 1024 * 1024)
+            .await
+            .expect_err("truncated response must fail");
+        assert!(
+            err.to_string().contains("before it finished")
+                || err.to_string().contains("download stopped"),
+            "unexpected error: {err:#}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn put_upload_streams_file_from_disk_and_aborts_on_stalled_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Streaming file upload delivers exact bytes and Content-Length.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_len = 200 * 1024usize;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let header_end = loop {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+            assert!(
+                headers.contains(&format!("content-length: {expected_len}")),
+                "headers missing exact Content-Length: {headers}"
+            );
+            while buf.len() - header_end < expected_len {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            assert_eq!(buf.len() - header_end, expected_len);
+            assert!(buf[header_end..].iter().all(|&b| b == 0x5a));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let payload_file = tempfile::NamedTempFile::new().unwrap();
+        tokio::fs::write(payload_file.path(), vec![0x5au8; expected_len])
+            .await
+            .unwrap();
+        let mut api = super::Api::new("test-token".into()).unwrap();
+        api.stall = std::time::Duration::from_millis(200);
+        api.put_upload(
+            &format!("http://{addr}/upload"),
+            super::UploadSource::File(payload_file.path().to_owned()),
+            expected_len as u64,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        // 2. Stalled server (accepts socket, never answers) trips the stall watchdog.
+        let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled_listener.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let (_socket, _) = stalled_listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let err = api
+            .put_upload(
+                &format!("http://{stalled_addr}/stalled"),
+                super::UploadSource::Bytes(vec![1, 2, 3]),
+                3,
+            )
+            .await
+            .expect_err("stalled PUT must time out");
+        assert!(err.is::<super::Stalled>(), "expected Stalled, got: {err:#}");
     }
 }

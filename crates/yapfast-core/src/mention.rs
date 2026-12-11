@@ -309,11 +309,6 @@ fn found<'a>(text: &str, candidates: &'a [Candidate]) -> Vec<(Range<usize>, &'a 
     if !text.contains(['@', '#']) {
         return Vec::new();
     }
-    let mut sorted: Vec<&Candidate> = candidates
-        .iter()
-        .filter(|candidate| !candidate.name.is_empty())
-        .collect();
-    sorted.sort_by_key(|candidate| std::cmp::Reverse(candidate.name.len()));
     let mut found = Vec::new();
     let mut code = false;
     let mut at = 0;
@@ -325,22 +320,37 @@ fn found<'a>(text: &str, candidates: &'a [Candidate]) -> Vec<(Range<usize>, &'a 
         let starts_word = previous.is_none_or(|previous| !previous.is_alphanumeric());
         if (next == '@' || next == '#') && !code && starts_word {
             let after = &text[at + 1..];
-            let mut fits = sorted.iter().copied().filter(|candidate| {
+            let mut best: Option<(&'a Candidate, bool)> = None;
+            for candidate in candidates {
                 let name = &candidate.name;
-                candidate.sigil() == next
-                    && after
-                        .get(..name.len())
-                        .is_some_and(|head| head.eq_ignore_ascii_case(name))
+                if name.is_empty() || candidate.sigil() != next {
+                    continue;
+                }
+                if let Some((prev, prev_exact)) = best
+                    && (name.len() < prev.name.len()
+                        || (name.len() == prev.name.len() && prev_exact))
+                {
+                    continue;
+                }
+                if after
+                    .get(..name.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(name))
                     && ends_name(&after[name.len()..])
-            });
-            let longest = fits.next();
-            let candidate = longest.map(|longest| {
-                std::iter::once(longest)
-                    .chain(fits.take_while(|other| other.name.len() == longest.name.len()))
-                    .find(|candidate| after.starts_with(&candidate.name))
-                    .unwrap_or(longest)
-            });
-            if let Some(candidate) = candidate {
+                {
+                    let exact = after.starts_with(name);
+                    let replace = match best {
+                        None => true,
+                        Some((prev, prev_exact)) => {
+                            name.len() > prev.name.len()
+                                || (name.len() == prev.name.len() && exact && !prev_exact)
+                        }
+                    };
+                    if replace {
+                        best = Some((candidate, exact));
+                    }
+                }
+            }
+            if let Some((candidate, _)) = best {
                 let end = at + 1 + candidate.name.len();
                 found.push((at..end, candidate));
                 previous = candidate.name.chars().next_back();

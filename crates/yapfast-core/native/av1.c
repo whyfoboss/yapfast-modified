@@ -72,12 +72,17 @@ void yapfast_av1_flush(struct yapfast_av1 *decoder) {
 static int export_av1_picture(struct yapfast_av1 *decoder, struct yapfast_picture *picture) {
   const Dav1dPicture *p = &decoder->picture;
   if (p->p.layout != DAV1D_PIXEL_LAYOUT_I420 || p->p.w <= 0 || p->p.h <= 0 ||
-      p->p.w > MAX_SIDE || p->p.h > MAX_SIDE) {
+      p->p.w > MAX_SIDE || p->p.h > MAX_SIDE || !p->data[0] || !p->data[1] || !p->data[2]) {
     return -2;
   }
+  int w = p->p.w;
+  int h = p->p.h;
+  int cw = (w + 1) / 2;
+  int ch = (h + 1) / 2;
   if (p->p.bpc == 8) {
-    picture->width = p->p.w;
-    picture->height = p->p.h;
+    if (p->stride[0] < w || p->stride[1] < cw) return -2;
+    picture->width = w;
+    picture->height = h;
     picture->y = p->data[0];
     picture->u = p->data[1];
     picture->v = p->data[2];
@@ -87,10 +92,7 @@ static int export_av1_picture(struct yapfast_av1 *decoder, struct yapfast_pictur
     return 1;
   }
   if (p->p.bpc == 10) {
-    int w = p->p.w;
-    int h = p->p.h;
-    int cw = (w + 1) / 2;
-    int ch = (h + 1) / 2;
+    if (p->stride[0] < (ptrdiff_t)w * 2 || p->stride[1] < (ptrdiff_t)cw * 2) return -2;
     size_t luma = (size_t)w * (size_t)h;
     size_t chroma = (size_t)cw * (size_t)ch;
     size_t needed = luma + chroma * 2;
@@ -137,7 +139,7 @@ static int export_av1_picture(struct yapfast_av1 *decoder, struct yapfast_pictur
 }
 
 int yapfast_av1_receive(struct yapfast_av1 *decoder, struct yapfast_picture *picture) {
-  if (!decoder || !decoder->context) return 0;
+  if (!decoder || !decoder->context || !picture) return 0;
   if (decoder->holds) {
     dav1d_picture_unref(&decoder->picture);
     decoder->holds = 0;
@@ -155,11 +157,11 @@ int yapfast_av1_receive(struct yapfast_av1 *decoder, struct yapfast_picture *pic
  * has none yet, or a negative number when the unit couldn't be decoded. */
 int yapfast_av1_decode(struct yapfast_av1 *decoder, const unsigned char *data, size_t size,
                        struct yapfast_picture *picture) {
+  if (!decoder || !decoder->context || !data || !size || !picture) return -1;
   if (decoder->holds) {
     dav1d_picture_unref(&decoder->picture);
     decoder->holds = 0;
   }
-  if (!size) return -1;
   Dav1dData unit;
   uint8_t *copy = dav1d_data_create(&unit, size);
   if (!copy) return -3;
@@ -171,9 +173,16 @@ int yapfast_av1_decode(struct yapfast_av1 *decoder, const unsigned char *data, s
     sent = dav1d_send_data(decoder->context, &unit);
   }
   dav1d_data_unref(&unit);
-  if (got == 0) decoder->holds = 1;
+  if (got == 0) {
+    decoder->holds = 1;
+    int res = export_av1_picture(decoder, picture);
+    if (sent < 0) {
+      if (res == 1) return 3;
+      if (res == 2) return 4;
+    }
+    return res;
+  }
   if (sent < 0 && sent != DAV1D_ERR(EAGAIN)) return -1;
-  if (got == DAV1D_ERR(EAGAIN)) return 0;
-  if (got < 0) return -1;
-  return export_av1_picture(decoder, picture);
+  if (got == DAV1D_ERR(EAGAIN)) return (sent == DAV1D_ERR(EAGAIN)) ? -1 : 0;
+  return -1;
 }

@@ -25,6 +25,7 @@ pub mod cli;
 #[cfg(feature = "discord")]
 pub mod clip;
 pub mod clock;
+pub mod compress;
 #[cfg(feature = "discord")]
 mod declick;
 #[cfg(feature = "discord")]
@@ -46,6 +47,7 @@ mod discord_voice;
 pub mod encode;
 #[cfg(feature = "matrix")]
 pub mod experiment;
+pub mod export;
 pub mod frames;
 pub mod leveling;
 pub mod links;
@@ -62,6 +64,7 @@ mod matrix_video;
 mod matrix_voice;
 pub mod mention;
 pub mod meter;
+pub mod mux;
 pub mod network;
 pub mod noise;
 pub mod picture;
@@ -83,6 +86,7 @@ pub mod stream_audio;
 #[cfg(feature = "discord")]
 pub mod stream_worker;
 pub mod timer;
+pub mod translate;
 #[cfg(feature = "discord")]
 pub mod video;
 #[cfg(feature = "discord")]

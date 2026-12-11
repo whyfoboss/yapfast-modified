@@ -1679,12 +1679,27 @@ pub struct Animation {
     format: AnimationFormat,
 }
 
+/// Temporary file owned by an animation and removed when the last handle drops.
+#[cfg(feature = "discord")]
+#[derive(Debug, PartialEq, Eq)]
+struct TempAnimationFile(PathBuf);
+
+#[cfg(feature = "discord")]
+impl Drop for TempAnimationFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Where an animation's file is: in memory, or on disk, where Yapfast keeps
 /// the pictures it downloaded, and where it takes no memory.
 #[derive(Debug, PartialEq, Eq)]
 enum AnimationFile {
     Memory(Arc<[u8]>),
     Disk(PathBuf),
+    /// Temporary disk file deleted once no longer referenced.
+    #[cfg(feature = "discord")]
+    Temp(Arc<TempAnimationFile>),
     /// As Discord's cache keeps it, perhaps encrypted.
     #[cfg(feature = "discord")]
     Kept(yapfast_discord::cache::KeptPicture),
@@ -1703,6 +1718,11 @@ impl AnimationFile {
         match self {
             Self::Memory(data) => Some(AnimationReader::Memory(std::io::Cursor::new(data.clone()))),
             Self::Disk(path) => std::fs::File::open(path)
+                .inspect_err(|error| tracing::debug!(%error, "could not read an animation"))
+                .ok()
+                .map(|file| AnimationReader::Disk(std::io::BufReader::new(file))),
+            #[cfg(feature = "discord")]
+            Self::Temp(temp) => std::fs::File::open(&temp.0)
                 .inspect_err(|error| tracing::debug!(%error, "could not read an animation"))
                 .ok()
                 .map(|file| AnimationReader::Disk(std::io::BufReader::new(file))),
@@ -2483,6 +2503,7 @@ pub enum Command {
         item: String,
         index: usize,
         path: PathBuf,
+        fallback_url: Option<String>,
     },
     /// Download the picture of the attachment at `index` in an item's
     /// attachments, for the clipboard; it arrives as [`Event::Copied`].
@@ -3704,6 +3725,15 @@ pub enum DiscordCommand {
         room: String,
         item: String,
     },
+    /// Fetch full Discord channel/DM history (paginated backwards, rate-limit-safe)
+    /// merged with retained Message Logger deleted messages and edit histories.
+    ExportHistory {
+        room: String,
+        request: u64,
+        include_logger: bool,
+    },
+    /// Abort any in-flight background Discord chat history export task.
+    CancelExport,
     /// Request additional server member-list slices for `[start, end]` row indices.
     MemberRange {
         room: String,
@@ -3749,6 +3779,7 @@ pub enum EmojiAction {
 /// What Stickers asks of Discord; each is followed by the stickers again.
 #[derive(Clone, Debug)]
 pub enum StickerAction {
+    Reload,
     /// A new sticker: what the form says, and its file, read for it.
     Upload {
         form: StickerForm,
@@ -5175,6 +5206,20 @@ pub enum Event {
         item: String,
         history: Option<EditHistoryData>,
     },
+    /// Incremental progress while paginating full chat history for export.
+    ExportProgress {
+        room: String,
+        request: u64,
+        fetched: usize,
+    },
+    /// Completed (or failed) full chat history export from the Discord backend.
+    ExportHistoryReady {
+        room: String,
+        request: u64,
+        messages: Vec<crate::export::ExportMessage>,
+        truncated: bool,
+        error: Option<String>,
+    },
     /// Discord's V3 in-app message report menu tree, or why it failed.
     ReportMessageMenu {
         request: u64,
@@ -5188,12 +5233,8 @@ pub enum Event {
 }
 
 pub fn sort_members(members: &mut [ChatMember]) {
-    members.sort_by(|a, b| {
-        a.role
-            .cmp(&b.role)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    members
+        .sort_by_cached_key(|member| (member.role, member.name.to_lowercase(), member.id.clone()));
 }
 
 /// Decode an image with dimension and allocation limits, then shrink it for the timeline.
@@ -5223,6 +5264,52 @@ pub fn decode_picture_at(file: &std::path::Path, width: u32, height: u32) -> Opt
     // SAFETY: Yapfast's own files, which nothing changes while they're read.
     let data = unsafe { memmap2::Mmap::map(&opened) }.ok()?;
     decode_kept_picture(&data, width, height, Some(file))
+}
+
+/// Decodes a static thumbnail from `path` using streaming file I/O without
+/// reading the whole file into memory.
+pub fn decode_thumbnail_file(path: &std::path::Path, width: u32, height: u32) -> Option<Picture> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(file))
+        .with_guessed_format()
+        .ok()?;
+    reader.format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let picture = if decoded.width() > width || decoded.height() > height {
+        decoded.thumbnail(width, height)
+    } else {
+        decoded
+    }
+    .into_rgba8();
+    Some(Picture {
+        width: picture.width(),
+        height: picture.height(),
+        rgba: Pixels::new(picture.width(), picture.height(), picture.into_raw()),
+        animation: None,
+    })
+}
+
+/// Decodes a picture from a temporary file on disk; animated pictures keep
+/// reading frames from disk and delete the file on drop, while static pictures
+/// delete the file immediately.
+#[cfg(feature = "discord")]
+pub(crate) fn decode_picture_temp(file: PathBuf, width: u32, height: u32) -> Option<Picture> {
+    let temp = Arc::new(TempAnimationFile(file));
+    let opened = std::fs::File::open(&temp.0).ok()?;
+    // SAFETY: Yapfast's own temporary file, immutable while decoded.
+    let data = unsafe { memmap2::Mmap::map(&opened) }.ok()?;
+    let mut picture = decode_kept_picture(&data, width, height, Some(&temp.0))?;
+    drop(data);
+    drop(opened);
+    if let Some(animation) = &mut picture.animation {
+        animation.file = AnimationFile::Temp(temp);
+    }
+    Some(picture)
 }
 
 /// A Lottie sticker's JSON, decoded as [`decode_picture`] decodes a picture.
@@ -5734,6 +5821,8 @@ pub async fn run(
     #[cfg(feature = "discord")]
     let mut migrated_legacy = false;
     #[cfg(feature = "discord")]
+    let mut last_saved_profile: Option<yapfast_discord::token::SavedAccount> = None;
+    #[cfg(feature = "discord")]
     let (mut discord_tx, mut discord_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
     // Voice reaches Discord through this, so linking and unlinking reach it too.
     #[cfg(feature = "discord")]
@@ -5849,6 +5938,7 @@ pub async fn run(
                     };
                     if !migrated_legacy {
                         migrated_legacy = true;
+                        let profile_copy = saved.clone();
                         let migrated = tokio::task::spawn_blocking(move || {
                             let token = yapfast_discord::token::load()?;
                             yapfast_discord::token::migrate_legacy_account(saved, &token)
@@ -5856,6 +5946,7 @@ pub async fn run(
                         .await;
                         match migrated {
                             Ok(Ok((accounts, active))) => {
+                                last_saved_profile = Some(profile_copy);
                                 let _ = events.send(Event::DiscordAccounts { accounts, active });
                             }
                             Ok(Err(error)) => {
@@ -5870,13 +5961,18 @@ pub async fn run(
                             }
                             Err(_) => {}
                         }
-                    } else if let Ok(Some((accounts, active))) =
-                        tokio::task::spawn_blocking(move || {
+                    } else if last_saved_profile.as_ref() != Some(&saved) {
+                        let profile_copy = saved.clone();
+                        if let Ok(updated) = tokio::task::spawn_blocking(move || {
                             yapfast_discord::token::update_account_profile(saved)
                         })
                         .await
-                    {
-                        let _ = events.send(Event::DiscordAccounts { accounts, active });
+                        {
+                            last_saved_profile = Some(profile_copy);
+                            if let Some((accounts, active)) = updated {
+                                let _ = events.send(Event::DiscordAccounts { accounts, active });
+                            }
+                        }
                     }
                 }
                 let _ = events.send(Event::DiscordScoped {
@@ -5952,6 +6048,7 @@ pub async fn run(
                                 (discord_tx, discord_rx) = tokio::sync::mpsc::unbounded_channel();
                                 discord_gen = generation;
                                 migrated_legacy = true;
+                                last_saved_profile = None;
                                 yapfast_discord::cache::set_account(Some(&user_id));
                                 let (accounts, active) = yapfast_discord::token::list_accounts();
                                 let service =
@@ -5984,8 +6081,10 @@ pub async fn run(
                         if !was_active {
                             match yapfast_discord::token::remove_account(&user_id) {
                                 Ok((accounts, active)) => {
-                                    let _ =
-                                        events.send(Event::DiscordAccounts { accounts, active });
+                                    let _ = events.send(Event::DiscordAccounts {
+                                        accounts,
+                                        active: discord.is_some().then_some(active).flatten(),
+                                    });
                                 }
                                 Err(error) => {
                                     let _ = events.send(Event::DiscordSwitchFailed {
@@ -5994,29 +6093,40 @@ pub async fn run(
                                 }
                             }
                         } else {
-                            let replacement = if active_now.as_deref() == Some(user_id.as_str()) {
-                                saved.iter().find(|account| account.id != user_id)
-                            } else {
-                                None
-                            };
-                            let prepared: anyhow::Result<_> = async {
-                                let next = if let Some(account) = replacement {
-                                    match checked_discord_account(&account.id).await {
-                                        Ok(credentials) => Some((account.id.as_str(), credentials)),
-                                        Err(_) if server_closed => None,
-                                        Err(error) => return Err(error),
-                                    }
+                            let candidates: Vec<&str> =
+                                if active_now.as_deref() == Some(user_id.as_str()) {
+                                    saved
+                                        .iter()
+                                        .filter(|account| account.id != user_id)
+                                        .map(|account| account.id.as_str())
+                                        .collect()
                                 } else {
-                                    None
+                                    Vec::new()
                                 };
-                                let (accounts, active) = if server_closed {
-                                    // The old session is already invalid even if the backup login fails.
-                                    yapfast_discord::token::remove_account(&user_id)?
-                                } else {
-                                    yapfast_discord::token::remove_account_with_replacement(
-                                        &user_id,
-                                        next.as_ref().map(|(id, _)| *id),
-                                    )?
+                            let prepared: anyhow::Result<_> = async {
+                                let next =
+                                    pick_replacement_account(&candidates, checked_discord_account)
+                                        .await;
+                                let (accounts, mut active) =
+                                    yapfast_discord::token::remove_account(&user_id)?;
+                                let next = match next {
+                                    Some((next_id, credentials)) => {
+                                        if active.as_deref() == Some(next_id) {
+                                            Some((next_id, credentials))
+                                        } else if let Err(error) =
+                                            yapfast_discord::token::set_active(next_id)
+                                        {
+                                            tracing::warn!(
+                                                error = format!("{error:#}"),
+                                                "could not activate replacement Discord account"
+                                            );
+                                            None
+                                        } else {
+                                            active = Some(next_id.to_owned());
+                                            Some((next_id, credentials))
+                                        }
+                                    }
+                                    None => None,
                                 };
                                 Ok((accounts, active, next))
                             }
@@ -6031,8 +6141,10 @@ pub async fn run(
                                 }
                             };
                             leave_discord_voice(&mut voice, &linked, &events).await;
+                            if let Some(chat) = discord.as_mut() {
+                                chat.discard_and_drain_saves().await;
+                            }
                             let old_service = discord.take().map(|chat| chat.service());
-                            // The old chat flushes its cache on drop.
                             yapfast_discord::cache::forget_account(&user_id);
                             if let Some(service) = old_service.filter(|_| !server_closed) {
                                 tokio::spawn(async move {
@@ -6047,6 +6159,7 @@ pub async fn run(
                             (discord_tx, discord_rx) = tokio::sync::mpsc::unbounded_channel();
                             discord_gen = generation;
                             migrated_legacy = true;
+                            last_saved_profile = None;
                             match next {
                                 Some((next_id, (token, api))) => {
                                     yapfast_discord::cache::set_account(Some(next_id));
@@ -6094,9 +6207,12 @@ pub async fn run(
                         (discord_tx, discord_rx) = tokio::sync::mpsc::unbounded_channel();
                         sync_play_audio_pid(discord.as_ref(), &play_audio_pid);
                         discord_error = None;
-                        let (accounts, active) = yapfast_discord::token::list_accounts();
+                        let (accounts, _) = yapfast_discord::token::list_accounts();
                         let _ = events.send(Event::DiscordUnlinked);
-                        let _ = events.send(Event::DiscordAccounts { accounts, active });
+                        let _ = events.send(Event::DiscordAccounts {
+                            accounts,
+                            active: None,
+                        });
                     }
                     command => match discord.as_mut() {
                         Some(discord) => {
@@ -6170,6 +6286,30 @@ fn flush_discord_events(
             event: Box::new(event),
         });
     }
+}
+
+#[cfg(feature = "discord")]
+async fn pick_replacement_account<'a, T, E, F, Fut>(
+    candidates: &[&'a str],
+    mut check: F,
+) -> Option<(&'a str, T)>
+where
+    F: FnMut(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    for &id in candidates {
+        match check(id).await {
+            Ok(credentials) => return Some((id, credentials)),
+            Err(error) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "saved replacement Discord account could not be verified; skipping"
+                );
+            }
+        }
+    }
+    None
 }
 
 #[cfg(feature = "discord")]
@@ -6566,5 +6706,73 @@ mod tests {
         );
         assert_eq!(plain_snippet("plain"), "plain");
         assert_eq!(plain_snippet(""), "");
+    }
+
+    #[test]
+    fn decode_thumbnail_file_streams_and_scales_without_full_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.png");
+        std::fs::write(&path, png(800, 400)).unwrap();
+        let thumb = decode_thumbnail_file(&path, 240, 240).expect("thumbnail decoded");
+        assert_eq!((thumb.width, thumb.height), (240, 120));
+        assert!(thumb.animation.is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "discord")]
+    fn decode_picture_temp_reads_from_disk_and_deletes_file_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let anim_path = dir.path().join("search.gif");
+        std::fs::write(&anim_path, gif(8, 3)).unwrap();
+        let picture = decode_picture_temp(anim_path.clone(), 200, 200).expect("animated temp");
+        assert!(matches!(
+            picture.animation.as_ref().map(|a| &a.file),
+            Some(AnimationFile::Temp(_))
+        ));
+        assert!(anim_path.exists());
+        assert_eq!(picture.frames().count(), 3);
+        drop(picture);
+        assert!(
+            !anim_path.exists(),
+            "temporary GIF file must be removed once Picture drops"
+        );
+
+        let static_path = dir.path().join("static.png");
+        std::fs::write(&static_path, png(16, 16)).unwrap();
+        let still = decode_picture_temp(static_path.clone(), 200, 200).expect("static temp");
+        assert!(still.animation.is_none());
+        assert!(
+            !static_path.exists(),
+            "static temp file must be removed immediately after decoding"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "discord")]
+    fn pick_replacement_account_skips_failed_candidates_and_falls_back_to_none() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut tried = Vec::new();
+        let picked = rt.block_on(pick_replacement_account(
+            &["expired-b", "valid-c", "unused-d"],
+            |id| {
+                tried.push(id);
+                async move {
+                    match id {
+                        "valid-c" => Ok("creds-c"),
+                        _ => Err("401 unauthorized"),
+                    }
+                }
+            },
+        ));
+        assert_eq!(picked, Some(("valid-c", "creds-c")));
+        assert_eq!(tried, vec!["expired-b", "valid-c"]);
+
+        let none = rt.block_on(pick_replacement_account(
+            &["expired-b", "offline-c"],
+            |_id| async move { Err::<&str, _>("network unavailable") },
+        ));
+        assert_eq!(none, None);
     }
 }

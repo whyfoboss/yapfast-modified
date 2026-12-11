@@ -135,7 +135,7 @@ impl WGPUSurface {
         let mut gr_context = backend
             .make_context(adapter, device, queue)
             .ok_or_else(|| PlatformError::from("Failed to create Skia context from WGPU"))?;
-        gr_context.set_resource_cache_limit(28 * 1024 * 1024);
+        gr_context.set_resource_cache_limit(48 * 1024 * 1024);
 
         Ok(Self {
             gr_context: gr_context.into(),
@@ -624,17 +624,23 @@ impl crate::Surface for WGPUSurface {
     }
 
     fn free_gpu_resources(&self) {
+        let _ = self.try_free_gpu_resources();
+    }
+
+    fn try_free_gpu_resources(&self) -> bool {
         {
-            let mut gr_context = self.gr_context.borrow_mut();
+            let Ok(mut gr_context) = self.gr_context.try_borrow_mut() else {
+                return false;
+            };
             gr_context.perform_deferred_cleanup(
                 std::time::Duration::ZERO,
                 Some(skia_safe::gpu::PurgeResourceOptions::AllResources),
             );
-            gr_context
-                .purge_unlocked_resources(skia_safe::gpu::PurgeResourceOptions::AllResources);
+            gr_context.purge_unlocked_resources(skia_safe::gpu::PurgeResourceOptions::AllResources);
             gr_context.free_gpu_resources();
         }
         let _ = self.wgpu.device.poll(wgpu::PollType::Poll);
+        true
     }
 }
 
@@ -778,11 +784,14 @@ impl Backend {
         _skia_surface: &mut skia_safe::Surface,
     ) -> Result<(), PlatformError> {
         match self {
-            // Metal and D3D12 have no image layout for Skia to hand back.
+            // Metal has no image layout for Skia to hand back.
             #[cfg(target_vendor = "apple")]
             Self::Metal => Ok(()),
             #[cfg(target_family = "windows")]
-            Self::Dx12 => Ok(()),
+            Self::Dx12 => {
+                dx12::release_dx12_swapchain_surface(_gr_context, _skia_surface);
+                Ok(())
+            }
             #[cfg(skia_wgpu_vulkan)]
             Self::Vulkan { queue_family_index } => vulkan::release_vulkan_surface(
                 _gr_context,
@@ -801,14 +810,11 @@ impl Backend {
         _skia_surface: &mut skia_safe::Surface,
     ) -> Result<(), PlatformError> {
         match self {
-            // Metal has no image layout for Skia to hand back.
+            // Metal and D3D12 have no image layout for Skia to hand back.
             #[cfg(target_vendor = "apple")]
             Self::Metal => Ok(()),
             #[cfg(target_family = "windows")]
-            Self::Dx12 => {
-                dx12::release_dx12_swapchain_surface(_gr_context, _skia_surface);
-                Ok(())
-            }
+            Self::Dx12 => Ok(()),
             #[cfg(skia_wgpu_vulkan)]
             Self::Vulkan { queue_family_index } => vulkan::release_vulkan_surface(
                 _gr_context,

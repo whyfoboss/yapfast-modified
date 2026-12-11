@@ -31,12 +31,34 @@ impl FullscreenState {
     pub(super) fn blocks_placement(&self) -> bool {
         self.active || self.transitioning
     }
+
+    /// Clears fullscreen state when the main window is destroyed on close-to-tray
+    /// so a recreated window does not stay stuck thinking fullscreen is active.
+    pub(super) fn reset(&mut self) {
+        self.transition_due.stop();
+        self.active = false;
+        self.transitioning = false;
+        self.restore_maximized = false;
+        #[cfg(windows)]
+        {
+            self.saved_placement = None;
+            self.saved_monitor_rect = None;
+        }
+    }
 }
 
 /// Enters or leaves OS borderless full-screen for the window, preserving the
 /// pre-fullscreen normal/maximized state and desktop `Placement`.
 pub(super) fn set(adapter: &mut Adapter, window: &YapfastWindow, on: bool) {
-    if adapter.fullscreen.active == on {
+    let actually_fullscreen = window.window().is_fullscreen()
+        || window
+            .window()
+            .with_winit_window(|winit| winit.fullscreen().is_some())
+            .unwrap_or(false);
+    if adapter.fullscreen.active == on && (on || !actually_fullscreen) {
+        if !on {
+            ensure_main_window_not_topmost(window);
+        }
         return;
     }
     adapter.fullscreen.active = on;
@@ -62,10 +84,63 @@ pub(super) fn set(adapter: &mut Adapter, window: &YapfastWindow, on: bool) {
             ad.fullscreen.transitioning = false;
             if !ad.fullscreen.active {
                 window.set_window_maximized(window.window().is_maximized());
+                ensure_main_window_not_topmost(&window);
             }
         },
     );
 }
+
+/// Guarantees that the main `Yapfast` window stays in the normal non-topmost
+/// Z-order band (`WindowLevel::Normal` / no `WS_EX_TOPMOST`).
+///
+/// Fast-paths via a read-only `GetWindowLongPtrW(GWL_EXSTYLE)` check so normal
+/// non-topmost windows incur zero `SetWindowPos` calls or Z-order churn.
+#[cfg(windows)]
+pub(super) fn ensure_main_window_not_topmost(window: &YapfastWindow) {
+    use slint::winit_030::winit::{
+        raw_window_handle::{HasWindowHandle, RawWindowHandle},
+        window::WindowLevel,
+    };
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+        },
+    };
+
+    let _ = window.window().with_winit_window(|winit| {
+        let Ok(handle) = winit.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win32.hwnd.get() as HWND;
+        // SAFETY: `hwnd` is a live top-level Win32 window owned by this UI thread.
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as usize;
+        if ex_style & (WS_EX_TOPMOST as usize) != 0 {
+            tracing::warn!("clearing unexpected WS_EX_TOPMOST on main Yapfast window");
+            winit.set_window_level(WindowLevel::Normal);
+            // SAFETY: `hwnd` is live on this UI thread; demotes out of topmost band
+            // without moving, resizing, activating, or changing owner Z-order.
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub(super) fn ensure_main_window_not_topmost(_window: &YapfastWindow) {}
 
 #[cfg(windows)]
 fn enter(adapter: &mut Adapter, window: &YapfastWindow) {
@@ -133,6 +208,7 @@ fn enter(adapter: &mut Adapter, window: &YapfastWindow) {
     }
 
     if let (Some(hwnd), Some(rc)) = (hwnd, monitor_rect) {
+        ensure_main_window_not_topmost(window);
         // Enforce full `rcMonitor` synchronously with `SWP_FRAMECHANGED` after
         // ensuring `WS_MAXIMIZE` is cleared so `WM_NCCALCSIZE` cannot clamp the
         // client rect to `rcWork` above the taskbar.
@@ -157,8 +233,10 @@ fn enter(adapter: &mut Adapter, window: &YapfastWindow) {
 
 #[cfg(windows)]
 fn leave(adapter: &mut Adapter, window: &YapfastWindow) {
+    use slint::winit_030::winit::window::WindowLevel;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPlacement, SetWindowPos,
+        HWND_NOTOPMOST, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPlacement, SetWindowPos,
     };
 
     let restore_maximized = std::mem::take(&mut adapter.fullscreen.restore_maximized);
@@ -166,13 +244,15 @@ fn leave(adapter: &mut Adapter, window: &YapfastWindow) {
     let saved_monitor_rect = adapter.fullscreen.saved_monitor_rect.take();
     let hwnd = hwnd_of(window);
 
-    let handled = window
-        .window()
-        .with_winit_window(|winit| {
-            winit.set_fullscreen(None);
-        })
-        .is_some();
-    if !handled {
+    let _ = window.window().with_winit_window(|winit| {
+        winit.set_fullscreen(None);
+        winit.set_window_level(WindowLevel::Normal);
+    });
+    // Always sync Slint's own fullscreen state after `winit.set_fullscreen(None)`:
+    // if `SetWindowPlacement` keeps the same client size, `WinitWindowAdapter::resize_event`
+    // does not fire and a later `update_window_properties` can otherwise re-enter borderless
+    // fullscreen (`ITaskbarList2::MarkFullscreenWindow(hwnd, TRUE)`).
+    if window.window().is_fullscreen() {
         window.window().set_fullscreen(false);
     }
 
@@ -227,6 +307,23 @@ fn leave(adapter: &mut Adapter, window: &YapfastWindow) {
         // and `wp` is an initialized `WINDOWPLACEMENT` from `GetWindowPlacement`.
         unsafe {
             SetWindowPlacement(hwnd, &wp);
+        }
+    }
+
+    if let Some(hwnd) = hwnd {
+        // Explicitly demote out of the topmost/fullscreen Z-order band and refresh
+        // the window frame on exit so other apps always come above Yapfast cleanly.
+        // SAFETY: `hwnd` is a live top-level Win32 window owned by this UI thread.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            );
         }
     }
 }

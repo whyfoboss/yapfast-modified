@@ -151,8 +151,7 @@ impl Adapter {
         prompt.permissions = same_rows(&old.permissions, prompt.permissions, |row| {
             (row.heading, row.bit, row.title.clone())
         });
-        prompt.roles_to_add = same_list(&old.roles_to_add, prompt.roles_to_add);
-        prompt.members_found = same_list(&old.members_found, prompt.members_found);
+        prompt.add_candidates = same_list(&old.add_candidates, prompt.add_candidates);
         window.set_channel_settings_prompt(prompt);
     }
 
@@ -282,28 +281,63 @@ impl Adapter {
             let query = adding.query.trim().to_lowercase();
             let free = |id: &str| !listed.iter().any(|known| known.id == id);
             prompt.adding = true;
-            prompt.roles_to_add = ModelRc::new(VecModel::from(
-                roles
-                    .iter()
-                    .filter(|role| free(&role.id))
-                    .filter(|role| query.is_empty() || role.name.to_lowercase().contains(&query))
-                    .map(|role| OverwriteRow {
-                        id: role.id.as_str().into(),
-                        name: role.name.as_str().into(),
-                        member: false,
-                        color: role.color.map_or(role_color(0), role_color),
-                        selected: false,
-                    })
-                    .collect::<Vec<_>>(),
-            ));
-            prompt.members_found = ModelRc::new(VecModel::from(
-                adding
-                    .found
-                    .iter()
-                    .filter(|member| free(&member.id))
-                    .map(|member| member_row(member, false))
-                    .collect::<Vec<_>>(),
-            ));
+            let mut candidates: Vec<OverwriteCandidateRow> = Vec::new();
+            let mut roles_to_add: Vec<OverwriteCandidateRow> = roles
+                .iter()
+                .filter(|role| free(&role.id))
+                .filter(|role| query.is_empty() || role.name.to_lowercase().contains(&query))
+                .map(|role| OverwriteCandidateRow {
+                    kind: 1,
+                    id: role.id.as_str().into(),
+                    name: role.name.as_str().into(),
+                    username: SharedString::default(),
+                    initial: SharedString::default(),
+                    avatar_url: SharedString::default(),
+                    color: role.color.map_or(role_color(0), role_color),
+                })
+                .collect();
+            if !roles_to_add.is_empty() {
+                candidates.push(OverwriteCandidateRow {
+                    kind: 0,
+                    id: SharedString::default(),
+                    name: super::i18n::tr("ROLES", "РОЛИ").into(),
+                    username: SharedString::default(),
+                    initial: SharedString::default(),
+                    avatar_url: SharedString::default(),
+                    color: Default::default(),
+                });
+                candidates.append(&mut roles_to_add);
+            }
+            let mut members_found: Vec<OverwriteCandidateRow> = adding
+                .found
+                .iter()
+                .filter(|member| free(&member.id))
+                .map(|member| {
+                    let row = member_row(member, false);
+                    OverwriteCandidateRow {
+                        kind: 2,
+                        id: row.id,
+                        name: row.name,
+                        username: row.username,
+                        initial: row.initial,
+                        avatar_url: row.avatar_url,
+                        color: Default::default(),
+                    }
+                })
+                .collect();
+            if !members_found.is_empty() {
+                candidates.push(OverwriteCandidateRow {
+                    kind: 0,
+                    id: SharedString::default(),
+                    name: super::i18n::tr("MEMBERS", "УЧАСТНИКИ").into(),
+                    username: SharedString::default(),
+                    initial: SharedString::default(),
+                    avatar_url: SharedString::default(),
+                    color: Default::default(),
+                });
+                candidates.append(&mut members_found);
+            }
+            prompt.add_candidates = ModelRc::new(VecModel::from(candidates));
         }
         let name_of = |id: &str| {
             let overwrite = listed

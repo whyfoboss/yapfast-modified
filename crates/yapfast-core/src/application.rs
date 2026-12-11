@@ -30,6 +30,7 @@ mod compose;
 mod cosmetics;
 mod discord_account;
 mod ephemeral;
+mod export;
 mod forum;
 mod gifs;
 mod gift;
@@ -57,6 +58,7 @@ mod session;
 mod slash;
 mod stickers;
 mod threads;
+mod translate;
 
 pub use arrange::{Landing, MoveSync};
 pub use browse::{BrowseChannels, BrowsedChannel, BrowsedKind};
@@ -896,6 +898,18 @@ pub struct AppState {
     pub pins: Option<Pins>,
     pub search: Option<Search>,
     pub edit_history: Option<chat::EditHistoryData>,
+    /// Per-message inline translation state keyed by message item ID.
+    pub translations: HashMap<String, crate::translate::MessageTranslation>,
+    /// Monotonic counter bumped whenever `translations` changes.
+    pub translations_version: u64,
+    /// Built-in Message Translator plugin toggle (off by default).
+    pub translator_plugin: bool,
+    /// Built-in Chat Export plugin toggle (off by default).
+    pub chat_export_plugin: bool,
+    /// Rooms with optional automatic message translation enabled.
+    pub auto_translate_rooms: HashSet<String>,
+    /// Configured translation target language (`"auto"`, `"en"`, `"ru"`, ...).
+    pub translate_target_lang: String,
     /// The open Discord channel's list of its threads.
     pub threads: Option<ThreadList>,
     /// The Discord forum on screen.
@@ -1006,6 +1020,14 @@ impl AppState {
             .as_ref()
             .and_then(|id| self.staged.get(id))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// All file paths currently staged across every room's composer.
+    pub fn all_staged_paths(&self) -> impl Iterator<Item = &std::path::Path> {
+        self.staged
+            .values()
+            .flatten()
+            .map(|staged| staged.path.as_path())
     }
 
     fn editing(&self) -> bool {
@@ -1253,14 +1275,17 @@ impl AppState {
         let hide_muted = server.is_some_and(|server| server.hide_muted);
         // A channel left off the list still shows while it, or a thread of
         // it, is open or mentions this account, as in Discord's client.
-        let shown: HashSet<&str> = self
-            .rooms
-            .iter()
-            .filter(|room| {
-                room.unlisted && (room.mentions > 0 || self.selected.as_ref() == Some(&room.id))
-            })
-            .map(|room| room.parent.as_deref().unwrap_or(&room.id))
-            .collect();
+        let shown: HashSet<&str> = if channels.is_some() {
+            self.rooms
+                .iter()
+                .filter(|room| {
+                    room.unlisted && (room.mentions > 0 || self.selected.as_ref() == Some(&room.id))
+                })
+                .map(|room| room.parent.as_deref().unwrap_or(&room.id))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         self.rooms
             .iter()
             .map(Arc::as_ref)
@@ -1898,6 +1923,15 @@ pub enum Relation {
     Stranger,
 }
 
+/// Metadata captured when opening a Save dialog so closing the image viewer or
+/// switching rooms before confirming the path still saves the intended file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveFallback {
+    pub room: String,
+    pub url: Option<String>,
+    pub standalone: bool,
+}
+
 pub enum Action {
     #[cfg(feature = "discord")]
     AccountSettings(account_settings::AccountSettingsAction),
@@ -2091,6 +2125,30 @@ pub enum Action {
     HideAllDeletedMessages,
     /// Toggle message logger.
     SetMessageLogger(bool),
+    /// Enable or disable the built-in Message Translator plugin.
+    SetTranslatorPlugin(bool),
+    /// Enable or disable the built-in Chat Export plugin.
+    SetChatExportPlugin(bool),
+    /// Translate a message inline (by item ID) into the configured target language.
+    TranslateMessage(String),
+    /// Hide a message's inline translation (retaining cached text).
+    HideTranslation(String),
+    /// Set the target language code for message translation (`"auto"`, `"en"`, `"ru"`, ...).
+    SetTranslateTargetLang(String),
+    /// Hydrate persisted auto-translate rooms from `layout.json`.
+    SetAutoTranslateRooms(HashSet<String>),
+    /// Toggle automatic message translation for a channel or DM.
+    ToggleAutoTranslateRoom(String),
+    /// Delivery of an asynchronous message translation request.
+    TranslationReady {
+        request_id: u64,
+        room: String,
+        item: String,
+        target_lang: String,
+        result: Result<(String, Option<String>), String>,
+    },
+    /// Export loaded chat history for a channel or DM to HTML or Markdown.
+    ExportChat(String),
     /// Open the quick switcher, or close it if it's open.
     ToggleSwitcher,
     /// Search the places it goes to.
@@ -2113,6 +2171,7 @@ pub enum Action {
         item: String,
         index: usize,
         path: PathBuf,
+        fallback: Option<SaveFallback>,
     },
     /// Copy the picture of the attachment at `index` of an item.
     CopyAttachment {
@@ -2880,6 +2939,16 @@ pub enum Effect {
     /// Film for a preview call with the camera with this id, or the first,
     /// into this feed; or stop filming.
     PreviewCamera(Option<(Option<String>, crate::picture::Feed)>),
+    /// Run a background HTTP translation request and report via `Action::TranslationReady`.
+    TranslateMessage {
+        request_id: u64,
+        room: String,
+        item: String,
+        text: String,
+        target_lang: String,
+    },
+    /// Prompt for a local `.html` / `.md` save path and write exported chat history.
+    ExportChat(crate::export::ChatExportData),
 }
 
 /// A timeline as the app state holds it, sharing its messages.
@@ -3000,6 +3069,11 @@ pub struct Application {
     /// The composer text of the message being sent, which `Event::SendResult` clears
     /// once sent; the backend has it with its mentions in the network's form.
     sent_draft: Option<String>,
+    /// Quick-sent GIF (`(room, url)`) so `SendRefused` does not stuff a raw GIF
+    /// URL into the channel's text draft and `SendResult` leaves `sent_draft` intact.
+    quick_sent_gif: Option<(String, String)>,
+    /// FIFO eviction order for `state.server_previews`.
+    server_preview_order: std::collections::VecDeque<String>,
     /// The files sent with it, which leave the composer once sent.
     sent_files: Vec<PathBuf>,
     /// Tracks whether the Fake Deafen plugin was explicitly disabled so stale in-flight
@@ -3033,6 +3107,13 @@ pub struct Application {
     shown: Vec<Shown>,
     /// Last member-list viewport chunk range sent for the open channel.
     last_member_range: Option<(String, usize, usize)>,
+    translate_cache: crate::translate::TranslateCache,
+    translate_request: u64,
+    translate_in_flight: HashMap<u64, translate::PendingTranslation>,
+    translate_order: std::collections::VecDeque<String>,
+    auto_translated_items: HashSet<String>,
+    export_request: u64,
+    pending_export: Option<export::PendingExport>,
 }
 
 /// A message to someone, held until their DM is open and ready to send.
@@ -3129,9 +3210,10 @@ fn pictures_on_screen<'a>(
                 .map(|plate| &*plate.picture),
         )
         .chain(
-            state
-                .scoped_rooms()
-                .filter(move |_| list_avatars)
+            list_avatars
+                .then(|| state.scoped_rooms())
+                .into_iter()
+                .flatten()
                 .flat_map(move |room| {
                     [
                         room.avatar.as_deref(),
@@ -3372,12 +3454,36 @@ fn pictures_on_screen<'a>(
                         }))
                 }),
         )
-        .chain(
+        .chain({
+            let active_server = match &state.navigation {
+                Navigation::DirectMessages => None,
+                Navigation::Server(id) => state.servers.iter().find(|server| &server.id == id),
+            };
+            let hide_muted = active_server.is_some_and(|server| server.hide_muted);
             state
-                .scoped_rooms()
+                .rooms
+                .iter()
+                .map(Arc::as_ref)
+                .filter(move |room| {
+                    if room.people.is_empty() {
+                        return false;
+                    }
+                    match &state.navigation {
+                        Navigation::DirectMessages => room.direct,
+                        Navigation::Server(_) => {
+                            !room.direct
+                                && active_server
+                                    .is_some_and(|server| server.channels.contains(&room.id))
+                                && !(hide_muted && state.hidden_muted(room))
+                                && !(room.unlisted
+                                    && room.mentions == 0
+                                    && state.selected.as_ref() != Some(&room.id))
+                        }
+                    }
+                })
                 .flat_map(|room| &room.people)
-                .filter_map(|person| person.avatar.as_deref()),
-        )
+                .filter_map(|person| person.avatar.as_deref())
+        })
         .chain(
             state
                 .voice
@@ -3844,7 +3950,9 @@ impl Application {
             self.requested_pictures.remove(&url);
             return;
         }
-        if url.ends_with(chat::EFFECT_PICTURE) || profile_art {
+        if (url.ends_with(chat::EFFECT_PICTURE) || profile_art)
+            && !self.effect_pictures.iter().any(|known| known == &url)
+        {
             self.effect_pictures.push(url.clone());
         }
         let bytes = picture.rgba.len();
@@ -4270,6 +4378,36 @@ impl Application {
                     DiscordCommand::SetMessageLogger(enabled),
                 ))]
             }
+            Action::SetTranslatorPlugin(enabled) => {
+                self.set_translator_plugin(enabled);
+                vec![]
+            }
+            Action::SetChatExportPlugin(enabled) => self.set_chat_export_plugin(enabled),
+            Action::TranslateMessage(item) => self.translate_message(item, None, None, false),
+            Action::HideTranslation(item) => {
+                self.hide_translation(&item);
+                vec![]
+            }
+            Action::SetTranslateTargetLang(code) => {
+                self.set_translate_target_lang(code);
+                vec![]
+            }
+            Action::SetAutoTranslateRooms(rooms) => {
+                self.set_auto_translate_rooms(rooms);
+                vec![]
+            }
+            Action::ToggleAutoTranslateRoom(room) => self.toggle_auto_translate_room(room),
+            Action::TranslationReady {
+                request_id,
+                room,
+                item,
+                target_lang,
+                result,
+            } => {
+                self.translation_ready(request_id, room, item, target_lang, result);
+                vec![]
+            }
+            Action::ExportChat(room) => self.export_chat(room),
             Action::ToggleSwitcher => self.toggle_switcher(),
             Action::SearchSwitcher(query) => {
                 if let Some(switcher) = &mut self.state.switcher {
@@ -4320,7 +4458,12 @@ impl Application {
             }
             Action::Unstage(index) => self.unstage(index),
             Action::ToggleSpoiler(index) => self.toggle_spoiler(index),
-            Action::SaveAttachment { item, index, path } => self.save_attachment(item, index, path),
+            Action::SaveAttachment {
+                item,
+                index,
+                path,
+                fallback,
+            } => self.save_attachment(item, index, path, fallback),
             Action::CopyAttachment { item, index } => self.copy_attachment(item, index),
             Action::ViewImage { item, index } => self.view_image(None, item, index),
             Action::ViewImageInRoom { room, item, index } => {
@@ -5192,7 +5335,8 @@ impl Application {
             #[cfg(feature = "discord")]
             Event::DiscordAccounts { accounts, active } => {
                 self.state.discord_accounts = accounts;
-                if let Some(active) = active
+                if self.state.discord_linked
+                    && let Some(active) = active
                     && self.state.discord_user.is_none()
                 {
                     self.state.discord_user = Some(active);
@@ -5361,7 +5505,9 @@ impl Application {
                     .as_ref()
                     .is_some_and(|aside| aside.room == room) =>
             {
-                return self.aside_timeline(messages);
+                let mut effects = self.aside_timeline(messages);
+                effects.extend(self.auto_translate_timeline(&room));
+                return effects;
             }
             Event::Timeline { room, messages } => {
                 // A window on its way replaces what showed before.
@@ -5379,6 +5525,7 @@ impl Application {
                     let mut effects = self.place_unread();
                     effects.extend(self.seek());
                     effects.extend(self.read_latest());
+                    effects.extend(self.auto_translate_timeline(&room));
                     return effects;
                 }
             }
@@ -5656,13 +5803,13 @@ impl Application {
                 upload,
                 result,
                 emojis,
-            } => self.emojis_changed(server, upload, result, emojis),
+            } => return self.emojis_changed(server, upload, result, emojis),
             Event::StickersChanged {
                 server,
                 form,
                 result,
                 stickers,
-            } => self.stickers_changed(server, form, result, stickers),
+            } => return self.stickers_changed(server, form, result, stickers),
             Event::ServerStickers { server, stickers } => self.server_stickers(server, stickers),
             Event::ServerBan {
                 server,
@@ -5845,8 +5992,23 @@ impl Application {
                 if self.state.sending.as_ref() == Some(&room) {
                     self.state.sending = None;
                 }
-                let sent = self.sent_draft.take().unwrap_or(body);
-                let files = std::mem::take(&mut self.sent_files);
+                let is_quick_gif = self
+                    .quick_sent_gif
+                    .as_ref()
+                    .is_some_and(|(r, u)| r == &room && u == &body);
+                if is_quick_gif {
+                    self.quick_sent_gif = None;
+                }
+                let sent = if is_quick_gif {
+                    body
+                } else {
+                    self.sent_draft.take().unwrap_or(body)
+                };
+                let files = if is_quick_gif {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut self.sent_files)
+                };
                 match result {
                     Ok(()) => {
                         if self.state.drafts.get(&room) == Some(&sent) {
@@ -5873,7 +6035,17 @@ impl Application {
                 if self.state.sending.as_ref() == Some(&room) {
                     self.state.sending = None;
                 }
-                if self.state.drafts.get(&room).is_none_or(String::is_empty) && !body.is_empty() {
+                let is_quick_gif = self
+                    .quick_sent_gif
+                    .as_ref()
+                    .is_some_and(|(r, u)| r == &room && u == &body);
+                if is_quick_gif {
+                    self.quick_sent_gif = None;
+                }
+                if !is_quick_gif
+                    && self.state.drafts.get(&room).is_none_or(String::is_empty)
+                    && !body.is_empty()
+                {
                     self.state.drafts.insert(room.clone(), body);
                 }
                 if self.state.staged.get(&room).is_none_or(Vec::is_empty) && !files.is_empty() {
@@ -5921,25 +6093,17 @@ impl Application {
                     self.state.drafts.insert(room, body);
                 }
             }
-            Event::Saved { room, name, result } => {
-                if self.state.selected.as_ref() == Some(&room)
-                    || self
-                        .state
-                        .viewer
-                        .as_ref()
-                        .is_some_and(|viewer| viewer.room == room)
-                {
-                    self.state.notice = Some(match result {
-                        Ok(()) => {
-                            if crate::clock::language() == crate::clock::Language::Russian {
-                                format!("Файл {name} сохранён.")
-                            } else {
-                                format!("Saved {name}.")
-                            }
+            Event::Saved { name, result, .. } => {
+                self.state.notice = Some(match result {
+                    Ok(()) => {
+                        if crate::clock::language() == crate::clock::Language::Russian {
+                            format!("Файл {name} сохранён.")
+                        } else {
+                            format!("Saved {name}.")
                         }
-                        Err(error) => error.into(),
-                    });
-                }
+                    }
+                    Err(error) => error.into(),
+                });
             }
             // Asked for just now, from the conversation or the thread beside it.
             Event::Copied(picture) => match picture {
@@ -5976,6 +6140,22 @@ impl Application {
                     }
                     self.state.edit_history = history;
                 }
+            }
+            Event::ExportProgress {
+                room,
+                request,
+                fetched,
+            } => {
+                self.export_progress_came(room, request, fetched);
+            }
+            Event::ExportHistoryReady {
+                room,
+                request,
+                messages,
+                truncated,
+                error,
+            } => {
+                return self.export_history_ready(room, request, messages, truncated, error);
             }
             Event::ReportMessageMenu { request, result } => {
                 self.on_report_menu_event(request, result);

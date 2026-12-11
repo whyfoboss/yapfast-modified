@@ -1,6 +1,6 @@
 import { ComboBox } from "std-widgets.slint";
 import { Theme, Middle, Label, I18n } from "theme.slint";
-import { ActionButton, Avatar, IconButton, TextField, TipIcon } from "controls.slint";
+import { ActionButton, Avatar, IconButton, TextField, TipIcon, Motion } from "controls.slint";
 import { SettingsTitle, SettingsHeading, SettingsSwitch } from "settings.slint";
 import { ListView } from "scrollview.slint";
 
@@ -284,7 +284,7 @@ export component InvitesSection inherits VerticalLayout {
     // The countdowns tick each second from the prompt's time.
     property <int> ticks;
     changed page => { root.ticks = 0; }
-    Timer { interval: 1s; running: root.page.rows.length > 0; triggered => { root.ticks += 1; } }
+    Timer { interval: 1s; running: root.page.rows.length > 0 && !Motion.surface-paused; triggered => { root.ticks += 1; } }
     spacing: 16px;
     SettingsTitle { text: I18n.t("Invites", "Приглашения"); }
     Label { text: I18n.t("Create an invite link anyone can use to join, or invite friends directly.", "Создайте ссылку-приглашение на сервер."); }

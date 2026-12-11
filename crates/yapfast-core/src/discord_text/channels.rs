@@ -19,6 +19,9 @@ pub(super) type SharedPreviews = Arc<Mutex<PreviewCache>>;
 pub(super) const FOUND_SEARCH_CAP: usize =
     (crate::application::SEARCH_PAGE_CACHE_CAP + 1) * crate::application::SEARCH_PAGE as usize;
 
+/// Bounded number of channels whose pin attachment metadata stays cached.
+pub(super) const FOUND_PINS_ROOMS_CAP: usize = 8;
+
 /// Attachment metadata retained for currently displayed search results and pins
 /// so opening thumbnails or saving files works even from unopened channels.
 #[derive(Default)]
@@ -26,10 +29,35 @@ pub(super) struct FoundAttachments {
     pub(super) search_generation: u64,
     pub(super) search_order: VecDeque<(String, String)>,
     pub(super) search: HashMap<(String, String), Vec<yapfast_discord::message::Attachment>>,
+    pub(super) pin_rooms: VecDeque<String>,
     pub(super) pins: HashMap<(String, String), Vec<yapfast_discord::message::Attachment>>,
 }
 
 impl FoundAttachments {
+    pub(super) fn replace_pins(
+        &mut self,
+        room: String,
+        entries: Vec<(String, Vec<yapfast_discord::message::Attachment>)>,
+    ) {
+        self.pins.retain(|(r, _), _| r != &room);
+        if let Some(pos) = self.pin_rooms.iter().position(|r| r == &room) {
+            self.pin_rooms.remove(pos);
+        }
+        if !entries.is_empty() {
+            for (item, atts) in entries {
+                self.pins.insert((room.clone(), item), atts);
+            }
+            self.pin_rooms.push_back(room);
+            while self.pin_rooms.len() > FOUND_PINS_ROOMS_CAP {
+                if let Some(evicted) = self.pin_rooms.pop_front() {
+                    self.pins.retain(|(r, _), _| r != &evicted);
+                }
+            }
+        }
+        if self.pins.capacity() > self.pins.len().saturating_mul(2) + 32 {
+            self.pins.shrink_to_fit();
+        }
+    }
     pub(super) fn begin_generation(&mut self, generation: u64) {
         if generation > self.search_generation {
             self.search_generation = generation;
@@ -144,6 +172,30 @@ impl PreviewCache {
 
 pub(super) type TypingEntry = (String, Option<u32>, Instant);
 
+/// RAII guard aborting any active background chat export task on drop without
+/// making [`Channels`] itself implement `Drop` (preserving struct-update syntax).
+#[derive(Default)]
+pub(super) struct ExportTask(Option<tokio::task::AbortHandle>);
+
+impl ExportTask {
+    pub(super) fn cancel(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+
+    pub(super) fn replace(&mut self, handle: tokio::task::AbortHandle) {
+        self.cancel();
+        self.0 = Some(handle);
+    }
+}
+
+impl Drop for ExportTask {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 /// The open channel and those open lately, kept so going back to one shows
 /// it at once. Closed channels follow live events too, and the latest page
 /// loads again when one opens, for what they missed.
@@ -163,12 +215,21 @@ pub struct Channels {
     /// Counts member searches, so one typed over before it went is dropped.
     pub(super) searches: Arc<std::sync::atomic::AtomicU64>,
     pub logger: super::logger::MessageLogger,
+    /// In-flight blocking cache saves spawned for this account's channels.
+    pub(super) pending_saves: tokio::task::JoinSet<()>,
+    /// Abort handle for any active background full-history export pagination task.
+    pub(super) export_task: ExportTask,
 }
 
 /// How long a member search waits for more typing before it goes to Discord.
 pub(super) const SEARCH_PAUSE: Duration = Duration::from_millis(300);
 
 impl Channels {
+    /// Aborts any in-flight background full-history export task.
+    pub(super) fn cancel_export(&mut self) {
+        self.export_task.cancel();
+    }
+
     /// Forgets who stopped typing in `room`, and says who still is.
     pub(super) fn typing_changed(&mut self, room: &str, events: &UnboundedSender<Event>) {
         let now = Instant::now();
@@ -214,7 +275,8 @@ impl Channels {
             self.recent.push(channel);
             if self.recent.len() > KEPT_CHANNELS {
                 let mut gone = self.recent.remove(0);
-                save(gone.take_changes());
+                let changes = gone.take_changes();
+                self.spawn_save(changes);
                 if self.recent.capacity() > KEPT_CHANNELS * 2 + 4 {
                     self.recent.shrink_to_fit();
                 }
@@ -249,14 +311,46 @@ impl Channels {
 
     /// Puts the newest messages of the channels that changed on disk.
     pub(super) fn save(&mut self) {
+        let mut pending = Vec::new();
         for channel in self
             .open
             .iter_mut()
             .chain(&mut self.aside)
             .chain(&mut self.recent)
         {
-            save(channel.take_changes());
+            if let Some(changes) = channel.take_changes() {
+                pending.push(changes);
+            }
         }
+        for changes in pending {
+            self.spawn_save(Some(changes));
+        }
+    }
+
+    fn spawn_save(&mut self, saved: Option<(String, Vec<Message>)>) {
+        while self.pending_saves.try_join_next().is_some() {}
+        if let Some((channel, messages)) = saved
+            && let Some(target) = yapfast_discord::cache::message_save_target(&channel)
+        {
+            self.pending_saves.spawn_blocking(move || {
+                yapfast_discord::cache::save_messages_to(&target, messages)
+            });
+        }
+    }
+
+    /// Drops unsaved dirty changes and waits for any already-running cache
+    /// write to finish before the account's cache directory is removed.
+    pub(super) async fn discard_pending_saves(&mut self) {
+        for channel in self
+            .open
+            .iter_mut()
+            .chain(&mut self.aside)
+            .chain(&mut self.recent)
+        {
+            let _ = channel.take_changes();
+        }
+        self.pending_saves.abort_all();
+        while self.pending_saves.join_next().await.is_some() {}
     }
 
     pub(super) fn reopen(&mut self, room: &str) -> Option<OpenChannel> {
@@ -332,15 +426,6 @@ impl Channels {
     }
 }
 
-/// Writes a channel's messages to disk, off the async threads.
-pub(super) fn save(saved: Option<(String, Vec<Message>)>) {
-    if let Some((channel, messages)) = saved {
-        tokio::task::spawn_blocking(move || {
-            yapfast_discord::cache::save_messages(&channel, messages)
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +467,37 @@ mod tests {
         cache.insert("oversized".into(), picture(PREVIEW_CACHE_BYTES + 1));
         assert!(cache.get("oversized").is_none());
         assert_eq!(cache.bytes, PREVIEW_CACHE_BYTES / 2 + 64);
+    }
+
+    #[test]
+    fn found_attachments_pins_evicts_oldest_rooms_past_cap() {
+        let mut found = FoundAttachments::default();
+        for i in 0..(FOUND_PINS_ROOMS_CAP + 4) {
+            let room = format!("discord:1:{i}");
+            found.replace_pins(room, vec![(format!("d:{i}"), vec![])]);
+        }
+        assert_eq!(found.pin_rooms.len(), FOUND_PINS_ROOMS_CAP);
+        assert_eq!(found.pins.len(), FOUND_PINS_ROOMS_CAP);
+        assert!(
+            !found
+                .pins
+                .contains_key(&("discord:1:0".into(), "d:0".into()))
+        );
+        assert!(
+            !found
+                .pins
+                .contains_key(&("discord:1:3".into(), "d:3".into()))
+        );
+        assert!(
+            found
+                .pins
+                .contains_key(&("discord:1:4".into(), "d:4".into()))
+        );
+        let last = FOUND_PINS_ROOMS_CAP + 3;
+        assert!(
+            found
+                .pins
+                .contains_key(&(format!("discord:1:{last}"), format!("d:{last}")))
+        );
     }
 }

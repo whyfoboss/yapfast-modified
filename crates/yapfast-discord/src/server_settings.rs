@@ -451,7 +451,7 @@ pub struct Roles {
 pub fn parse_roles_page(guild: &Value, counts: &Value) -> Roles {
     let settings = parse_guild(guild);
     Roles {
-        roles: parse_roles(&guild["roles"]),
+        roles: parse_roles_for_guild(&guild["roles"], guild["id"].as_str()),
         counts: counts
             .as_object()
             .into_iter()
@@ -465,13 +465,24 @@ pub fn parse_roles_page(guild: &Value, counts: &Value) -> Roles {
 
 /// A server's roles, highest first, @everyone last, as Roles lists them.
 pub fn parse_roles(roles: &Value) -> Vec<Role> {
+    parse_roles_for_guild(roles, None)
+}
+
+fn parse_roles_for_guild(roles: &Value, guild_id: Option<&str>) -> Vec<Role> {
     let mut roles: Vec<Role> = roles
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(parse_role)
         .collect();
-    roles.sort_by(|a, b| b.position.cmp(&a.position).then(a.id.cmp(&b.id)));
+    roles.sort_by(|a, b| {
+        let a_everyone = guild_id.is_some_and(|gid| a.id == gid);
+        let b_everyone = guild_id.is_some_and(|gid| b.id == gid);
+        a_everyone
+            .cmp(&b_everyone)
+            .then_with(|| b.position.cmp(&a.position))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     roles
 }
 
@@ -550,5 +561,22 @@ mod tests {
         assert!(settings.progress_bar && settings.has("BANNER"));
         let update = parse_guild(&json!({"id": "1", "premium_tier": 1, "afk_timeout": 60}));
         assert_eq!((update.premium_tier, update.afk_timeout), (1, 60));
+    }
+
+    #[test]
+    fn parse_roles_page_places_everyone_last_even_with_higher_id_at_position_zero() {
+        let page = parse_roles_page(
+            &json!({
+                "id": "100",
+                "roles": [
+                    {"id": "100", "name": "@everyone", "permissions": "0", "position": 0, "color": 0},
+                    {"id": "200", "name": "new-role", "permissions": "0", "position": 0, "color": 0},
+                    {"id": "150", "name": "mods", "permissions": "0", "position": 1, "color": 0}
+                ]
+            }),
+            &json!({}),
+        );
+        let ids: Vec<&str> = page.roles.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["150", "200", "100"]);
     }
 }

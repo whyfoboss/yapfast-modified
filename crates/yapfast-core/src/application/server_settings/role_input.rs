@@ -78,11 +78,43 @@ impl Application {
         }
     }
 
+    /// Zero-allocation hierarchy check (`owner`, `top`) used for role lock checks
+    /// without computing full per-role `without` permission deltas.
+    fn role_hierarchy(&self, server: &str) -> (bool, i64) {
+        #[cfg(feature = "discord")]
+        if let Some((known, _, me)) = self.discord_place(server) {
+            return (
+                known.owner_id.as_deref() == Some(me),
+                known.top_position(&known.marks.roles),
+            );
+        }
+        let _ = server;
+        (false, i64::MIN)
+    }
+
     pub(crate) fn role_input(&mut self, input: RoleInput) -> Vec<Effect> {
         let Some(settings) = self.state.server_settings.as_ref() else {
             return vec![];
         };
-        let rules = self.role_rules(&settings.server);
+        let needs_full_rules = matches!(
+            input,
+            RoleInput::Permission(_) | RoleInput::ClearPermissions | RoleInput::Emoji(_)
+        );
+        let rules = needs_full_rules.then(|| self.role_rules(&settings.server));
+        let hierarchy = (!needs_full_rules
+            && matches!(
+                input,
+                RoleInput::Name(_)
+                    | RoleInput::Color(_)
+                    | RoleInput::Hoist
+                    | RoleInput::Mentionable
+                    | RoleInput::Move { .. }
+                    | RoleInput::Duplicate(_)
+                    | RoleInput::Delete(_)
+                    | RoleInput::RemoveMember(_)
+                    | RoleInput::AddMembers
+            ))
+        .then(|| self.role_hierarchy(&settings.server));
         let Some(settings) = self.state.server_settings.as_mut() else {
             return vec![];
         };
@@ -102,8 +134,15 @@ impl Application {
         };
         // A role this account may change, as the page has it.
         let unlocked = |page: &RolesPage, id: &str| {
-            page.role(id)
-                .is_some_and(|role| rules.lock(id, role.position).is_none())
+            page.role(id).is_some_and(|role| {
+                if let Some(rules) = rules.as_ref() {
+                    rules.lock(id, role.position).is_none()
+                } else if let Some((owner, top)) = hierarchy {
+                    owner || top > role.position
+                } else {
+                    false
+                }
+            })
         };
         // Neither managed nor @everyone: one people hold by hand.
         let assignable = |page: &RolesPage, id: &str| {
@@ -186,16 +225,21 @@ impl Application {
                     RoleInput::Mentionable if !everyone => draft.mentionable = !draft.mentionable,
                     RoleInput::Permission(bit) => {
                         let on = draft.permissions & bit != 0;
-                        if rules.permission_lock(&id, bit, on).is_none() {
+                        if rules
+                            .as_ref()
+                            .is_some_and(|rules| rules.permission_lock(&id, bit, on).is_none())
+                        {
                             draft.permissions ^= bit;
                         }
                     }
                     RoleInput::ClearPermissions => {
                         let all = draft.permissions;
-                        let held = (0..64)
-                            .map(|bit| 1u64 << bit)
-                            .filter(|bit| all & bit != 0)
-                            .all(|bit| rules.permission_lock(&id, bit, true).is_none());
+                        let held = rules.as_ref().is_some_and(|rules| {
+                            (0..64)
+                                .map(|bit| 1u64 << bit)
+                                .filter(|bit| all & bit != 0)
+                                .all(|bit| rules.permission_lock(&id, bit, true).is_none())
+                        });
                         if held {
                             draft.permissions = 0;
                         }
@@ -207,7 +251,12 @@ impl Application {
                 let emoji = text.trim();
                 // Only an emoji: ASCII alone is no emoji, though a keycap
                 // has a digit in it.
-                if saving || !page.icon_editable(&rules) || emoji.is_ascii() {
+                if saving
+                    || !rules
+                        .as_ref()
+                        .is_some_and(|rules| page.icon_editable(rules))
+                    || emoji.is_ascii()
+                {
                     return vec![];
                 }
                 let picture = page.open_role().is_some_and(|role| role.icon.is_some());

@@ -536,7 +536,8 @@ impl Application {
             // A command's whole name and a space picks it, as in Discord's
             // client, the rest going to its first option; a name a
             // subcommand's starts keeps the picker; anything else is text.
-            if let Some((picked, rest)) = self.named_command(room, query) {
+            let commands = self.slash_commands(room, "");
+            if let Some((picked, rest)) = Self::named_command(&commands, query) {
                 let mut effects = self.write_command(room.to_owned(), picked);
                 let takes_text = self
                     .state
@@ -548,8 +549,7 @@ impl Application {
                 return Some(effects);
             }
             let lower = query.to_lowercase();
-            if !self
-                .slash_commands(room, "")
+            if !commands
                 .iter()
                 .any(|command| command.name.to_lowercase().starts_with(&lower))
             {
@@ -564,10 +564,9 @@ impl Application {
     /// The command whose whole name `query` starts with, followed by a
     /// space, and what follows the space. The longest name wins, so
     /// `config set` over `config`.
-    fn named_command(&self, room: &str, query: &str) -> Option<(SlashCommand, String)> {
-        let picked = self
-            .slash_commands(room, "")
-            .into_iter()
+    fn named_command(commands: &[SlashCommand], query: &str) -> Option<(SlashCommand, String)> {
+        let picked = commands
+            .iter()
             .filter(|command| {
                 let len = command.name.len();
                 query
@@ -575,7 +574,8 @@ impl Application {
                     .is_some_and(|head| head.to_lowercase() == command.name.to_lowercase())
                     && query[len..].starts_with(char::is_whitespace)
             })
-            .max_by_key(|command| command.name.len())?;
+            .max_by_key(|command| command.name.len())?
+            .clone();
         let rest = query[picked.name.len()..].trim_start().to_owned();
         Some((picked, rest))
     }
@@ -737,9 +737,19 @@ impl Application {
             return vec![];
         };
         let text = option.text.clone();
+        let autocomplete = option.spec.get("autocomplete") == Some(&Value::Bool(true));
         command.focused = index;
         command.autocomplete = None;
-        command.suggested.clear();
+        command.suggested = if autocomplete {
+            command
+                .answered
+                .iter()
+                .find(|(opt, typed, _)| *opt == index && *typed == text)
+                .map(|(.., answer)| answer.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         command.choices_dismissed = false;
         let room = command.room.clone();
         self.state.drafts.insert(room, text);
@@ -1179,5 +1189,70 @@ mod tests {
             ]}])
         );
         assert_eq!(nest(&[], vec![]), json!([]));
+    }
+
+    #[test]
+    fn focus_option_restores_cached_autocomplete_suggestions() {
+        let mut app = Application::default();
+        let choice = Suggestion {
+            name: "Rust".into(),
+            detail: String::new(),
+            picture: None,
+            value: json!("rust"),
+        };
+        app.state.slash.command = Some(CommandDraft {
+            room: "discord:10:1".into(),
+            application: "1".into(),
+            app_name: "Bot".into(),
+            app_icon: None,
+            command: Arc::new(json!({"id": "2", "name": "search"})),
+            name: "search".into(),
+            path: vec![],
+            options: vec![
+                OptionDraft {
+                    name: "lang".into(),
+                    description: String::new(),
+                    kind: 3,
+                    required: true,
+                    text: "ru".into(),
+                    chosen: None,
+                    file: None,
+                    channels: None,
+                    spec: json!({"autocomplete": true}),
+                },
+                OptionDraft {
+                    name: "query".into(),
+                    description: String::new(),
+                    kind: 3,
+                    required: false,
+                    text: "async".into(),
+                    chosen: None,
+                    file: None,
+                    channels: None,
+                    spec: json!({}),
+                },
+            ],
+            focused: 0,
+            tried: false,
+            autocomplete: None,
+            answered: vec![(0, "ru".into(), vec![choice.clone()])],
+            suggested: vec![choice.clone()],
+            choices_dismissed: false,
+        });
+        app.focus_option(1);
+        assert!(
+            app.state
+                .slash
+                .command
+                .as_ref()
+                .unwrap()
+                .suggested
+                .is_empty()
+        );
+        app.focus_option(0);
+        assert_eq!(
+            app.state.slash.command.as_ref().unwrap().suggested,
+            vec![choice]
+        );
     }
 }

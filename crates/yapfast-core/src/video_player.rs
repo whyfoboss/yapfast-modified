@@ -28,7 +28,7 @@ use anyhow::{Context, Result};
 use crate::{
     audio_io::Output,
     frames::Writer,
-    stream_worker::{Control, Report},
+    stream_worker::{Control, PLAY_HEIGHT, PLAY_WIDTH, Report},
     video::{Next, Source, Video, fit},
 };
 
@@ -183,7 +183,7 @@ impl Read for Download {
             if state.failed {
                 return Err(std::io::Error::other("the download failed"));
             }
-            if self.interrupt.load(Ordering::Relaxed) {
+            if self.interrupt.load(Ordering::Acquire) {
                 return Err(std::io::ErrorKind::Interrupted.into());
             }
             state.needed = Some(self.at);
@@ -286,16 +286,22 @@ struct State {
     /// Bumped by each move, so what was queued before it goes.
     generation: u64,
     pictures: VecDeque<Picture>,
+    /// Bounded pool of recycled RGBA frame buffers to avoid multi-megabyte
+    /// heap allocation/zeroing on every decoded frame.
+    free_rgba: Vec<Vec<u8>>,
     sound: VecDeque<Sound>,
     /// Frames of sound queued.
     sound_frames: usize,
+    /// Set if audio output fails mid-playback on a video with sound so decoding
+    /// continues silently instead of stalling on an undrained audio queue.
+    sound_stopped: bool,
     /// The decoder reached the end of the file.
     ended: bool,
     /// A move the decoder hasn't made yet.
     seek: Option<u64>,
     /// After a move, the next picture shows even while paused.
     show_next: bool,
-    /// The largest pictures are drawn.
+    /// The largest pictures are drawn (clamped to `PLAY_WIDTH x PLAY_HEIGHT`).
     size: (u32, u32),
     /// When the picture showing shows in the file.
     shown: Option<u64>,
@@ -305,6 +311,16 @@ struct State {
     stop: bool,
     opened: Option<Opened>,
     failed: Option<String>,
+}
+
+fn clamp_play_size(size: (u32, u32)) -> (u32, u32) {
+    (size.0.min(PLAY_WIDTH), size.1.min(PLAY_HEIGHT))
+}
+
+fn recycle_rgba(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>) {
+    if !buf.is_empty() && pool.len() < QUEUED_PICTURES {
+        pool.push(buf);
+    }
 }
 
 struct Shared {
@@ -319,12 +335,14 @@ impl Shared {
             state: Mutex::new(State {
                 generation: 0,
                 pictures: VecDeque::new(),
+                free_rgba: Vec::with_capacity(QUEUED_PICTURES),
                 sound: VecDeque::new(),
                 sound_frames: 0,
+                sound_stopped: false,
                 ended: false,
                 seek: None,
                 show_next: true,
-                size,
+                size: clamp_play_size(size),
                 shown: None,
                 playing: true,
                 clock: Clock {
@@ -423,8 +441,11 @@ pub fn play(
         None => None,
     };
     let result = show(&shared, &mut writer, &controls, &progress, stop, report);
-    shared.lock().stop = true;
-    shared.interrupt.store(true, Ordering::Relaxed);
+    {
+        let mut state = shared.lock();
+        state.stop = true;
+        shared.interrupt.store(true, Ordering::Release);
+    }
     shared.changed.notify_all();
     let _ = decoder.join();
     if let Some(speaker) = speaker {
@@ -517,6 +538,7 @@ fn show(
                     pixels.copy_from_slice(&picture.rgba);
                 });
             }
+            recycle_rgba(&mut state.free_rgba, picture.rgba);
         }
         if shown {
             shared.changed.notify_all();
@@ -557,8 +579,10 @@ fn take(shared: &Shared, progress: &Progress, control: Control) {
         Control::Seek(time_ms) => move_to(shared, &mut state, time_ms),
         Control::Volume(volume) => state.volume = volume,
         Control::Size { width, height } => {
-            if state.size != (width, height) {
-                state.size = (width, height);
+            let clamped = clamp_play_size((width, height));
+            if state.size != clamped {
+                state.size = clamped;
+                state.free_rgba.clear();
                 // A still picture is drawn again at the new size. Playing,
                 // the next pictures come at it: moving back to the one
                 // showing would decode again from the keyframe before it on
@@ -578,7 +602,9 @@ fn take(shared: &Shared, progress: &Progress, control: Control) {
         | Control::Hear(_)
         | Control::IncludeAudioPid(_)
         | Control::StreamPaused(_)
-        | Control::HidePreview(_) => {}
+        | Control::HidePreview(_)
+        | Control::ReplayEnabled(_)
+        | Control::SaveClip { .. } => {}
     }
     shared.changed.notify_all();
 }
@@ -588,13 +614,15 @@ fn take(shared: &Shared, progress: &Progress, control: Control) {
 fn move_to(shared: &Shared, state: &mut State, time_ms: u64) {
     state.generation += 1;
     state.seek = Some(time_ms);
-    state.pictures.clear();
+    while let Some(picture) = state.pictures.pop_front() {
+        recycle_rgba(&mut state.free_rgba, picture.rgba);
+    }
     state.sound.clear();
     state.sound_frames = 0;
     state.ended = false;
     state.show_next = true;
     state.clock.set(time_ms);
-    shared.interrupt.store(true, Ordering::Relaxed);
+    shared.interrupt.store(true, Ordering::Release);
 }
 
 /// The decoder's thread: opens the file, then keeps the queues filled.
@@ -645,8 +673,10 @@ fn decode(download: Download, sound: bool, audio_only: bool, shared: &Shared) {
                     return;
                 }
                 if let Some(time_ms) = state.seek.take() {
+                    // Clear interrupt while still holding the lock so a concurrent
+                    // stop or newer seek cannot have its interrupt clobbered.
+                    shared.interrupt.store(false, Ordering::Release);
                     drop(state);
-                    shared.interrupt.store(false, Ordering::Relaxed);
                     if let Err(error) = video.seek(time_ms) {
                         tracing::debug!(
                             error = format!("{error:#}"),
@@ -664,12 +694,16 @@ fn decode(download: Download, sound: bool, audio_only: bool, shared: &Shared) {
                     continue;
                 }
                 let sound_ms = state.sound_frames as u64 * 1000 / u64::from(RATE);
-                if !state.ended && sound_ms < QUEUED_SOUND_MS {
+                if !state.ended && (state.sound_stopped || sound_ms < QUEUED_SOUND_MS) {
                     if state.pictures.len() < QUEUED_PICTURES {
                         break false;
                     }
                     // Sound trails its pictures in the file: read on to it.
-                    if resampler.is_some() && !held && sound_ms < SOUND_AHEAD_MS {
+                    if resampler.is_some()
+                        && !state.sound_stopped
+                        && !held
+                        && sound_ms < SOUND_AHEAD_MS
+                    {
                         break true;
                     }
                 }
@@ -710,14 +744,23 @@ fn decode(download: Download, sound: bool, audio_only: bool, shared: &Shared) {
                     continue;
                 }
                 queued = true;
+                let mut rgba = state.free_rgba.pop().unwrap_or_default();
                 drop(state);
-                let (width, height) = fit(video.width, video.height, size.0, size.1);
-                let mut rgba = vec![0; width as usize * height as usize * 4];
+                let clamped = clamp_play_size(size);
+                let (width, height) = fit(video.width, video.height, clamped.0, clamped.1);
+                let needed = width as usize * height as usize * 4;
+                if rgba.len() != needed {
+                    rgba.resize(needed, 0);
+                    if rgba.capacity() > needed.saturating_mul(2) {
+                        rgba.shrink_to_fit();
+                    }
+                }
                 if let Err(error) = video.picture(&mut rgba, width, height) {
                     tracing::debug!(
                         error = format!("{error:#}"),
                         "could not draw a video picture"
                     );
+                    recycle_rgba(&mut shared.lock().free_rgba, rgba);
                     continue;
                 }
                 let mut state = shared.lock();
@@ -728,9 +771,14 @@ fn decode(download: Download, sound: bool, audio_only: bool, shared: &Shared) {
                         height,
                         rgba,
                     });
+                } else {
+                    recycle_rgba(&mut state.free_rgba, rgba);
                 }
             }
             Ok(Next::Sound(time)) => {
+                if state.sound_stopped {
+                    continue;
+                }
                 let Some(resampler) = resampler.as_mut() else {
                     continue;
                 };
@@ -758,7 +806,7 @@ fn decode(download: Download, sound: bool, audio_only: bool, shared: &Shared) {
             Ok(Next::End) if !queued && skipped.is_some() => state.seek = skipped.take(),
             Ok(Next::End) => state.ended = true,
             // A read a move or stop interrupted; the loop takes the move.
-            Err(_) if shared.interrupt.load(Ordering::Relaxed) => {}
+            Err(_) if shared.interrupt.load(Ordering::Acquire) => {}
             Err(error) => {
                 tracing::debug!(error = format!("{error:#}"), "the video stopped decoding");
                 if audio_only {
@@ -848,9 +896,16 @@ fn play_sound(mut output: Output<f32>, shared: &Shared, audio_only: bool) {
                 error = format!("{error:#}"),
                 "stopped playing the video's sound"
             );
+            let mut state = shared.lock();
             if audio_only {
-                shared.lock().failed = Some("The voice message's audio output stopped.".into());
+                state.failed = Some("The voice message's audio output stopped.".into());
+            } else {
+                state.sound_stopped = true;
+                state.sound.clear();
+                state.sound_frames = 0;
             }
+            drop(state);
+            shared.changed.notify_all();
             return;
         }
     }
@@ -1356,5 +1411,40 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         player.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn rgba_pool_is_bounded_and_size_clamps_to_play_bounds() {
+        assert_eq!(clamp_play_size((3840, 2160)), (PLAY_WIDTH, PLAY_HEIGHT));
+        assert_eq!(clamp_play_size((1920, 1080)), (1920, 1080));
+
+        let mut pool = Vec::new();
+        recycle_rgba(&mut pool, Vec::new());
+        assert!(pool.is_empty(), "empty buffers are never pooled");
+        for _ in 0..(QUEUED_PICTURES + 4) {
+            recycle_rgba(&mut pool, vec![0u8; 64]);
+        }
+        assert_eq!(pool.len(), QUEUED_PICTURES);
+    }
+
+    #[test]
+    fn move_to_recycles_queued_rgba_and_sets_release_interrupt() {
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let shared = Shared::new((3840, 2160), 1.0, interrupt.clone());
+        {
+            let mut state = shared.lock();
+            assert_eq!(state.size, (PLAY_WIDTH, PLAY_HEIGHT));
+            state.pictures.push_back(Picture {
+                time: 0,
+                width: 4,
+                height: 4,
+                rgba: vec![1u8; 64],
+            });
+            move_to(&shared, &mut state, 500);
+            assert!(state.pictures.is_empty());
+            assert_eq!(state.free_rgba.len(), 1);
+            assert_eq!(state.seek, Some(500));
+        }
+        assert!(interrupt.load(Ordering::Acquire));
     }
 }

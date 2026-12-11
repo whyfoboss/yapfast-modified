@@ -27,6 +27,15 @@ pub const MAX_EXTENDED: f32 = MAX_VOICE;
 /// Transparent up to 85% full scale; smoothly saturates peaks above that knee
 /// so boosting quiet voices or streams up to 400% avoids harsh hard-clipping buzz.
 pub fn soft_clip(total: f32) -> i16 {
+    if !total.is_finite() {
+        return if total.is_nan() {
+            0
+        } else if total.is_sign_positive() {
+            i16::MAX
+        } else {
+            i16::MIN
+        };
+    }
     const LIMIT: f32 = 32767.0;
     const KNEE: f32 = LIMIT * 0.85;
     const HEADROOM: f32 = LIMIT - KNEE;
@@ -136,6 +145,9 @@ fn volumes(kind: Kind) -> &'static RwLock<HashMap<String, f32>> {
 
 /// Sets how loud `person` sounds; the default gain forgets the choice.
 pub fn set(kind: Kind, person: &str, volume: f32) {
+    if !volume.is_finite() {
+        return;
+    }
     let volume = volume.clamp(0.0, kind.max_gain());
     {
         let mut volumes = volumes(kind).write().unwrap();
@@ -208,6 +220,9 @@ pub fn heard(kind: Kind, person: &str) -> f32 {
 
 /// Sets how loud the microphone sends in every call, from 0.0 to [`MAX`].
 pub fn set_microphone(gain: f32) {
+    if !gain.is_finite() {
+        return;
+    }
     MICROPHONE.store(gain.clamp(0.0, MAX).to_bits(), Ordering::Relaxed);
 }
 
@@ -218,6 +233,9 @@ pub fn microphone() -> f32 {
 
 /// Sets how loud every call plays, from 0.0 to [`MAX`].
 pub fn set_speakers(gain: f32) {
+    if !gain.is_finite() {
+        return;
+    }
     let gain = gain.clamp(0.0, MAX).to_bits();
     if SPEAKERS.swap(gain, Ordering::Relaxed) != gain {
         CHANGED.send_modify(|changes| *changes += 1);
@@ -388,5 +406,36 @@ mod tests {
         // A stream's default shows at about 54, as on Discord.
         assert_eq!(to_slider(Kind::Stream.default_gain()).round(), 54.0);
         assert_eq!(get(Kind::Stream, "volume-test-4"), 0.18);
+    }
+
+    #[test]
+    fn non_finite_values_saturate_in_soft_clip_and_are_ignored_by_setters() {
+        let _speakers = SPEAKERS_SET.lock().unwrap();
+        let _extended = with_extended_test_lock(true);
+
+        assert_eq!(soft_clip(f32::NAN), 0);
+        assert_eq!(soft_clip(f32::INFINITY), i16::MAX);
+        assert_eq!(soft_clip(f32::NEG_INFINITY), i16::MIN);
+
+        set(Kind::Voice, "volume-non-finite", 0.75);
+        set(Kind::Stream, "volume-non-finite", 0.5);
+        set_microphone(1.25);
+        set_speakers(1.5);
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            set(Kind::Voice, "volume-non-finite", bad);
+            set(Kind::Stream, "volume-non-finite", bad);
+            set_microphone(bad);
+            set_speakers(bad);
+        }
+
+        assert_eq!(get(Kind::Voice, "volume-non-finite"), 0.75);
+        assert_eq!(get(Kind::Stream, "volume-non-finite"), 0.5);
+        assert_eq!(microphone(), 1.25);
+        assert_eq!(speakers(), 1.5);
+        assert_eq!(heard(Kind::Voice, "volume-non-finite"), 0.75 * 1.5);
+
+        set_microphone(1.0);
+        set_speakers(1.0);
     }
 }

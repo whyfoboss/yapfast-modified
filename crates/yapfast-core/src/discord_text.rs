@@ -73,8 +73,8 @@ const MEMBERS_WAIT: Duration = Duration::from_secs(8);
 /// How often changed channels' newest messages go to disk; see
 /// [`yapfast_discord::cache`].
 const SAVE_EVERY: Duration = Duration::from_secs(20);
-/// Saving a file holds it in memory first.
-const MAX_SAVE_BYTES: usize = 100 * 1024 * 1024;
+/// Largest attachment streamed directly to disk (covers Nitro's 500 MiB uploads).
+const MAX_SAVE_BYTES: u64 = 512 * 1024 * 1024;
 /// The largest video that plays, past Discord's 500 MB limit for Nitro.
 const MAX_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -179,6 +179,7 @@ impl Drop for Chat {
             .channels
             .open
             .iter_mut()
+            .chain(&mut self.channels.aside)
             .chain(&mut self.channels.recent)
         {
             if let Some((id, messages)) = channel.take_changes() {
@@ -189,6 +190,11 @@ impl Drop for Chat {
 }
 
 impl Chat {
+    /// Drops dirty channel buffers and drains in-flight message cache writes
+    /// before removing the active account's cache directory.
+    pub(crate) async fn discard_and_drain_saves(&mut self) {
+        self.channels.discard_pending_saves().await;
+    }
     /// Connects when this device has a linked account; without one, there's
     /// nothing to start.
     pub(crate) fn start() -> anyhow::Result<Option<Self>> {

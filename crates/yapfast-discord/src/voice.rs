@@ -133,6 +133,29 @@ impl Call {
         channel_id: &str,
         listener: Arc<dyn Listener>,
     ) -> Result<Self> {
+        Self::connect_with_codecs(
+            server,
+            guild_id,
+            channel_id,
+            vec![
+                crate::rtp::Codec::H264,
+                crate::rtp::Codec::Vp8,
+                crate::rtp::Codec::Av1,
+            ],
+            listener,
+        )
+        .await
+    }
+
+    /// Like [`Self::connect`], advertising additional receive video codecs
+    /// (such as `H265` when built with an HEVC decoder).
+    pub async fn connect_with_codecs(
+        server: &VoiceServer,
+        guild_id: &str,
+        channel_id: &str,
+        decode_codecs: Vec<crate::rtp::Codec>,
+        listener: Arc<dyn Listener>,
+    ) -> Result<Self> {
         // A call identifies with its channel where a server's would its server.
         let server_id = if guild_id == PRIVATE {
             channel_id
@@ -145,6 +168,7 @@ impl Call {
         let stats = Arc::new(CallStats::default());
         let (orders, connected) = call_connection::start(
             identity,
+            decode_codecs,
             listener,
             sending.clone(),
             video.clone(),

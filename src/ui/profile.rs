@@ -768,14 +768,7 @@ pub(super) fn profile_data_with_role_colors(
             .and_then(|effect| effect.still.as_deref())
             .unwrap_or_default()
             .into(),
-        effect_end: effect.map_or(0, |effect| {
-            effect
-                .layers
-                .iter()
-                .map(|layer| layer.start + layer.duration)
-                .max()
-                .map_or(0, |end| i32::try_from(end).unwrap_or(i32::MAX))
-        }),
+        effect_end: effect.map_or(0, |effect| effect_end_ms(&effect.layers)),
         effect_loops: effect.is_some_and(|effect| effect.layers.iter().any(|layer| layer.looped)),
         theme_primary: role_color(profile.theme.map(|theme| theme[0])),
         theme_secondary: role_color(profile.theme.map(|theme| theme[1])),
@@ -1211,4 +1204,31 @@ pub(super) fn connection_service(kind: &str) -> (i32, String) {
         }
     };
     (0, fallback)
+}
+
+fn effect_end_ms(layers: &[yapfast_core::chat::EffectLayer]) -> i32 {
+    layers
+        .iter()
+        .map(|layer| layer.start.saturating_add(layer.duration))
+        .max()
+        .map_or(0, |end| i32::try_from(end).unwrap_or(i32::MAX))
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use super::*;
+
+    #[test]
+    fn effect_end_ms_saturates_without_overflow() {
+        let layers = vec![yapfast_core::chat::EffectLayer {
+            src: String::new(),
+            x: 0,
+            y: 0,
+            start: u32::MAX - 10,
+            duration: 100,
+            looped: false,
+            loop_delay: 0,
+        }];
+        assert_eq!(effect_end_ms(&layers), i32::MAX);
+    }
 }

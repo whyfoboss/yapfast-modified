@@ -553,7 +553,17 @@ impl Application {
 
     fn entity_choices(&self, kind: u64, room: &str, channel_types: &[u64]) -> Vec<SelectChoice> {
         let mut choices = Vec::new();
-        if matches!(kind, 5 | 7) {
+        let same_scope = self.state.selected.as_deref() == Some(room)
+            || self
+                .state
+                .selected
+                .as_deref()
+                .and_then(discord::parse_room)
+                .zip(discord::parse_room(room))
+                .is_some_and(|((sel_guild, _), (room_guild, _))| {
+                    sel_guild != discord::DM_GUILD && sel_guild == room_guild
+                });
+        if matches!(kind, 5 | 7) && same_scope {
             if let Some(Ok(members)) = &self.state.members {
                 choices.extend(members.iter().map(|member| SelectChoice {
                     label: member.name.clone(),
@@ -1940,5 +1950,49 @@ mod tests {
         assert!(
             matches!(interaction.as_ref(), Interaction::Modal { files, .. } if files.len() == 2)
         );
+    }
+
+    #[test]
+    fn entity_choices_does_not_leak_members_from_another_server_or_dm() {
+        let mut app = Application::default();
+        app.state.selected = Some("discord:20:7".into());
+        app.state.members = Some(Ok(vec![ChatMember {
+            id: "u-other".into(),
+            bot: false,
+            name: "Foreign".into(),
+            username: None,
+            role: chat::Role::Member,
+            avatar: None,
+            decoration: None,
+            nameplate: None,
+            style: None,
+            group: None,
+            group_icon: None,
+            role_icon: None,
+            presence: None,
+            color: None,
+            color_gradient: None,
+            activity: None,
+            activities: Default::default(),
+            roles: Arc::from([]),
+            timed_out_until: None,
+            tag: None,
+            boosting_since: None,
+        }]));
+        app.state.messages = Arc::new(vec![Arc::new(ChatMessage {
+            sender: "discord:u-msg".into(),
+            author: "MsgUser".into(),
+            ..Default::default()
+        })]);
+        // Modal belongs to server 10 while selected is server 20: no foreign users leak.
+        let foreign = app.entity_choices(5, "discord:10:1", &[]);
+        assert!(foreign.is_empty());
+        // Different DM rooms must not leak across DMs either.
+        app.state.selected = Some("discord:@me:200".into());
+        assert!(app.entity_choices(5, "discord:@me:100", &[]).is_empty());
+        // Same server (different channel) is allowed.
+        app.state.selected = Some("discord:10:2".into());
+        let same = app.entity_choices(5, "discord:10:1", &[]);
+        assert!(same.iter().any(|c| c.value == "u-other"));
     }
 }

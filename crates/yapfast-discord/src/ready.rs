@@ -377,6 +377,9 @@ pub struct Channel {
     /// Custom status line displayed under a voice channel.
     #[serde(default)]
     pub voice_status: Option<String>,
+    /// The snowflake of its newest message as last reported by Discord, or 0.
+    #[serde(default)]
+    pub last_message: u64,
 }
 
 /// What a thread has that a channel doesn't; see
@@ -1541,6 +1544,8 @@ pub fn merge_partial_server(base: &Server, guild: &Value) -> Server {
             merged.default_level = level;
         }
     }
+    let rebuild_threads = guild["threads"].as_array().is_some();
+    let mut partial_threads = Vec::new();
     let updates = &guild["partial_updates"];
     if updates.is_object() {
         for id in updates["deleted_channel_ids"]
@@ -1553,7 +1558,13 @@ pub fn merge_partial_server(base: &Server, guild: &Value) -> Server {
         }
         for channel in updates["channels"].as_array().into_iter().flatten() {
             if is_thread(channel) {
-                merged.put_thread(channel);
+                if rebuild_threads {
+                    if let Some(parsed) = parse_thread(channel) {
+                        partial_threads.push(parsed);
+                    }
+                } else {
+                    merged.put_thread(channel);
+                }
             } else {
                 merged.put_channel(channel);
             }
@@ -1606,11 +1617,25 @@ pub fn merge_partial_server(base: &Server, guild: &Value) -> Server {
         }
     }
     if let Some(threads) = guild["threads"].as_array() {
-        for thread in threads {
-            merged.put_thread(thread);
+        let mut rebuilt: Vec<Channel> = threads.iter().filter_map(parse_thread).collect();
+        for details in rebuilt
+            .iter_mut()
+            .filter_map(|thread| thread.thread.as_deref_mut())
+        {
+            details.joined = true;
         }
+        rebuilt.append(&mut partial_threads);
+        rebuilt
+            .sort_by_cached_key(|thread| std::cmp::Reverse(thread.id.parse::<u64>().unwrap_or(0)));
+        rebuilt.dedup_by(|later, earlier| later.id == earlier.id);
+        merged.threads = rebuilt;
     }
-    apply_voice_channel_statuses(&mut merged, guild);
+    if guild["voice_channel_statuses"].is_object() || guild["voice_channel_statuses"].is_array() {
+        for channel in &mut merged.voice_channels {
+            channel.voice_status = None;
+        }
+        apply_voice_channel_statuses(&mut merged, guild);
+    }
     merged.sort_channels();
     merged
 }
@@ -1861,6 +1886,7 @@ fn parse_channel(channel: &Value) -> Option<Channel> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        last_message: channel["last_message_id"].as_str().map_or(0, snowflake),
         ..Default::default()
     };
     trace_channel_label("parsed", &parsed.id, Some(&parsed.name), None, None);
@@ -2909,6 +2935,65 @@ mod tests {
                 .channel("201")
                 .and_then(|c| c.voice_status.as_deref()),
             None
+        );
+
+        let partial_thread = json!({
+            "user": {"id": "1", "username": "me"},
+            "guilds": [{
+                "id": "100",
+                "data_mode": "partial",
+                "version": 44,
+                "threads": [{
+                    "id": "500",
+                    "type": 11,
+                    "name": "Active thread",
+                    "parent_id": "202",
+                    "thread_metadata": {"archived": false, "locked": false}
+                }]
+            }]
+        });
+        let earlier_again = vec![crate::marked::MarkedServer {
+            server: std::sync::Arc::new(merged.pop().unwrap()),
+            marks: std::sync::Arc::default(),
+        }];
+        let merged_threads = servers_with_earlier(&partial_thread, &earlier_again);
+        assert!(
+            merged_threads[0]
+                .channel("500")
+                .and_then(|c| c.thread.as_deref())
+                .is_some_and(|t| t.joined)
+        );
+
+        // Next partial READY with updated `threads` list drops stale thread "500".
+        let partial_thread_pruned = json!({
+            "user": {"id": "1", "username": "me"},
+            "guilds": [{
+                "id": "100",
+                "data_mode": "partial",
+                "version": 45,
+                "threads": [{
+                    "id": "501",
+                    "type": 11,
+                    "name": "Newer thread",
+                    "parent_id": "202",
+                    "thread_metadata": {"archived": false, "locked": false}
+                }]
+            }]
+        });
+        let earlier_three = vec![crate::marked::MarkedServer {
+            server: std::sync::Arc::new(merged_threads.into_iter().next().unwrap()),
+            marks: std::sync::Arc::default(),
+        }];
+        let pruned = servers_with_earlier(&partial_thread_pruned, &earlier_three);
+        assert!(
+            pruned[0].channel("500").is_none(),
+            "stale thread absent from partial READY must be removed"
+        );
+        assert!(
+            pruned[0]
+                .channel("501")
+                .and_then(|c| c.thread.as_deref())
+                .is_some_and(|t| t.joined)
         );
     }
 }

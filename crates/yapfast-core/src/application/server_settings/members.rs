@@ -120,6 +120,8 @@ impl MembersPage {
         self.total = total;
         if let Some(last) = members.last() {
             self.after = Some((last.joined, last.person.id.clone()));
+        } else {
+            self.after = None;
         }
         if query.after.is_none() {
             self.members = members;
@@ -127,16 +129,18 @@ impl MembersPage {
             self.members.extend(members);
         }
         // In the order chosen, as Discord's client sorts what it fetched.
-        let sort = self.sort;
-        self.members.sort_by(|a, b| {
-            let id = |member: &ListedMember| member.person.id.parse::<u64>().unwrap_or_default();
-            match sort {
-                2 => a.joined.cmp(&b.joined),
-                3 => id(b).cmp(&id(a)),
-                4 => id(a).cmp(&id(b)),
-                _ => b.joined.cmp(&a.joined),
-            }
-        });
+        match self.sort {
+            2 => self.members.sort_by_key(|member| member.joined),
+            3 => self.members.sort_by_cached_key(|member| {
+                std::cmp::Reverse(member.person.id.parse::<u64>().unwrap_or_default())
+            }),
+            4 => self
+                .members
+                .sort_by_cached_key(|member| member.person.id.parse::<u64>().unwrap_or_default()),
+            _ => self
+                .members
+                .sort_by_key(|member| std::cmp::Reverse(member.joined)),
+        }
         self.page = self.page.min(self.pages() - 1);
     }
 
@@ -213,5 +217,39 @@ impl MembersPage {
         };
         self.asking = Some(query.clone());
         query
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_empty_clears_after_cursor_and_sorts_by_id() {
+        let mut page = MembersPage::new(vec![], None);
+        page.after = Some((100, "99".into()));
+        let query = MembersQuery::default();
+        page.take(&query, vec![], Some(0));
+        assert!(page.after.is_none());
+
+        page.sort = 4;
+        let m = |id: &str| ListedMember {
+            person: crate::chat::RoleMember {
+                id: id.into(),
+                name: id.into(),
+                ..Default::default()
+            },
+            joined: 0,
+            roles: vec![],
+            timed_out_until: 0,
+            unusual_dms: false,
+            spammer: false,
+            quarantined: false,
+            joined_by: crate::chat::JoinMethod::Unknown,
+            bot: false,
+        };
+        page.take(&query, vec![m("20"), m("3"), m("10")], Some(3));
+        let ids: Vec<&str> = page.members.iter().map(|x| x.person.id.as_str()).collect();
+        assert_eq!(ids, ["3", "10", "20"]);
     }
 }

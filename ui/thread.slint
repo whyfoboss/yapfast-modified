@@ -1,9 +1,9 @@
 import { ListView } from "scrollview.slint";
 import { Theme, ThemeStyle, Middle, I18n } from "theme.slint";
-import { IconButton, PingToggle, ActionButton, MessagesSkeleton, TextField } from "controls.slint";
+import { IconButton, PingToggle, ActionButton, MessagesSkeleton, TextField, Motion } from "controls.slint";
 import { FoundRow, FoundCard } from "header.slint";
 import { SettingsSwitch } from "settings.slint";
-import { Composer, StagedFile, StagedTile, MentionRow, MentionList, EmojiSuggestions } from "composer.slint";
+import { Composer, StagedFile, StagedTile, MentionRow, MentionList, EmojiSuggestions, CompressionPromptBar, CompressionProgressBar } from "composer.slint";
 import { EmojiCell, EmojiButton, MessageRow, MessageContent, MessageHover, HistoryEdge } from "messages.slint";
 
 /// A Discord thread beside the open channel, in place of its member list, as
@@ -38,6 +38,16 @@ export component ThreadPanel inherits Rectangle {
     in property <[StagedFile]> staged;
     in property <bool> can-attach;
     in property <bool> can-mark-spoilers;
+    in property <bool> compression-prompt-open: false;
+    in property <string> compression-prompt-file;
+    in property <string> compression-prompt-detail;
+    in property <bool> compression-active: false;
+    in property <string> compression-file;
+    in property <float> compression-progress: 0.0;
+    in property <string> compression-detail;
+    callback confirm-compression;
+    callback dismiss-compression;
+    callback cancel-compression;
     callback attach;
     callback unstage(int);
     callback toggle-spoiler(int);
@@ -71,6 +81,8 @@ export component ThreadPanel inherits Rectangle {
     callback view-reactions(string, string);
     /// The More button, with where its menu opens.
     callback more(length, length);
+    in property <bool> chat-export-enabled: false;
+    callback export-chat;
     callback earlier;
     callback draft-edited(string);
     callback send;
@@ -147,7 +159,7 @@ export component ThreadPanel inherits Rectangle {
     property <bool> is-editing: root.compose-label == I18n.t("Editing your message", "Редактирование сообщения");
     background: Theme.chat;
     accessible-role: list;
-    accessible-label: I18n.t(" thread", "Ветка ") + root.name;
+    accessible-label: I18n.t(root.name + " thread", "Ветка " + root.name);
     if ThemeStyle.panel-border-width == 0px: Rectangle { x: 0; width: 1px; background: Theme.edge; }
 
     // The newest message stays in view as rows come, until scrolled away from,
@@ -163,12 +175,20 @@ export component ThreadPanel inherits Rectangle {
     changed list-viewport => { if root.follow-latest { root.scroll-to-latest(); } }
     changed list-content => { if root.follow-latest { root.scroll-to-latest(); } }
     // Earlier messages load as the list nears its top, a page at a time,
-    // until the first message; after a failure they wait for Retry. A timer
-    // rather than a changed handler, as the panel can be made with its
-    // timeline already there, when no change follows.
-    property <bool> wants-earlier: root.ready && !root.busy && root.messages.length > 0
+    // until the first message; after a failure they wait for Retry. One-shot
+    // debounce stops polling when idle or when the window is paused.
+    property <bool> wants-earlier: !Motion.surface-paused && root.ready && !root.busy && root.messages.length > 0
         && !root.loading && !root.start && !root.failed && -thread-list.content-y < thread-list.height;
-    Timer { interval: 50ms; running: root.wants-earlier; triggered => { root.earlier(); } }
+    init => { if root.wants-earlier { thread-earlier-timer.running = true; } }
+    changed wants-earlier => { thread-earlier-timer.running = root.wants-earlier; }
+    thread-earlier-timer := Timer {
+        interval: 50ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if root.wants-earlier { root.earlier(); }
+        }
+    }
     changed top-index => { root.viewport(root.top-index, root.bottom-index); }
     changed bottom-index => { root.viewport(root.top-index, root.bottom-index); }
     property <int> count: root.messages.length;
@@ -182,6 +202,12 @@ export component ThreadPanel inherits Rectangle {
                 padding-left: 16px; padding-right: 10px; spacing: 8px;
                 Middle { Image { source: @image-url("icons/thread.svg"); width: 18px; height: 18px; colorize: Theme.muted; } }
                 Text { text: root.name; accessible-label: root.name; color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                if root.chat-export-enabled: Middle {
+                    IconButton {
+                        icon: @image-url("icons/download.svg"); label: I18n.t("Export Chat", "Экспортировать чат"); size: 28px; glyph: 18px; tip-side: 2;
+                        clicked => { root.export-chat(); }
+                    }
+                }
                 Middle {
                     IconButton {
                         icon: @image-url("icons/ellipsis.svg"); label: I18n.t("More", "Ещё"); size: 28px; glyph: 18px; tip-side: 2;
@@ -197,7 +223,11 @@ export component ThreadPanel inherits Rectangle {
             vertical-stretch: 1;
             thread-list := ListView {
                 width: parent.width; height: parent.height;
-                scrolled => { thread-hover.clear(); root.follow-latest = false; }
+                scrolled => {
+                    thread-hover.clear();
+                    root.follow-latest = false;
+                    if root.wants-earlier && !thread-earlier-timer.running { thread-earlier-timer.running = true; }
+                }
                 for message[index] in root.messages: message-row := Rectangle {
                     property <bool> lit: thread-hover.item == message.item;
                     property <bool> bar-shown: (self.lit || root.react-item == message.item || root.menu-item == message.item || root.confirm-delete == message.item) && !message.deleted && message.delivery == "";
@@ -406,6 +436,18 @@ export component ThreadPanel inherits Rectangle {
         }
         VerticalLayout {
             padding-left: 12px; padding-right: 12px; padding-bottom: 12px; spacing: 0px; vertical-stretch: 0;
+            if root.compression-prompt-open && !root.compression-active: CompressionPromptBar {
+                file-name: root.compression-prompt-file;
+                size-detail: root.compression-prompt-detail;
+                compress => { root.confirm-compression(); }
+                dismiss => { root.dismiss-compression(); }
+            }
+            if root.compression-active: CompressionProgressBar {
+                file-name: root.compression-file;
+                progress: root.compression-progress;
+                detail: root.compression-detail;
+                cancel => { root.cancel-compression(); }
+            }
             if root.compose-label != "": Rectangle {
                 height: 36px; background: Theme.sidebar;
                 border-top-left-radius: 10px; border-top-right-radius: 10px;

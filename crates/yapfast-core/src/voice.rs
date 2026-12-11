@@ -91,6 +91,16 @@ pub struct Watching {
     pub viewers: Vec<String>,
 }
 
+/// Result of saving an Instant Replay clip from a watched Go Live stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipNotice {
+    pub id: u64,
+    pub ok: bool,
+    pub path: Option<PathBuf>,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+}
+
 /// How large a shared screen is sent, as Discord's client offers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -270,6 +280,8 @@ pub struct State {
     pub camera: Option<String>,
     pub error: Option<String>,
     pub error_id: u64,
+    /// Latest Instant Replay clip save outcome, consumed by the UI as a notice.
+    pub clip_notice: Option<ClipNotice>,
     /// A problem that leaves the call usable, such as a participant who has
     /// not received this device's audio key.
     pub warning: Option<String>,
@@ -349,6 +361,7 @@ impl Default for State {
             camera: None,
             error: None,
             error_id: 0,
+            clip_notice: None,
             warning: None,
             sharing: None,
             watching: vec![],
@@ -365,12 +378,38 @@ impl Default for State {
     }
 }
 
+fn next_clip_notice_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl State {
     pub fn report_error(&mut self, error: Option<String>) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.error_id = NEXT.fetch_add(1, Ordering::Relaxed);
         self.error = error;
+    }
+
+    pub fn report_clip_saved(&mut self, path: PathBuf, duration_ms: u64) {
+        self.clip_notice = Some(ClipNotice {
+            id: next_clip_notice_id(),
+            ok: true,
+            path: Some(path),
+            duration_ms,
+            error: None,
+        });
+    }
+
+    pub fn report_clip_failed(&mut self, error: String) {
+        self.clip_notice = Some(ClipNotice {
+            id: next_clip_notice_id(),
+            ok: false,
+            path: None,
+            duration_ms: 0,
+            error: Some(error),
+        });
     }
 
     pub fn active(&self) -> bool {
@@ -383,6 +422,7 @@ impl State {
 
     fn disconnected(&mut self) {
         self.error = None;
+        self.clip_notice = None;
         self.phase = Phase::Disconnected;
         self.room = None;
         self.participants.clear();
@@ -418,6 +458,8 @@ pub enum Command {
     FakeDeafen(bool),
     /// Stop or resume uploading static Go Live stream preview thumbnails.
     HideStreamPreview(bool),
+    /// Enable or disable 30s Stream Clips (Instant Replay) buffering.
+    SetInstantReplay(bool),
     Devices,
     Microphone(String),
     Speaker(String),
@@ -447,6 +489,12 @@ pub enum Command {
     StopWatching(Option<String>),
     /// Focus on this stream for primary audio routing.
     FocusStream(Option<String>),
+    /// Save the last ~30 seconds of a watched Go Live stream to `path`
+    /// (container extension chosen to match the stream codec).
+    SaveClip {
+        user: String,
+        path: PathBuf,
+    },
     /// Remove memberships this device left in voice channels, for example
     /// after Yapfast was killed. Ignored during a call.
     LeaveStale,
@@ -637,6 +685,21 @@ async fn worker(
             Command::Camera(id) => {
                 state.camera = Some(id);
                 Chosen::write(remembered.as_deref(), &state);
+            }
+            Command::SetInstantReplay(enabled) => {
+                #[cfg(feature = "discord")]
+                crate::stream_worker::set_instant_replay(enabled);
+                #[cfg(not(feature = "discord"))]
+                let _ = enabled;
+            }
+            Command::SaveClip { .. } => {
+                state.report_clip_failed(
+                    crate::clock::tr(
+                        "No active stream to save a clip from.",
+                        "Нет активного стрима для сохранения клипа.",
+                    )
+                    .into(),
+                );
             }
             #[cfg(feature = "matrix")]
             Command::LeaveStale => crate::matrix_voice::leave_stale(&calls.session).await,

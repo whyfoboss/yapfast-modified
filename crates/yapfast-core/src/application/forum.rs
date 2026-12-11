@@ -159,15 +159,17 @@ impl Application {
         } else {
             forum.selected_tags.push(tag);
         }
-        vec![]
+        self.ask_starters()
     }
 
     /// Overrides post sort order on the currently open forum.
     pub(super) fn set_forum_sort(&mut self, by_creation: bool) -> Vec<Effect> {
         if let Some(forum) = self.state.forum.as_mut() {
             forum.sort_by_creation = Some(by_creation);
+        } else {
+            return vec![];
         }
-        vec![]
+        self.ask_starters()
     }
 
     /// Switches between list and gallery layout on the currently open forum.
@@ -182,7 +184,21 @@ impl Application {
     /// end: their first messages, and older posts once the active ones run
     /// out.
     pub(super) fn more_posts(&mut self) -> Vec<Effect> {
-        let active = self.forum_posts().map_or(0, |posts| posts.active.len());
+        let active = self.state.forum().map_or(0, |forum| {
+            let sections = self.sections(&forum.list);
+            sections
+                .joined
+                .iter()
+                .chain(&sections.other)
+                .filter(|thread| {
+                    forum.selected_tags.is_empty()
+                        || forum
+                            .selected_tags
+                            .iter()
+                            .all(|wanted| thread.tags.iter().any(|id| id == wanted))
+                })
+                .count()
+        });
         let Some(forum) = self.state.forum.as_mut() else {
             return vec![];
         };
@@ -296,19 +312,19 @@ impl Application {
             new: !thread.archived && !thread.opened && created(thread) > forum.read,
             thread: thread.clone(),
         };
-        let matches_tags = |post: &ForumPost| {
+        let matches_tags = |thread: &ListedThread| {
             forum.selected_tags.is_empty()
                 || forum
                     .selected_tags
                     .iter()
-                    .all(|wanted| post.thread.tags.iter().any(|id| id == wanted))
+                    .all(|wanted| thread.tags.iter().any(|id| id == wanted))
         };
         let mut active: Vec<_> = sections
             .joined
             .iter()
             .chain(&sections.other)
+            .filter(|thread| matches_tags(thread))
             .map(post)
-            .filter(&matches_tags)
             .collect();
         let by_creation = forum.sort_by_creation.unwrap_or(info.by_creation);
         let order = |post: &ForumPost| match by_creation {
@@ -318,16 +334,20 @@ impl Application {
         active.sort_by_key(|post| (!post.thread.pinned, std::cmp::Reverse(order(post))));
         let found = forum.list.search.as_ref().map(|search| {
             search.found.as_ref().map(|found| {
-                found
-                    .clone()
-                    .map(|found| found.iter().map(post).filter(&matches_tags).collect())
+                found.clone().map(|found| {
+                    found
+                        .iter()
+                        .filter(|thread| matches_tags(thread))
+                        .map(post)
+                        .collect()
+                })
             })
         });
         let mut older: Vec<_> = sections
             .older
             .iter()
+            .filter(|thread| matches_tags(thread))
             .map(post)
-            .filter(&matches_tags)
             .collect();
         older.sort_by_key(|post| std::cmp::Reverse(order(post)));
         Some(ForumPosts {

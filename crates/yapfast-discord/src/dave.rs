@@ -31,7 +31,13 @@ pub struct Dave {
     /// The MLS group's id: a guess until the voice server's messages name it.
     channel_id: u64,
     session: Option<DaveSession>,
+    /// Active protocol version used for media encryption/decryption.
     version: u16,
+    /// Target protocol version being negotiated in MLS (may differ from `version`
+    /// during a `0 -> 1` upgrade until `DaveExecuteTransition` fires).
+    pending_version: u16,
+    /// Cached OP 25 external sender so `0 -> 1` upgrades and re-inits retain it.
+    external_sender: Option<Vec<u8>>,
     pending: HashMap<u16, u16>,
     /// Who the voice server says is connected, which proposals must match.
     users: HashSet<u64>,
@@ -49,6 +55,8 @@ impl Dave {
             channel_id,
             session: None,
             version: 0,
+            pending_version: 0,
+            external_sender: None,
             pending: HashMap::new(),
             users: HashSet::from([user_id]),
             needs_keyframe: false,
@@ -86,6 +94,7 @@ impl Dave {
     /// Starts with the protocol version from the session description.
     pub fn start(&mut self, version: u16) -> Vec<Out> {
         self.version = version;
+        self.pending_version = version;
         self.reinit()
     }
 
@@ -242,12 +251,20 @@ impl Dave {
                 vec![]
             }
             Event::DavePrepareEpoch(event) => {
-                if event.epoch == 1 {
+                if event.protocol_version == 0 {
+                    tracing::info!(
+                        epoch = event.epoch,
+                        "DAVE downgrading to transport-only via prepare epoch"
+                    );
+                    self.version = 0;
+                    self.pending_version = 0;
+                    self.reinit()
+                } else if event.epoch == 1 {
                     tracing::info!(
                         version = event.protocol_version,
                         "DAVE starts a new group; sending a new key package"
                     );
-                    self.version = event.protocol_version;
+                    self.pending_version = event.protocol_version;
                     self.reinit()
                 } else {
                     let current_epoch = self
@@ -255,7 +272,8 @@ impl Dave {
                         .as_ref()
                         .and_then(DaveSession::epoch)
                         .map(|epoch| epoch.as_u64());
-                    let version_changed = event.protocol_version != self.version;
+                    let version_changed = event.protocol_version != self.version
+                        || event.protocol_version != self.pending_version;
                     let session_unready = self
                         .session
                         .as_ref()
@@ -271,7 +289,7 @@ impl Dave {
                             session_unready,
                             "DAVE prepare epoch diverged; reinitialising session"
                         );
-                        self.version = event.protocol_version;
+                        self.pending_version = event.protocol_version;
                         self.reinit()
                     } else {
                         tracing::info!(
@@ -285,6 +303,7 @@ impl Dave {
                 }
             }
             Event::DaveMlsExternalSender(event) => {
+                self.external_sender = Some(event.external_sender.clone());
                 if let Some(session) = self.session.as_mut()
                     && let Err(error) = session.set_external_sender(&event.external_sender)
                 {
@@ -351,12 +370,14 @@ impl Dave {
                     );
                     return vec![];
                 }
+                let was_ready = self.session.as_ref().is_some_and(DaveSession::is_ready);
                 let result = self
                     .session
                     .as_mut()
                     .map(|session| session.process_commit(&event.commit_message));
                 self.joined(
                     event.transition_id,
+                    !was_ready,
                     result.map(|result| result.map_err(|error| format!("{error:?}"))),
                 )
             }
@@ -367,6 +388,7 @@ impl Dave {
                     .map(|session| session.process_welcome(&event.welcome));
                 self.joined(
                     event.transition_id,
+                    true,
                     result.map(|result| result.map_err(|error| format!("{error:?}"))),
                 )
             }
@@ -394,19 +416,32 @@ impl Dave {
     }
 
     /// After a commit or welcome: ready for the transition, or start over.
-    fn joined(&mut self, transition_id: u16, result: Option<Result<(), String>>) -> Vec<Out> {
+    fn joined(
+        &mut self,
+        transition_id: u16,
+        request_keyframe: bool,
+        result: Option<Result<(), String>>,
+    ) -> Vec<Out> {
         if let Some(Ok(())) = result {
-            self.needs_keyframe = true;
+            if request_keyframe {
+                self.needs_keyframe = true;
+            }
             tracing::info!(
                 transition_id,
+                request_keyframe,
                 dave = self.status(),
                 "applied a DAVE commit or welcome"
             );
         }
         match result {
             Some(Ok(())) if transition_id != 0 => {
-                self.pending.insert(transition_id, self.version);
-                vec![self.ready(transition_id, self.version)]
+                let target = self.pending_version;
+                self.pending.insert(transition_id, target);
+                vec![self.ready(transition_id, target)]
+            }
+            Some(Ok(())) => {
+                self.version = self.pending_version;
+                vec![]
             }
             Some(Err(error)) => {
                 tracing::warn!(%error, "MLS commit or welcome failed");
@@ -428,7 +463,8 @@ impl Dave {
     }
 
     fn reinit(&mut self) -> Vec<Out> {
-        let Some(version) = NonZeroU16::new(self.version) else {
+        self.pending.clear();
+        let Some(version) = NonZeroU16::new(self.pending_version) else {
             if let Some(session) = self.session.as_mut() {
                 if let Err(error) = session.reset() {
                     tracing::warn!(?error, "could not reset the DAVE session");
@@ -442,6 +478,11 @@ impl Dave {
                 .reinit(version, self.user_id, self.channel_id, None)
                 .map_err(|error| format!("{error:?}"))
                 .and_then(|()| {
+                    if let Some(sender) = &self.external_sender {
+                        session
+                            .set_external_sender(sender)
+                            .map_err(|error| format!("{error:?}"))?;
+                    }
                     session
                         .create_key_package()
                         .map_err(|error| format!("{error:?}"))
@@ -449,6 +490,11 @@ impl Dave {
             None => DaveSession::new(version, self.user_id, self.channel_id, None)
                 .map_err(|error| format!("{error:?}"))
                 .and_then(|mut session| {
+                    if let Some(sender) = &self.external_sender {
+                        session
+                            .set_external_sender(sender)
+                            .map_err(|error| format!("{error:?}"))?;
+                    }
                     let key_package = session
                         .create_key_package()
                         .map_err(|error| format!("{error:?}"));
@@ -473,7 +519,19 @@ impl Dave {
             return;
         };
         let old = std::mem::replace(&mut self.version, version);
-        self.needs_keyframe = true;
+        self.pending_version = version;
+        let ready = self.session.as_ref().is_some_and(DaveSession::is_ready);
+        if old != version || !ready {
+            self.needs_keyframe = true;
+        }
+        if version == 0
+            && let Some(session) = self.session.as_mut()
+        {
+            if let Err(error) = session.reset() {
+                tracing::warn!(?error, "could not reset the DAVE session on downgrade");
+            }
+            session.set_passthrough_mode(true, Some(10));
+        }
         // Upgraded from transport-only encryption: unencrypted frames pass
         // for libdave's transition expiry, 10 s, while senders switch. In
         // davey, as in libdave's decryptor, turning passthrough on ignores
@@ -600,6 +658,10 @@ mod tests {
 
         /// What op 27 carries to add the owner of a key package to `group`.
         fn propose_add(&self, key_package: &[u8], group: u64) -> Vec<u8> {
+            self.propose_add_at_epoch(key_package, group, 0)
+        }
+
+        fn propose_add_at_epoch(&self, key_package: &[u8], group: u64, epoch: u64) -> Vec<u8> {
             use openmls::prelude::{
                 ExternalProposal, GroupEpoch, GroupId, KeyPackageIn, ProtocolVersion,
                 SenderExtensionIndex,
@@ -617,7 +679,7 @@ mod tests {
             let message = ExternalProposal::new_add::<OpenMlsRustCrypto>(
                 key_package,
                 GroupId::from_slice(&group.to_be_bytes()),
-                GroupEpoch::from(0),
+                GroupEpoch::from(epoch),
                 &self.key,
                 SenderExtensionIndex::new(0),
             )
@@ -792,8 +854,54 @@ mod tests {
             matches!(out.as_slice(), [Out::Json(Event::DaveTransitionReady(ready))] if ready.transition_id == 3),
             "{out:?}"
         );
+        assert!(
+            dave.take_keyframe_needed(),
+            "joining a DAVE group via Welcome must request an initial keyframe"
+        );
         dave.handle(Event::from(DaveExecuteTransition { transition_id: 3 }));
+        assert!(
+            !dave.take_keyframe_needed(),
+            "executing a same-version transition on a ready session must not re-gate video"
+        );
         other.process_commit(&commit.commit).unwrap();
+
+        // A routine epoch rotation while already ACTIVE (another member joining)
+        // must NOT demand a hard video keyframe.
+        let mut third = Dave::new(3, channel);
+        let third_pkg = key_package(&third.start(1));
+        dave.recognise(3);
+        let epoch = other.epoch().expect("active epoch").as_u64();
+        let third_proposals = server.propose_add_at_epoch(&third_pkg, channel, epoch);
+        let _ = dave.handle(Event::from(
+            serenity_voice_model::payload::DaveMlsProposals {
+                operation_type: DaveMlsProposalsOperationType::Append,
+                proposals: third_proposals.clone(),
+            },
+        ));
+        let rotation = other
+            .process_proposals(ProposalsOperationType::APPEND, &third_proposals, None)
+            .unwrap()
+            .expect("the friend commits third member's addition");
+        let ready = dave.handle(Event::from(
+            serenity_voice_model::payload::DaveMlsAnnounceCommitTransition {
+                transition_id: 4,
+                commit_message: rotation.commit.clone(),
+            },
+        ));
+        assert!(
+            matches!(ready.as_slice(), [Out::Json(Event::DaveTransitionReady(r))] if r.transition_id == 4),
+            "routine commit must apply cleanly: {ready:?}"
+        );
+        assert!(
+            !dave.take_keyframe_needed(),
+            "routine ACTIVE epoch commit must not trigger a video keyframe gate"
+        );
+        dave.handle(Event::from(DaveExecuteTransition { transition_id: 4 }));
+        assert!(
+            !dave.take_keyframe_needed(),
+            "routine ACTIVE epoch execute must not trigger a video keyframe gate"
+        );
+        other.process_commit(&rotation.commit).unwrap();
 
         let sealed = other.encrypt_opus(b"friend's voice").unwrap().into_owned();
         assert_eq!(
@@ -896,5 +1004,94 @@ mod tests {
         ));
         assert!(out.is_empty());
         assert_eq!(dave.protocol_version(), 0);
+    }
+
+    #[test]
+    fn upgrades_from_zero_retaining_external_sender_and_passthrough_until_execute() {
+        let (friend, me, channel) = (10, 20, 77);
+        let server = Server::new();
+        let sender_bytes = server.external_sender();
+
+        let mut other = DaveSession::new(1.try_into().unwrap(), friend, channel, None).unwrap();
+        other.set_external_sender(&sender_bytes).unwrap();
+        other.create_key_package().unwrap();
+
+        // Start in transport-only mode (version 0) and receive OP 25 before any session exists.
+        let mut dave = Dave::new(me, channel);
+        dave.recognise(friend);
+        assert!(dave.start(0).is_empty());
+        dave.handle(Event::from(
+            serenity_voice_model::payload::DaveMlsExternalSender {
+                external_sender: sender_bytes.clone(),
+            },
+        ));
+
+        // Upgrade 0 -> 1 via OP 24 PrepareEpoch: active version must stay 0 until ExecuteTransition.
+        let out = dave.handle(Event::from(
+            serenity_voice_model::payload::DavePrepareEpoch {
+                epoch: 1,
+                protocol_version: 1,
+            },
+        ));
+        assert_eq!(dave.protocol_version(), 0);
+        let package = key_package(&out);
+
+        let commit = other
+            .process_proposals(
+                ProposalsOperationType::APPEND,
+                &server.propose_add(&package, channel),
+                None,
+            )
+            .unwrap()
+            .expect("friend commits upgrade");
+
+        // Welcome must succeed using the external sender cached at version 0.
+        let ready = dave.handle(Event::from(serenity_voice_model::payload::DaveMlsWelcome {
+            transition_id: 9,
+            welcome: commit.welcome.expect("welcome"),
+        }));
+        assert!(
+            matches!(ready.as_slice(), [Out::Json(Event::DaveTransitionReady(r))] if r.transition_id == 9 && r.protocol_version == 1),
+            "welcome must succeed and announce ready for version 1: {ready:?}"
+        );
+        // Before OP 22 ExecuteTransition: frames stay unencrypted and peer clear frames pass.
+        assert_eq!(dave.protocol_version(), 0);
+        assert_eq!(dave.encrypt_opus(b"clear").unwrap(), b"clear");
+        assert_eq!(
+            dave.decrypt_opus(friend, b"peer clear".to_vec()),
+            Some(b"peer clear".to_vec())
+        );
+
+        // Execute transition 0 -> 1: now encrypting, and 10s passthrough grace still accepts clear frames.
+        dave.handle(Event::from(DaveExecuteTransition { transition_id: 9 }));
+        assert_eq!(dave.protocol_version(), 1);
+        assert!(dave.encrypting());
+        assert_eq!(
+            dave.decrypt_opus(friend, b"late peer clear".to_vec()),
+            Some(b"late peer clear".to_vec()),
+            "10s upgrade passthrough grace must accept unencrypted peer frames"
+        );
+
+        // Downgrade 1 -> 0 via PrepareTransition + ExecuteTransition must reset session so a new OP 25 works.
+        dave.handle(Event::from(DavePrepareTransition {
+            protocol_version: 0,
+            transition_id: 10,
+        }));
+        dave.handle(Event::from(DaveExecuteTransition { transition_id: 10 }));
+        assert_eq!(dave.protocol_version(), 0);
+        assert_eq!(
+            dave.session.as_ref().unwrap().status(),
+            SessionStatus::INACTIVE
+        );
+        // Re-receiving OP 25 while downgraded must succeed cleanly.
+        dave.handle(Event::from(
+            serenity_voice_model::payload::DaveMlsExternalSender {
+                external_sender: sender_bytes,
+            },
+        ));
+        assert_ne!(
+            dave.session.as_ref().unwrap().status(),
+            SessionStatus::ACTIVE
+        );
     }
 }

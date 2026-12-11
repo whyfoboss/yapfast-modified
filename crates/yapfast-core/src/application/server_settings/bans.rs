@@ -4,6 +4,8 @@
 //! id, and filters those fetched. A ban opens a dialog with its reason and
 //! Revoke Ban, which takes Ban Members.
 
+use std::collections::HashSet;
+
 use crate::chat::Ban;
 
 /// How many bans Discord sends at a time; a batch this full may have more
@@ -34,6 +36,7 @@ pub struct BansPage {
     /// In Discord's order: the batches, then what searches found and bans
     /// made since.
     pub bans: Vec<Ban>,
+    seen_ids: HashSet<String>,
     /// The last batch was full, so Discord may have more, after this
     /// user's id: the last batch's last, not a search's.
     pub more: bool,
@@ -54,12 +57,40 @@ pub struct BansPage {
 
 impl BansPage {
     pub(super) fn new(bans: Vec<Ban>) -> Self {
+        let more = bans.len() == BANS_BATCH;
+        let after = bans.last().map(|ban| ban.user.id.clone());
+        let mut seen_ids = HashSet::with_capacity(bans.len());
+        let mut deduped = Vec::with_capacity(bans.len());
+        for ban in bans {
+            if seen_ids.insert(ban.user.id.clone()) {
+                deduped.push(ban);
+            }
+        }
         Self {
-            more: bans.len() == BANS_BATCH,
-            after: bans.last().map(|ban| ban.user.id.clone()),
-            bans,
+            more,
+            after,
+            bans: deduped,
+            seen_ids,
             ..Default::default()
         }
+    }
+
+    fn matches_search(search: &str) -> (Vec<&str>, Option<String>) {
+        let (ids, names) = split(search);
+        let name = names.first().map(|name| name.to_lowercase());
+        (ids, name)
+    }
+
+    fn matches(ban: &Ban, ids: &[&str], name: Option<&str>) -> bool {
+        let user = &ban.user;
+        ids.contains(&user.id.as_str())
+            || name.is_some_and(|name| {
+                user.name.to_lowercase().contains(name)
+                    || user
+                        .username
+                        .as_ref()
+                        .is_some_and(|username| username.to_lowercase().contains(name))
+            })
     }
 
     /// The bans the search shows, or all of them.
@@ -67,22 +98,22 @@ impl BansPage {
         let Some(search) = &self.search else {
             return self.bans.iter().collect();
         };
-        let (ids, names) = split(search);
-        let name = names.first().map(|name| name.to_lowercase());
+        let (ids, name) = Self::matches_search(search);
         self.bans
             .iter()
-            .filter(|ban| {
-                let user = &ban.user;
-                ids.contains(&user.id.as_str())
-                    || name.as_ref().is_some_and(|name| {
-                        user.name.to_lowercase().contains(name)
-                            || user
-                                .username
-                                .as_ref()
-                                .is_some_and(|username| username.to_lowercase().contains(name))
-                    })
-            })
+            .filter(|ban| Self::matches(ban, &ids, name.as_deref()))
             .collect()
+    }
+
+    fn shown_len(&self) -> usize {
+        let Some(search) = &self.search else {
+            return self.bans.len();
+        };
+        let (ids, name) = Self::matches_search(search);
+        self.bans
+            .iter()
+            .filter(|ban| Self::matches(ban, &ids, name.as_deref()))
+            .count()
     }
 
     /// Whether Discord may have bans past those fetched, which a page
@@ -94,15 +125,21 @@ impl BansPage {
     /// How many pages there are: one more than those fetched fill when
     /// Discord may have more, as in Discord's client.
     pub fn pages(&self) -> usize {
-        let shown = self.shown().len();
+        let shown = self.shown_len();
         shown.div_ceil(BANS_PER_PAGE) + usize::from(self.may_have_more())
     }
 
     /// The bans on the page shown.
     pub fn on_page(&self) -> Vec<&Ban> {
-        self.shown()
-            .into_iter()
-            .skip(self.page * BANS_PER_PAGE)
+        let start = self.page * BANS_PER_PAGE;
+        let Some(search) = &self.search else {
+            return self.bans.iter().skip(start).take(BANS_PER_PAGE).collect();
+        };
+        let (ids, name) = Self::matches_search(search);
+        self.bans
+            .iter()
+            .filter(|ban| Self::matches(ban, &ids, name.as_deref()))
+            .skip(start)
             .take(BANS_PER_PAGE)
             .collect()
     }
@@ -110,11 +147,13 @@ impl BansPage {
     /// Goes to a page, giving the user id to fetch the next batch after
     /// when it reaches past those fetched.
     pub(super) fn go(&mut self, page: usize) -> Option<String> {
-        if page >= self.pages() {
+        let shown = self.shown_len();
+        let pages = shown.div_ceil(BANS_PER_PAGE) + usize::from(self.may_have_more());
+        if page >= pages {
             return None;
         }
         self.page = page;
-        let past = (page + 1) * BANS_PER_PAGE > self.shown().len();
+        let past = (page + 1) * BANS_PER_PAGE > shown;
         if past && self.may_have_more() && !self.fetching {
             self.fetching = true;
             return self.after.clone();
@@ -164,7 +203,7 @@ impl BansPage {
     }
 
     fn add(&mut self, ban: Ban) {
-        if !self.bans.iter().any(|known| known.user.id == ban.user.id) {
+        if self.seen_ids.insert(ban.user.id.clone()) {
             self.bans.push(ban);
         }
     }
@@ -175,7 +214,9 @@ impl BansPage {
             self.add(ban);
             return;
         }
-        self.bans.retain(|known| known.user.id != ban.user.id);
+        if self.seen_ids.remove(&ban.user.id) {
+            self.bans.retain(|known| known.user.id != ban.user.id);
+        }
         if self.open.as_ref() == Some(&ban.user.id) {
             self.close();
         }
@@ -261,5 +302,25 @@ mod tests {
         assert_eq!(page.shown().len(), 3);
         page.write(String::new());
         assert_eq!(page.shown().len(), 4);
+    }
+
+    #[test]
+    fn dedupes_multiple_batches_and_allows_reban_after_unban() {
+        let batch1: Vec<Ban> = (0..BANS_BATCH)
+            .map(|n| ban(&n.to_string(), &format!("user-{n}"), None))
+            .collect();
+        let mut page = BansPage::new(batch1);
+        let batch2: Vec<Ban> = (500..BANS_BATCH + 500)
+            .map(|n| ban(&n.to_string(), &format!("user-{n}"), None))
+            .collect();
+        page.take(batch2, false);
+        assert_eq!(page.bans.len(), BANS_BATCH + 500);
+        // `batch2` had `BANS_BATCH` entries, so `more == true` adds 1 page for fetching the next batch.
+        assert_eq!(page.pages(), (BANS_BATCH + 500).div_ceil(BANS_PER_PAGE) + 1);
+
+        page.follow(ban("42", "user-42", None), false);
+        assert_eq!(page.bans.len(), BANS_BATCH + 499);
+        page.follow(ban("42", "user-42", None), true);
+        assert_eq!(page.bans.len(), BANS_BATCH + 500);
     }
 }

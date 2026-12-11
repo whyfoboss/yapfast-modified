@@ -334,6 +334,10 @@ impl Application {
         if !self.state.can_pick_gifs() {
             return vec![];
         }
+        let editing = matches!(self.state.compose.get(&room), Some(Compose::Edit { .. }));
+        if !insert && !editing && self.state.sending.as_ref() == Some(&room) {
+            return vec![];
+        }
         let picked = self
             .state
             .gifs
@@ -345,7 +349,7 @@ impl Application {
             .then(|| self.state.gifs.searched().map(str::to_owned))
             .flatten();
         let mut effects = self.close_gifs();
-        if insert {
+        if insert || editing {
             let draft = self.state.draft();
             let space = if draft.is_empty() || draft.ends_with(' ') {
                 ""
@@ -364,6 +368,8 @@ impl Application {
             quiet_reply,
             silent: false,
         };
+        self.state.sending = Some(room.clone());
+        self.quick_sent_gif = Some((room.clone(), url.clone()));
         effects.extend(self.jump_to_present());
         effects.push(Effect::Backend(Command::Send {
             room,
@@ -565,5 +571,61 @@ fn star(favorites: &mut Vec<FavoriteGif>, gif: &Gif, add: bool) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{preview::preview_room, *};
+
+    #[test]
+    fn quick_send_gif_refused_does_not_overwrite_draft_and_edit_mode_inserts() {
+        let mut app = Application::default();
+        app.state.selected = Some("discord:10:2".into());
+        app.state.rooms = vec![Arc::new(preview_room("discord:10:2", "general", false, 3))];
+        app.state.discord_online = true;
+        app.state.online = true;
+        app.state.room_ready = true;
+
+        // 1. Quick-send GIF followed by SendRefused must NOT dump raw URL into drafts.
+        let url = "https://tenor.com/view/cat-123".to_owned();
+        let effects = app.pick_gif(url.clone(), false);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Backend(Command::Send { body, .. }) if body == &url
+        )));
+        app.apply(Event::SendRefused {
+            room: "discord:10:2".into(),
+            body: url.clone(),
+            files: vec![],
+            reason: "Slowmode".into(),
+            code: None,
+        });
+        assert!(
+            app.state
+                .drafts
+                .get("discord:10:2")
+                .is_none_or(String::is_empty)
+        );
+        assert!(app.state.sending.is_none());
+
+        // 2. While editing a message, picking a GIF inserts into the edit draft instead of quick-sending.
+        app.state.compose.insert(
+            "discord:10:2".into(),
+            Compose::Edit {
+                item: "d:99".into(),
+                draft: String::new(),
+            },
+        );
+        app.state
+            .drafts
+            .insert("discord:10:2".into(), "edited".into());
+        let effects = app.pick_gif(url.clone(), false);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::Backend(Command::Send { .. })))
+        );
+        assert_eq!(app.state.draft(), format!("edited {url}"));
     }
 }

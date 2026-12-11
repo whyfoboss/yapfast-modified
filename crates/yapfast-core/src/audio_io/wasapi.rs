@@ -330,11 +330,12 @@ impl Output {
         com();
         let frame_bytes = self.stream.format.frame_bytes();
         let mut rest = bytes;
+        let mut wrote = false;
         while rest.len() >= frame_bytes {
             let padding = self.stream.padding()?;
             let room = self.queue.saturating_sub(padding);
             if room == 0 {
-                // Full: it plays once it has all it may queue.
+                // Full: wait for space while the engine plays queued frames.
                 self.stream.start()?;
                 self.stream.wait()?;
                 continue;
@@ -348,7 +349,11 @@ impl Output {
                 std::ptr::copy_nonoverlapping(rest.as_ptr(), buffer, length);
                 self.render.ReleaseBuffer(count, 0)?;
             }
+            wrote = true;
             rest = &rest[length..];
+        }
+        if wrote {
+            self.stream.start()?;
         }
         Ok(())
     }
@@ -817,6 +822,41 @@ mod others {
             .expect("include loopback stream initializes concurrently");
 
             drop((include_stream, exclude_stream));
+        }
+
+        #[test]
+        fn short_write_below_queue_starts_output_and_plays_out() {
+            com();
+            let format = Format {
+                rate: RATE,
+                channels: 2,
+                float: false,
+            };
+            let Ok(mut output) = Output::open(
+                None,
+                "Test short write",
+                format,
+                Some(Duration::from_millis(100)),
+            ) else {
+                return;
+            };
+            let silence_20ms = vec![0u8; format.bytes(Duration::from_millis(20))];
+            output
+                .write(&silence_20ms)
+                .expect("20 ms write succeeds on WASAPI output");
+            assert!(
+                output.stream.running,
+                "output stream must start immediately after writing samples shorter than queue"
+            );
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while output.stream.padding().unwrap_or(0) > 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                output.stream.padding().unwrap_or(1),
+                0,
+                "20 ms buffer must drain on its own without waiting for 100 ms queue to fill"
+            );
         }
     }
 }

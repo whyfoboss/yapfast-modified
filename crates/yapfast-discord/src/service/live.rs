@@ -160,6 +160,11 @@ pub(super) fn live_events(
             .collect(),
         Event::MessageCreate | Event::MessageUpdate => {
             let Some(message) = message.cloned() else {
+                if *event == Event::MessageUpdate
+                    && let Some(patch) = crate::message::parse_patch(data)
+                {
+                    return vec![Live::Patched(patch)];
+                }
                 return vec![];
             };
             names
@@ -279,8 +284,8 @@ pub(super) fn live_events(
                 (_, Some(_)) if !here => vec![Live::VoiceElsewhere {
                     guild: data["guild_id"].as_str().unwrap_or(PRIVATE).to_owned(),
                 }],
-                (Some(guild), Some(channel)) => vec![Live::VoiceChannel {
-                    guild: guild.to_owned(),
+                (guild, Some(channel)) => vec![Live::VoiceChannel {
+                    guild: guild.unwrap_or(PRIVATE).to_owned(),
                     channel: channel.to_owned(),
                 }],
                 (guild, None) if here => vec![Live::VoiceDisconnected {
@@ -473,6 +478,20 @@ mod tests {
         assert!(matches!(
             moved.as_slice(),
             [Live::VoiceChannel { guild, channel }] if guild == "77" && channel == "88"
+        ));
+
+        // DM / Group DM call (guild_id: null) also emits VoiceChannel under PRIVATE ("@me").
+        let dm_call = live_events(
+            "3",
+            Some("sess-local"),
+            &names,
+            &Event::VoiceStateUpdate,
+            &json!({"user_id": "3", "guild_id": null, "channel_id": "99", "session_id": "sess-local"}),
+            None,
+        );
+        assert!(matches!(
+            dm_call.as_slice(),
+            [Live::VoiceChannel { guild, channel }] if guild == PRIVATE && channel == "99"
         ));
     }
 }

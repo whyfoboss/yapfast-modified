@@ -1116,7 +1116,22 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     }
     bind!(on_close_forward, Action::CloseForward);
     bind!(on_close_switcher, Action::CloseSwitcher);
-    bind!(on_dismiss_notice, Action::DismissNotice);
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_dismiss_notice(move || {
+            if let Some(window) = weak.upgrade() {
+                let errors = window.global::<AttachmentErrors>();
+                if !errors.get_message().is_empty() {
+                    errors.set_item(SharedString::default());
+                    errors.set_index(-1);
+                    errors.set_message(SharedString::default());
+                }
+                adapter.borrow_mut().clear_local_notice(&window);
+                adapter.borrow_mut().action(&window, Action::DismissNotice);
+            }
+        });
+    }
     bind!(
         on_dismiss_account_restriction,
         Action::DismissAccountRestriction
@@ -1451,6 +1466,96 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 .popout
                 .open(&window, adapter_rc, target, streamer_name);
             window.invoke_stream_tick();
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_toggle_stream_popout(move || {
+            let Some(window) = weak.upgrade() else { return };
+            let target = {
+                let mut ad = adapter.borrow_mut();
+                if ad.popout.active_target().is_some() {
+                    ad.popout.close(&window);
+                    ad.stream_refresh_needed.set(true);
+                    if let Some(wake) = &ad.stream_wake {
+                        wake();
+                    }
+                    return;
+                }
+                let voice = &ad.app.state.voice;
+                let focused = window.get_watch_user();
+                if !focused.is_empty() && voice.watching.iter().any(|w| w.user == focused.as_str())
+                {
+                    Some(focused.to_string())
+                } else if let Some(first) = voice.watching.first() {
+                    Some(first.user.clone())
+                } else if voice.sharing.is_some() {
+                    Some("__local__".to_owned())
+                } else {
+                    None
+                }
+            };
+            if let Some(target) = target {
+                window.invoke_popout_stream(target.into());
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_save_stream_clip(move |user| {
+            let Some(window) = weak.upgrade() else { return };
+            let mut ad = adapter.borrow_mut();
+            if !ad.layout.instant_replay_plugin {
+                return;
+            }
+            let target = if !user.is_empty() {
+                user.to_string()
+            } else {
+                let voice = &ad.app.state.voice;
+                match &ad.call_focus {
+                    Some(super::tiles::Focus::OwnScreen) if voice.sharing.is_some() => {
+                        "__local__".to_owned()
+                    }
+                    Some(super::tiles::Focus::Stream(focused))
+                        if voice.watching.iter().any(|w| w.user == *focused) =>
+                    {
+                        focused.clone()
+                    }
+                    _ => {
+                        let watched = window.get_watch_user();
+                        if !watched.is_empty()
+                            && voice.watching.iter().any(|w| w.user == watched.as_str())
+                        {
+                            watched.to_string()
+                        } else if let Some(first) = voice.watching.first() {
+                            first.user.clone()
+                        } else if voice.sharing.is_some() {
+                            "__local__".to_owned()
+                        } else {
+                            String::new()
+                        }
+                    }
+                }
+            };
+            let path = default_clip_base_path(&ad.root);
+            ad.action(
+                &window,
+                Action::Voice(yapfast_core::voice::Command::SaveClip { user: target, path }),
+            );
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_toggle_voice_overlay_positioning(move |on| {
+            let Some(window) = weak.upgrade() else { return };
+            let mut ad = adapter.borrow_mut();
+            let effective = on && ad.layout.voice_overlay_enabled;
+            ad.overlay_positioning = effective;
+            window.set_voice_overlay_positioning(effective);
+            ad.sync_overlay(&window);
         });
     }
     #[cfg(feature = "discord")]
@@ -3357,7 +3462,9 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let weak = window.as_weak();
     window.on_appearance_opened(move || {
         if let Some(window) = weak.upgrade() {
-            state.borrow_mut().ensure_fonts_loaded(&window);
+            let mut ad = state.borrow_mut();
+            ad.ensure_appearance_synced(&window);
+            ad.ensure_fonts_loaded(&window);
         }
     });
     let state = adapter.clone();
@@ -3376,12 +3483,13 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 .add_filter(super::i18n::tr("Fonts", "Шрифты"), &["ttf", "otf", "ttc"])
                 .pick_file()
                 .await;
-            if let (Some(file), Some(adapter)) = (file, weak.upgrade())
-                && let Some(window) = adapter.borrow().window.upgrade()
-            {
-                adapter
-                    .borrow_mut()
-                    .apply_picked_font_file(&window, file.path());
+            if let (Some(file), Some(adapter)) = (file, weak.upgrade()) {
+                let window = adapter.borrow().window.upgrade();
+                if let Some(window) = window {
+                    adapter
+                        .borrow_mut()
+                        .apply_picked_font_file(&window, file.path());
+                }
             }
         });
     });
@@ -3483,12 +3591,15 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     .add_filter(super::i18n::tr("Theme JSON", "Тема JSON"), &["json"])
                     .save_file()
                     .await;
-                if let (Some(file), Some(adapter)) = (file, weak.upgrade())
-                    && let Some(window) = adapter.borrow().window.upgrade()
-                {
-                    adapter
-                        .borrow_mut()
-                        .export_theme_to_path(&window, file.path(), from_editor);
+                if let (Some(file), Some(adapter)) = (file, weak.upgrade()) {
+                    let window = adapter.borrow().window.upgrade();
+                    if let Some(window) = window {
+                        adapter.borrow_mut().export_theme_to_path(
+                            &window,
+                            file.path(),
+                            from_editor,
+                        );
+                    }
                 }
             });
         });
@@ -3509,12 +3620,13 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 .add_filter(super::i18n::tr("Theme JSON", "Тема JSON"), &["json"])
                 .pick_file()
                 .await;
-            if let (Some(file), Some(adapter)) = (file, weak.upgrade())
-                && let Some(window) = adapter.borrow().window.upgrade()
-            {
-                adapter
-                    .borrow_mut()
-                    .import_theme_from_file(&window, file.path());
+            if let (Some(file), Some(adapter)) = (file, weak.upgrade()) {
+                let window = adapter.borrow().window.upgrade();
+                if let Some(window) = window {
+                    adapter
+                        .borrow_mut()
+                        .import_theme_from_file(&window, file.path());
+                }
             }
         });
     });
@@ -3650,6 +3762,8 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         layout.dm_search_switcher = Some(window.get_dm_search_switcher());
         layout.nameplates = Some(window.get_show_nameplates());
         layout.collapse_long = window.get_collapse_long();
+        layout.upload_compression =
+            yapfast_core::compress::CompressionMode::from_index(window.get_upload_compression());
         layout.animate = chosen(&ANIMATES, window.get_animate());
         ANIMATE.set(layout.animate);
         layout.read_cosmetics(&window);
@@ -3677,12 +3791,22 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let attenuation = window.get_voice_attenuation().clamp(0, 100) as u32;
         layout.voice_attenuation = attenuation;
         yapfast_core::push_to_talk::set_attenuation(attenuation);
+        #[cfg(feature = "discord")]
+        let prev_overlay_enabled = layout.voice_overlay_enabled;
         let overlay_enabled = window.get_voice_overlay_enabled();
-        let overlay_corner = window.get_voice_overlay_corner().clamp(0, 3) as u8;
         let overlay_speaking_only = window.get_voice_overlay_speaking_only();
+        let overlay_opacity = window.get_voice_overlay_opacity().clamp(
+            i32::from(overlay::MIN_OVERLAY_OPACITY),
+            i32::from(overlay::MAX_OVERLAY_OPACITY),
+        ) as u8;
+        let overlay_scale = window.get_voice_overlay_scale().clamp(
+            i32::from(overlay::MIN_OVERLAY_SCALE),
+            i32::from(overlay::MAX_OVERLAY_SCALE),
+        ) as u16;
         layout.voice_overlay_enabled = overlay_enabled;
-        layout.voice_overlay_corner = overlay_corner;
         layout.voice_overlay_speaking_only = overlay_speaking_only;
+        layout.voice_overlay_opacity = Some(overlay_opacity);
+        layout.voice_overlay_scale = Some(overlay_scale);
         layout.microphone_volume = Some(window.get_microphone_volume().clamp(0, 200) as u8);
         layout.speaker_volume = Some(window.get_speaker_volume().clamp(0, 200) as u8);
         play_call_volumes(&window);
@@ -3755,16 +3879,15 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         if next_stream_stats != prev_stream_stats {
             adapter.show_voice(&window);
         }
-        {
-            let ad = &mut *adapter;
-            ad.overlay.sync(
-                &window,
-                &ad.app.state.voice,
-                overlay_enabled,
-                overlay_corner,
-                overlay_speaking_only,
-            );
+        if !overlay_enabled && adapter.overlay_positioning {
+            adapter.overlay_positioning = false;
+            window.set_voice_overlay_positioning(false);
         }
+        #[cfg(feature = "discord")]
+        if overlay_enabled && !prev_overlay_enabled && adapter.app.state.voice.active() {
+            yapfast_core::yapfast_discord::game_detection::trigger_scan();
+        }
+        adapter.sync_overlay(&window);
         adapter.run_emoji_animations(&window);
         adapter.watch_keybinds(&window);
         let start = window.get_start_on_sign_in();
@@ -3958,12 +4081,13 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 ))
                 .pick_folder()
                 .await;
-            if let (Some(folder), Some(adapter)) = (folder, weak.upgrade())
-                && let Some(window) = adapter.borrow().window.upgrade()
-            {
-                adapter
-                    .borrow_mut()
-                    .apply_picked_custom_sound_folder(&window, folder.path());
+            if let (Some(folder), Some(adapter)) = (folder, weak.upgrade()) {
+                let window = adapter.borrow().window.upgrade();
+                if let Some(window) = window {
+                    adapter
+                        .borrow_mut()
+                        .apply_picked_custom_sound_folder(&window, folder.path());
+                }
             }
         });
     });
@@ -3979,12 +4103,13 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 )
                 .pick_file()
                 .await;
-            if let (Some(file), Some(adapter)) = (file, weak.upgrade())
-                && let Some(window) = adapter.borrow().window.upgrade()
-            {
-                adapter
-                    .borrow_mut()
-                    .apply_picked_custom_sound(&window, index, file.path());
+            if let (Some(file), Some(adapter)) = (file, weak.upgrade()) {
+                let window = adapter.borrow().window.upgrade();
+                if let Some(window) = window {
+                    adapter
+                        .borrow_mut()
+                        .apply_picked_custom_sound(&window, index, file.path());
+                }
             }
         });
     });
@@ -4228,6 +4353,45 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     });
     let state = adapter.clone();
     let weak = window.as_weak();
+    window.on_instant_replay_plugin_toggled(move |on| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.instant_replay_plugin = on;
+        adapter.layout.write(&adapter.root);
+        #[cfg(feature = "discord")]
+        yapfast_core::stream_worker::set_instant_replay(on);
+        adapter.popout.set_can_save_clip(on);
+        if let Some(window) = weak.upgrade() {
+            window.set_instant_replay_plugin(on);
+            adapter.action(
+                &window,
+                Action::Voice(yapfast_core::voice::Command::SetInstantReplay(on)),
+            );
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_translator_plugin_toggled(move |on| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.translator_plugin = on;
+        adapter.layout.write(&adapter.root);
+        if let Some(window) = weak.upgrade() {
+            window.set_translator_plugin(on);
+            adapter.action(&window, Action::SetTranslatorPlugin(on));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_chat_export_plugin_toggled(move |on| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.chat_export_plugin = on;
+        adapter.layout.write(&adapter.root);
+        if let Some(window) = weak.upgrade() {
+            window.set_chat_export_plugin(on);
+            adapter.action(&window, Action::SetChatExportPlugin(on));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
     window.on_custom_activity_plugin_toggled(move |on| {
         let mut adapter = state.borrow_mut();
         adapter.layout.custom_activity_plugin = on;
@@ -4302,7 +4466,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         }
     });
     // The channel's composer and the thread beside's pick files alike.
-    let pick = |state: Rc<RefCell<Adapter>>, stage: fn(Vec<PathBuf>) -> Action| {
+    let pick = |state: Rc<RefCell<Adapter>>, aside: bool| {
         move || {
             let weak = Rc::downgrade(&state);
             state.borrow_mut().dialog(async move {
@@ -4314,14 +4478,43 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     let window = adapter.borrow().window.upgrade();
                     if let Some(window) = window {
                         let paths = files.iter().map(|file| file.path().to_owned()).collect();
-                        adapter.borrow_mut().action(&window, stage(paths));
+                        adapter
+                            .borrow_mut()
+                            .stage_or_compress(&window, paths, aside);
                     }
                 }
             });
         }
     };
-    window.on_attach(pick(adapter.clone(), Action::Stage));
-    window.on_aside_attach(pick(adapter.clone(), Action::StageAside));
+    window.on_attach(pick(adapter.clone(), false));
+    window.on_aside_attach(pick(adapter.clone(), true));
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_confirm_compression(move || {
+            if let Some(window) = weak.upgrade() {
+                state.borrow_mut().confirm_compression_prompt(&window);
+            }
+        });
+    }
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_dismiss_compression(move || {
+            if let Some(window) = weak.upgrade() {
+                state.borrow_mut().dismiss_compression_prompt(&window);
+            }
+        });
+    }
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_cancel_compression(move || {
+            if let Some(window) = weak.upgrade() {
+                state.borrow_mut().cancel_compression(&window);
+            }
+        });
+    }
     let state = adapter.clone();
     window.on_unstage(move |index| {
         let mut adapter = state.borrow_mut();
@@ -4412,20 +4605,28 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             .into()
     });
     let state = adapter.clone();
+    let weak_window = window.as_weak();
     window.on_save_attachment(move |item, index| {
         let item = item.to_string();
         let index = usize::try_from(index).unwrap_or_default();
-        let name = {
+        let (name, fallback) = {
             let adapter = state.borrow();
-            if let Some(standalone) = adapter
+            if let Some(viewer) = adapter
                 .app
                 .state
                 .viewer
                 .as_ref()
                 .filter(|v| v.item == item.as_str() && v.index == index)
-                .and_then(|v| v.standalone.as_ref())
+                && let Some(standalone) = viewer.standalone.as_ref()
             {
-                standalone.name.clone()
+                (
+                    standalone.name.clone(),
+                    Some(yapfast_core::application::SaveFallback {
+                        room: viewer.room.clone(),
+                        url: Some(standalone.url.clone()),
+                        standalone: true,
+                    }),
+                )
             } else {
                 let hint = adapter
                     .app
@@ -4434,35 +4635,73 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     .as_ref()
                     .filter(|v| v.item == item.as_str())
                     .map(|v| v.room.as_str());
-                adapter
-                    .app
-                    .state
-                    .attachment_message(hint, &item)
-                    .and_then(|(_, message)| message.attachments.get(index))
-                    .map(|attachment| attachment.name.clone())
-                    .unwrap_or_default()
+                if let Some((room, message)) = adapter.app.state.attachment_message(hint, &item)
+                    && let Some(attachment) = message.attachments.get(index)
+                {
+                    (
+                        attachment.name.clone(),
+                        Some(yapfast_core::application::SaveFallback {
+                            room,
+                            url: attachment.url.as_deref().map(str::to_owned),
+                            standalone: false,
+                        }),
+                    )
+                } else {
+                    (String::new(), None)
+                }
             }
         };
         let weak = Rc::downgrade(&state);
+        let weak_window = weak_window.clone();
         state.borrow_mut().dialog(async move {
             // Only the file name is suggested; a sender cannot choose the
             // folder, hide the file with a leading dot, write to a Windows
             // device name/ADS stream, or reverse how its extension reads.
+            let orig_name = name.clone();
             let name = sanitize_attachment_filename(&name);
-            let file = rfd::AsyncFileDialog::new()
-                .set_title(super::i18n::tr("Save attachment", "Сохранить вложение"))
-                .set_file_name(name)
-                .save_file()
-                .await;
+            let mut dialog = Some(
+                rfd::AsyncFileDialog::new()
+                    .set_title(super::i18n::tr("Save attachment", "Сохранить вложение"))
+                    .set_file_name(name),
+            );
+            if let Some(window) = weak_window.upgrade() {
+                use slint::winit_030::WinitWindowAccessor;
+                let _ = window.window().with_winit_window(|winit| {
+                    if let Some(d) = dialog.take() {
+                        dialog = Some(d.set_parent(winit));
+                    }
+                });
+            }
+            let file = dialog.expect("dialog present").save_file().await;
             if let (Some(file), Some(adapter)) = (file, weak.upgrade()) {
                 let window = adapter.borrow().window.upgrade();
                 if let Some(window) = window {
-                    adapter.borrow_mut().action(
+                    let chosen_name = file
+                        .path()
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let errors = window.global::<AttachmentErrors>();
+                    let idx_i32 = i32::try_from(index).unwrap_or(-1);
+                    if errors.get_item().as_str() == item && errors.get_index() == idx_i32 {
+                        errors.set_item(SharedString::default());
+                        errors.set_index(-1);
+                        errors.set_message(SharedString::default());
+                    }
+                    let mut ad = adapter.borrow_mut();
+                    if ad.pending_saves.len() >= 16 {
+                        ad.pending_saves.pop_front();
+                    }
+                    ad.pending_saves
+                        .push_back((orig_name, chosen_name, item.clone(), idx_i32));
+                    ad.action(
                         &window,
                         Action::SaveAttachment {
                             item,
                             index,
                             path: file.path().to_owned(),
+                            fallback,
                         },
                     );
                 }
@@ -5480,10 +5719,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                             "",
                         );
                     }
-                    window.set_share_frame(frame);
+                    if streams_visible {
+                        window.set_share_frame(frame);
+                    }
                 }
             }
-        } else if !streams_visible || voice.sharing.is_none() {
+        } else if voice.sharing.is_none() || surface_hidden {
             #[cfg(not(test))]
             {
                 share_converter = None;
@@ -5496,8 +5737,9 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 window.set_share_frame(slint::Image::default());
             }
         } else {
-            // Streams are still visible (e.g. PiP showing another stream): keep the
-            // converter alive and paused so returning to the stage does not flash black.
+            // Window is alive and sharing continues (e.g. user clicked a text channel
+            // or PiP shows another stream): pause the converter instead of tearing it down
+            // so returning to the stage resumes without spawning threads or flashing black.
             #[cfg(not(test))]
             if let Some(converter) = share_converter.as_ref() {
                 converter.set_paused(true);
@@ -5604,6 +5846,11 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                                     .is_none_or(|img| img.size().width == 0));
                         #[cfg(not(test))]
                         let frame = {
+                            let needs_grid_repopulate = can_store
+                                && grid_shown
+                                && stream_frames
+                                    .row_data(index)
+                                    .is_none_or(|img| img.size().width == 0);
                             let replace = watch_converters
                                 .get(&person.id)
                                 .is_none_or(|c| !c.same_frames(frames));
@@ -5617,7 +5864,8 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                                     ),
                                 );
                             } else if let Some(converter) = watch_converters.get(&person.id) {
-                                converter.update_target(target, force_refresh);
+                                converter
+                                    .update_target(target, force_refresh || needs_grid_repopulate);
                             }
                             if can_store || is_watch_frame_user || is_popped_watch {
                                 watch_converters
@@ -5664,10 +5912,22 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                                     &stats,
                                 );
                             }
-                            if can_store {
+                            let write_watch_frame = is_watch_frame_user
+                                && ((!grid_shown && pip_shown && pip_kind == 1)
+                                    || (grid_shown && !voice_grid_mode));
+                            let write_stream_row = can_store && grid_shown;
+                            if write_stream_row {
                                 stream_frames.set_row_data(index, frame.clone());
+                            } else if can_store
+                                && !grid_shown
+                                && stream_frames
+                                    .row_data(index)
+                                    .is_some_and(|img| img.size().width > 0)
+                            {
+                                // Release stale full-resolution grid buffer while viewing PiP/popout.
+                                stream_frames.set_row_data(index, slint::Image::default());
                             }
-                            if is_watch_frame_user {
+                            if write_watch_frame {
                                 window.set_watch_frame(frame);
                             }
                             if tracing::enabled!(target: "yapfast_stream", tracing::Level::INFO) {
@@ -5697,7 +5957,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                             }
                         }
                     }
-                } else if !streams_visible {
+                } else if surface_hidden {
                     #[cfg(not(test))]
                     {
                         watch_converters.remove(&person.id);
@@ -5714,8 +5974,8 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         stream_frames.set_row_data(index, slint::Image::default());
                     }
                 } else {
-                    // Transiently hidden (e.g. another stream in PiP): pause without
-                    // tearing down converter thread/buffers or flashing the tile black.
+                    // Transiently hidden (e.g. switched to text chat or another stream in PiP):
+                    // pause without tearing down converter thread/buffers or flashing the tile black.
                     #[cfg(not(test))]
                     if let Some(converter) = watch_converters.get(&person.id) {
                         converter.set_paused(true);
@@ -5956,6 +6216,102 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     });
     let state = adapter.clone();
     let weak = window.as_weak();
+    window.on_jump_setting(move |section, key| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let key_str = key.as_str();
+        if section == 7 {
+            state.borrow_mut().ensure_appearance_synced(&window);
+            match key_str {
+                "appearance.import-share" => {
+                    if window.get_theme_editor() {
+                        window.invoke_cancel_theme();
+                    }
+                    window.set_appearance_tab(2);
+                }
+                "appearance.compact-density" | "appearance.show-dividers" => {
+                    if !window.get_theme_editor() {
+                        window.invoke_new_theme();
+                    }
+                }
+                _ => {
+                    if window.get_theme_editor() {
+                        window.invoke_cancel_theme();
+                    }
+                    window.set_appearance_tab(0);
+                }
+            }
+        } else if section == 9 {
+            if key_str == "plugins.high-fps" {
+                if window.global::<Looks>().get_better_animations() {
+                    window.global::<AnimConfig>().set_settings_expanded(true);
+                } else {
+                    window
+                        .global::<SettingsJump>()
+                        .set_active_key("plugins.better-animations".into());
+                }
+            } else if key_str.starts_with("plugins.role-colors-") {
+                if window.get_role_colors_everywhere() {
+                    window
+                        .global::<RoleColorConfig>()
+                        .set_settings_expanded(true);
+                } else {
+                    window
+                        .global::<SettingsJump>()
+                        .set_active_key("plugins.role-colors".into());
+                }
+            } else if key_str == "plugins.message-translator-language"
+                && !window.get_translator_plugin()
+            {
+                window
+                    .global::<SettingsJump>()
+                    .set_active_key("plugins.message-translator".into());
+            }
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_translate_language_chosen(move |index| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let code =
+            yapfast_core::translate::target_language_code(usize::try_from(index).unwrap_or(0));
+        let mut adapter = state.borrow_mut();
+        adapter.layout.translate_target_lang = Some(code.to_owned());
+        adapter.layout.write(&adapter.root);
+        adapter.action(&window, Action::SetTranslateTargetLang(code.to_owned()));
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_translate_message(move |item| {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .action(&window, Action::TranslateMessage(item.into()));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_hide_translation(move |item| {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .action(&window, Action::HideTranslation(item.into()));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_export_chat(move |room| {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .action(&window, Action::ExportChat(room.into()));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
     window.on_select_microphone(move |index| {
         if let Some(window) = weak.upgrade() {
             let id = usize::try_from(index).ok().and_then(|index| {
@@ -5975,6 +6331,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 }
                 #[cfg(feature = "discord")]
                 if adapter.gate_meter.is_some() {
+                    adapter.gate_meter = None;
                     adapter.gate_meter =
                         Some(yapfast_core::discord_audio::GateMeter::start(Some(&id)));
                 }
@@ -6131,6 +6488,16 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
               focus_width,
               focus_height| {
             let Some(window) = weak.upgrade() else { return };
+            // Ignore trailing zero-geometry reports from the closing fullscreen
+            // `ParticipantGrid` once `stage-full-active` has already cleared.
+            if columns <= 0
+                && width <= 0.0
+                && height <= 0.0
+                && focused < 0
+                && !window.get_stage_full_active()
+            {
+                return;
+            }
             let tiles = Tiles {
                 columns: columns.max(0) as u32,
                 width,
@@ -6311,6 +6678,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         window.on_gate_metering(move |on| {
             let mut adapter = state.borrow_mut();
             let microphone = adapter.app.state.voice.microphone.clone();
+            adapter.gate_meter = None;
             adapter.gate_meter =
                 on.then(|| yapfast_core::discord_audio::GateMeter::start(microphone.as_deref()));
         });
@@ -6549,12 +6917,20 @@ fn apply_call_tiles(adapter: &mut Adapter, window: &YapfastWindow, tiles: Tiles)
     let visible = !window.get_stream_surface_hidden()
         && !window.window().is_minimized()
         && !super::SURFACE_PAUSED.get();
-    place_videos(
-        adapter,
-        window,
-        visible && window.get_grid_shown(),
-        visible && window.get_pip_shown(),
-    );
+    let grid_shown = visible && window.get_grid_shown();
+    let pip_shown = visible && window.get_pip_shown();
+    place_videos(adapter, window, grid_shown, pip_shown);
+    let voice = &adapter.app.state.voice;
+    if (grid_shown || pip_shown)
+        && (voice.sharing.is_some()
+            || !voice.watching.is_empty()
+            || voice.participants.iter().any(|p| p.video.is_some()))
+    {
+        adapter.stream_refresh_needed.set(true);
+        if let Some(wake) = &adapter.stream_wake {
+            wake();
+        }
+    }
 }
 
 /// Tells each camera in the call where its tile shows, or that it doesn't,
@@ -6580,11 +6956,18 @@ fn place_videos(adapter: &Adapter, window: &YapfastWindow, grid_shown: bool, pip
         if let Some(feed) = &person.video {
             let at = if corner == Some(index) {
                 Some((pixels(PIP_WIDTH), pixels(PIP_HEIGHT)))
+            } else if shown {
+                match adapter.tiles {
+                    Some(tiles) if tiles.columns > 0 || tiles.focused.is_some() => {
+                        tiles.shown_at(index + before, scale)
+                    }
+                    _ if !window.get_stage_full_active() => {
+                        Some((pixels(420.0).max(2), pixels(236.0).max(2)))
+                    }
+                    _ => None,
+                }
             } else {
-                adapter
-                    .tiles
-                    .filter(|_| shown)
-                    .and_then(|tiles| tiles.shown_at(index + before, scale))
+                None
             };
             let large = corner != Some(index)
                 && shown
@@ -6673,27 +7056,8 @@ fn report_delay(last: &Cell<Option<std::time::Instant>>) -> Duration {
     delay
 }
 
-fn sanitize_attachment_filename(raw: &str) -> String {
-    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let mut clean: String = leaf
-        .chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !links::hidden(c)
-                && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        })
-        .collect();
-    while clean.starts_with(['.', ' ']) {
-        clean.remove(0);
-    }
-    while clean.ends_with(['.', ' ']) {
-        clean.pop();
-    }
-    if clean.is_empty() {
-        return "attachment".into();
-    }
-    let stem = clean.split('.').next().unwrap_or(&clean);
-    let reserved = matches!(
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON"
             | "PRN"
@@ -6717,8 +7081,62 @@ fn sanitize_attachment_filename(raw: &str) -> String {
             | "LPT7"
             | "LPT8"
             | "LPT9"
-    );
-    if reserved {
+    )
+}
+
+fn sanitize_attachment_filename(raw: &str) -> String {
+    const MAX_FILENAME_CHARS: usize = 180;
+    const MAX_EXT_CHARS: usize = 16;
+
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let mut clean: String = leaf
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !links::hidden(c)
+                && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        .collect();
+    while clean.starts_with(['.', ' ']) {
+        clean.remove(0);
+    }
+    while clean.ends_with(['.', ' ']) {
+        clean.pop();
+    }
+    if clean.is_empty() {
+        return "attachment".into();
+    }
+    if clean.chars().count() > MAX_FILENAME_CHARS {
+        let truncated = if let Some((stem, ext)) = clean.rsplit_once('.')
+            && !stem.is_empty()
+            && !ext.is_empty()
+            && ext.chars().count() <= MAX_EXT_CHARS
+        {
+            let keep = MAX_FILENAME_CHARS.saturating_sub(1 + ext.chars().count());
+            let mut short_stem: String = stem.chars().take(keep).collect();
+            while short_stem.ends_with(['.', ' ']) {
+                short_stem.pop();
+            }
+            if short_stem.is_empty() {
+                format!("attachment.{ext}")
+            } else {
+                format!("{short_stem}.{ext}")
+            }
+        } else {
+            let mut short: String = clean.chars().take(MAX_FILENAME_CHARS).collect();
+            while short.ends_with(['.', ' ']) {
+                short.pop();
+            }
+            if short.is_empty() {
+                "attachment".into()
+            } else {
+                short
+            }
+        };
+        clean = truncated;
+    }
+    let stem = clean.split('.').next().unwrap_or(&clean);
+    if is_windows_reserved_stem(stem) {
         clean.insert(0, '_');
     }
     clean
@@ -6782,10 +7200,10 @@ fn fill_stream_frame(
     filled
 }
 
-/// Six recycled buffers avoid CoW reallocations in `make_mut_bytes()` while
-/// Slint/Skia, `stream_frames`, `watch_frame`, and the async converter all
-/// hold references concurrently at 60+ FPS.
-const FRAME_POOL_SLOTS: usize = 6;
+/// Five recycled buffers avoid CoW reallocations in `make_mut_bytes()` across
+/// Slint/Skia, D3D12 uploads, popout, and the async converter at 60+ FPS while
+/// cutting per-stream CPU RGBA pool memory in half.
+const FRAME_POOL_SLOTS: usize = 5;
 
 #[derive(Default)]
 struct FramePool {
@@ -6886,9 +7304,15 @@ impl FramePool {
         max_size: Option<(u32, u32)>,
         rgba_scratch: &mut Vec<u8>,
     ) -> (slint::Image, bool) {
+        let opaque_i420 = picture.is_some();
         let (buffer, scaled) =
             self.fill_buffer(width, height, pixels, picture, max_size, rgba_scratch);
-        (slint::Image::from_rgba8(buffer), scaled)
+        let image = if opaque_i420 {
+            slint::Image::from_rgba8_premultiplied(buffer)
+        } else {
+            slint::Image::from_rgba8(buffer)
+        };
+        (image, scaled)
     }
 }
 
@@ -6926,13 +7350,16 @@ fn make_stream_wake(
 
 /// Converts packed I420 stream frames into recycled RGBA `SharedPixelBuffer`s
 /// off the Slint UI thread and notifies the UI as soon as each frame is ready.
+type ReadyStreamFrame =
+    Arc<std::sync::Mutex<Option<(slint::SharedPixelBuffer<slint::Rgba8Pixel>, bool)>>>;
+
 struct AsyncStreamConverter {
     frames: Arc<yapfast_core::frames::Frames>,
     bounds: Arc<std::sync::atomic::AtomicU64>,
     force_current: Arc<std::sync::atomic::AtomicBool>,
     paused: Arc<std::sync::atomic::AtomicBool>,
     stop: Arc<std::sync::atomic::AtomicBool>,
-    ready: Arc<std::sync::Mutex<Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>>>,
+    ready: ReadyStreamFrame,
     #[cfg(test)]
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -6959,10 +7386,14 @@ impl AsyncStreamConverter {
         let _thread = std::thread::Builder::new()
             .name("yapfast-stream-convert".into())
             .spawn(move || {
+                yapfast_core::timer::boost_media_thread_priority();
                 let mut pool = FramePool::new();
                 let mut scratch = Vec::new();
                 let mut last_converted = None::<std::time::Instant>;
+                let mut paused_since = None::<std::time::Instant>;
                 let mut last_woke_fresh = false;
+                let mut dropped_ready = 0u64;
+                let mut last_drop_log = None::<std::time::Instant>;
                 while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
                     // Snapshot `wake_seq` BEFORE polling flags or frames so a concurrent
                     // `update_target`, `set_paused(false)`, or `stop` can never be lost
@@ -6970,10 +7401,29 @@ impl AsyncStreamConverter {
                     let start_wake = worker_frames.wake_seq();
                     if worker_paused.load(std::sync::atomic::Ordering::Acquire) {
                         last_converted = None;
-                        last_woke_fresh =
-                            worker_frames.wait_fresh_since(start_wake, Duration::from_millis(100));
+                        let since = *paused_since.get_or_insert_with(std::time::Instant::now);
+                        // Release idle 1080p/4K RGBA buffers if the stream tile stays hidden >= 2s
+                        // (e.g. user switched to text chat without PiP); resuming repopulates cleanly.
+                        if since.elapsed() >= Duration::from_secs(2) && !pool.is_empty() {
+                            pool.clear();
+                            scratch.clear();
+                            scratch.shrink_to_fit();
+                            worker_ready
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .take();
+                        }
+                        last_woke_fresh = worker_frames.wait_fresh_since(
+                            start_wake,
+                            if pool.is_empty() {
+                                Duration::from_millis(250)
+                            } else {
+                                Duration::from_millis(100)
+                            },
+                        );
                         continue;
                     }
+                    paused_since = None;
                     let target = unpack_stream_bounds(
                         worker_bounds.load(std::sync::atomic::Ordering::Relaxed),
                     );
@@ -6983,19 +7433,31 @@ impl AsyncStreamConverter {
                     let filled = if force {
                         worker_frames
                             .take_stream(|w, h, pixels, pic| {
-                                pool.fill_buffer(w, h, pixels, pic, target, &mut scratch)
+                                let opaque = pic.is_some();
+                                let (buf, scaled) =
+                                    pool.fill_buffer(w, h, pixels, pic, target, &mut scratch);
+                                (buf, scaled, opaque)
                             })
                             .or_else(|| {
                                 worker_frames.current_stream(|w, h, pixels, pic| {
-                                    pool.fill_buffer(w, h, pixels, pic, target, &mut scratch)
+                                    let opaque = pic.is_some();
+                                    let (buf, scaled) =
+                                        pool.fill_buffer(w, h, pixels, pic, target, &mut scratch);
+                                    (buf, scaled, opaque)
                                 })
                             })
                     } else {
                         worker_frames.take_stream(|w, h, pixels, pic| {
-                            pool.fill_buffer(w, h, pixels, pic, target, &mut scratch)
+                            let opaque = pic.is_some();
+                            let (buf, scaled) =
+                                pool.fill_buffer(w, h, pixels, pic, target, &mut scratch);
+                            (buf, scaled, opaque)
                         })
                     };
-                    if let Some((buffer, _scaled)) = filled {
+                    if let Some((buffer, scaled, opaque)) = filled {
+                        if !scaled && scratch.capacity() > 0 {
+                            scratch = Vec::new();
+                        }
                         let convert_us = convert_started.elapsed().as_micros() as u64;
                         let now = std::time::Instant::now();
                         if let Some(prev) = last_converted.replace(now) {
@@ -7006,15 +7468,30 @@ impl AsyncStreamConverter {
                                     gap_ms = gap.as_millis() as u64,
                                     convert_us,
                                     woke_fresh = last_woke_fresh,
+                                    dropped_ready,
                                     width = buffer.width(),
                                     height = buffer.height(),
                                     "UI stream converter gap >= 100ms"
                                 );
                             }
                         }
-                        *worker_ready
+                        let replaced = worker_ready
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(buffer);
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .replace((buffer, opaque));
+                        if replaced.is_some() {
+                            dropped_ready = dropped_ready.saturating_add(1);
+                            if last_drop_log.is_none_or(|prev| {
+                                now.saturating_duration_since(prev) >= Duration::from_secs(5)
+                            }) {
+                                last_drop_log = Some(now);
+                                tracing::info!(
+                                    target: "yapfast_stream",
+                                    dropped_ready,
+                                    "UI stream converter overwrote unread ready frame"
+                                );
+                            }
+                        }
                         wake();
                         continue;
                     }
@@ -7065,12 +7542,16 @@ impl AsyncStreamConverter {
     }
 
     fn take_ready(&self) -> Option<slint::Image> {
-        let buffer = self
+        let (buffer, opaque) = self
             .ready
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()?;
-        Some(slint::Image::from_rgba8(buffer))
+        Some(if opaque {
+            slint::Image::from_rgba8_premultiplied(buffer)
+        } else {
+            slint::Image::from_rgba8(buffer)
+        })
     }
 
     #[cfg(test)]
@@ -7103,16 +7584,17 @@ mod tests {
         let (img1, scaled1) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
         assert!(!scaled1);
         let ptr1 = pool.slots[0].as_ref().unwrap().as_bytes().as_ptr();
-        let (_img2, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
-        let (_img3, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
-        let (_img4, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
-        let (_img5, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
-        let (_img6, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
+        let _held: Vec<_> = (1..FRAME_POOL_SLOTS)
+            .map(|_| pool.fill(4, 4, &pixels, None, None, &mut scratch).0)
+            .collect();
         assert!(pool.slots.iter().all(Option::is_some));
         drop(img1);
-        let (_img7, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
-        let ptr7 = pool.slots[0].as_ref().unwrap().as_bytes().as_ptr();
-        assert_eq!(ptr1, ptr7, "slot 0 buffer allocation should be reused");
+        let (_reused, _) = pool.fill(4, 4, &pixels, None, None, &mut scratch);
+        let ptr_reused = pool.slots[0].as_ref().unwrap().as_bytes().as_ptr();
+        assert_eq!(
+            ptr1, ptr_reused,
+            "slot 0 buffer allocation should be reused"
+        );
         pool.clear();
         assert!(pool.is_empty());
     }
@@ -7208,6 +7690,16 @@ mod tests {
         assert_eq!(sanitize_attachment_filename("lpt1"), "_lpt1");
         assert_eq!(sanitize_attachment_filename("..."), "attachment");
         assert_eq!(sanitize_attachment_filename("a\u{202e}b.png"), "ab.png");
+
+        let long_ascii = format!("{}.png", "x".repeat(260));
+        let clean_ascii = sanitize_attachment_filename(&long_ascii);
+        assert!(clean_ascii.ends_with(".png"));
+        assert!(clean_ascii.chars().count() <= 180);
+
+        let long_cyrillic = format!("{}.tar", "ф".repeat(260));
+        let clean_cyr = sanitize_attachment_filename(&long_cyrillic);
+        assert!(clean_cyr.ends_with(".tar"));
+        assert!(clean_cyr.chars().count() <= 180);
     }
 
     #[test]

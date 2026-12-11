@@ -1,4 +1,4 @@
-import { Theme, Middle, MenuSurface, I18n } from "../theme.slint";
+import { Theme, Middle, MenuSurface, Popup, I18n } from "../theme.slint";
 import { Avatar, IconButton } from "../controls.slint";
 import { ListView } from "../scrollview.slint";
 
@@ -133,7 +133,9 @@ export component InboxPopout inherits MenuSurface {
     width: 480px; height: 560px;
     background: Theme.raised; border-radius: 8px;
     border-width: 1px; border-color: Theme.line;
-    drop-shadow-blur: 16px; drop-shadow-color: #00000066; drop-shadow-offset-y: 4px;
+    drop-shadow-blur: Popup.shadow-blur(16px, root.build >= 0.999);
+    drop-shadow-color: Popup.shadow-color(#00000066, root.build >= 0.999);
+    drop-shadow-offset-y: 4px;
     TouchArea { }
     FocusScope {
         init => { self.focus(); }

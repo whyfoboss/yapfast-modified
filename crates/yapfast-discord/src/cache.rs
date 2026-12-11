@@ -51,8 +51,11 @@ mod sealed;
 use std::{
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
-    time::Duration,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -68,6 +71,8 @@ use crate::{
 
 /// Changes within this long go to disk together.
 const SAVE_DELAY: Duration = Duration::from_secs(180);
+/// Minimum interval between background runtime cache prunes.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Where on Discord's CDN the pictures Yapfast keeps live.
 const PICTURE_PATHS: [&str; 11] = [
     "/assets/",
@@ -115,6 +120,8 @@ type CachedLists = (Option<Arc<[Arc<MemberList>]>>, u64);
 /// The member lists to save with the account, as the service last kept them,
 /// with a monotonic version so [`keep`] skips writes when nothing persistent changed.
 static LISTS: Mutex<CachedLists> = Mutex::new((None, 0));
+static LAST_PRUNE: Mutex<Option<Instant>> = Mutex::new(None);
+static PRUNING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Deserialize)]
 struct Saved {
@@ -208,6 +215,7 @@ fn account_dir_for(root_file: &Path, user_id: &str) -> Option<PathBuf> {
 }
 
 fn prune_current_dirs() {
+    *lock(&LAST_PRUNE) = Some(Instant::now());
     if let (Some(pictures), Some(gifs), Some(messages), Some(profiles), Some(videos)) = (
         pictures(),
         gifs(),
@@ -217,6 +225,7 @@ fn prune_current_dirs() {
     ) {
         let text = [self::file(), favorite_gifs_file()];
         let previews = previews();
+        let gif_home = gif_home();
         // Pictures kept before the previews were apart, and encrypted,
         // have them among them: they go, out of the way first.
         let earlier = pictures.with_extension("earlier");
@@ -240,11 +249,76 @@ fn prune_current_dirs() {
                 }
             });
             prune(&gifs, GIFS_SIZE, usize::MAX);
+            if let Some(gif_home) = &gif_home {
+                for_each_file(gif_home, |file| {
+                    if is_gif_download(file) {
+                        let _ = std::fs::remove_file(file);
+                    }
+                });
+                prune(gif_home, GIFS_SIZE, usize::MAX);
+            }
             prune(&messages, u64::MAX, CHANNELS);
             prune(&profiles, u64::MAX, PROFILES);
             // Videos played before Yapfast last closed.
             prune(&videos, 0, 0);
         });
+    }
+}
+
+/// Runs a debounced background prune of bounded disk caches during long
+/// sessions, leaving in-progress downloads, partial writes and active videos untouched.
+fn maybe_prune_runtime() {
+    let now = Instant::now();
+    {
+        let mut last = lock(&LAST_PRUNE);
+        if last.is_some_and(|prev| now.duration_since(prev) < PRUNE_INTERVAL) {
+            return;
+        }
+        if PRUNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        *last = Some(now);
+    }
+    let Some((pictures, gifs, messages, profiles)) = (|| {
+        Some((
+            pictures()?,
+            gifs()?,
+            messages_directory()?,
+            profiles_directory()?,
+        ))
+    })() else {
+        PRUNING.store(false, Ordering::Release);
+        return;
+    };
+    let previews = previews();
+    let gif_home = gif_home();
+    if std::thread::Builder::new()
+        .name("yapfast-cache-prune".into())
+        .spawn(move || {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    PRUNING.store(false, Ordering::Release);
+                }
+            }
+            let _guard = Guard;
+            if let Some(previews) = &previews {
+                prune(previews, PREVIEWS_SIZE, usize::MAX);
+            }
+            prune(&pictures, PICTURES_SIZE, usize::MAX);
+            prune(&gifs, GIFS_SIZE, usize::MAX);
+            if let Some(gif_home) = &gif_home {
+                prune(gif_home, GIFS_SIZE, usize::MAX);
+            }
+            prune(&messages, u64::MAX, CHANNELS);
+            prune(&profiles, u64::MAX, PROFILES);
+        })
+        .is_err()
+    {
+        PRUNING.store(false, Ordering::Release);
     }
 }
 
@@ -519,7 +593,10 @@ pub fn keep_gif_home(url: &str, from: &Path) -> Option<PathBuf> {
         std::fs::create_dir_all(parent).ok()?;
     }
     match std::fs::rename(from, &file) {
-        Ok(()) => Some(file),
+        Ok(()) => {
+            maybe_prune_runtime();
+            Some(file)
+        }
         Err(error) => {
             tracing::warn!(%error, "could not keep one of the home's GIFs");
             None
@@ -580,7 +657,10 @@ pub fn keep_gif(url: &str, thumbnail: KeptGif<'_>) -> Option<PathBuf> {
         KeptGif::Bytes(data) => write_bytes(&file, data),
     };
     match kept {
-        Ok(()) => Some(file),
+        Ok(()) => {
+            maybe_prune_runtime();
+            Some(file)
+        }
         Err(error) => {
             tracing::warn!(%error, "could not keep a favourite GIF's thumbnail");
             None
@@ -942,17 +1022,48 @@ pub fn messages(channel: &str) -> Vec<Message> {
     messages
 }
 
-/// Keeps a channel's newest [`CHANNEL_MESSAGES`] messages, oldest first. It
-/// writes to disk, so the async side calls it off its threads.
-pub fn save_messages(channel: &str, messages: Vec<Message>) {
-    let Some(file) = channel_file(channel) else {
-        return;
-    };
+/// Captured cache destination and sealing credentials for a channel's message
+/// snapshot, resolved before spawning a blocking write so switching or removing
+/// accounts cannot redirect an in-flight save into another account's directory.
+#[derive(Clone)]
+pub struct MessageSaveTarget {
+    file: PathBuf,
+    key: Key,
+    login: String,
+}
+
+/// Captures the current account's message cache path and sealing key for
+/// `channel` synchronously before offloading the write to a blocking thread.
+pub fn message_save_target(channel: &str) -> Option<MessageSaveTarget> {
+    Some(MessageSaveTarget {
+        file: channel_file(channel)?,
+        key: current_key()?,
+        login: current_login()?,
+    })
+}
+
+/// Writes `messages` to a previously captured [`MessageSaveTarget`] without
+/// consulting the process-wide active account/login globals.
+pub fn save_messages_to(target: &MessageSaveTarget, messages: Vec<Message>) {
     let newest = &messages[messages.len().saturating_sub(CHANNEL_MESSAGES)..];
-    let written = write_sealed(&file, &newest);
+    let written = write_with(&target.file, |writer| {
+        let mut sealing = sealed::seal(writer, &target.key, &target.login)?;
+        serde_json::to_writer(&mut sealing, &newest)?;
+        sealing.finish()?;
+        Ok(())
+    });
     if let Err(error) = written {
         tracing::warn!(%error, "could not save a Discord channel");
     }
+}
+
+/// Keeps a channel's newest [`CHANNEL_MESSAGES`] messages, oldest first. It
+/// writes to disk, so the async side calls it off its threads.
+pub fn save_messages(channel: &str, messages: Vec<Message>) {
+    let Some(target) = message_save_target(channel) else {
+        return;
+    };
+    save_messages_to(&target, messages);
 }
 
 /// Where a user's profile in a server is kept, or with [`PRIVATE`] outside
@@ -1179,8 +1290,12 @@ fn prune(directory: &Path, size: u64, count: usize) {
     let mut kept: Vec<_> = entries
         .filter_map(|entry| {
             let entry = entry.ok()?;
+            let path = entry.path();
+            if is_gif_download(&path) || path.extension().is_some_and(|ext| ext == "partial") {
+                return None;
+            }
             let metadata = entry.metadata().ok()?;
-            Some((metadata.modified().ok()?, metadata.len(), entry.path()))
+            Some((metadata.modified().ok()?, metadata.len(), path))
         })
         .collect();
     let mut total: u64 = kept.iter().map(|(_, length, _)| length).sum();
@@ -1302,17 +1417,29 @@ fn write_with(
     file: &Path,
     fill: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let partial = file.with_extension("partial");
+    static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut partial_name = file.as_os_str().to_os_string();
+    partial_name.push(format!(".{}.{seq}.partial", std::process::id()));
+    let partial = PathBuf::from(partial_name);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut writer = std::io::BufWriter::new(open_in_folder(&options, &partial)?);
-    fill(&mut writer)?;
-    writer.flush()?;
-    drop(writer);
-    std::fs::rename(&partial, file)?;
-    Ok(())
+    let result = (|| {
+        let mut writer = std::io::BufWriter::new(open_in_folder(&options, &partial)?);
+        fill(&mut writer)?;
+        writer.flush()?;
+        drop(writer);
+        std::fs::rename(&partial, file)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    } else {
+        maybe_prune_runtime();
+    }
+    result
 }
 
 /// Opens `file` with `options`, making its folder first if it's gone: one
@@ -1797,6 +1924,117 @@ mod tests {
         });
 
         forget();
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn captured_message_save_target_does_not_leak_into_switched_account() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let directory =
+            std::env::temp_dir().join(format!("yapfast-cache-target-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        keep_in(directory.join("discord-account.json"));
+
+        set_account(Some("1001"));
+        load("token-account-a", Some(KEY));
+        let target_a = message_save_target("999").expect("target for account A");
+
+        // Switch active account to B before the blocking save runs.
+        set_account(Some("2002"));
+        load("token-account-b", Some(KEY));
+
+        save_messages_to(
+            &target_a,
+            vec![Message {
+                id: "1".into(),
+                channel_id: "999".into(),
+                author_id: "1001".into(),
+                author: "alice".into(),
+                content: "secret from account A".into(),
+                ..Default::default()
+            }],
+        );
+
+        // Account B must NOT see Account A's message.
+        assert!(messages("999").is_empty());
+
+        // Account A still has its saved message.
+        set_account(Some("1001"));
+        load("token-account-a", Some(KEY));
+        let loaded = messages("999");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].content, "secret from account A");
+
+        set_account(None);
+        forget();
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn concurrent_write_with_uses_unique_partial_files() {
+        let directory = std::env::temp_dir().join(format!(
+            "yapfast-cache-concurrent-write-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("item.bin");
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4usize {
+            let barrier = Arc::clone(&barrier);
+            let target = target.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..10usize {
+                    let payload = format!("worker-{idx}-iter-{iter}");
+                    write_bytes(&target, payload.as_bytes()).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(target.is_file());
+        let leftovers: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "partial"))
+            .collect();
+        assert!(leftovers.is_empty(), "no .partial files should remain");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn prune_current_dirs_cleans_gif_home_stale_downloads() {
+        let _guard = lock(&TEST_LOCK);
+        let directory = std::env::temp_dir().join(format!(
+            "yapfast-cache-gif-home-prune-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        keep_in(directory.join("discord-account.json"));
+        let home_dir = gif_home().unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let stale_dl = home_dir.join("stale.download");
+        let kept = home_dir.join("kept");
+        std::fs::write(&stale_dl, b"partial").unwrap();
+        std::fs::write(&kept, b"ok").unwrap();
+
+        prune_current_dirs();
+        for _ in 0..50 {
+            if !stale_dl.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !stale_dl.exists(),
+            "stale gif-home download should be pruned"
+        );
+        assert!(kept.is_file(), "valid gif-home file should remain");
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

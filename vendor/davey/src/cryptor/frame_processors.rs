@@ -72,10 +72,12 @@ pub fn deserialize_unencrypted_ranges(
       return None;
     }
 
-    unencrypted_ranges.push(Range {
-      offset: offset as usize,
-      size: size as usize,
-    });
+    let (Ok(offset), Ok(size)) = (usize::try_from(offset), usize::try_from(size)) else {
+      unencrypted_ranges.clear();
+      return None;
+    };
+
+    unencrypted_ranges.push(Range { offset, size });
   }
 
   Some(bytes_read as u8)
@@ -95,7 +97,9 @@ pub fn validate_unencrypted_ranges(unencrypted_ranges: &Ranges, frame_size: usiz
         frame_size
       }
     };
-    let current_end = current.offset.saturating_add(current.size);
+    let Some(current_end) = current.offset.checked_add(current.size) else {
+      return false;
+    };
     if current_end > max_end {
       return false;
     }
@@ -240,15 +244,16 @@ impl InboundFrameProcessor {
     }
     self.unencrypted_ranges = unencrypted_ranges;
 
-    if !validate_unencrypted_ranges(&self.unencrypted_ranges, frame.len()) {
+    let actual_frame_size = frame.len() - bytes_size;
+    if !validate_unencrypted_ranges(&self.unencrypted_ranges, actual_frame_size) {
       warn!("Invalid unencrypted ranges");
       return;
     }
 
     // This is overly aggressive but will keep reallocations to a minimum
-    self.authenticated.reserve(frame.len());
-    self.ciphertext.reserve(frame.len());
-    self.plaintext.reserve(frame.len());
+    self.authenticated.reserve(actual_frame_size);
+    self.ciphertext.reserve(actual_frame_size);
+    self.plaintext.reserve(actual_frame_size);
 
     self.original_size = frame.len();
 
@@ -264,7 +269,6 @@ impl InboundFrameProcessor {
       self.add_authenticated_bytes(&frame[range.offset..range.offset + range.size]);
       frame_index = range.offset + range.size;
     }
-    let actual_frame_size = frame.len() - bytes_size;
     if frame_index < actual_frame_size {
       self.add_ciphertext_bytes(&frame[frame_index..actual_frame_size]);
     }
@@ -407,5 +411,35 @@ impl OutboundFrameProcessor {
   pub fn add_encrypted_bytes(&mut self, data: &[u8]) {
     self.encrypted_bytes.extend_from_slice(data);
     self.frame_index += data.len();
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parse_frame_rejects_unencrypted_range_extending_into_footer() {
+    // 4-byte actual payload + supplemental footer (8-byte tag + 1-byte nonce + 2-byte range + 1-byte size + 2-byte marker)
+    let mut frame = vec![0x11, 0x22, 0x33, 0x44];
+    let footer_start = frame.len();
+    frame.extend_from_slice(&[0xAA; AES_GCM_127_TRUNCATED_TAG_BYTES]);
+    frame.push(0x01); // nonce = 1
+    frame.push(0x00); // range.offset = 0
+    frame.push(0x05); // range.size = 5 > actual_frame_size (4), overlaps footer
+    let bytes_size = (frame.len() - footer_start) + 1 + MARKER_BYTES.len();
+    frame.push(bytes_size as u8);
+    frame.extend_from_slice(&MARKER_BYTES);
+
+    let mut inbound = InboundFrameProcessor::new();
+    inbound.parse_frame(&frame);
+    assert!(!inbound.encrypted);
+
+    // Now make range.size = 4 (exact actual_frame_size) -> accepted
+    frame[footer_start + AES_GCM_127_TRUNCATED_TAG_BYTES + 2] = 0x04;
+    inbound.parse_frame(&frame);
+    assert!(inbound.encrypted);
+    assert_eq!(inbound.authenticated, &[0x11, 0x22, 0x33, 0x44]);
+    assert!(inbound.ciphertext.is_empty());
   }
 }

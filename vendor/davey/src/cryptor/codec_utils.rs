@@ -20,6 +20,11 @@ pub fn bytes_covering_h264_pps(payload: &[u8], size_remaining: usize) -> u16 {
 
   const EMULATION_PREVENTION_BYTE: u8 = 0x03;
 
+  let size_remaining = size_remaining.min(payload.len());
+  if size_remaining == 0 {
+    return 0;
+  }
+
   let mut payload_bit_index = 0;
   let mut zero_bit_count = 0;
   let mut parsed_exp_golomb_values = 0;
@@ -61,7 +66,7 @@ pub fn bytes_covering_h264_pps(payload: &[u8], size_remaining: usize) -> u16 {
   }
 
   // this frame can be packetized as a STAP-A or a FU-A
-  let result = (payload_bit_index / 8) + 1;
+  let result = ((payload_bit_index / 8) + 1).min(size_remaining as u64);
   let mut bytes = 0;
   if result <= u16::MAX as u64 {
     // only bytes not covering H264 PPS result can fit into unencrypted frame header size
@@ -162,18 +167,16 @@ pub fn process_frame_h264(processor: &mut OutboundFrameProcessor, frame: &[u8]) 
       // once we've hit a slice or an IDR
       // we just need to cover getting to the PPS ID
       let nal_unit_payload_start = nal_unit_start_index + NAL_UNIT_HEADER_SIZE;
-      let nal_unit_pps_bytes = bytes_covering_h264_pps(
-        &frame[nal_unit_payload_start..],
-        frame.len() - nal_unit_payload_start,
-      );
+      let nal_unit_payload_len = next_nalu_start.saturating_sub(nal_unit_payload_start);
+      let nal_unit_pps_bytes = (bytes_covering_h264_pps(
+        &frame[nal_unit_payload_start..nal_unit_payload_start + nal_unit_payload_len],
+        nal_unit_payload_len,
+      ) as usize)
+        .min(nal_unit_payload_len);
 
-      processor.add_unencrypted_bytes(
-        &frame[nal_unit_start_index..][..(NAL_UNIT_HEADER_SIZE + nal_unit_pps_bytes as usize)],
-      );
-      processor.add_encrypted_bytes(
-        &frame[(nal_unit_start_index + NAL_UNIT_HEADER_SIZE + nal_unit_pps_bytes as usize)
-          ..next_nalu_start],
-      );
+      let unencrypted_end = (nal_unit_payload_start + nal_unit_pps_bytes).min(next_nalu_start);
+      processor.add_unencrypted_bytes(&frame[nal_unit_start_index..unencrypted_end]);
+      processor.add_encrypted_bytes(&frame[unencrypted_end..next_nalu_start]);
     } else {
       // copy the whole NAL unit
       processor.add_unencrypted_bytes(&frame[nal_unit_start_index..next_nalu_start]);
@@ -220,7 +223,9 @@ pub fn process_frame_h265(processor: &mut OutboundFrameProcessor, frame: &[u8]) 
       None => frame.len(),
     };
 
-    if nal_type < NAL_TYPE_VCL_CUTOFF {
+    if nal_type < NAL_TYPE_VCL_CUTOFF
+      && next_nalu_start >= nal_unit_start_index + NAL_UNIT_HEADER_SIZE
+    {
       // found a VCL NAL, encrypt the payload only
       processor.add_unencrypted_bytes(&frame[nal_unit_start_index..][..NAL_UNIT_HEADER_SIZE]);
       processor.add_encrypted_bytes(
@@ -254,11 +259,21 @@ pub fn process_frame_vp8(processor: &mut OutboundFrameProcessor, frame: &[u8]) -
   // if this is a delta frame the depacketizer only needs the first byte of the payload
   // header (since that's where the key frame flag is)
 
+  if frame.is_empty() {
+    warn!("VP8 frame is empty");
+    return false;
+  }
+
   let unencrypted_header_bytes: usize = if frame[0] & 0x01 == 0 {
     KEY_FRAME_UNENCRYPTED_BYTES
   } else {
     DELTA_FRAME_UNENCRYPTED_BYTES
   };
+
+  if frame.len() < unencrypted_header_bytes {
+    warn!("VP8 frame is too small to contain unencrypted header");
+    return false;
+  }
 
   processor.add_unencrypted_bytes(&frame[..unencrypted_header_bytes]);
   processor.add_encrypted_bytes(&frame[unencrypted_header_bytes..]);
@@ -313,7 +328,11 @@ pub fn process_frame_av1(processor: &mut OutboundFrameProcessor, frame: &[u8]) -
         warn!("Malformed AV1 frame: invalid LEB128 size");
         return false;
       };
-      obu_payload_size = obu_payload_size_explicit as usize;
+      let Ok(size) = usize::try_from(obu_payload_size_explicit) else {
+        warn!("Malformed AV1 frame: OBU payload size overflows usize");
+        return false;
+      };
+      obu_payload_size = size;
       i += leb128_size;
     } else {
       // If the size is not present, the OBU extends to the end of the frame.
@@ -322,12 +341,16 @@ pub fn process_frame_av1(processor: &mut OutboundFrameProcessor, frame: &[u8]) -
 
     let obu_payload_index = i;
 
-    if i + obu_payload_size > frame.len() {
+    let Some(next_i) = i.checked_add(obu_payload_size) else {
+      warn!("Malformed AV1 frame: payload overflows frame");
+      return false;
+    };
+    if next_i > frame.len() {
       warn!("Malformed AV1 frame: payload overflows frame");
       return false;
     }
 
-    i += obu_payload_size;
+    i = next_i;
 
     // We only copy the OBUs that will not get dropped by the packetizer
     if matches!(
@@ -407,4 +430,43 @@ pub fn validate_encrypted_frame(processor: &OutboundFrameProcessor, frame: &[u8]
   }
 
   true
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn h264_short_and_multi_nalu_do_not_panic() {
+    let mut processor = OutboundFrameProcessor::new();
+    let frame = [
+      0x00, 0x00, 0x01, 0x65, 0x00, 0x00, 0x00, 0x01, 0x41, 0x80, 0xAA,
+    ];
+    assert!(process_frame_h264(&mut processor, &frame));
+
+    let mut processor = OutboundFrameProcessor::new();
+    let short_idr = [0x00, 0x00, 0x01, 0x65, 0x00];
+    assert!(process_frame_h264(&mut processor, &short_idr));
+
+    assert_eq!(bytes_covering_h264_pps(&[], 0), 0);
+    assert_eq!(bytes_covering_h264_pps(&[0x00], 1), 1);
+  }
+
+  #[test]
+  fn vp8_empty_and_truncated_keyframe_fail_gracefully() {
+    let mut processor = OutboundFrameProcessor::new();
+    assert!(!process_frame_vp8(&mut processor, &[]));
+    assert!(!process_frame_vp8(&mut processor, &[0x00; 9]));
+    assert!(process_frame_vp8(&mut processor, &[0x00; 10]));
+    assert!(process_frame_vp8(&mut processor, &[0x01]));
+  }
+
+  #[test]
+  fn av1_huge_leb128_payload_size_does_not_overflow() {
+    let mut processor = OutboundFrameProcessor::new();
+    let mut frame = vec![0x0A];
+    frame.extend_from_slice(&[0xFF; 9]);
+    frame.push(0x01);
+    assert!(!process_frame_av1(&mut processor, &frame));
+  }
 }

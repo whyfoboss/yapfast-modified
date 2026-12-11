@@ -27,14 +27,29 @@ use crate::{
     stream::{self, StreamServer},
     voice_connection::{
         Closed, Connection, Identity, is_transient_udp_error, lock, receive, recv_udp, send_json,
-        send_out,
+        send_out, send_udp,
     },
 };
 
 /// How often a viewer may ask for a keyframe during hard recovery (`PLI + FIR`).
 const KEYFRAME_REQUESTS: Duration = Duration::from_millis(200);
-/// Cooldown for soft `PLI`-only recovery during live playback after ordinary loss.
-const SOFT_PLI_COOLDOWN: Duration = Duration::from_millis(250);
+/// Minimum cooldown for soft `PLI`-only recovery during live playback so the
+/// first requested IDR (~250-300 ms RTT + encode) lands before asking again,
+/// preventing back-to-back keyframe burst cascades.
+const SOFT_PLI_COOLDOWN: Duration = Duration::from_millis(450);
+/// Delay before issuing the initial NACK on a tiny 1-2 packet gap so normal
+/// sub-4 ms UDP reordering resolves without spurious RTX traffic. Larger gaps
+/// (`>= 3` packets behind highest) still NACK immediately.
+const NACK_REORDER_GRACE: Duration = Duration::from_millis(4);
+/// Timer cadence for reorder timeouts and RTT-paced NACK retries.
+const REPAIR_TICK: Duration = Duration::from_millis(5);
+/// Viewer RTCP REMB ceiling (bit/s) — generous headroom for Nitro 1440p60/4K60
+/// streams plus RTX recovery overhead.
+const VIEWER_REMB_BPS: u64 = 30_000_000;
+/// Synchronous gateway handler duration (e.g. OpenMLS DAVE commit) past which
+/// TWCC arrival history is reset so bunched kernel-buffered UDP reads do not
+/// look like a network congestion spike.
+const LOCAL_STALL_TWCC_RESET: Duration = Duration::from_millis(20);
 /// Maximum UDP packets drained per `select!` iteration to absorb large keyframe bursts
 /// without starving WebSocket / heartbeat / timer arms.
 const MAX_UDP_BURST_PACKETS: usize = 256;
@@ -63,8 +78,8 @@ const UNANNOUNCED_SSRC_SWITCH_GAP: Duration = Duration::from_millis(250);
 const SEND_QUEUE_CAPACITY: usize = 16;
 /// Maximum paced RTP packets buffered across frames while sending a large keyframe.
 const MAX_PENDING_PACKETS: usize = 384;
-/// Decrypted frames buffered between network receiver and video decoder.
-const RECEIVE_QUEUE_CAPACITY: usize = 96;
+/// Decrypted frames buffered between network receiver and video decoder (~533 ms at 60 fps).
+const RECEIVE_QUEUE_CAPACITY: usize = 32;
 /// How often a streamer sends an RTCP sender report.
 const SENDER_REPORTS: Duration = Duration::from_secs(1);
 /// How often a streamer sends an RTCP keepalive even when the shared screen is static.
@@ -172,6 +187,80 @@ pub struct ReceivedFrame {
     pub data: Vec<u8>,
     pub keyframe: bool,
     pub timestamp: u32,
+    /// Monotonic generation stamped on every queued keyframe so stale pre-IDR
+    /// recovery requests from the async decoder thread are ignored once a newer
+    /// keyframe has already been queued.
+    pub keyframe_gen: u64,
+    /// Local monotonic timestamp when this frame finished reassembly/decryption
+    /// on the UDP receiver thread, unaffected by decoder/playout queue delay.
+    pub received_at: std::time::Instant,
+}
+
+/// Snapshot of live incoming stream transport counters for diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransportStats {
+    pub recovered: u64,
+    pub given_up: u64,
+    pub late: u64,
+    pub asked: u64,
+    pub rtt_ms: u32,
+    pub jitter_ms: u32,
+}
+
+/// Smoothed RTT tracker updated from WebSocket heartbeat ACKs (`op 6`) and
+/// actual NACK-to-RTX recovery latencies, sizing NACK retry intervals, reorder
+/// repair windows, and soft PLI cooldowns to the live link.
+#[derive(Clone, Copy, Debug, Default)]
+struct RttTracker {
+    srtt: Option<Duration>,
+}
+
+impl RttTracker {
+    fn observe(&mut self, sample: Duration) {
+        let clamped = sample.clamp(Duration::from_millis(5), Duration::from_millis(1000));
+        self.srtt = Some(match self.srtt {
+            None => clamped,
+            Some(prev) => {
+                let prev_us = prev.as_micros() as u64;
+                let sample_us = clamped.as_micros() as u64;
+                Duration::from_micros((prev_us * 7 + sample_us) / 8)
+            }
+        });
+    }
+
+    fn ms(&self) -> u32 {
+        self.srtt
+            .map_or(0, |d| d.as_millis().min(u128::from(u32::MAX)) as u32)
+    }
+
+    fn repair_window(&self) -> Duration {
+        self.srtt.map_or(Duration::from_millis(180), |rtt| {
+            (rtt.saturating_mul(2) + Duration::from_millis(100))
+                .clamp(Duration::from_millis(180), Duration::from_millis(320))
+        })
+    }
+
+    fn startup_repair_window(&self) -> Duration {
+        self.repair_window().max(Duration::from_millis(250))
+    }
+
+    fn nack_retry(&self) -> Duration {
+        self.srtt.map_or(Duration::from_millis(45), |rtt| {
+            (rtt + Duration::from_millis(15))
+                .clamp(Duration::from_millis(30), Duration::from_millis(100))
+        })
+    }
+
+    fn soft_pli_cooldown(&self) -> Duration {
+        self.srtt.map_or(SOFT_PLI_COOLDOWN, |rtt| {
+            (rtt.saturating_mul(3) + Duration::from_millis(300))
+                .clamp(SOFT_PLI_COOLDOWN, Duration::from_millis(1000))
+        })
+    }
+}
+
+fn should_accept_generation_request(requested_encoded: u64, current_gen: u64) -> bool {
+    requested_encoded > 0 && (requested_encoded - 1) >= current_gen
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,8 +275,24 @@ struct Shared {
     /// Sending: the next frame should be a keyframe. Receiving: ask the
     /// streamer for one (hard PLI + FIR and gate assembler until keyframe).
     keyframe: AtomicBool,
-    /// Receiving: ask the streamer for a soft PLI without stalling playback.
-    soft_keyframe: AtomicBool,
+    /// Receiving: encoded `keyframe_gen + 1` asking for a soft PLI without
+    /// stalling playback (`0` = none). Requests older than `keyframe_gen` are
+    /// ignored because a recovery keyframe was already queued.
+    soft_keyframe_gen: AtomicU64,
+    /// Receiving: encoded `keyframe_gen + 1` asking for a non-gating `PLI + FIR`
+    /// nudge when continuous missing-reference recovery outlasts `PliOnly`.
+    fir_nudge_gen: AtomicU64,
+    /// Receiving: monotonic generation incremented whenever a keyframe is queued.
+    keyframe_gen: AtomicU64,
+    /// Receiving: approximate number of assembled frames waiting in the channel.
+    queued_frames: AtomicU64,
+    /// Receiving: compact transport diagnostics mirrored for periodic logging.
+    recovered_packets: AtomicU64,
+    given_up_packets: AtomicU64,
+    late_packets: AtomicU64,
+    nack_asked: AtomicU64,
+    rtt_ms: AtomicU64,
+    jitter_ms: AtomicU64,
     size: Mutex<(u32, u32)>,
     /// Sending: the bit/s to encode at, as [`Controller`] decides.
     target: AtomicU64,
@@ -223,7 +328,16 @@ impl Shared {
         Arc::new(Self {
             link: Mutex::new(Link::Connecting),
             keyframe: AtomicBool::new(true),
-            soft_keyframe: AtomicBool::new(false),
+            soft_keyframe_gen: AtomicU64::new(0),
+            fir_nudge_gen: AtomicU64::new(0),
+            keyframe_gen: AtomicU64::new(0),
+            queued_frames: AtomicU64::new(0),
+            recovered_packets: AtomicU64::new(0),
+            given_up_packets: AtomicU64::new(0),
+            late_packets: AtomicU64::new(0),
+            nack_asked: AtomicU64::new(0),
+            rtt_ms: AtomicU64::new(0),
+            jitter_ms: AtomicU64::new(0),
             size: Mutex::new(size),
             target: AtomicU64::new(congestion::start(max_bitrate(size.1).into())),
             offers: Mutex::new(vec![SEND_CODEC]),
@@ -245,6 +359,21 @@ impl Shared {
     }
 }
 
+#[cfg(windows)]
+fn boost_current_thread_priority() {
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    }
+    // SAFETY: `GetCurrentThread` returns the caller's pseudo-handle and
+    // `SetThreadPriority` adjusts only the calling media thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
 /// Runs a connection on a thread of its own until it ends, recording why.
 fn spawn(
     name: &str,
@@ -253,9 +382,16 @@ fn spawn(
     + Send
     + 'static,
 ) -> Result<()> {
+    let boost = name == "yapfast-stream-receive";
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            #[cfg(windows)]
+            if boost {
+                boost_current_thread_priority();
+            }
+            #[cfg(not(windows))]
+            let _ = boost;
             let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -450,7 +586,31 @@ impl StreamReceiver {
 
     /// The next whole frame, waiting at most `wait`.
     pub fn next(&self, wait: Duration) -> Option<ReceivedFrame> {
-        self.frames.recv_timeout(wait).ok()
+        let frame = self.frames.recv_timeout(wait).ok()?;
+        let _ = self
+            .shared
+            .queued_frames
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
+        Some(frame)
+    }
+
+    /// Approximate count of decrypted frames currently buffered waiting for decode.
+    pub fn pending_frames(&self) -> usize {
+        self.shared.queued_frames.load(Ordering::Relaxed) as usize
+    }
+
+    /// Snapshot of incoming RTP repair/RTT counters for periodic status logs.
+    pub fn transport_stats(&self) -> TransportStats {
+        TransportStats {
+            recovered: self.shared.recovered_packets.load(Ordering::Relaxed),
+            given_up: self.shared.given_up_packets.load(Ordering::Relaxed),
+            late: self.shared.late_packets.load(Ordering::Relaxed),
+            asked: self.shared.nack_asked.load(Ordering::Relaxed),
+            rtt_ms: self.shared.rtt_ms.load(Ordering::Relaxed) as u32,
+            jitter_ms: self.shared.jitter_ms.load(Ordering::Relaxed) as u32,
+        }
     }
 
     /// The stream's sound, decrypted Opus frames, for a player of its own.
@@ -467,7 +627,25 @@ impl StreamReceiver {
     /// Requests a gentle PLI-only keyframe without gating the RTP assembler,
     /// so playback continues uninterrupted if subsequent frames still decode.
     pub fn request_soft_keyframe(&self) {
-        self.shared.soft_keyframe.store(true, Ordering::Relaxed);
+        let current = self.shared.keyframe_gen.load(Ordering::Acquire);
+        self.request_soft_keyframe_for(current);
+    }
+
+    /// Like [`Self::request_soft_keyframe`], tagged with the `keyframe_gen` of
+    /// the frame that triggered it so pre-IDR frames decoded after a newer IDR
+    /// arrived cannot trigger a redundant follow-up PLI.
+    pub fn request_soft_keyframe_for(&self, keyframe_gen: u64) {
+        self.shared
+            .soft_keyframe_gen
+            .fetch_max(keyframe_gen.saturating_add(1), Ordering::Release);
+    }
+
+    /// Requests a non-gating `PLI + FIR` nudge when `PliOnly` fails to refresh
+    /// a stubborn encoder during sustained continuity-recovered playback.
+    pub fn request_fir_nudge_for(&self, keyframe_gen: u64) {
+        self.shared
+            .fir_nudge_gen
+            .fetch_max(keyframe_gen.saturating_add(1), Ordering::Release);
     }
 
     /// Measures startup stalls against decoded pictures. The caller handles
@@ -692,6 +870,21 @@ fn should_reassert_startup_sink(
     !paused && !decoded_picture && !has_video && since_sink_wants >= STARTUP_SINK_REASSERT_INTERVAL
 }
 
+fn should_reassert_active_media_sink(
+    paused: bool,
+    media_active: bool,
+    decoded_picture: bool,
+    recovering: bool,
+    video_silent: bool,
+    since_sink_wants: Duration,
+) -> bool {
+    !paused
+        && media_active
+        && (!decoded_picture || recovering)
+        && video_silent
+        && since_sink_wants >= Duration::from_secs(5)
+}
+
 fn stream_session_ended(error: &anyhow::Error) -> bool {
     error.is::<StartupVideoTimeout>()
         || matches!(
@@ -747,6 +940,7 @@ async fn send_once(
     let mut history = rtp::History::default();
     let interval = connection.interval;
     let mut heartbeat = tokio::time::interval_at(Instant::now() + interval, interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut datagram = vec![0u8; 1500];
     // For RTCP sender reports: packets and payload bytes sent so far.
     let (mut packets, mut octets) = (0u32, 0u32);
@@ -828,7 +1022,7 @@ async fn send_once(
                     packets = packets.wrapping_add(1);
                     octets = octets.wrapping_add((packet.len() - clear) as u32);
                     connection.transport.seal(&mut packet, clear)?;
-                    connection.udp.send(&packet).await?;
+                    send_udp(&connection.udp, &packet).await?;
                     shared.video_bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
                     pacing.sent(std::time::Instant::now(), packet.len());
                 }
@@ -846,7 +1040,7 @@ async fn send_once(
                         reports_sent += 1;
                     }
                     connection.transport.seal(&mut report, rtp::RTCP_CLEAR)?;
-                    connection.udp.send(&report).await?;
+                    send_udp(&connection.udp, &report).await?;
                 }
             }
             _ = heartbeat.tick() => connection.heartbeat().await?,
@@ -866,7 +1060,7 @@ async fn send_once(
                         reports_sent += 1;
                     }
                     connection.transport.seal(&mut report, rtp::RTCP_CLEAR)?;
-                    connection.udp.send(&report).await?;
+                    send_udp(&connection.udp, &report).await?;
                 }
             }
             message = receive(&mut connection.ws, &mut connection.seq) => {
@@ -908,7 +1102,7 @@ async fn send_once(
                 sound_octets = sound_octets.wrapping_add(payload.len() as u32);
                 let clear = rtp::rtp_clear_len(&packet).unwrap_or(packet.len());
                 connection.transport.seal(&mut packet, clear)?;
-                connection.udp.send(&packet).await?;
+                send_udp(&connection.udp, &packet).await?;
                 sent.sounds += 1;
                 if sound_reported.elapsed() >= SENDER_REPORTS {
                     sound_reported = Instant::now();
@@ -920,7 +1114,7 @@ async fn send_once(
                         sound_octets,
                     );
                     connection.transport.seal(&mut report, rtp::RTCP_CLEAR)?;
-                    connection.udp.send(&report).await?;
+                    send_udp(&connection.udp, &report).await?;
                 }
             }
             received = recv_udp(&connection.udp, &mut datagram) => {
@@ -969,7 +1163,7 @@ async fn send_once(
                     };
                     let clear = rtp::rtp_clear_len(&again).unwrap_or(again.len());
                     connection.transport.seal(&mut again, clear)?;
-                    connection.udp.send(&again).await?;
+                    send_udp(&connection.udp, &again).await?;
                     shared.video_bytes.fetch_add(again.len() as u64, Ordering::Relaxed);
                     pacing.sent(std::time::Instant::now(), again.len());
                     shared.resent.fetch_add(1, Ordering::Relaxed);
@@ -1131,6 +1325,24 @@ impl Streamer {
             wants.insert("pixelCounts".into(), Value::Object(pixels));
         }
         Value::Object(wants)
+    }
+
+    /// Temporarily sets known video SSRCs to quality 0 while keeping `any: 100`
+    /// so stream audio stays uninterrupted during a Stage 2 SFU resubscribe.
+    fn video_unsubscribe_wants(&self) -> Option<Value> {
+        let mut wants = serde_json::Map::new();
+        wants.insert("any".into(), json!(100));
+        let mut saw_video = false;
+        for ssrc in self
+            .preferred_video
+            .into_iter()
+            .chain(self.video)
+            .chain(self.layers.iter().map(|&(media, _, _)| media))
+        {
+            wants.insert(ssrc.to_string(), json!(0));
+            saw_video = true;
+        }
+        saw_video.then_some(Value::Object(wants))
     }
 
     fn learn(&mut self, op: u64, data: &Value) {
@@ -1359,6 +1571,7 @@ enum KeyframeRequestKind {
 }
 
 impl KeyframeRequestKind {
+    #[cfg(test)]
     fn cooldown(self) -> Duration {
         match self {
             Self::PliOnly => SOFT_PLI_COOLDOWN,
@@ -1366,13 +1579,20 @@ impl KeyframeRequestKind {
         }
     }
 
-    fn build(self, sender: u32, media: u32, fir_seq: &AtomicU8) -> Vec<u8> {
-        let mut request = rtp::picture_loss(sender, media);
-        if self == Self::PliAndFir {
+    /// Builds standalone reduced-size RTCP feedback packet(s) (RFC 5506) so
+    /// SFUs that reject RR-less multi-packet RTCP still process both PLI and FIR.
+    fn build_packets(
+        self,
+        sender: u32,
+        media: u32,
+        fir_seq: &AtomicU8,
+    ) -> (Vec<u8>, Option<Vec<u8>>) {
+        let pli = rtp::picture_loss(sender, media);
+        let fir = (self == Self::PliAndFir).then(|| {
             let seq = fir_seq.fetch_add(1, Ordering::Relaxed);
-            request.extend_from_slice(&rtp::full_intra_request(sender, media, seq));
-        }
-        request
+            rtp::full_intra_request(sender, media, seq)
+        });
+        (pli, fir)
     }
 }
 
@@ -1382,9 +1602,13 @@ async fn send_keyframe_request(
     media: u32,
     kind: KeyframeRequestKind,
 ) -> Result<()> {
-    let mut request = kind.build(connection.ssrc, media, &shared.fir_seq);
-    connection.transport.seal(&mut request, rtp::RTCP_CLEAR)?;
-    connection.udp.send(&request).await?;
+    let (mut pli, fir) = kind.build_packets(connection.ssrc, media, &shared.fir_seq);
+    connection.transport.seal(&mut pli, rtp::RTCP_CLEAR)?;
+    send_udp(&connection.udp, &pli).await?;
+    if let Some(mut fir) = fir {
+        connection.transport.seal(&mut fir, rtp::RTCP_CLEAR)?;
+        send_udp(&connection.udp, &fir).await?;
+    }
     Ok(())
 }
 
@@ -1488,7 +1712,7 @@ async fn receive_stream_once(
     {
         let mut keepalive = [0u8; 8];
         keepalive[..4].copy_from_slice(&connection.ssrc.to_be_bytes());
-        connection.udp.send(&keepalive).await?;
+        send_udp(&connection.udp, &keepalive).await?;
     }
     *lock(&shared.link) = Link::Connected;
 
@@ -1504,25 +1728,33 @@ async fn receive_stream_once(
     let mut last_udp_keepalive = Instant::now();
     let mut dave_decrypt_failed_since: Option<Instant> = None;
     let mut dave_reinit_attempted = false;
+    let mut consecutive_decrypt_failures = 0u32;
+    let mut current_keyframe_gen = shared.keyframe_gen.load(Ordering::Relaxed);
     let mut last_decoded = shared.decoded.load(Ordering::Relaxed);
     let interval = connection.interval;
     let mut heartbeat = tokio::time::interval_at(Instant::now() + interval, interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut recovering = connection.dave.take_keyframe_needed() || streamer.video.is_some();
     let mut hard_keyframe = recovering;
+    let mut fir_nudge = false;
     // Gives up on missing packets and asks for them again even while
     // nothing arrives.
-    let mut repairs = tokio::time::interval(Duration::from_millis(10));
+    let mut repairs = tokio::time::interval(REPAIR_TICK);
     repairs.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reports = tokio::time::interval(Duration::from_secs(1));
+    reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut twcc = rtp::TwccFeedback::new(std::time::Instant::now());
     let mut twcc_tick = tokio::time::interval(TWCC_INTERVAL);
     twcc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut rtt = RttTracker::default();
     // The streamer's last sender report, as its NTP time's middle and when
     // it came, which receiver reports echo for the round trip.
     let mut last_report: Option<(u32, std::time::Instant)> = None;
-    let mut datagram = vec![0u8; 2048];
+    let mut datagram = vec![0u8; 4096];
+    let mut plain = Vec::with_capacity(2048);
     let mut received = Received::default();
     let mut log = tokio::time::interval_at(Instant::now() + LOG_EVERY, LOG_EVERY);
+    log.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Frames handed to the decoder when the log last looked.
     let mut flowing = 0;
     let can_fallback = {
@@ -1545,21 +1777,33 @@ async fn receive_stream_once(
             }
             _ = heartbeat.tick() => connection.heartbeat().await?,
             message = receive(&mut connection.ws, &mut connection.seq) => {
+                let handle_started = Instant::now();
                 let handled = connection.handle(message?).await?;
+                if handle_started.elapsed() >= LOCAL_STALL_TWCC_RESET {
+                    twcc.reset_after_local_stall();
+                }
                 if connection.dave.take_keyframe_needed() {
                     recovering = true;
-                    hard_keyframe = true;
-                    if let Some(video) = streamer.video.and_then(|ssrc| incoming.get_mut(&ssrc)) {
-                        video.require_keyframe();
+                    if !decoded_picture {
+                        hard_keyframe = true;
+                        if let Some(video) = streamer.video.and_then(|ssrc| incoming.get_mut(&ssrc))
+                        {
+                            video.require_keyframe();
+                        }
+                        asked = Instant::now() - KEYFRAME_REQUESTS;
                     }
-                    asked = Instant::now() - KEYFRAME_REQUESTS;
                     tracing::info!(
                         target: "yapfast_stream",
+                        decoded_picture,
                         dave = connection.dave.status(),
                         "DAVE transition applied; requesting stream keyframe"
                     );
                 }
                 if let Some((op, data)) = handled {
+                    if op == 6 && let Some(sample) = Connection::acked(&data) {
+                        rtt.observe(sample);
+                        shared.rtt_ms.store(u64::from(rtt.ms()), Ordering::Relaxed);
+                    }
                     if !matches!(op, 2 | 4 | 6) {
                         tracing::debug!(op, "the stream server said");
                     }
@@ -1570,9 +1814,11 @@ async fn receive_stream_once(
                         tracing::info!(target: "yapfast_stream", codec = ?streamer.codec,
                             "stream video source changed");
                         incoming.clear();
+                        consecutive_decrypt_failures = 0;
                         last_report = None;
                         recovering = true;
                         hard_keyframe = true;
+                        fir_nudge = false;
                         asked = Instant::now() - KEYFRAME_REQUESTS;
                         selected_since = Instant::now();
                         last_selected_packet = None;
@@ -1598,7 +1844,7 @@ async fn receive_stream_once(
                     )
                 {
                     connection.transport.seal(&mut feedback, rtp::RTCP_CLEAR)?;
-                    connection.udp.send(&feedback).await?;
+                    send_udp(&connection.udp, &feedback).await?;
                     last_udp_keepalive = Instant::now();
                 }
             }
@@ -1611,10 +1857,14 @@ async fn receive_stream_once(
                 if shared.paused.load(Ordering::Relaxed) {
                     sink_reasserts = 0;
                     last_sink_wants = Instant::now();
-                } else if media_active
-                    && last_video.is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
-                    && last_sink_wants.elapsed() >= Duration::from_secs(5)
-                {
+                } else if should_reassert_active_media_sink(
+                    false,
+                    media_active,
+                    decoded_picture,
+                    recovering,
+                    last_video.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)),
+                    last_sink_wants.elapsed(),
+                ) {
                     sink_reasserts += 1;
                     if sink_reasserts >= MAX_SINK_REASSERTS {
                         tracing::warn!(
@@ -1696,7 +1946,7 @@ async fn receive_stream_once(
                         last_udp_keepalive = Instant::now();
                         let mut packet = [0u8; 8];
                         packet[..4].copy_from_slice(&connection.ssrc.to_be_bytes());
-                        connection.udp.send(&packet).await?;
+                        send_udp(&connection.udp, &packet).await?;
                     }
                 } else if decoded_picture
                     && last_video.is_some_and(|at| at.elapsed() >= Duration::from_secs(10))
@@ -1721,11 +1971,13 @@ async fn receive_stream_once(
                         last_udp_keepalive = Instant::now();
                         let mut packet = [0u8; 8];
                         packet[..4].copy_from_slice(&connection.ssrc.to_be_bytes());
-                        connection.udp.send(&packet).await?;
+                        send_udp(&connection.udp, &packet).await?;
                     }
                     continue;
                 };
-                let (highest, lost_count, fraction) = if let Some(video) = incoming.get_mut(&media) {
+                let (highest, lost_count, fraction, jitter) = if let Some(video) = incoming.get_mut(&media) {
+                    let jitter = video.reorder.jitter();
+                    shared.jitter_ms.store(u64::from(jitter / 90), Ordering::Relaxed);
                     if let Some((highest, lost)) = video.reorder.counts() {
                         let (expected, missed) = (
                             highest.wrapping_sub(video.reported.0),
@@ -1733,12 +1985,12 @@ async fn receive_stream_once(
                         );
                         let fraction = (u64::from(missed) * 256 / u64::from(expected.max(1))).min(255) as u8;
                         video.reported = (highest, lost);
-                        (highest, lost, fraction)
+                        (highest, lost, fraction, jitter)
                     } else {
-                        (0, 0, 0)
+                        (0, 0, 0, jitter)
                     }
                 } else {
-                    (0, 0, 0)
+                    (0, 0, 0, 0)
                 };
                 if !shared.paused.load(Ordering::Relaxed)
                     && streamer.is_degraded_layer()
@@ -1760,11 +2012,20 @@ async fn receive_stream_once(
                 let (middle, delay) = last_report.map_or((0, 0), |(middle, heard)| {
                     (middle, (heard.elapsed().as_secs_f64() * 65536.0) as u32)
                 });
-                let mut report = rtp::receiver_report(connection.ssrc, media, (highest, lost_count, fraction), (middle, delay));
-                let remb = rtp::remb_packet(connection.ssrc, &[media], 15_000_000);
+                let mut report = rtp::receiver_report_with_jitter(
+                    connection.ssrc,
+                    media,
+                    (highest, lost_count, fraction),
+                    jitter,
+                    (middle, delay),
+                );
+                let remb = rtp::remb_packet(connection.ssrc, &[media], VIEWER_REMB_BPS);
                 report.extend_from_slice(&remb);
+                if recovering && (hard_keyframe || fir_nudge) {
+                    report.extend_from_slice(&rtp::picture_loss(connection.ssrc, media));
+                }
                 connection.transport.seal(&mut report, rtp::RTCP_CLEAR)?;
-                connection.udp.send(&report).await?;
+                send_udp(&connection.udp, &report).await?;
                 last_udp_keepalive = Instant::now();
             }
             _ = log.tick() => {
@@ -1772,8 +2033,10 @@ async fn receive_stream_once(
                     video = received.video, audio = received.sounds,
                     assembled = received.frames, queued = received.decoded, rejected = received.other,
                     unparsed = received.unparsed, unopened = received.unopened,
-                    unreadable = received.unreadable, late = received.late, lost = received.given_up,
-                    dropped = received.behind,
+                    unreadable = received.unreadable, reordered = received.reordered,
+                    resent = received.resent, recovered = received.recovered,
+                    asked = received.asked, late = received.late, lost = received.given_up,
+                    dropped = received.behind, rtt_ms = rtt.ms(),
                     requests = received.keyframe_requests, codec = ?streamer.codec,
                     payload_types = ?received.payload_types, "stream transport");
                 tracing::debug!(?received, "stream received");
@@ -1807,10 +2070,11 @@ async fn receive_stream_once(
                         received.packets += 1;
                         if rtp::is_rtcp(packet) {
                             received.rtcp += 1;
-                            let rtcp = connection.transport.open(packet, rtp::RTCP_CLEAR).unwrap_or_default();
-                            for (sender, middle) in rtp::sender_reports(&rtcp) {
-                                if Some(sender) == streamer.video {
-                                    last_report = Some((middle, std::time::Instant::now()));
+                            if connection.transport.open_into(packet, rtp::RTCP_CLEAR, &mut plain) {
+                                for (sender, middle) in rtp::sender_reports(&plain) {
+                                    if Some(sender) == streamer.video {
+                                        last_report = Some((middle, std::time::Instant::now()));
+                                    }
                                 }
                             }
                             break 'packet;
@@ -1819,11 +2083,11 @@ async fn receive_stream_once(
                             received.unparsed += 1;
                             break 'packet;
                         };
-                        let Some(plain) = connection.transport.open(packet, clear) else {
+                        if !connection.transport.open_into(packet, clear, &mut plain) {
                             received.unopened += 1;
                             shared.transport_errors.fetch_add(1, Ordering::Relaxed);
                             break 'packet;
-                        };
+                        }
                         let Some(packet) = rtp::parse(&plain) else {
                             received.unparsed += 1;
                             break 'packet;
@@ -1890,12 +2154,14 @@ async fn receive_stream_once(
                                 // Only the selected layer can feed the decoder.
                                 // Free the old jitter buffers before admitting its first packet.
                                 incoming.clear();
+                                consecutive_decrypt_failures = 0;
                                 stalled_video = None;
                                 selected_since = arrived;
                                 last_selected_packet = Some(arrived);
                                 last_report = None;
                                 recovering = true;
                                 hard_keyframe = true;
+                                fir_nudge = false;
                                 asked = arrived - KEYFRAME_REQUESTS;
                                 tracing::info!(
                                     target: "yapfast_stream",
@@ -1960,9 +2226,22 @@ async fn receive_stream_once(
                         let resyncs_before = video.reorder.resyncs();
                         match video.reorder.insert(held, arrived_std) {
                             rtp::Arrival::New if !resent => {}
-                            rtp::Arrival::New | rtp::Arrival::Recovered if resent => received.recovered += 1,
-                            rtp::Arrival::New | rtp::Arrival::Recovered => received.reordered += 1,
-                            rtp::Arrival::Late => received.late += 1,
+                            rtp::Arrival::New | rtp::Arrival::Recovered if resent => {
+                                received.recovered += 1;
+                                shared.recovered_packets.store(received.recovered, Ordering::Relaxed);
+                                if let Some(sample) = video.reorder.take_recovery_rtt() {
+                                    rtt.observe(sample);
+                                    shared.rtt_ms.store(u64::from(rtt.ms()), Ordering::Relaxed);
+                                }
+                            }
+                            rtp::Arrival::New | rtp::Arrival::Recovered => {
+                                received.reordered += 1;
+                                let _ = video.reorder.take_recovery_rtt();
+                            }
+                            rtp::Arrival::Late => {
+                                received.late += 1;
+                                shared.late_packets.store(received.late, Ordering::Relaxed);
+                            }
                         }
                         if video.reorder.resyncs() != resyncs_before {
                             video.require_keyframe();
@@ -1998,52 +2277,95 @@ async fn receive_stream_once(
             }
         }
         if shared.reset_pipeline.swap(false, Ordering::Relaxed) {
-            tracing::info!(
+            tracing::warn!(
                 target: "yapfast_stream",
                 codec = ?streamer.codec,
                 video_ssrc = ?streamer.video,
+                video = received.video,
+                assembled = received.frames,
+                queued = received.decoded,
+                av1_waiting = received.av1_waiting,
+                unreadable = received.unreadable,
+                lost = received.given_up,
+                late = received.late,
+                unopened = received.unopened,
+                other = received.other,
+                requests = received.keyframe_requests,
+                dave = connection.dave.status(),
                 "resetting stream video reorder/assembler pipeline"
             );
             // Reception reports must start over with the reorder window.
             incoming.clear();
+            consecutive_decrypt_failures = 0;
             recovering = true;
             hard_keyframe = true;
+            fir_nudge = false;
             stalled_video = None;
             asked = Instant::now() - KEYFRAME_REQUESTS;
+            if let Some(unsub) = streamer.video_unsubscribe_wants() {
+                send_json(&mut connection.ws, 15, unsub).await?;
+            }
             send_json(&mut connection.ws, 15, streamer.media_sink_wants()).await?;
         }
         if let Some(media) = streamer.video
             && shared.keyframe.swap(false, Ordering::Relaxed)
         {
-            shared.soft_keyframe.store(false, Ordering::Relaxed);
+            shared.soft_keyframe_gen.store(0, Ordering::Relaxed);
+            shared.fir_nudge_gen.store(0, Ordering::Relaxed);
             recovering = true;
             hard_keyframe = true;
+            fir_nudge = false;
             if let Some(video) = incoming.get_mut(&media) {
                 video.require_keyframe();
             }
-        } else if shared.soft_keyframe.swap(false, Ordering::Relaxed) {
-            recovering = true;
+        } else {
+            let soft_req = shared.soft_keyframe_gen.swap(0, Ordering::AcqRel);
+            if should_accept_generation_request(soft_req, current_keyframe_gen) {
+                recovering = true;
+            }
+            let fir_req = shared.fir_nudge_gen.swap(0, Ordering::AcqRel);
+            if should_accept_generation_request(fir_req, current_keyframe_gen) {
+                recovering = true;
+                fir_nudge = true;
+            }
         }
         let now = std::time::Instant::now();
+        let live_repair_window = rtt.repair_window();
+        let startup_repair_window = rtt.startup_repair_window();
+        let nack_retry = rtt.nack_retry();
         for (&ssrc, video) in &mut incoming {
             if Some(ssrc) != streamer.video {
                 continue;
             }
             let continue_playback = decoded_picture && video.keyframe_queued;
-            let (ready, skipped) = if continue_playback {
-                video.reorder.ready_for_playback(now)
+            let repair_window = if continue_playback {
+                live_repair_window
             } else {
-                video.reorder.ready(now)
+                startup_repair_window
             };
+            let (ready, skipped) = video.reorder.ready_for_playback_with(now, repair_window);
             if skipped > 0 {
                 received.given_up += skipped;
                 shared
+                    .given_up_packets
+                    .store(received.given_up, Ordering::Relaxed);
+                shared
                     .transport_errors
                     .fetch_add(skipped, Ordering::Relaxed);
+                if streamer.codec == Some(Codec::Av1) {
+                    video.require_keyframe();
+                    recovering = true;
+                    if !hard_keyframe && asked.elapsed() >= Duration::from_millis(120) {
+                        asked = Instant::now() - KEYFRAME_REQUESTS;
+                    }
+                    hard_keyframe = true;
+                }
                 tracing::info!(
                     target: "yapfast_stream",
                     skipped,
                     continue_playback,
+                    repair_ms = repair_window.as_millis() as u64,
+                    rtt_ms = rtt.ms(),
                     recovered = received.recovered,
                     late = received.late,
                     codec = ?streamer.codec,
@@ -2054,15 +2376,38 @@ async fn receive_stream_once(
                 let Some(codec) = streamer.codec(&held.packet()) else {
                     continue;
                 };
-                let continue_now = decoded_picture && video.keyframe_queued;
+                // AV1 inter-frames inherit adaptive CDF entropy tables from
+                // `primary_ref_frame`, so feeding post-loss inter-frames into
+                // dav1d produces multi-second full-screen noise rather than
+                // localized macroblock artifacts. Gate AV1 on a clean recovery
+                // keyframe with immediate PLI+FIR while keeping H264/H265 live.
+                let continue_now = decoded_picture && video.keyframe_queued && codec != Codec::Av1;
                 let (pushed, changed) = video.push_ordered(codec, &held.packet(), continue_now);
-                recovering |= changed || pushed.lost;
-                hard_keyframe |= changed || (pushed.lost && video.assembler.is_waiting());
+                if codec == Codec::Av1 && (changed || pushed.lost) {
+                    video.require_keyframe();
+                    recovering = true;
+                    if !hard_keyframe && asked.elapsed() >= Duration::from_millis(120) {
+                        asked = Instant::now() - KEYFRAME_REQUESTS;
+                    }
+                    hard_keyframe = true;
+                } else {
+                    recovering |= changed || pushed.lost;
+                    hard_keyframe |= changed || (pushed.lost && video.assembler.is_waiting());
+                }
                 let Some(frame) = pushed.frame else { continue };
                 received.frames += 1;
                 let Some(data) = connection.dave.decrypt(streamer_id, frame.data) else {
                     received.unreadable += 1;
+                    consecutive_decrypt_failures = consecutive_decrypt_failures.saturating_add(1);
                     shared.transport_errors.fetch_add(1, Ordering::Relaxed);
+                    // An isolated decrypt failure on a post-gap frame during live
+                    // playback can come from a dropped leading slice (e.g. multi-slice
+                    // H265 where byte 2 is encrypted); drop only that frame and request
+                    // a soft PLI instead of hard-freezing until the next IDR.
+                    if continue_now && pushed.lost && consecutive_decrypt_failures == 1 {
+                        recovering = true;
+                        continue;
+                    }
                     video.require_keyframe();
                     recovering = true;
                     hard_keyframe = true;
@@ -2083,8 +2428,17 @@ async fn receive_stream_once(
                     }
                     continue;
                 };
+                consecutive_decrypt_failures = 0;
                 dave_decrypt_failed_since = None;
                 dave_reinit_attempted = false;
+                if pushed.lost
+                    && !frame.keyframe
+                    && matches!(codec, Codec::H264 | Codec::H265)
+                    && !rtp::starts_at_first_slice(codec, &data)
+                {
+                    recovering = true;
+                    continue;
+                }
                 let checking_av1_keyframe =
                     codec == Codec::Av1 && (recovering || !video.keyframe_queued);
                 let keyframe =
@@ -2093,19 +2447,33 @@ async fn receive_stream_once(
                     received.av1_waiting += 1;
                     continue;
                 }
+                let frame_gen = if keyframe {
+                    current_keyframe_gen.saturating_add(1)
+                } else {
+                    current_keyframe_gen
+                };
                 let frame = ReceivedFrame {
                     codec,
                     data,
                     keyframe,
                     timestamp: frame.timestamp,
+                    keyframe_gen: frame_gen,
+                    received_at: std::time::Instant::now(),
                 };
                 match frames.try_send(frame) {
                     Ok(()) => {
+                        shared.queued_frames.fetch_add(1, Ordering::Relaxed);
                         received.decoded += 1;
                         video.keyframe_queued |= keyframe;
-                        recovering &= !keyframe;
                         if keyframe {
+                            video.assembler.confirm_keyframe();
+                            current_keyframe_gen = frame_gen;
+                            shared
+                                .keyframe_gen
+                                .store(current_keyframe_gen, Ordering::Release);
+                            recovering = false;
                             hard_keyframe = false;
+                            fir_nudge = false;
                         }
                         if !shared.watch_decoded.load(Ordering::Relaxed) {
                             stalled_video = None;
@@ -2123,16 +2491,20 @@ async fn receive_stream_once(
                         video.require_keyframe();
                         recovering = true;
                         hard_keyframe = true;
+                        fir_nudge = false;
                     }
                     Err(channel::TrySendError::Disconnected(_)) => return Ok(false),
                 }
             }
-            let missing = video.reorder.to_ask(now);
+            let missing = video
+                .reorder
+                .to_ask_with(now, nack_retry, NACK_REORDER_GRACE);
             if !missing.is_empty() {
                 received.asked += missing.len() as u64;
+                shared.nack_asked.store(received.asked, Ordering::Relaxed);
                 let mut request = rtp::nack(connection.ssrc, ssrc, &missing);
                 connection.transport.seal(&mut request, rtp::RTCP_CLEAR)?;
-                connection.udp.send(&request).await?;
+                send_udp(&connection.udp, &request).await?;
             }
         }
         let decoded_now = shared.decoded.load(Ordering::Relaxed);
@@ -2150,21 +2522,27 @@ async fn receive_stream_once(
             let _ = connection.ws.close(None).await;
             return Ok(true);
         }
-        // Ask for a keyframe after a loss (soft PLI), or during hard recovery (PLI + FIR).
-        let request_kind = if hard_keyframe || !decoded_picture {
-            KeyframeRequestKind::PliAndFir
+        // Ask for a keyframe after a loss (soft PLI), on non-gating FIR nudge
+        // (when an encoder ignores PliOnly during sustained recovery), or during
+        // hard recovery (PLI + FIR at the fast cadence).
+        let (request_kind, cooldown) = if hard_keyframe || !decoded_picture {
+            (KeyframeRequestKind::PliAndFir, KEYFRAME_REQUESTS)
+        } else if fir_nudge {
+            (KeyframeRequestKind::PliAndFir, rtt.soft_pli_cooldown())
         } else {
-            KeyframeRequestKind::PliOnly
+            (KeyframeRequestKind::PliOnly, rtt.soft_pli_cooldown())
         };
         if recovering
-            && asked.elapsed() >= request_kind.cooldown()
+            && asked.elapsed() >= cooldown
             && let Some(media) = streamer.video
         {
             asked = Instant::now();
+            fir_nudge = false;
             received.keyframe_requests += 1;
             tracing::info!(
                 target: "yapfast_stream",
                 kind = ?request_kind,
+                cooldown_ms = cooldown.as_millis() as u64,
                 waiting = incoming.get(&media).is_some_and(|v| v.assembler.is_waiting()),
                 lost = received.given_up,
                 requests = received.keyframe_requests,
@@ -2487,26 +2865,51 @@ mod tests {
         assert_eq!(KeyframeRequestKind::PliOnly.cooldown(), SOFT_PLI_COOLDOWN);
         assert_eq!(KeyframeRequestKind::PliAndFir.cooldown(), KEYFRAME_REQUESTS);
 
-        let soft = KeyframeRequestKind::PliOnly.build(11, 22, &fir_seq);
+        let (soft_pli, soft_fir) = KeyframeRequestKind::PliOnly.build_packets(11, 22, &fir_seq);
         assert_eq!(
-            rtp::rtcp_kinds(&soft),
+            rtp::rtcp_kinds(&soft_pli),
             vec![("206/1".into(), String::new())]
         );
+        assert!(soft_fir.is_none());
         assert_eq!(
             fir_seq.load(Ordering::Relaxed),
             3,
             "soft PLI must not send FIR or advance fir_seq"
         );
 
-        let hard = KeyframeRequestKind::PliAndFir.build(11, 22, &fir_seq);
+        let (hard_pli, hard_fir) = KeyframeRequestKind::PliAndFir.build_packets(11, 22, &fir_seq);
         assert_eq!(
-            rtp::rtcp_kinds(&hard),
-            vec![
-                ("206/1".into(), String::new()),
-                ("206/4".into(), String::new()),
-            ]
+            rtp::rtcp_kinds(&hard_pli),
+            vec![("206/1".into(), String::new())],
+            "PLI must be sent as its own standalone RTCP packet"
+        );
+        assert_eq!(
+            rtp::rtcp_kinds(&hard_fir.expect("hard recovery emits FIR")),
+            vec![("206/4".into(), String::new())],
+            "FIR must be sent as its own standalone RTCP packet"
         );
         assert_eq!(fir_seq.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn video_unsubscribe_wants_zeroes_video_ssrcs_and_preserves_audio() {
+        let mut streamer = Streamer::default();
+        assert!(streamer.video_unsubscribe_wants().is_none());
+        streamer.learn(
+            12,
+            &json!({
+                "video_ssrc": 5001,
+                "rtx_ssrc": 5002,
+                "streams": [
+                    {"type": "video", "ssrc": 5001, "rtx_ssrc": 5002, "active": true, "quality": 100},
+                    {"type": "video", "ssrc": 5011, "rtx_ssrc": 5012, "active": true, "quality": 50}
+                ]
+            }),
+        );
+        assert_eq!(
+            streamer.video_unsubscribe_wants(),
+            Some(json!({"any": 100, "5001": 0, "5011": 0}))
+        );
     }
 
     #[test]
@@ -2570,6 +2973,80 @@ mod tests {
     }
 
     #[test]
+    fn av1_gates_on_keyframe_after_packet_loss_and_clears_waiting_only_on_recovery_keyframe() {
+        let mut video = Video {
+            reorder: rtp::Reorder::default(),
+            assembler: Assembler::new(Codec::Av1),
+            keyframe_queued: false,
+            reported: (0, 0),
+        };
+        let mut packetizer = Packetizer::new(11, Codec::Av1);
+        let key_obu = [
+            // OBU_SEQUENCE_HEADER (type 1, has_size)
+            (1 << 3) | 2,
+            2,
+            0x00,
+            0x00,
+            // OBU_FRAME (type 6, has_size): show_existing=0, frame_type=KEY_FRAME(0)
+            (6 << 3) | 2,
+            2,
+            0x00,
+            0x11,
+        ];
+        let inter_obu = [
+            // OBU_FRAME (type 6, has_size): show_existing=0, frame_type=INTER_FRAME(1)
+            (6 << 3) | 2,
+            2,
+            0x20,
+            0x22,
+        ];
+
+        // 1. Initial AV1 keyframe establishes playback.
+        let p0 = packetizer.packets(&key_obu, 90, true);
+        assert_eq!(p0.len(), 1);
+        let raw0 = rtp::parse(&p0[0]).unwrap();
+        let (first, _) = video.push_ordered(Codec::Av1, &raw0, false);
+        let first_frame = first.frame.expect("initial AV1 keyframe");
+        assert!(first_frame.keyframe);
+        video.assembler.confirm_keyframe();
+        video.keyframe_queued = true;
+        assert!(!video.assembler.is_waiting());
+
+        // 2. Skip one RTP sequence number (lost AV1 frame) and deliver the next inter-frame.
+        let _dropped = packetizer.packets(&inter_obu, 180, false);
+        let p2 = packetizer.packets(&inter_obu, 270, false);
+        let raw2 = rtp::parse(&p2[0]).unwrap();
+        let (after_loss, _) = video.push_ordered(Codec::Av1, &raw2, false);
+        assert!(after_loss.lost);
+        assert!(
+            video.assembler.is_waiting(),
+            "AV1 assembler must stay waiting until recovery keyframe is verified post-decrypt"
+        );
+        video.require_keyframe();
+        assert!(!video.keyframe_queued);
+
+        // 3. Another non-keyframe inter-frame still does not clear `waiting`.
+        let p3 = packetizer.packets(&inter_obu, 360, false);
+        let raw3 = rtp::parse(&p3[0]).unwrap();
+        let (still_inter, _) = video.push_ordered(Codec::Av1, &raw3, false);
+        if let Some(candidate) = still_inter.frame {
+            assert!(!candidate.keyframe);
+            assert!(!rtp::av1_recovery_keyframe(&candidate.data));
+        }
+        assert!(video.assembler.is_waiting());
+
+        // 4. Recovery keyframe verifies and clears `waiting`.
+        let p4 = packetizer.packets(&key_obu, 450, true);
+        let raw4 = rtp::parse(&p4[0]).unwrap();
+        let (recovered, _) = video.push_ordered(Codec::Av1, &raw4, false);
+        let recovered_frame = recovered.frame.expect("recovery AV1 keyframe");
+        assert!(recovered_frame.keyframe || rtp::av1_recovery_keyframe(&recovered_frame.data));
+        video.assembler.confirm_keyframe();
+        video.keyframe_queued = true;
+        assert!(!video.assembler.is_waiting());
+    }
+
+    #[test]
     fn unannounced_ssrc_switch_and_keyframe_cooldowns_avoid_1s_freezes() {
         assert!(UNANNOUNCED_SSRC_SWITCH_GAP < Duration::from_millis(500));
         assert!(SIMULCAST_SWITCH_GAP < Duration::from_millis(500));
@@ -2595,6 +3072,33 @@ mod tests {
             SIMULCAST_SWITCH_GAP
         ));
         assert!(should_switch_video_ssrc(true, false, false, Duration::ZERO));
+    }
+
+    #[test]
+    fn rtt_tracker_and_keyframe_generation_filter_behave_cleanly() {
+        let mut rtt = RttTracker::default();
+        assert_eq!(rtt.repair_window(), Duration::from_millis(180));
+        assert_eq!(rtt.nack_retry(), Duration::from_millis(45));
+        assert_eq!(rtt.soft_pli_cooldown(), SOFT_PLI_COOLDOWN);
+
+        rtt.observe(Duration::from_millis(90));
+        assert_eq!(rtt.ms(), 90);
+        assert_eq!(rtt.repair_window(), Duration::from_millis(280));
+        assert_eq!(rtt.nack_retry(), Duration::from_millis(100));
+        assert_eq!(rtt.soft_pli_cooldown(), Duration::from_millis(570));
+
+        // High RTT caps cleanly.
+        let mut slow = RttTracker::default();
+        slow.observe(Duration::from_millis(400));
+        assert_eq!(slow.repair_window(), Duration::from_millis(320));
+        assert_eq!(slow.nack_retry(), Duration::from_millis(100));
+        assert_eq!(slow.soft_pli_cooldown(), Duration::from_millis(1000));
+
+        // Stale pre-IDR request (gen 4 -> encoded 5) is ignored once gen 5 is queued.
+        assert!(!should_accept_generation_request(0, 0));
+        assert!(should_accept_generation_request(1, 0));
+        assert!(!should_accept_generation_request(5, 5));
+        assert!(should_accept_generation_request(6, 5));
     }
 
     #[test]
@@ -2633,5 +3137,26 @@ mod tests {
             stream_session_ended(&anyhow::Error::new(StartupVideoTimeout)),
             "startup video timeout must escalate to rewatch instead of reusing a stale StreamServer"
         );
+    }
+
+    #[test]
+    fn active_media_sink_reassert_ignores_clean_static_screen_with_audio() {
+        let five_s = Duration::from_secs(5);
+        // Clean already-decoded static screen with audio/SR must NOT escalate to reconnect.
+        assert!(!should_reassert_active_media_sink(
+            false, true, true, false, true, five_s
+        ));
+        // Before first picture (startup with audio only) MUST escalate.
+        assert!(should_reassert_active_media_sink(
+            false, true, false, false, true, five_s
+        ));
+        // Mid-recovery stall (decoded before, lost video during recovery) MUST escalate.
+        assert!(should_reassert_active_media_sink(
+            false, true, true, true, true, five_s
+        ));
+        // Paused stream never escalates.
+        assert!(!should_reassert_active_media_sink(
+            true, true, false, true, true, five_s
+        ));
     }
 }

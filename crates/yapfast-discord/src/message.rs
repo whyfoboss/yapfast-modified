@@ -202,6 +202,111 @@ pub struct Message {
     pub game_invite: Option<Box<GameInvite>>,
 }
 
+/// A partial `MESSAGE_UPDATE` payload (such as embed unfurl, pin change, or
+/// flag update) that omits `author` and unchanged fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessagePatch {
+    pub id: String,
+    pub channel_id: String,
+    pub content: Option<String>,
+    pub edited_timestamp: Option<Option<u64>>,
+    pub flags: Option<u64>,
+    pub pinned: Option<bool>,
+    pub embeds: Option<Vec<Embed>>,
+    pub embed_pictures: Vec<Attachment>,
+    pub embed_hides: Vec<String>,
+    pub attachments: Option<Vec<Attachment>>,
+    pub components: Option<(Vec<Card>, Vec<Attachment>)>,
+    pub poll: Option<Option<Poll>>,
+    pub thread: Option<Option<ThreadLink>>,
+    pub mentions: Option<Vec<String>>,
+    pub mention_roles: Option<Vec<String>>,
+    pub mention_everyone: Option<bool>,
+}
+
+impl Message {
+    /// Merges fields carried in a partial `MESSAGE_UPDATE` into this message.
+    pub fn apply_patch(&mut self, patch: &MessagePatch) {
+        if let Some(content) = &patch.content {
+            self.content = content.clone();
+        }
+        if let Some(edited_timestamp) = patch.edited_timestamp {
+            self.edited = edited_timestamp.is_some();
+            self.edited_timestamp = edited_timestamp;
+        }
+        if let Some(flags) = patch.flags {
+            self.flags = flags;
+            self.ephemeral |= flags & EPHEMERAL != 0;
+            self.loading = flags & LOADING != 0;
+        }
+        if let Some(pinned) = patch.pinned {
+            self.pinned = pinned;
+        }
+        if let Some(mentions) = &patch.mentions {
+            self.mentions = mentions.clone();
+        }
+        if let Some(mention_roles) = &patch.mention_roles {
+            self.mention_roles = mention_roles.clone();
+        }
+        if let Some(mention_everyone) = patch.mention_everyone {
+            self.mention_everyone = mention_everyone;
+        }
+        if let Some(poll) = &patch.poll {
+            match poll {
+                Some(next) if !next.counted && self.poll.is_some() => {}
+                other => self.poll = other.clone(),
+            }
+        }
+        if let Some(thread) = &patch.thread {
+            self.thread = thread.clone();
+        }
+        if let Some(files) = &patch.attachments {
+            self.attachments.retain(|a| a.shown != Shown::Message);
+            if self.flags & components::IS_COMPONENTS_V2 == 0 {
+                let mut rest = std::mem::take(&mut self.attachments);
+                self.attachments.extend(files.iter().cloned());
+                self.attachments.append(&mut rest);
+            }
+        }
+        if let Some((cards, media)) = &patch.components {
+            self.components = cards.clone();
+            self.attachments
+                .retain(|a| !matches!(a.shown, Shown::Component(_)));
+            self.attachments.extend(media.iter().cloned());
+        }
+        if self.flags & SUPPRESS_EMBEDS != 0 {
+            self.embeds.clear();
+            self.attachments.retain(|a| {
+                !matches!(
+                    a.shown,
+                    Shown::Embed(_) | Shown::Poster(_) | Shown::Thumbnail(_)
+                )
+            });
+        } else if let Some(embeds) = &patch.embeds {
+            self.embeds = embeds.clone();
+            self.attachments.retain(|a| {
+                !matches!(
+                    a.shown,
+                    Shown::Embed(_) | Shown::Poster(_) | Shown::Thumbnail(_)
+                )
+            });
+            let spoiled = spoils_links(&self.content);
+            self.attachments
+                .extend(patch.embed_pictures.iter().cloned().map(|mut picture| {
+                    picture.spoiler |= spoiled;
+                    picture
+                }));
+            if patch
+                .embed_hides
+                .iter()
+                .any(|link| link == self.content.trim())
+            {
+                self.content.clear();
+            }
+        }
+    }
+}
+
 /// Kind of Discord message activity invite (`message.activity.type`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ActivityType {
@@ -926,67 +1031,7 @@ pub fn parse(value: &Value) -> Option<Message> {
                 .into(),
         },
     });
-    let attachments = shown["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|attachment| {
-            let kind = attachment["content_type"].as_str().unwrap_or_default();
-            let image = kind.starts_with("image/");
-            // The media proxy makes a video's poster from its first frame.
-            let video = kind.starts_with("video/");
-            let url: Arc<str> = attachment["url"].as_str()?.into();
-            let name = attachment["filename"].as_str()?;
-            let is_voice =
-                shown["flags"].as_u64().unwrap_or(0) & (1 << 13) != 0 && kind.starts_with("audio/");
-            let voice_waveform = {
-                use base64::Engine;
-                attachment["waveform"]
-                    .as_str()
-                    .filter(|encoded| is_voice && encoded.len() <= 344)
-                    .and_then(|encoded| {
-                        base64::engine::general_purpose::STANDARD
-                            .decode(encoded)
-                            .ok()
-                    })
-                    .filter(|points| !points.is_empty() && points.len() <= 256)
-                    .map(Arc::from)
-            };
-            Some(Attachment {
-                voice_waveform,
-                voice_ms: is_voice.then(|| {
-                    attachment["duration_secs"]
-                        .as_f64()
-                        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                        .map_or(0, |seconds| (seconds * 1000.0) as u32)
-                }),
-                name: name.into(),
-                size: attachment["size"].as_u64(),
-                image,
-                dimensions: (image || video)
-                    .then(|| {
-                        let side = |name: &str| u32::try_from(attachment[name].as_u64()?).ok();
-                        Some((side("width")?, side("height")?))
-                    })
-                    .flatten(),
-                preview_url: (image || video)
-                    .then(|| scaled_url(attachment, PREVIEW_WIDTH, PREVIEW_HEIGHT, image))
-                    .flatten(),
-                view_url: image
-                    .then(|| scaled_url(attachment, VIEW_WIDTH, VIEW_HEIGHT, true))
-                    .flatten(),
-                video_url: video.then(|| url.to_string()),
-                link_url: None,
-                animated: image && animated(attachment),
-                url,
-                still_url: None,
-                shown: Shown::Message,
-                spoiler: name.starts_with("SPOILER_")
-                    || attachment["flags"].as_u64().unwrap_or_default() & IS_SPOILER != 0,
-                description: alt_text(&attachment["description"]),
-            })
-        })
-        .collect::<Vec<_>>();
+    let attachments = parse_attachments(shown);
     let reactions = value["reactions"]
         .as_array()
         .into_iter()
@@ -1137,6 +1182,137 @@ pub fn parse(value: &Value) -> Option<Message> {
         starter_target: None,
         game_invite: parse_game_invite(shown, value),
     })
+}
+
+fn parse_attachments(shown: &Value) -> Vec<Attachment> {
+    shown["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|attachment| {
+            let kind = attachment["content_type"].as_str().unwrap_or_default();
+            let image = kind.starts_with("image/");
+            let video = kind.starts_with("video/");
+            let url: Arc<str> = attachment["url"].as_str()?.into();
+            let name = attachment["filename"].as_str()?;
+            let is_voice =
+                shown["flags"].as_u64().unwrap_or(0) & (1 << 13) != 0 && kind.starts_with("audio/");
+            let voice_waveform = {
+                use base64::Engine;
+                attachment["waveform"]
+                    .as_str()
+                    .filter(|encoded| is_voice && encoded.len() <= 344)
+                    .and_then(|encoded| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .ok()
+                    })
+                    .filter(|points| !points.is_empty() && points.len() <= 256)
+                    .map(Arc::from)
+            };
+            Some(Attachment {
+                voice_waveform,
+                voice_ms: is_voice.then(|| {
+                    attachment["duration_secs"]
+                        .as_f64()
+                        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                        .map_or(0, |seconds| (seconds * 1000.0) as u32)
+                }),
+                name: name.into(),
+                size: attachment["size"].as_u64(),
+                image,
+                dimensions: (image || video)
+                    .then(|| {
+                        let side = |name: &str| u32::try_from(attachment[name].as_u64()?).ok();
+                        Some((side("width")?, side("height")?))
+                    })
+                    .flatten(),
+                preview_url: (image || video)
+                    .then(|| scaled_url(attachment, PREVIEW_WIDTH, PREVIEW_HEIGHT, image))
+                    .flatten(),
+                view_url: image
+                    .then(|| scaled_url(attachment, VIEW_WIDTH, VIEW_HEIGHT, true))
+                    .flatten(),
+                video_url: video.then(|| url.to_string()),
+                link_url: None,
+                animated: image && animated(attachment),
+                url,
+                still_url: None,
+                shown: Shown::Message,
+                spoiler: name.starts_with("SPOILER_")
+                    || attachment["flags"].as_u64().unwrap_or_default() & IS_SPOILER != 0,
+                description: alt_text(&attachment["description"]),
+            })
+        })
+        .collect()
+}
+
+/// Parses a partial `MESSAGE_UPDATE` payload that omits `author` (for example
+/// link embed unfurls, pin toggles, or flag updates).
+pub fn parse_patch(value: &Value) -> Option<MessagePatch> {
+    let id = value["id"].as_str().filter(|s| !s.is_empty())?.to_owned();
+    let channel_id = value["channel_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let flags = value.get("flags").and_then(Value::as_u64);
+    let (embeds, embed_pictures, embed_hides) = match value.get("embeds") {
+        Some(raw) => {
+            let parsed = if flags.unwrap_or_default() & SUPPRESS_EMBEDS == 0 {
+                embed::parse(raw)
+            } else {
+                embed::parse(&Value::Null)
+            };
+            (Some(parsed.embeds), parsed.pictures, parsed.hides)
+        }
+        None => (None, Vec::new(), Vec::new()),
+    };
+    let patch = MessagePatch {
+        id,
+        channel_id,
+        content: value
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        edited_timestamp: value
+            .get("edited_timestamp")
+            .map(|ts| ts.as_str().and_then(iso_ms).map(|ms| ms / 1000)),
+        flags,
+        pinned: value.get("pinned").and_then(Value::as_bool),
+        embeds,
+        embed_pictures,
+        embed_hides,
+        attachments: value.get("attachments").map(|_| parse_attachments(value)),
+        components: value.get("components").map(|raw| {
+            let parsed = components::parse(raw);
+            (parsed.cards, parsed.media)
+        }),
+        poll: value.get("poll").map(Poll::of),
+        thread: value.get("thread").map(|raw| {
+            ThreadLink::of(raw)
+                .filter(|thread| value["channel_id"].as_str() != Some(thread.id.as_str()))
+        }),
+        mentions: value
+            .get("mentions")
+            .map(|raw| ids(raw, |user| user["id"].as_str())),
+        mention_roles: value
+            .get("mention_roles")
+            .map(|raw| ids(raw, Value::as_str)),
+        mention_everyone: value.get("mention_everyone").and_then(Value::as_bool),
+    };
+    let has_change = patch.content.is_some()
+        || patch.edited_timestamp.is_some()
+        || patch.flags.is_some()
+        || patch.pinned.is_some()
+        || patch.embeds.is_some()
+        || patch.attachments.is_some()
+        || patch.components.is_some()
+        || patch.poll.is_some()
+        || patch.thread.is_some()
+        || patch.mentions.is_some()
+        || patch.mention_roles.is_some()
+        || patch.mention_everyone.is_some();
+    has_change.then_some(patch)
 }
 
 fn parse_game_invite(shown: &Value, root: &Value) -> Option<Box<GameInvite>> {
@@ -1415,11 +1591,17 @@ pub fn custom_emoji(content: &str) -> Vec<CustomEmoji> {
 
 /// A reaction's emoji object as Yapfast's key and the API's form.
 pub fn emoji(emoji: &Value) -> Option<(String, String)> {
-    let name = emoji["name"].as_str()?;
-    Some(match emoji["id"].as_str() {
-        Some(id) => (format!(":{name}:"), format!("{name}:{id}")),
-        None => (name.to_owned(), name.to_owned()),
-    })
+    let name = emoji["name"].as_str().filter(|name| !name.is_empty());
+    match emoji["id"].as_str().filter(|id| !id.is_empty()) {
+        Some(id) => {
+            let name = name.unwrap_or(id);
+            Some((format!(":{name}:"), format!("{name}:{id}")))
+        }
+        None => {
+            let name = name?;
+            Some((name.to_owned(), name.to_owned()))
+        }
+    }
 }
 
 /// The name a message shows for its author: the server nickname it carries,
@@ -2079,13 +2261,22 @@ impl Names {
         };
         self.saw(user);
         let key = (guild, user);
-        let nick = member["nick"].as_str().map(str::to_owned);
-        let mut learned = changed(&mut self.nicknames, key, nick);
-        let mut saved_changed = learned;
-        let avatar = member["avatar"].as_str().map(str::to_owned);
-        let dirty = changed(&mut self.member_avatars, key, avatar);
-        learned |= dirty;
-        saved_changed |= dirty;
+        let mut learned = false;
+        let mut saved_changed = false;
+        if let Some(nick) = member.get("nick") {
+            let dirty = changed(&mut self.nicknames, key, nick.as_str().map(str::to_owned));
+            learned |= dirty;
+            saved_changed |= dirty;
+        }
+        if let Some(avatar) = member.get("avatar") {
+            let dirty = changed(
+                &mut self.member_avatars,
+                key,
+                avatar.as_str().map(str::to_owned),
+            );
+            learned |= dirty;
+            saved_changed |= dirty;
+        }
         // Some member objects leave the roles out.
         if let Some(roles) = member["roles"].as_array() {
             let roles: Arc<[String]> = roles
@@ -3870,6 +4061,66 @@ mod tests {
     }
 
     #[test]
+    fn learn_member_preserves_nick_and_avatar_when_keys_omitted() {
+        let mut names = Names::default();
+        names.learn_member(
+            "10",
+            &json!({
+                "user": {"id": "2", "username": "bob"},
+                "nick": "Bobby",
+                "avatar": "hash123",
+                "roles": []
+            }),
+        );
+        assert_eq!(names.name("10", "2"), Some("Bobby"));
+        let server_avatar = names.avatar(Some("10"), "2");
+        assert!(
+            server_avatar.contains("/guilds/10/users/2/avatars/hash123"),
+            "unexpected server avatar: {server_avatar}"
+        );
+
+        // Partial member without `nick`/`avatar` keys must not wipe cached values.
+        names.learn_member(
+            "10",
+            &json!({
+                "user": {"id": "2", "username": "bob"},
+                "roles": []
+            }),
+        );
+        assert_eq!(names.name("10", "2"), Some("Bobby"));
+        assert_eq!(names.avatar(Some("10"), "2"), server_avatar);
+
+        // Explicit `null` clears cached server nick and avatar.
+        names.learn_member(
+            "10",
+            &json!({
+                "user": {"id": "2", "username": "bob"},
+                "nick": null,
+                "avatar": null
+            }),
+        );
+        assert_eq!(names.name("10", "2"), Some("bob"));
+        assert_ne!(names.avatar(Some("10"), "2"), server_avatar);
+    }
+
+    #[test]
+    fn emoji_accepts_deleted_custom_emoji_with_null_name() {
+        assert_eq!(
+            emoji(&json!({"id": "555", "name": null})),
+            Some((":555:".into(), "555:555".into()))
+        );
+        assert_eq!(
+            emoji(&json!({"id": "555", "name": "wave"})),
+            Some((":wave:".into(), "wave:555".into()))
+        );
+        assert_eq!(
+            emoji(&json!({"id": null, "name": "👍"})),
+            Some(("👍".into(), "👍".into()))
+        );
+        assert_eq!(emoji(&json!({"id": null, "name": null})), None);
+    }
+
+    #[test]
     fn reply_of_and_quoting_detect_attachment_kinds() {
         let base_author = json!({"id": "2", "username": "ann"});
 
@@ -3988,5 +4239,43 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn partial_message_update_without_author_patches_embeds_pinned_and_flags() {
+        let mut msg = parse(&json!({
+            "id": "500",
+            "channel_id": "10",
+            "author": {"id": "42", "username": "alice"},
+            "content": "check https://example.com",
+            "timestamp": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+
+        let partial = json!({
+            "id": "500",
+            "channel_id": "10",
+            "embeds": [{"title": "Example", "description": "Unfurled", "url": "https://example.com"}],
+            "pinned": true,
+            "flags": 0
+        });
+        assert!(parse(&partial).is_none());
+        let patch = parse_patch(&partial).expect("partial update should parse");
+        msg.apply_patch(&patch);
+        assert_eq!(msg.author_id, "42");
+        assert_eq!(msg.content, "check https://example.com");
+        assert!(msg.pinned);
+        assert_eq!(msg.embeds.len(), 1);
+        assert_eq!(msg.embeds[0].title.as_deref(), Some("Example"));
+
+        // SUPPRESS_EMBEDS flag patch clears embeds.
+        let suppress = parse_patch(&json!({
+            "id": "500",
+            "channel_id": "10",
+            "flags": SUPPRESS_EMBEDS
+        }))
+        .unwrap();
+        msg.apply_patch(&suppress);
+        assert!(msg.embeds.is_empty());
     }
 }

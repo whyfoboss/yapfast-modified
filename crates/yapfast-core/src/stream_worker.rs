@@ -12,7 +12,8 @@
 //! closing its input, ends the job. Frames go to the UI through [`crate::frames`].
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    collections::{HashMap, VecDeque},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
@@ -30,7 +31,7 @@ use yapfast_discord::{
     congestion,
     rtp::Codec,
     stream::StreamServer,
-    stream_connection::{self, Link, StreamReceiver, StreamSender},
+    stream_connection::{self, Link, ReceivedSound, StreamReceiver, StreamSender},
 };
 
 use livekit::webrtc::{
@@ -101,13 +102,13 @@ pub const PREVIEW_HEIGHT: u32 = 720;
 pub const WATCH_WIDTH: u32 = 3840;
 pub const WATCH_HEIGHT: u32 = 2160;
 /// Standalone chat video attachment playback bounds (RGBA shared frames).
-const PLAY_WIDTH: u32 = 2560;
-const PLAY_HEIGHT: u32 = 1440;
+pub(crate) const PLAY_WIDTH: u32 = 2560;
+pub(crate) const PLAY_HEIGHT: u32 = 1440;
 /// The largest preview Discord shows of a stream, and how often Yapfast
 /// refreshes it while streaming (with adaptive 429 backoff in `discord_voice`).
 const THUMBNAIL_WIDTH: u32 = 512;
 const THUMBNAIL_HEIGHT: u32 = 288;
-const THUMBNAIL_EVERY: Duration = Duration::from_secs(10);
+const THUMBNAIL_EVERY: Duration = Duration::from_secs(60);
 /// How long a shared stream whose connection ended waits for a server
 /// Discord moved it to.
 const MOVE_GRACE: Duration = Duration::from_secs(5);
@@ -140,6 +141,9 @@ pub enum Job {
         /// Suppress generating and uploading static Go Live preview thumbnails.
         #[serde(default)]
         hide_preview: bool,
+        /// Buffer the last ~30 seconds of compressed video/audio for Stream Clips.
+        #[serde(default)]
+        replay_enabled: bool,
     },
     /// Receives and decodes the stream at `server`, writing pictures that
     /// fit `width` by `height` to the frames file at `frames`.
@@ -161,6 +165,9 @@ pub enum Job {
         /// Whether Discord currently reports this watched stream as paused.
         #[serde(default)]
         paused: bool,
+        /// Buffer the last ~30 seconds of compressed video/audio for Stream Clips.
+        #[serde(default)]
+        replay_enabled: bool,
     },
     /// Plays the video file at `file`, which may still be downloading,
     /// writing pictures that fit `width` by `height` to the frames file at
@@ -350,12 +357,19 @@ pub enum Control {
     IncludeAudioPid(Option<u32>),
     /// Suppress or resume generating static preview thumbnails while sharing.
     HidePreview(bool),
+    /// Enable or disable 30s Stream Clips replay buffering in a running share/watch worker.
+    ReplayEnabled(bool),
     /// Play a watched stream's sound, or not, as being deafened changes.
     Hear(bool),
     /// Play a watched stream's or a video's sound this loud.
     Volume(f32),
     /// Tells a watching worker whether Discord marks the watched stream as paused.
     StreamPaused(bool),
+    /// Saves the last ~30 seconds of compressed video/audio from a watched
+    /// stream to `path` (extension matched to the stream's codec).
+    SaveClip {
+        path: PathBuf,
+    },
     /// Play the video, from the start once it has ended.
     Play,
     Pause,
@@ -406,6 +420,10 @@ pub enum Report {
     Sending(StreamStats),
     /// Watching: decoded viewer diagnostics, once a second while pictures flow.
     Watching(crate::voice::WatchStats),
+    /// Watching: an Instant Replay clip finished remuxing to disk.
+    ClipSaved { path: PathBuf, duration_ms: u64 },
+    /// Watching: an Instant Replay clip save failed.
+    ClipFailed { error: String },
     /// Sharing: a preview of the stream for Discord to show, a JPEG as a
     /// data URI. The first comes once a picture isn't black, then one every
     /// 5 minutes, as Discord's client sends them.
@@ -501,6 +519,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
             include_audio_pid,
             enhanced_preview,
             hide_preview,
+            replay_enabled,
         } => {
             let _high_res_timer = crate::timer::HighResTimerGuard::acquire();
             let fps = fps.clamp(1, 60);
@@ -528,6 +547,8 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
                 thumbnail: None,
                 lost: None,
                 rgba_scratch: Vec::new(),
+                thumbnail_rx: None,
+                replay: ReplayRecorder::new(replay_enabled),
             };
             report(Report::Ready);
             match source {
@@ -544,6 +565,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
             deafened,
             volume,
             paused,
+            replay_enabled,
         } => {
             let _high_res_timer = crate::timer::HighResTimerGuard::acquire();
             let writer = Writer::open(&frames)?;
@@ -561,6 +583,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
                 (width, height),
                 sound,
                 paused,
+                replay_enabled,
                 &stop,
                 report,
             )
@@ -628,10 +651,13 @@ struct Sink {
     last_local_preview: Option<Instant>,
     /// A preview made but not reported yet.
     thumbnail: Option<String>,
+    /// In-flight background JPEG + base64 encoder result.
+    thumbnail_rx: Option<std::sync::mpsc::Receiver<Result<String>>>,
     /// When the stream connection ended, while Discord may still name a
     /// server it moved the stream to.
     lost: Option<Instant>,
     rgba_scratch: Vec<u8>,
+    replay: ReplayRecorder,
 }
 
 struct Video {
@@ -641,9 +667,23 @@ struct Video {
     gpu: Option<Arc<windows_capture::Gpu>>,
     /// Other applications' and internal player's sound, while sharing a screen.
     sound: Option<stream_audio::Capture>,
+    /// Retained across `Ok(None)` (AMF `EAGAIN`) or non-keyframe encoder outputs
+    /// until an actual IDR keyframe is emitted.
+    pending_keyframe: bool,
     /// When the stream last reported how it goes out, and the bytes it had
     /// sent then.
     measured: (Instant, u64),
+}
+
+fn begin_pending_keyframe(pending: &mut bool, requested: bool, recreated: bool) -> bool {
+    *pending |= requested || recreated;
+    *pending
+}
+
+fn finish_pending_keyframe(pending: &mut bool, emitted_keyframe: Option<bool>) {
+    if emitted_keyframe == Some(true) {
+        *pending = false;
+    }
 }
 
 impl Video {
@@ -718,6 +758,16 @@ impl<'a> Input<'a> {
 }
 
 impl Sink {
+    #[cfg(all(windows, hwenc))]
+    fn fallback_to_cpu(&mut self) {
+        self.hardware = false;
+        if let Some(video) = self.video.as_mut() {
+            for codec in GPU_CODECS {
+                video.sender.withdraw(codec);
+            }
+        }
+    }
+
     fn write_preview(&mut self, picture: &I420Buffer) {
         if self.writer.preview_ready(self.last_local_preview) && self.writer.begin_preview_frame() {
             self.last_local_preview = Some(Instant::now());
@@ -740,17 +790,50 @@ impl Sink {
         self.submit(Input::I420(picture))
     }
 
+    fn poll_thumbnail(&mut self) {
+        let Some(rx) = self.thumbnail_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(thumbnail)) => {
+                self.thumbnail_rx = None;
+                if !self.hide_preview {
+                    self.thumbnail = Some(thumbnail);
+                }
+            }
+            Ok(Err(error)) => {
+                self.thumbnail_rx = None;
+                tracing::warn!(error = format!("{error:#}"), "could not make a preview");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.thumbnail_rx = None;
+            }
+        }
+    }
+
     fn write_thumbnail(&mut self, picture: &I420Buffer) {
         if self.hide_preview {
             self.preview_due = None;
             self.thumbnail = None;
+            self.thumbnail_rx = None;
             return;
         }
-        if self.preview_due.is_some_and(|due| due <= Instant::now()) && !is_black(picture) {
-            match thumbnail(picture, &mut self.rgba_scratch) {
-                Ok(thumbnail) => self.thumbnail = Some(thumbnail),
+        self.poll_thumbnail();
+        if self.preview_due.is_some_and(|due| due <= Instant::now())
+            && self.thumbnail_rx.is_none()
+            && !is_black(picture)
+        {
+            let (width, height, rgba) = thumbnail_rgba(picture, &mut self.rgba_scratch);
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            match std::thread::Builder::new()
+                .name("yapfast-thumbnail".into())
+                .spawn(move || {
+                    let _ = tx.send(encode_thumbnail_jpeg(width, height, rgba));
+                }) {
+                Ok(_) => self.thumbnail_rx = Some(rx),
                 Err(error) => {
-                    tracing::warn!(error = format!("{error:#}"), "could not make a preview")
+                    tracing::warn!(%error, "could not spawn thumbnail encoder thread");
                 }
             }
             self.preview_due = Some(Instant::now() + THUMBNAIL_EVERY);
@@ -767,11 +850,15 @@ impl Sink {
             self.lost = None;
             let sender = StreamSender::start(server, width, height, self.fps, offers)?;
             let sound = if self.sound {
-                stream_audio::Capture::start(sender.sound(), self.include_audio_pid)
-                    .inspect_err(|error| {
-                        tracing::warn!(error = format!("{error:#}"), "sharing without sound")
-                    })
-                    .ok()
+                stream_audio::Capture::start_with_tap(
+                    sender.sound(),
+                    self.include_audio_pid,
+                    Some(self.replay.outgoing_audio_tap()),
+                )
+                .inspect_err(|error| {
+                    tracing::warn!(error = format!("{error:#}"), "sharing without sound")
+                })
+                .ok()
             } else {
                 None
             };
@@ -781,6 +868,7 @@ impl Sink {
                 #[cfg(all(windows, hwenc))]
                 gpu: input.gpu().cloned(),
                 sound,
+                pending_keyframe: true,
                 measured: (Instant::now(), 0),
             });
         }
@@ -843,8 +931,13 @@ impl Sink {
             }
         }
         let pts = self.started.elapsed().as_micros() as u64 * encode::CLOCK / 1_000_000;
-        let keyframe = video.sender.take_keyframe_request() || encoder_recreated;
+        let keyframe = begin_pending_keyframe(
+            &mut video.pending_keyframe,
+            video.sender.take_keyframe_request(),
+            encoder_recreated,
+        );
         let codec = video.encoder.codec();
+        let (enc_width, enc_height) = video.encoder.size();
         let encode_started = (*CAPTURE_PROFILE).then(Instant::now);
         let encoded = match input {
             Input::I420(picture) => video.encoder.encode_i420(picture, pts, keyframe),
@@ -871,16 +964,31 @@ impl Sink {
             );
         }
         match encoded {
-            Ok(Some(frame)) => video.sender.send(stream_connection::Frame {
-                data: frame.data.to_vec(),
-                codec,
-                timestamp: pts as u32,
-                keyframe: frame.keyframe,
-            }),
-            Ok(None) => {}
+            Ok(Some(frame)) => {
+                finish_pending_keyframe(&mut video.pending_keyframe, Some(frame.keyframe));
+                self.replay.push_video(
+                    codec,
+                    enc_width,
+                    enc_height,
+                    frame.keyframe,
+                    Instant::now(),
+                    pts as u32,
+                    frame.data,
+                );
+                video.sender.send(stream_connection::Frame {
+                    data: frame.data.to_vec(),
+                    codec,
+                    timestamp: pts as u32,
+                    keyframe: frame.keyframe,
+                });
+            }
+            Ok(None) => {
+                finish_pending_keyframe(&mut video.pending_keyframe, None);
+            }
             // Only the GPU encodes AV1 and H265: Discord chooses another
             // codec instead, which the next frame encodes.
             Err(error) if codec != stream_connection::SEND_CODEC => {
+                video.pending_keyframe = true;
                 tracing::warn!(
                     error = format!("{error:#}"),
                     ?codec,
@@ -888,7 +996,10 @@ impl Sink {
                 );
                 video.sender.withdraw(codec);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                video.pending_keyframe = true;
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -968,6 +1079,7 @@ impl Sink {
 
     /// Reports connection changes without stopping capture, and returns a requested new source.
     fn check(&mut self, report: &mut dyn FnMut(Report)) -> Result<Option<Source>> {
+        self.replay.drain_reports(report);
         let mut switch = None;
         while let Ok(control) = self.controls.try_recv() {
             match control {
@@ -986,9 +1098,21 @@ impl Sink {
                     if hide {
                         self.preview_due = None;
                         self.thumbnail = None;
+                        self.thumbnail_rx = None;
                     } else if self.streaming {
                         self.preview_due = Some(Instant::now());
                     }
+                }
+                Control::ReplayEnabled(enabled) => {
+                    self.replay.set_enabled(enabled);
+                }
+                Control::SaveClip { path } => {
+                    let (w, h) = self
+                        .video
+                        .as_ref()
+                        .map(|video| video.encoder.size())
+                        .unwrap_or((0, 0));
+                    self.replay.save_clip(w, h, path, report);
                 }
                 _ => {}
             }
@@ -1016,6 +1140,7 @@ impl Sink {
             }
             _ => self.lost = None,
         }
+        self.poll_thumbnail();
         if let Some(thumbnail) = self.thumbnail.take()
             && !self.hide_preview
         {
@@ -1039,11 +1164,9 @@ fn is_black(picture: &I420Buffer) -> bool {
     y.iter().step_by(7).all(|&luma| luma <= 24)
 }
 
-/// A preview of a picture as Discord's client makes one: scaled down to fit
-/// 512 by 288, a JPEG as a data URI.
-fn thumbnail(picture: &I420Buffer, scratch: &mut Vec<u8>) -> Result<String> {
-    use base64::Engine;
-    use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+/// Scales `picture` to fit `THUMBNAIL_WIDTH` by `THUMBNAIL_HEIGHT` (512x288)
+/// RGBA on the capture thread so JPEG + base64 encoding runs off-thread.
+fn thumbnail_rgba(picture: &I420Buffer, scratch: &mut Vec<u8>) -> (u32, u32, Vec<u8>) {
     let (width, height) = fit(
         picture.width(),
         picture.height(),
@@ -1053,6 +1176,14 @@ fn thumbnail(picture: &I420Buffer, scratch: &mut Vec<u8>) -> Result<String> {
     let pixel_count = width as usize * height as usize;
     let mut rgba = vec![0; pixel_count * 4];
     as_i420(picture).to_rgba(scratch, &mut rgba, width, height);
+    (width, height, rgba)
+}
+
+/// Encodes a pre-scaled 512x288 RGBA preview into a quality-92 JPEG data URI.
+fn encode_thumbnail_jpeg(width: u32, height: u32, mut rgba: Vec<u8>) -> Result<String> {
+    use base64::Engine;
+    use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+    let pixel_count = width as usize * height as usize;
     for i in 0..pixel_count {
         let src = i * 4;
         let dst = i * 3;
@@ -1147,9 +1278,9 @@ impl WatchStallMonitor {
         let active_video_stall = shown && stalled_video;
         let (keyframe, reset, reconnect) = if active_video_stall {
             (
-                Duration::from_millis(450),
-                Duration::from_millis(2000),
-                Duration::from_secs(5),
+                Duration::from_millis(700),
+                Duration::from_millis(2400),
+                Duration::from_secs(6),
             )
         } else {
             (
@@ -1166,18 +1297,349 @@ impl WatchStallMonitor {
             return None;
         }
         let stalled_for = now.saturating_duration_since(started);
+        let static_audio_only = shown && !stalled_video && errors_delta == 0;
         if self.stage < 1 && stalled_for >= keyframe {
             self.stage = 1;
             Some(StallAction::RequestKeyframe)
-        } else if self.stage < 2 && stalled_for >= reset {
+        } else if !static_audio_only && self.stage < 2 && stalled_for >= reset {
             self.stage = 2;
             Some(StallAction::ResetPipeline)
-        } else if self.stage < 3 && stalled_for >= reconnect {
+        } else if !static_audio_only && self.stage < 3 && stalled_for >= reconnect {
             self.stage = 3;
             Some(StallAction::ReconnectWatch)
         } else {
             None
         }
+    }
+}
+
+const BASE_PLAYOUT_BUFFER: Duration = Duration::from_millis(35);
+const MAX_PLAYOUT_BUFFER: Duration = Duration::from_millis(140);
+const PLAYOUT_RAMP_UP_US: u64 = 2_000;
+const PLAYOUT_RAMP_DOWN_US: u64 = 500;
+const PLAYOUT_DECAY_PER_SEC_US: u64 = 6_000;
+const PLAYOUT_JITTER_HEADROOM_US: u64 = 16_000;
+const PLAYOUT_GAP_RESET: Duration = Duration::from_millis(250);
+const PLAYOUT_MAX_LATE_BEFORE_REANCHOR: Duration = Duration::from_millis(120);
+const PLAYOUT_BYPASS_PENDING: usize = 24;
+const PLAYOUT_UI_ACTIVE_WINDOW: Duration = Duration::from_millis(150);
+const PLAYOUT_DRIFT_WINDOW_FRAMES: u32 = 60;
+const MAX_SUBMITTED_META: usize = 16;
+const RECOVERED_SOFT_PLI_INTERVAL: Duration = Duration::from_millis(450);
+const RECOVERED_FIR_NUDGE_AFTER: Duration = Duration::from_secs(2);
+const RECOVERED_FIR_NUDGE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// H264 and H265 can recover isolated decode glitches via soft PLI while
+/// continuing playback; AV1 inherits adaptive CDF entropy tables across
+/// references so any decode error must immediately flush and send PLI+FIR.
+fn allows_soft_pli_on_decode_error(codec: Codec) -> bool {
+    matches!(codec, Codec::H264 | Codec::H265)
+}
+
+#[derive(Clone, Copy)]
+struct FrameMeta {
+    timestamp: u32,
+    received_at: Instant,
+    keyframe: bool,
+    keyframe_gen: u64,
+}
+
+#[derive(Default)]
+struct RecoveredEscalator {
+    since: Option<Instant>,
+    last_soft_pli: Option<Instant>,
+    last_fir_nudge: Option<Instant>,
+}
+
+impl RecoveredEscalator {
+    fn reset(&mut self) {
+        self.since = None;
+        self.last_soft_pli = None;
+        self.last_fir_nudge = None;
+    }
+
+    /// Returns `(send_soft_pli, send_fir_nudge)` for a decoded picture.
+    fn on_picture(&mut self, now: Instant, recovered: bool) -> (bool, bool) {
+        if !recovered {
+            self.reset();
+            return (false, false);
+        }
+        let started = *self.since.get_or_insert(now);
+        let fir_due = now.saturating_duration_since(started) >= RECOVERED_FIR_NUDGE_AFTER
+            && self
+                .last_fir_nudge
+                .is_none_or(|t| now.saturating_duration_since(t) >= RECOVERED_FIR_NUDGE_INTERVAL);
+        if fir_due {
+            self.last_fir_nudge = Some(now);
+            self.last_soft_pli = Some(now);
+            return (false, true);
+        }
+        let soft_due = self
+            .last_soft_pli
+            .is_none_or(|t| now.saturating_duration_since(t) >= RECOVERED_SOFT_PLI_INTERVAL);
+        if soft_due {
+            self.last_soft_pli = Some(now);
+        }
+        (soft_due, false)
+    }
+}
+
+fn rtp_ticks_to_us(ticks: i32) -> i64 {
+    (i64::from(ticks) * 1_000_000) / 90_000
+}
+
+fn instant_diff_us(a: Instant, b: Instant) -> i64 {
+    if a >= b {
+        a.saturating_duration_since(b)
+            .as_micros()
+            .min(i64::MAX as u128) as i64
+    } else {
+        -(b.saturating_duration_since(a)
+            .as_micros()
+            .min(i64::MAX as u128) as i64)
+    }
+}
+
+fn shift_instant(base: Instant, delta_us: i64) -> Instant {
+    if delta_us >= 0 {
+        base + Duration::from_micros(delta_us as u64)
+    } else {
+        base.checked_sub(Duration::from_micros(delta_us.unsigned_abs()))
+            .unwrap_or(base)
+    }
+}
+
+/// Adaptive 90 kHz RTP-timestamp playout pacer with a small jitter buffer.
+///
+/// Absorbs UDP jitter and live RTX retransmission bursts without delaying the
+/// first frame or static-screen clicks, and catches up smoothly when reorder
+/// recovery releases a burst instead of dumping frames faster than the UI
+/// converter can display them.
+struct PlayoutPacer {
+    anchor_rtp: Option<u32>,
+    rx_anchor: Option<Instant>,
+    play_anchor: Option<Instant>,
+    last_rtp: Option<u32>,
+    last_publish: Option<Instant>,
+    frame_interval_us: u64,
+    since_reset: u32,
+    target_delay_us: u64,
+    current_delay_us: u64,
+    last_decay_at: Option<Instant>,
+    drift_frames: u32,
+    drift_min_rx_offset_us: i64,
+}
+
+impl PlayoutPacer {
+    fn new() -> Self {
+        Self {
+            anchor_rtp: None,
+            rx_anchor: None,
+            play_anchor: None,
+            last_rtp: None,
+            last_publish: None,
+            frame_interval_us: 16_667,
+            since_reset: 0,
+            target_delay_us: BASE_PLAYOUT_BUFFER.as_micros() as u64,
+            current_delay_us: 0,
+            last_decay_at: None,
+            drift_frames: 0,
+            drift_min_rx_offset_us: i64::MAX,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.anchor_rtp = None;
+        self.rx_anchor = None;
+        self.play_anchor = None;
+        self.last_rtp = None;
+        self.last_publish = None;
+        self.since_reset = 0;
+        self.current_delay_us = 0;
+        self.drift_frames = 0;
+        self.drift_min_rx_offset_us = i64::MAX;
+    }
+
+    fn target_delay_ms(&self) -> u32 {
+        (self.target_delay_us / 1_000) as u32
+    }
+
+    fn current_delay_ms(&self) -> u32 {
+        (self.current_delay_us / 1_000) as u32
+    }
+
+    fn compute_wait(
+        &mut self,
+        now: Instant,
+        rtp: Option<u32>,
+        received_at: Option<Instant>,
+        pending_frames: usize,
+        ui_active: bool,
+    ) -> Duration {
+        let base_us = BASE_PLAYOUT_BUFFER.as_micros() as u64;
+        let max_us = MAX_PLAYOUT_BUFFER.as_micros() as u64;
+        if let Some(prev) = self.last_decay_at {
+            let dt_us = now
+                .saturating_duration_since(prev)
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let decay = dt_us.saturating_mul(PLAYOUT_DECAY_PER_SEC_US) / 1_000_000;
+            self.target_delay_us = self.target_delay_us.saturating_sub(decay).max(base_us);
+        }
+        self.last_decay_at = Some(now);
+
+        if !ui_active || pending_frames >= PLAYOUT_BYPASS_PENDING {
+            self.reset();
+            self.last_publish = Some(now);
+            return Duration::ZERO;
+        }
+        let Some(ts) = rtp else {
+            self.last_publish = Some(now);
+            return Duration::ZERO;
+        };
+        let rx = received_at.unwrap_or(now);
+        let wall_gap = self
+            .last_publish
+            .map_or(Duration::ZERO, |prev| now.saturating_duration_since(prev));
+        let mut discontinuity = false;
+        if let Some(prev_ts) = self.last_rtp {
+            let step_ticks = ts.wrapping_sub(prev_ts);
+            if step_ticks == 0 || step_ticks > 90 * 250 {
+                discontinuity = true;
+            } else if step_ticks <= 90 * 100 {
+                let step_us = (u64::from(step_ticks) * 1_000_000) / 90_000;
+                self.frame_interval_us =
+                    ((self.frame_interval_us * 7 + step_us) / 8).clamp(4_000, 100_000);
+            }
+        }
+        let (Some(mut a_rtp), Some(mut a_rx), Some(mut a_play)) =
+            (self.anchor_rtp, self.rx_anchor, self.play_anchor)
+        else {
+            self.anchor_rtp = Some(ts);
+            self.rx_anchor = Some(rx);
+            self.play_anchor = Some(now);
+            self.last_rtp = Some(ts);
+            self.last_publish = Some(now);
+            self.since_reset = 1;
+            self.current_delay_us = 0;
+            self.drift_frames = 0;
+            self.drift_min_rx_offset_us = i64::MAX;
+            return Duration::ZERO;
+        };
+        if wall_gap > PLAYOUT_GAP_RESET || discontinuity {
+            self.anchor_rtp = Some(ts);
+            self.rx_anchor = Some(rx);
+            self.play_anchor = Some(now);
+            self.last_rtp = Some(ts);
+            self.last_publish = Some(now);
+            self.since_reset = 1;
+            self.current_delay_us = 0;
+            self.drift_frames = 0;
+            self.drift_min_rx_offset_us = i64::MAX;
+            return Duration::ZERO;
+        }
+
+        let rtp_delta_us = rtp_ticks_to_us(ts.wrapping_sub(a_rtp) as i32);
+        let expected_queued = usize::try_from(
+            self.current_delay_us
+                .div_ceil(self.frame_interval_us.max(4_000))
+                .max(1),
+        )
+        .unwrap_or(usize::MAX);
+
+        // Track true network arrival jitter from `received_at` without pulling
+        // `play_anchor` backward during a reorder-release burst.
+        let expected_rx = shift_instant(a_rx, rtp_delta_us);
+        let rx_offset_us = instant_diff_us(rx, expected_rx);
+        if rx_offset_us < 0 {
+            a_rx = shift_instant(a_rx, rx_offset_us);
+            if pending_frames <= expected_queued + 1 {
+                a_play = shift_instant(a_play, rx_offset_us.max(-1_000));
+            }
+            self.drift_min_rx_offset_us = 0;
+        } else {
+            self.drift_min_rx_offset_us = self.drift_min_rx_offset_us.min(rx_offset_us);
+            let desired = (rx_offset_us as u64)
+                .saturating_add(PLAYOUT_JITTER_HEADROOM_US)
+                .min(max_us);
+            if desired > self.target_delay_us {
+                self.target_delay_us = desired;
+            }
+        }
+        self.drift_frames += 1;
+        if self.drift_frames >= PLAYOUT_DRIFT_WINDOW_FRAMES {
+            if self.drift_min_rx_offset_us > 1_000 && self.drift_min_rx_offset_us < i64::MAX {
+                let adjust = self.drift_min_rx_offset_us / 2;
+                a_rx = shift_instant(a_rx, adjust);
+                a_play = shift_instant(a_play, adjust);
+            }
+            self.drift_frames = 0;
+            self.drift_min_rx_offset_us = i64::MAX;
+        }
+
+        // Frame-threaded HEVC drains frame 0 immediately via `receive_sync()`,
+        // then fills 2-3 worker slots before outputting frame 1; re-anchor
+        // once on that initial pipeline offset instead of running perpetually late.
+        if self.since_reset == 1 && pending_frames < 4 {
+            let expected_play = shift_instant(a_play, rtp_delta_us);
+            if instant_diff_us(now, expected_play) > 20_000 {
+                self.anchor_rtp = Some(ts);
+                self.rx_anchor = Some(rx);
+                self.play_anchor = Some(now);
+                self.last_rtp = Some(ts);
+                self.last_publish = Some(now);
+                self.since_reset = 2;
+                self.current_delay_us = 0;
+                return Duration::ZERO;
+            }
+        }
+
+        if self.current_delay_us < self.target_delay_us {
+            self.current_delay_us =
+                (self.current_delay_us + PLAYOUT_RAMP_UP_US).min(self.target_delay_us);
+        } else if self.current_delay_us > self.target_delay_us {
+            self.current_delay_us = self
+                .current_delay_us
+                .saturating_sub(PLAYOUT_RAMP_DOWN_US)
+                .max(self.target_delay_us);
+        }
+
+        let excess = pending_frames.saturating_sub(expected_queued);
+        if excess >= 2 {
+            let trim_pct = if excess >= 12 {
+                45
+            } else if excess >= 6 {
+                28
+            } else {
+                15
+            };
+            let trim_us = (self.frame_interval_us * trim_pct) / 100;
+            a_play = shift_instant(a_play, -(trim_us as i64));
+        }
+
+        let due = shift_instant(a_play, rtp_delta_us + self.current_delay_us as i64);
+        let wait = if due > now {
+            (due - now).min(MAX_PLAYOUT_BUFFER + Duration::from_millis(40))
+        } else {
+            if now.saturating_duration_since(due) > PLAYOUT_MAX_LATE_BEFORE_REANCHOR {
+                a_play = shift_instant(now, -(rtp_delta_us + self.current_delay_us as i64));
+            }
+            Duration::ZERO
+        };
+
+        if rtp_delta_us >= 10_000_000 {
+            a_rtp = ts;
+            a_rx = shift_instant(a_rx, rtp_delta_us);
+            a_play = shift_instant(a_play, rtp_delta_us);
+        }
+
+        self.anchor_rtp = Some(a_rtp);
+        self.rx_anchor = Some(a_rx);
+        self.play_anchor = Some(a_play);
+        self.last_rtp = Some(ts);
+        self.last_publish = Some(now + wait);
+        self.since_reset = self.since_reset.saturating_add(1);
+        wait
     }
 }
 
@@ -1187,10 +1649,13 @@ struct WatchState {
     decoder_has_picture: bool,
     decoder_needs_h264_params: bool,
     decoder_needs_hevc_params: bool,
+    decoder_needs_av1_params: bool,
     consecutive_failures: u32,
     frames_fed_since_picture: u32,
     recovered_count: u64,
+    recovered_escalator: RecoveredEscalator,
     soft_pli_count: u64,
+    fir_nudge_count: u64,
     hard_pli_count: u64,
     failures: u64,
     corrupt_count: u64,
@@ -1199,7 +1664,7 @@ struct WatchState {
     reconnecting_reported: bool,
     started: Instant,
     last_picture: Instant,
-    last_rtp_timestamp: Option<u32>,
+    pacer: PlayoutPacer,
     last_taken_frames: u64,
     last_taken_at: Instant,
     published: u64,
@@ -1207,6 +1672,8 @@ struct WatchState {
     stats_frames: u32,
     stats_bytes: u64,
     stats_taken_base: u64,
+    last_width: u32,
+    last_height: u32,
     scratch: Vec<u8>,
 }
 
@@ -1216,8 +1683,7 @@ impl WatchState {
         &mut self,
         picture: crate::decode::Picture<'_>,
         codec: Codec,
-        keyframe: bool,
-        rtp_timestamp: Option<u32>,
+        meta: Option<FrameMeta>,
         wait_rx_us: u64,
         decode_us: u32,
         receiver: &mut StreamReceiver,
@@ -1226,62 +1692,70 @@ impl WatchState {
         stop: &AtomicBool,
         report: &mut dyn FnMut(Report),
     ) {
+        let keyframe = meta.is_some_and(|m| m.keyframe);
+        let keyframe_gen = meta.map_or(0, |m| m.keyframe_gen);
+        let rtp_timestamp = meta.map(|m| m.timestamp);
+        let received_at = meta.map(|m| m.received_at);
         self.decoder_has_picture = true;
         self.decoder_needs_h264_params = false;
         self.decoder_needs_hevc_params = false;
+        self.decoder_needs_av1_params = false;
         self.consecutive_failures = 0;
         self.frames_fed_since_picture = 0;
         receiver.note_decoded();
+        let pace_started = Instant::now();
         if picture.recovered {
             self.recovered_count += 1;
+        }
+        let (send_soft_pli, send_fir_nudge) = self
+            .recovered_escalator
+            .on_picture(pace_started, picture.recovered);
+        if send_fir_nudge {
+            self.fir_nudge_count += 1;
+            receiver.request_fir_nudge_for(keyframe_gen);
+        } else if send_soft_pli {
             self.soft_pli_count += 1;
-            receiver.request_soft_keyframe();
+            receiver.request_soft_keyframe_for(keyframe_gen);
         }
 
-        // Smooth out burst releases (from reorder recovery or frame-threaded drain)
-        // when the UI converter is actively consuming frames, without adding latency
-        // in steady-state playback where `has_fresh()` is already false.
-        let pace_started = Instant::now();
         let taken_now = writer.taken_frames();
         if taken_now != self.last_taken_frames {
             self.last_taken_frames = taken_now;
             self.last_taken_at = pace_started;
         }
-        if self.published > 0
-            && writer.has_fresh()
-            && self.last_taken_at.elapsed() < Duration::from_millis(100)
-        {
-            let target_ms = match (self.last_rtp_timestamp, rtp_timestamp) {
-                (Some(prev), Some(curr)) => {
-                    let ticks = curr.wrapping_sub(prev);
-                    if ticks > 0 && ticks <= 90_000 {
-                        u64::from((ticks / 90).clamp(4, 33))
-                    } else {
-                        16
-                    }
+        let ui_active = self.published > 0
+            && pace_started.saturating_duration_since(self.last_taken_at)
+                < PLAYOUT_UI_ACTIVE_WINDOW;
+        let wait = self.pacer.compute_wait(
+            pace_started,
+            rtp_timestamp,
+            received_at,
+            receiver.pending_frames(),
+            ui_active,
+        );
+        if !wait.is_zero() {
+            let deadline = pace_started + wait;
+            while !stop.load(Ordering::Relaxed)
+                && receiver.pending_frames() < PLAYOUT_BYPASS_PENDING
+            {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
                 }
-                _ => 16,
-            };
-            let elapsed = pace_started.saturating_duration_since(self.last_picture);
-            let target = Duration::from_millis(target_ms);
-            if elapsed < target {
-                let cap = (target - elapsed).min(Duration::from_millis(12));
-                let deadline = pace_started + cap;
-                while writer.has_fresh() && !stop.load(Ordering::Relaxed) {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    std::thread::sleep((deadline - now).min(Duration::from_millis(2)));
-                }
+                let rem = deadline - now;
+                let step = if rem > Duration::from_millis(2) {
+                    (rem - Duration::from_millis(1)).min(Duration::from_millis(8))
+                } else {
+                    Duration::from_millis(1)
+                };
+                std::thread::sleep(step);
             }
         }
         let pace_us = pace_started.elapsed().as_micros() as u64;
-        if let Some(ts) = rtp_timestamp {
-            self.last_rtp_timestamp = Some(ts);
-        }
 
         let (width, height) = (picture.width, picture.height);
+        self.last_width = width;
+        self.last_height = height;
         let write_started = Instant::now();
         if writer.fits(width, height) && width <= self.max_width && height <= self.max_height {
             writer.write_video(picture.i420(), width, height, &mut self.scratch);
@@ -1365,39 +1839,1264 @@ impl WatchState {
     }
 }
 
+/// Target Instant Replay rolling window for watched/shared Go Live streams.
+const REPLAY_WINDOW: Duration = Duration::from_secs(30);
+/// Hard spool cap for buffered compressed video packets per stream (stored in
+/// OS-managed anonymous temp segments, not process private heap).
+const REPLAY_MAX_BYTES: usize = 48 * 1024 * 1024;
+/// Soft segment rotation threshold on keyframes so old GOPs reclaim temp files promptly.
+const REPLAY_SEGMENT_SOFT_BYTES: u64 = 4 * 1024 * 1024;
+/// Hard segment rotation threshold when a stream goes long without a keyframe.
+const REPLAY_SEGMENT_HARD_BYTES: u64 = 8 * 1024 * 1024;
+/// Write buffer size for the active replay spool segment.
+const REPLAY_SPOOL_BUF_BYTES: usize = 64 * 1024;
+/// Bounded non-blocking frame queue to the background replay spool thread.
+const REPLAY_SPOOL_QUEUE_CAPACITY: usize = 64;
+/// Maximum buffered 20 ms Opus audio packets (~42 s, ~330 KiB flat ring).
+const REPLAY_MAX_AUDIO_PACKETS: usize = 2100;
+/// Maximum retention for audio packets before eviction.
+const REPLAY_AUDIO_KEEP: Duration = Duration::from_secs(40);
+
+/// Opens an anonymous temp file for replay spooling that the OS deletes
+/// automatically when the last handle closes — including on crash or kill.
+#[cfg(windows)]
+fn open_temp_spool_file() -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("yapfast-replay-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_ALL)
+            .attributes(FILE_ATTRIBUTE_TEMPORARY)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(&path)
+        {
+            Ok(file) => return Ok(file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create unique replay spool file",
+    ))
+}
+
+#[cfg(not(windows))]
+fn open_temp_spool_file() -> std::io::Result<std::fs::File> {
+    tempfile::tempfile()
+}
+
+#[derive(Clone, Copy)]
+struct ReplayVideoEntry {
+    codec: Codec,
+    keyframe: bool,
+    received_at: Instant,
+    rtp_ts: u32,
+    seg_id: u64,
+    offset: u64,
+    len: u32,
+}
+
+struct ActiveSegment {
+    id: u64,
+    writer: BufWriter<std::fs::File>,
+    len: u64,
+}
+
+/// Immutable sealed spool segment shared between [`ReplayBuffer`] and any
+/// in-flight clip remux job via `Arc`; never reopened by path.
+struct SealedSegment {
+    file: Mutex<std::fs::File>,
+}
+
+impl SealedSegment {
+    fn read_exact_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        file.seek(SeekFrom::Start(offset))
+            .context("could not seek replay spool segment")?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf)
+            .context("could not read replay spool segment")?;
+        Ok(buf)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReplayAudioMeta {
+    received_at: Instant,
+    rtp_ts: u32,
+    ssrc: u32,
+    len: u16,
+}
+
+#[derive(Default)]
+struct ReplayAudioInner {
+    meta: VecDeque<ReplayAudioMeta>,
+    bytes: VecDeque<u8>,
+}
+
+struct ReplayAudioPacket {
+    received_at: Instant,
+    rtp_ts: u32,
+    ssrc: u32,
+    data: Vec<u8>,
+}
+
+struct ReplayAudioBuffer {
+    enabled: AtomicBool,
+    inner: Mutex<ReplayAudioInner>,
+}
+
+impl Default for ReplayAudioBuffer {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl ReplayAudioBuffer {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            inner: Mutex::new(ReplayAudioInner::default()),
+        }
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.clear();
+        }
+    }
+
+    fn clear(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.meta.clear();
+        inner.meta.shrink_to_fit();
+        inner.bytes.clear();
+        inner.bytes.shrink_to_fit();
+    }
+
+    fn push(&self, sound: &ReceivedSound) {
+        self.push_at(Instant::now(), sound.ssrc, sound.timestamp, &sound.data);
+    }
+
+    fn push_at(&self, received_at: Instant, ssrc: u32, rtp_ts: u32, data: &[u8]) {
+        if !self.enabled.load(Ordering::Relaxed) || data.is_empty() || data.len() > 4096 {
+            return;
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.meta.push_back(ReplayAudioMeta {
+            received_at,
+            rtp_ts,
+            ssrc,
+            len: data.len() as u16,
+        });
+        inner.bytes.extend(data);
+        while inner.meta.len() > REPLAY_MAX_AUDIO_PACKETS
+            || inner.meta.front().is_some_and(|p| {
+                received_at.saturating_duration_since(p.received_at) > REPLAY_AUDIO_KEEP
+            })
+        {
+            if let Some(removed) = inner.meta.pop_front() {
+                let drop_len = usize::from(removed.len).min(inner.bytes.len());
+                inner.bytes.drain(..drop_len);
+            }
+        }
+    }
+
+    fn snapshot_window(&self, start: Instant, end: Instant) -> Vec<ReplayAudioPacket> {
+        let lower = start
+            .checked_sub(Duration::from_millis(40))
+            .unwrap_or(start);
+        let upper = end + Duration::from_millis(40);
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (front, back) = inner.bytes.as_slices();
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for m in &inner.meta {
+            let len = usize::from(m.len);
+            if m.received_at >= lower && m.received_at <= upper {
+                let mut data = Vec::with_capacity(len);
+                let end_off = offset + len;
+                if end_off <= front.len() {
+                    data.extend_from_slice(&front[offset..end_off]);
+                } else if offset >= front.len() {
+                    let b_start = offset - front.len();
+                    data.extend_from_slice(&back[b_start..b_start + len]);
+                } else {
+                    let first_part = front.len() - offset;
+                    data.extend_from_slice(&front[offset..]);
+                    data.extend_from_slice(&back[..len - first_part]);
+                }
+                out.push(ReplayAudioPacket {
+                    received_at: m.received_at,
+                    rtp_ts: m.rtp_ts,
+                    ssrc: m.ssrc,
+                    data,
+                });
+            }
+            offset += len;
+        }
+        out
+    }
+}
+
+struct ReplaySnapshot {
+    codec: Codec,
+    width: u32,
+    height: u32,
+    extra_params: Vec<u8>,
+    video: Vec<crate::mux::VideoSample>,
+    audio: Vec<crate::mux::AudioSample>,
+    duration_ms: u64,
+}
+
+/// Lightweight, immutable plan capturing metadata and sealed segment handles
+/// so clip materialization and muxing read from disk off the spool/decode paths.
+struct ReplaySnapshotPlan {
+    codec: Codec,
+    width: u32,
+    height: u32,
+    extra_params: Vec<u8>,
+    av1_params: crate::decode::Av1ParamCache,
+    entries: Vec<ReplayVideoEntry>,
+    segments: HashMap<u64, Arc<SealedSegment>>,
+    raw_audio: Vec<ReplayAudioPacket>,
+}
+
+impl ReplaySnapshotPlan {
+    fn materialize(self) -> Result<ReplaySnapshot> {
+        let first = self
+            .entries
+            .first()
+            .context("replay snapshot plan had no video frames")?;
+        let origin = first.received_at;
+        let mut video = Vec::with_capacity(self.entries.len());
+        let mut prev_pts_ms = 0u64;
+        let mut prev_rtp_ts = first.rtp_ts;
+        let mut prev_at = origin;
+        let mut last_step_ms = 33u32;
+
+        for (offset, entry) in self.entries.iter().enumerate() {
+            let pts_ms = if offset == 0 {
+                0
+            } else {
+                let wall_delta = entry
+                    .received_at
+                    .saturating_duration_since(prev_at)
+                    .as_millis() as u64;
+                let rtp_delta = entry.rtp_ts.wrapping_sub(prev_rtp_ts);
+                let step = if rtp_delta > 0 && rtp_delta <= 450_000 {
+                    let rtp_ms = (u64::from(rtp_delta) + 45) / 90;
+                    if rtp_ms.abs_diff(wall_delta) <= 1000 {
+                        rtp_ms.max(1)
+                    } else {
+                        wall_delta.max(1)
+                    }
+                } else {
+                    wall_delta.max(1)
+                };
+                last_step_ms = step.clamp(16, 100) as u32;
+                prev_pts_ms.saturating_add(step)
+            };
+            prev_pts_ms = pts_ms;
+            prev_rtp_ts = entry.rtp_ts;
+            prev_at = entry.received_at;
+            let segment = self
+                .segments
+                .get(&entry.seg_id)
+                .context("missing sealed replay spool segment")?;
+            let data = segment.read_exact_at(entry.offset, entry.len as usize)?;
+            video.push(crate::mux::VideoSample {
+                pts_ms,
+                duration_ms: last_step_ms,
+                keyframe: entry.keyframe,
+                data,
+            });
+        }
+        if let Some(last) = video.last_mut() {
+            last.duration_ms = last_step_ms;
+        }
+        if self.codec == Codec::Av1
+            && let Some(first_video) = video.first_mut()
+        {
+            let mut scratch = Vec::new();
+            let with_seq = self
+                .av1_params
+                .prepend_missing(&first_video.data, &mut scratch);
+            if with_seq.len() != first_video.data.len() {
+                first_video.data = with_seq.to_vec();
+            }
+        }
+        let duration_ms = prev_pts_ms.saturating_add(u64::from(last_step_ms));
+
+        let dominant_ssrc = self.raw_audio.last().map(|p| p.ssrc);
+        let mut audio_samples = Vec::with_capacity(self.raw_audio.len());
+        let mut prev_audio: Option<(u32, u64)> = None;
+        for pkt in self.raw_audio {
+            if Some(pkt.ssrc) != dominant_ssrc {
+                continue;
+            }
+            let wall_ms = pkt
+                .received_at
+                .saturating_duration_since(origin)
+                .as_millis() as u64;
+            let pts_ms = match prev_audio {
+                Some((last_rtp, last_ms)) => {
+                    let delta_samples = pkt.rtp_ts.wrapping_sub(last_rtp);
+                    if (480..=2880).contains(&delta_samples) {
+                        let rtp_ms = last_ms + u64::from(delta_samples) / 48;
+                        if rtp_ms.abs_diff(wall_ms) <= 120 {
+                            rtp_ms
+                        } else {
+                            wall_ms.max(last_ms + 1)
+                        }
+                    } else {
+                        wall_ms.max(last_ms + 1)
+                    }
+                }
+                None => wall_ms,
+            };
+            if pts_ms > duration_ms.saturating_add(200) {
+                continue;
+            }
+            prev_audio = Some((pkt.rtp_ts, pts_ms));
+            audio_samples.push(crate::mux::AudioSample {
+                pts_ms,
+                duration_samples: 960,
+                data: pkt.data,
+            });
+        }
+
+        Ok(ReplaySnapshot {
+            codec: self.codec,
+            width: self.width,
+            height: self.height,
+            extra_params: self.extra_params,
+            video,
+            audio: audio_samples,
+            duration_ms,
+        })
+    }
+}
+
+struct ReplayBuffer {
+    frames: VecDeque<ReplayVideoEntry>,
+    bytes: usize,
+    max_bytes: usize,
+    segment_soft_bytes: u64,
+    segment_hard_bytes: u64,
+    next_seg_id: u64,
+    active: Option<ActiveSegment>,
+    sealed: HashMap<u64, Arc<SealedSegment>>,
+    width: u32,
+    height: u32,
+    h264_sps: Option<Vec<u8>>,
+    h264_pps: Option<Vec<u8>>,
+    hevc_vps: Option<Vec<u8>>,
+    hevc_sps: Option<Vec<u8>>,
+    hevc_pps: Option<Vec<u8>>,
+    av1_params: crate::decode::Av1ParamCache,
+    last_io_warn: Option<Instant>,
+}
+
+impl Default for ReplayBuffer {
+    fn default() -> Self {
+        Self::with_max_bytes(REPLAY_MAX_BYTES)
+    }
+}
+
+impl ReplayBuffer {
+    fn with_max_bytes(max_bytes: usize) -> Self {
+        Self::with_limits(
+            max_bytes,
+            REPLAY_SEGMENT_SOFT_BYTES,
+            REPLAY_SEGMENT_HARD_BYTES,
+        )
+    }
+
+    fn with_limits(max_bytes: usize, segment_soft_bytes: u64, segment_hard_bytes: u64) -> Self {
+        Self {
+            frames: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+            segment_soft_bytes: segment_soft_bytes.max(1),
+            segment_hard_bytes: segment_hard_bytes.max(segment_soft_bytes.max(1)),
+            next_seg_id: 1,
+            active: None,
+            sealed: HashMap::new(),
+            width: 0,
+            height: 0,
+            h264_sps: None,
+            h264_pps: None,
+            hevc_vps: None,
+            hevc_sps: None,
+            hevc_pps: None,
+            av1_params: crate::decode::Av1ParamCache::default(),
+            last_io_warn: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn segment_count(&self) -> usize {
+        self.sealed.len() + usize::from(self.active.is_some())
+    }
+
+    fn warn_spool_io(&mut self, error: &std::io::Error) {
+        let now = Instant::now();
+        if self
+            .last_io_warn
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(10))
+        {
+            self.last_io_warn = Some(now);
+            tracing::warn!(%error, "replay spool temp file I/O failed");
+        }
+    }
+
+    fn reset(&mut self) {
+        self.frames.clear();
+        self.frames.shrink_to_fit();
+        self.active = None;
+        self.sealed.clear();
+        self.sealed.shrink_to_fit();
+        self.bytes = 0;
+        self.width = 0;
+        self.height = 0;
+        self.h264_sps = None;
+        self.h264_pps = None;
+        self.hevc_vps = None;
+        self.hevc_sps = None;
+        self.hevc_pps = None;
+        self.av1_params.clear();
+    }
+
+    fn drop_segment_tail(&mut self, broken_id: u64) {
+        while self.frames.back().is_some_and(|f| f.seg_id == broken_id) {
+            if let Some(removed) = self.frames.pop_back() {
+                self.bytes = self.bytes.saturating_sub(removed.len as usize);
+            }
+        }
+        if self.frames.is_empty() {
+            self.bytes = 0;
+        }
+    }
+
+    fn gc_sealed_segments(&mut self) {
+        let oldest = self.frames.front().map(|f| f.seg_id);
+        self.sealed
+            .retain(|&id, _| oldest.is_some_and(|min_id| id >= min_id));
+    }
+
+    fn seal_active(&mut self) -> Result<()> {
+        let Some(mut active) = self.active.take() else {
+            return Ok(());
+        };
+        let has_refs = self.frames.back().is_some_and(|f| f.seg_id == active.id)
+            || self.frames.iter().any(|f| f.seg_id == active.id);
+        if !has_refs {
+            return Ok(());
+        }
+        if let Err(err) = active.writer.flush() {
+            self.drop_segment_tail(active.id);
+            self.warn_spool_io(&err);
+            return Err(err).context("could not flush replay spool segment");
+        }
+        let file = match active.writer.into_inner() {
+            Ok(file) => file,
+            Err(err) => {
+                let io_err = err.into_error();
+                self.drop_segment_tail(active.id);
+                self.warn_spool_io(&io_err);
+                return Err(io_err).context("could not finalize replay spool segment");
+            }
+        };
+        self.sealed.insert(
+            active.id,
+            Arc::new(SealedSegment {
+                file: Mutex::new(file),
+            }),
+        );
+        Ok(())
+    }
+
+    fn ensure_active_segment(&mut self, keyframe: bool) -> bool {
+        let should_rotate = self.active.as_ref().is_some_and(|active| {
+            (keyframe && active.len >= self.segment_soft_bytes)
+                || active.len >= self.segment_hard_bytes
+        });
+        if should_rotate {
+            let _ = self.seal_active();
+        }
+        if self.active.is_some() {
+            return true;
+        }
+        let file = match open_temp_spool_file() {
+            Ok(file) => file,
+            Err(err) => {
+                self.warn_spool_io(&err);
+                return false;
+            }
+        };
+        let id = self.next_seg_id;
+        self.next_seg_id = self.next_seg_id.wrapping_add(1).max(1);
+        self.active = Some(ActiveSegment {
+            id,
+            writer: BufWriter::with_capacity(REPLAY_SPOOL_BUF_BYTES, file),
+            len: 0,
+        });
+        true
+    }
+
+    fn update_params(&mut self, codec: Codec, data: &[u8]) {
+        match codec {
+            Codec::H264 => {
+                for nal in crate::mux::split_annexb_nals(data) {
+                    if let Some(&hdr) = nal.first() {
+                        match hdr & 0x1f {
+                            7 => self.h264_sps = Some(nal.to_vec()),
+                            8 => self.h264_pps = Some(nal.to_vec()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Codec::H265 => {
+                for nal in crate::mux::split_annexb_nals(data) {
+                    if let Some(&hdr) = nal.first() {
+                        match (hdr >> 1) & 0x3f {
+                            32 => self.hevc_vps = Some(nal.to_vec()),
+                            33 => self.hevc_sps = Some(nal.to_vec()),
+                            34 => self.hevc_pps = Some(nal.to_vec()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Codec::Av1 => {
+                self.av1_params.update(data);
+            }
+            Codec::Vp8 => {}
+        }
+    }
+
+    fn extra_params(&self, codec: Codec) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut push_nal = |nal: Option<&Vec<u8>>| {
+            if let Some(nal) = nal {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(nal);
+            }
+        };
+        match codec {
+            Codec::H264 => {
+                push_nal(self.h264_sps.as_ref());
+                push_nal(self.h264_pps.as_ref());
+            }
+            Codec::H265 => {
+                push_nal(self.hevc_vps.as_ref());
+                push_nal(self.hevc_sps.as_ref());
+                push_nal(self.hevc_pps.as_ref());
+            }
+            Codec::Vp8 | Codec::Av1 => {}
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn push_video(
+        &mut self,
+        codec: Codec,
+        keyframe: bool,
+        received_at: Instant,
+        rtp_ts: u32,
+        data: &[u8],
+    ) {
+        self.push_video_sized(codec, 0, 0, keyframe, received_at, rtp_ts, data);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_video_sized(
+        &mut self,
+        codec: Codec,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        received_at: Instant,
+        rtp_ts: u32,
+        data: &[u8],
+    ) {
+        let Ok(len_u32) = u32::try_from(data.len()) else {
+            return;
+        };
+        if data.is_empty() || data.len() > self.max_bytes {
+            return;
+        }
+        let codec_changed = self.frames.back().is_some_and(|f| f.codec != codec);
+        let size_changed = width > 0
+            && height > 0
+            && self.width > 0
+            && self.height > 0
+            && (self.width, self.height) != (width, height);
+        if codec_changed || size_changed {
+            self.reset();
+        }
+        if keyframe || (codec == Codec::Av1 && yapfast_discord::rtp::av1_has_sequence_header(data))
+        {
+            self.update_params(codec, data);
+        }
+        if !keyframe && self.frames.is_empty() {
+            return;
+        }
+        if !self.ensure_active_segment(keyframe) {
+            return;
+        }
+        let (seg_id, offset) = {
+            let active = self.active.as_mut().unwrap();
+            let offset = active.len;
+            if let Err(err) = active.writer.write_all(data) {
+                let broken_id = active.id;
+                self.active = None;
+                self.drop_segment_tail(broken_id);
+                self.warn_spool_io(&err);
+                return;
+            }
+            active.len = active.len.saturating_add(u64::from(len_u32));
+            (active.id, offset)
+        };
+        if width > 0 && height > 0 {
+            self.width = width;
+            self.height = height;
+        }
+        self.bytes = self.bytes.saturating_add(data.len());
+        self.frames.push_back(ReplayVideoEntry {
+            codec,
+            keyframe,
+            received_at,
+            rtp_ts,
+            seg_id,
+            offset,
+            len: len_u32,
+        });
+        self.evict(received_at);
+    }
+
+    fn drop_oldest_gop(&mut self) -> bool {
+        let Some(next_kf) = self
+            .frames
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(idx, f)| f.keyframe.then_some(idx))
+        else {
+            return false;
+        };
+        for _ in 0..next_kf {
+            if let Some(removed) = self.frames.pop_front() {
+                self.bytes = self.bytes.saturating_sub(removed.len as usize);
+            }
+        }
+        true
+    }
+
+    fn evict(&mut self, newest: Instant) {
+        // Time-based eviction: drop the oldest GOP only when the next keyframe
+        // still preserves at least `REPLAY_WINDOW` of history.
+        while self.frames.len() > 1 {
+            let Some(next_kf) = self
+                .frames
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(idx, f)| f.keyframe.then_some(idx))
+            else {
+                break;
+            };
+            if newest.saturating_duration_since(self.frames[next_kf].received_at) >= REPLAY_WINDOW {
+                self.drop_oldest_gop();
+            } else {
+                break;
+            }
+        }
+        // Hard spool cap: evict oldest GOPs first, then oldest frames if a single
+        // GOP exceeds `max_bytes`.
+        while self.bytes > self.max_bytes && self.frames.len() > 1 {
+            if !self.drop_oldest_gop() {
+                if let Some(removed) = self.frames.pop_front() {
+                    self.bytes = self.bytes.saturating_sub(removed.len as usize);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.gc_sealed_segments();
+    }
+
+    fn snapshot_plan(
+        &mut self,
+        fallback_width: u32,
+        fallback_height: u32,
+        audio: &ReplayAudioBuffer,
+    ) -> Result<ReplaySnapshotPlan> {
+        let (width, height) = if self.width > 0 && self.height > 0 {
+            (self.width, self.height)
+        } else {
+            (fallback_width, fallback_height)
+        };
+        if self.frames.is_empty() || width == 0 || height == 0 {
+            bail!(
+                "{}",
+                crate::clock::tr(
+                    "Not enough video buffered yet — wait a moment and try again.",
+                    "Недостаточно буферизованного видео — подождите немного и попробуйте снова.",
+                )
+            );
+        }
+        // Seal the active segment into `self.sealed` so every referenced frame
+        // lives in an immutable handle while remaining available to subsequent saves.
+        self.seal_active()?;
+        if self.frames.is_empty() {
+            bail!(
+                "{}",
+                crate::clock::tr(
+                    "Not enough video buffered yet — wait a moment and try again.",
+                    "Недостаточно буферизованного видео — подождите немного и попробуйте снова.",
+                )
+            );
+        }
+        let newest = self.frames.back().unwrap().received_at;
+        let target_start = newest.checked_sub(REPLAY_WINDOW);
+        let start_idx = target_start
+            .and_then(|cutoff| {
+                self.frames
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(idx, f)| (f.keyframe && f.received_at <= cutoff).then_some(idx))
+            })
+            .or_else(|| {
+                self.frames
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, f)| f.keyframe.then_some(idx))
+            });
+        let Some(start_idx) = start_idx else {
+            bail!(
+                "{}",
+                crate::clock::tr(
+                    "Waiting for a video keyframe — try again in a second.",
+                    "Ожидание ключевого кадра — попробуйте через секунду.",
+                )
+            );
+        };
+
+        let entries: Vec<ReplayVideoEntry> = self.frames.iter().skip(start_idx).copied().collect();
+        let first = entries[0];
+        let codec = first.codec;
+        let origin = first.received_at;
+        let mut segments = HashMap::new();
+        for entry in &entries {
+            if let std::collections::hash_map::Entry::Vacant(slot) = segments.entry(entry.seg_id) {
+                let seg = self
+                    .sealed
+                    .get(&entry.seg_id)
+                    .context("missing sealed replay spool segment")?;
+                slot.insert(Arc::clone(seg));
+            }
+        }
+        let raw_audio = audio.snapshot_window(origin, newest);
+        Ok(ReplaySnapshotPlan {
+            codec,
+            width,
+            height,
+            extra_params: self.extra_params(codec),
+            av1_params: self.av1_params.clone(),
+            entries,
+            segments,
+            raw_audio,
+        })
+    }
+
+    #[cfg(test)]
+    fn snapshot(
+        &mut self,
+        fallback_width: u32,
+        fallback_height: u32,
+        audio: &ReplayAudioBuffer,
+    ) -> Result<ReplaySnapshot> {
+        self.snapshot_plan(fallback_width, fallback_height, audio)?
+            .materialize()
+    }
+}
+
+fn unique_clip_path(base: &std::path::Path, ext: &str) -> PathBuf {
+    let candidate = base.with_extension(ext);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let parent = candidate
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    let stem = candidate
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clip");
+    for n in 2..=999 {
+        let next = parent.join(format!("{stem}-{n}.{ext}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+fn write_replay_clip(snapshot: ReplaySnapshot, base_path: PathBuf) -> Result<(PathBuf, u64)> {
+    let input = crate::mux::MuxInput {
+        codec: crate::mux::VideoCodec::from(snapshot.codec),
+        width: snapshot.width,
+        height: snapshot.height,
+        video: &snapshot.video,
+        audio_channels: 2,
+        audio: &snapshot.audio,
+        extra_params: (!snapshot.extra_params.is_empty()).then_some(&snapshot.extra_params),
+    };
+    let (ext, bytes) = crate::mux::mux_for_codec(&input)?;
+    let final_path = unique_clip_path(&base_path, ext);
+    if let Some(parent) = final_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    let tmp_path = final_path.with_extension(format!("{ext}.tmp"));
+    if let Err(error) = std::fs::write(&tmp_path, &bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error).with_context(|| format!("could not write {}", final_path.display()));
+    }
+    if let Err(error) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error).with_context(|| format!("could not finalize {}", final_path.display()));
+    }
+    Ok((final_path, snapshot.duration_ms))
+}
+
+enum SpoolCommand {
+    Push {
+        codec: Codec,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        received_at: Instant,
+        rtp_ts: u32,
+        data: Vec<u8>,
+        reset_first: bool,
+    },
+    Reset,
+    SaveClip {
+        fallback_width: u32,
+        fallback_height: u32,
+        path: PathBuf,
+    },
+    #[cfg(test)]
+    Inspect(channel::Sender<(usize, usize, usize)>),
+}
+
+struct ReplaySpoolHandle {
+    tx: Option<channel::SyncSender<SpoolCommand>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ReplaySpoolHandle {
+    fn drop(&mut self) {
+        // Closing `tx` ends the spool loop, which drops all temp segment handles.
+        self.tx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct ReplayRecorder {
+    enabled: bool,
+    dropped_since_keyframe: bool,
+    pending_reset: bool,
+    spool: Option<ReplaySpoolHandle>,
+    audio: Arc<ReplayAudioBuffer>,
+    clip_tx: channel::Sender<Result<(PathBuf, u64), String>>,
+    clip_rx: channel::Receiver<Result<(PathBuf, u64), String>>,
+    clip_saving: Arc<AtomicBool>,
+}
+
+impl ReplayRecorder {
+    fn new(enabled: bool) -> Self {
+        let (clip_tx, clip_rx) = channel::channel();
+        Self {
+            enabled,
+            dropped_since_keyframe: false,
+            pending_reset: false,
+            spool: None,
+            audio: Arc::new(ReplayAudioBuffer::new(enabled)),
+            clip_tx,
+            clip_rx,
+            clip_saving: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn ensure_spool(&mut self) -> Option<&channel::SyncSender<SpoolCommand>> {
+        if self.spool.is_none() {
+            let (tx, rx) = channel::sync_channel::<SpoolCommand>(REPLAY_SPOOL_QUEUE_CAPACITY);
+            let audio = self.audio.clone();
+            let clip_tx = self.clip_tx.clone();
+            let clip_saving = self.clip_saving.clone();
+            let spawned = std::thread::Builder::new()
+                .name("yapfast-replay-spool".into())
+                .spawn(move || {
+                    let mut buffer = ReplayBuffer::default();
+                    while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            SpoolCommand::Push {
+                                codec,
+                                width,
+                                height,
+                                keyframe,
+                                received_at,
+                                rtp_ts,
+                                data,
+                                reset_first,
+                            } => {
+                                if reset_first {
+                                    buffer.reset();
+                                }
+                                buffer.push_video_sized(
+                                    codec,
+                                    width,
+                                    height,
+                                    keyframe,
+                                    received_at,
+                                    rtp_ts,
+                                    &data,
+                                );
+                            }
+                            SpoolCommand::Reset => buffer.reset(),
+                            SpoolCommand::SaveClip {
+                                fallback_width,
+                                fallback_height,
+                                path,
+                            } => {
+                                match buffer.snapshot_plan(fallback_width, fallback_height, &audio)
+                                {
+                                    Ok(plan) => {
+                                        let remux_tx = clip_tx.clone();
+                                        let busy = clip_saving.clone();
+                                        let remux = std::thread::Builder::new()
+                                            .name("yapfast-clip-remux".into())
+                                            .spawn(move || {
+                                                let outcome = plan
+                                                    .materialize()
+                                                    .and_then(|snap| write_replay_clip(snap, path))
+                                                    .map_err(|e| format!("{e:#}"));
+                                                busy.store(false, Ordering::Release);
+                                                let _ = remux_tx.send(outcome);
+                                            });
+                                        if let Err(error) = remux {
+                                            clip_saving.store(false, Ordering::Release);
+                                            let _ = clip_tx.send(Err(format!(
+                                                "could not start clip saver: {error}"
+                                            )));
+                                        }
+                                    }
+                                    Err(error) => {
+                                        clip_saving.store(false, Ordering::Release);
+                                        let _ = clip_tx.send(Err(format!("{error:#}")));
+                                    }
+                                }
+                            }
+                            #[cfg(test)]
+                            SpoolCommand::Inspect(reply) => {
+                                let _ = reply.send((
+                                    buffer.frames.len(),
+                                    buffer.bytes,
+                                    buffer.segment_count(),
+                                ));
+                            }
+                        }
+                    }
+                });
+            match spawned {
+                Ok(thread) => {
+                    self.spool = Some(ReplaySpoolHandle {
+                        tx: Some(tx),
+                        thread: Some(thread),
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not start replay spool thread");
+                    return None;
+                }
+            }
+        }
+        self.spool.as_ref().and_then(|s| s.tx.as_ref())
+    }
+
+    #[cfg(test)]
+    fn inspect_spool(&self) -> (usize, usize, usize) {
+        let Some(tx) = self.spool.as_ref().and_then(|s| s.tx.as_ref()) else {
+            return (0, 0, 0);
+        };
+        let (reply_tx, reply_rx) = channel::channel();
+        if tx.send(SpoolCommand::Inspect(reply_tx)).is_err() {
+            return (0, 0, 0);
+        }
+        reply_rx.recv().unwrap_or((0, 0, 0))
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled == enabled {
+            return;
+        }
+        self.enabled = enabled;
+        self.dropped_since_keyframe = false;
+        self.pending_reset = false;
+        self.audio.set_enabled(enabled);
+        if !enabled {
+            self.spool = None;
+        }
+    }
+
+    fn incoming_audio_tap(&self) -> stream_audio::SoundTap {
+        let buffer = self.audio.clone();
+        Arc::new(move |sound: &ReceivedSound| buffer.push(sound))
+    }
+
+    fn outgoing_audio_tap(&self) -> stream_audio::OutgoingSoundTap {
+        let buffer = self.audio.clone();
+        Arc::new(move |opus: &[u8], rtp_ts: u32| {
+            buffer.push_at(Instant::now(), 1, rtp_ts, opus);
+        })
+    }
+
+    fn reset_video(&mut self) {
+        self.dropped_since_keyframe = false;
+        self.pending_reset = false;
+        if let Some(tx) = self.spool.as_ref().and_then(|s| s.tx.as_ref())
+            && tx.try_send(SpoolCommand::Reset).is_err()
+        {
+            self.dropped_since_keyframe = true;
+            self.pending_reset = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_video(
+        &mut self,
+        codec: Codec,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        received_at: Instant,
+        rtp_ts: u32,
+        data: &[u8],
+    ) {
+        if !self.enabled || data.is_empty() || data.len() > REPLAY_MAX_BYTES {
+            return;
+        }
+        if (self.dropped_since_keyframe || self.pending_reset) && !keyframe {
+            return;
+        }
+        self.push_video_owned(
+            codec,
+            width,
+            height,
+            keyframe,
+            received_at,
+            rtp_ts,
+            data.to_vec(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_video_owned(
+        &mut self,
+        codec: Codec,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        received_at: Instant,
+        rtp_ts: u32,
+        data: Vec<u8>,
+    ) {
+        if !self.enabled || data.is_empty() || data.len() > REPLAY_MAX_BYTES {
+            return;
+        }
+        if (self.dropped_since_keyframe || self.pending_reset) && !keyframe {
+            return;
+        }
+        let reset_first = self.pending_reset;
+        let Some(tx) = self.ensure_spool() else {
+            self.dropped_since_keyframe = true;
+            return;
+        };
+        match tx.try_send(SpoolCommand::Push {
+            codec,
+            width,
+            height,
+            keyframe,
+            received_at,
+            rtp_ts,
+            data,
+            reset_first,
+        }) {
+            Ok(()) => {
+                self.dropped_since_keyframe = false;
+                self.pending_reset = false;
+            }
+            Err(channel::TrySendError::Full(_)) | Err(channel::TrySendError::Disconnected(_)) => {
+                // Never block video decode/capture on disk hiccups; wait for the
+                // next clean keyframe without wiping earlier valid GOPs or cached
+                // codec parameter sets (unless an explicit reset was pending).
+                self.dropped_since_keyframe = true;
+            }
+        }
+    }
+
+    fn drain_reports(&self, report: &mut dyn FnMut(Report)) {
+        while let Ok(outcome) = self.clip_rx.try_recv() {
+            match outcome {
+                Ok((path, duration_ms)) => report(Report::ClipSaved { path, duration_ms }),
+                Err(error) => report(Report::ClipFailed { error }),
+            }
+        }
+    }
+
+    fn save_clip(
+        &self,
+        fallback_width: u32,
+        fallback_height: u32,
+        path: PathBuf,
+        report: &mut dyn FnMut(Report),
+    ) {
+        if !self.enabled {
+            report(Report::ClipFailed {
+                error: crate::clock::tr(
+                    "Enable the Stream Clips plugin in Settings → Plugins first.",
+                    "Сначала включите плагин Stream Clips в Настройки → Плагины.",
+                )
+                .into(),
+            });
+            return;
+        }
+        if self.clip_saving.swap(true, Ordering::AcqRel) {
+            report(Report::ClipFailed {
+                error: crate::clock::tr(
+                    "Already saving a clip — wait a moment.",
+                    "Клип уже сохраняется — подождите секунду.",
+                )
+                .into(),
+            });
+            return;
+        }
+        let Some(tx) = self.spool.as_ref().and_then(|s| s.tx.as_ref()) else {
+            self.clip_saving.store(false, Ordering::Release);
+            report(Report::ClipFailed {
+                error: crate::clock::tr(
+                    "Not enough video buffered yet — wait a moment and try again.",
+                    "Недостаточно буферизованного видео — подождите немного и попробуйте снова.",
+                )
+                .into(),
+            });
+            return;
+        };
+        match tx.try_send(SpoolCommand::SaveClip {
+            fallback_width,
+            fallback_height,
+            path,
+        }) {
+            Ok(()) => {}
+            Err(channel::TrySendError::Full(_)) => {
+                self.clip_saving.store(false, Ordering::Release);
+                report(Report::ClipFailed {
+                    error: crate::clock::tr(
+                        "Replay spool is busy — try again in a second.",
+                        "Буфер клипов занят — попробуйте через секунду.",
+                    )
+                    .into(),
+                });
+            }
+            Err(channel::TrySendError::Disconnected(_)) => {
+                self.clip_saving.store(false, Ordering::Release);
+                report(Report::ClipFailed {
+                    error: "could not reach replay spooler".into(),
+                });
+            }
+        }
+    }
+}
+
 /// Shows someone's stream: whole frames from the connection, decoded, then
 /// scaled down if they don't fit, and plays its sound.
+#[allow(clippy::too_many_arguments)]
 fn watch(
     server: StreamServer,
     mut writer: Writer,
     (max_width, max_height): (u32, u32),
     sound: Sound,
     paused: bool,
+    replay_enabled: bool,
     stop: &AtomicBool,
     report: &mut dyn FnMut(Report),
 ) -> Result<()> {
+    crate::timer::boost_media_thread_priority();
     let mut receiver = StreamReceiver::start(server, crate::decode::DECODES.to_vec())?;
     receiver.track_decoded();
     receiver.set_paused(paused);
+    let mut replay = ReplayRecorder::new(replay_enabled);
+    let audio_tap = replay.incoming_audio_tap();
     let _player = receiver.take_sounds().and_then(|sounds| {
-        stream_audio::Player::start(
+        stream_audio::Player::start_with_tap(
             sounds,
             sound.speakers,
             sound.hearing.clone(),
             sound.volume.clone(),
+            Some(audio_tap),
         )
         .inspect_err(|error| tracing::warn!(error = format!("{error:#}"), "watching without sound"))
         .ok()
     });
     let mut decoder: Option<Decoder> = None;
     let mut needs_flush = false;
+    let mut submitted_meta: VecDeque<FrameMeta> = VecDeque::with_capacity(MAX_SUBMITTED_META);
     let mut in_flight = 0u32;
+    let mut last_keyframe_gen = 0u64;
     let mut last_feed_at = Instant::now();
     let mut last_params: Option<Vec<u8>> = None;
     let mut h264_params = crate::decode::H264ParamCache::default();
     let mut h264_param_buf: Vec<u8> = Vec::new();
     let mut hevc_params = crate::decode::HevcParamCache::default();
     let mut hevc_param_buf: Vec<u8> = Vec::new();
+    let mut av1_params = crate::decode::Av1ParamCache::default();
+    let mut av1_param_buf: Vec<u8> = Vec::new();
     let mut waiting = true;
     let mut eagain_count = 0u64;
     let mut rasl_skipped = 0u64;
@@ -1407,7 +3106,7 @@ fn watch(
     let mut stall = WatchStallMonitor::new(started, receiver.telemetry());
     stall.set_paused(paused, receiver.telemetry());
     let mut input = 0u64;
-    let mut last_codec = Codec::H264;
+    let mut last_codec: Option<Codec> = None;
     let initial_taken = writer.taken_frames();
     let mut state = WatchState {
         max_width,
@@ -1415,10 +3114,13 @@ fn watch(
         decoder_has_picture: false,
         decoder_needs_h264_params: false,
         decoder_needs_hevc_params: false,
+        decoder_needs_av1_params: false,
         consecutive_failures: 0,
         frames_fed_since_picture: 0,
         recovered_count: 0,
+        recovered_escalator: RecoveredEscalator::default(),
         soft_pli_count: 0,
+        fir_nudge_count: 0,
         hard_pli_count: 0,
         failures: 0,
         corrupt_count: 0,
@@ -1427,7 +3129,7 @@ fn watch(
         reconnecting_reported: false,
         started,
         last_picture: started,
-        last_rtp_timestamp: None,
+        pacer: PlayoutPacer::new(),
         last_taken_frames: initial_taken,
         last_taken_at: started,
         published: 0,
@@ -1435,9 +3137,12 @@ fn watch(
         stats_frames: 0,
         stats_bytes: 0,
         stats_taken_base: initial_taken,
+        last_width: 0,
+        last_height: 0,
         scratch: Vec::new(),
     };
     while !stop.load(Ordering::Relaxed) {
+        replay.drain_reports(report);
         while let Ok(control) = sound.controls.try_recv() {
             match control {
                 Control::Hear(hearing) => sound.hearing.store(hearing, Ordering::Relaxed),
@@ -1446,6 +3151,12 @@ fn watch(
                     receiver.set_paused(paused);
                     stall.set_paused(paused, receiver.telemetry());
                 }
+                Control::ReplayEnabled(enabled) => {
+                    replay.set_enabled(enabled);
+                }
+                Control::SaveClip { path } => {
+                    replay.save_clip(state.last_width, state.last_height, path, report);
+                }
                 _ => {}
             }
         }
@@ -1453,15 +3164,21 @@ fn watch(
         let telemetry = receiver.telemetry();
         match stall.poll(now, state.shown, state.frames_fed_since_picture, telemetry) {
             Some(StallAction::RequestKeyframe) => {
+                let soft_nudge = state.shown && !waiting && state.frames_fed_since_picture == 0;
                 tracing::info!(
                     target: "yapfast_stream",
                     frames_fed = state.frames_fed_since_picture,
                     video_pkts = telemetry.0,
                     audio_pkts = telemetry.1,
                     errors = telemetry.2,
-                    "watched stream video stalled (stage 1); requesting keyframe via PLI/FIR"
+                    soft_nudge,
+                    "watched stream video stalled (stage 1); requesting keyframe"
                 );
-                receiver.request_keyframe();
+                if soft_nudge {
+                    receiver.request_soft_keyframe_for(last_keyframe_gen);
+                } else {
+                    receiver.request_keyframe();
+                }
             }
             Some(StallAction::ResetPipeline) => {
                 tracing::warn!(
@@ -1476,6 +3193,7 @@ fn watch(
                     decoder = None;
                     state.decoder_needs_h264_params = true;
                     state.decoder_needs_hevc_params = true;
+                    state.decoder_needs_av1_params = true;
                     last_params = None;
                     needs_flush = false;
                 } else if let Some(dec) = decoder.as_mut() {
@@ -1483,7 +3201,10 @@ fn watch(
                     state.flush_count += 1;
                     needs_flush = false;
                 }
+                submitted_meta.clear();
                 in_flight = 0;
+                state.pacer.reset();
+                state.recovered_escalator.reset();
                 state.decoder_has_picture = false;
                 waiting = true;
                 state.frames_fed_since_picture = 0;
@@ -1517,6 +3238,7 @@ fn watch(
                 decode_us_samples.clear();
                 (avg, p95)
             };
+            let transport = receiver.transport_stats();
             tracing::info!(
                 elapsed_ms = state.started.elapsed().as_millis() as u64,
                 input,
@@ -1530,8 +3252,18 @@ fn watch(
                 rasl_skipped,
                 flushes = state.flush_count,
                 soft_plis = state.soft_pli_count,
+                fir_nudges = state.fir_nudge_count,
                 hard_plis = state.hard_pli_count,
                 in_flight,
+                q = receiver.pending_frames(),
+                buf_ms = state.pacer.current_delay_ms(),
+                buf_target_ms = state.pacer.target_delay_ms(),
+                rtx_rec = transport.recovered,
+                rtx_lost = transport.given_up,
+                rtx_late = transport.late,
+                nacks = transport.asked,
+                rtt_ms = transport.rtt_ms,
+                jitter_ms = transport.jitter_ms,
                 avg_decode_ms = format_args!("{avg_decode_ms:.2}"),
                 p95_decode_ms = format_args!("{p95_decode_ms:.2}"),
                 waiting,
@@ -1572,7 +3304,8 @@ fn watch(
                 && let Some(dec) = decoder.as_mut()
                 && dec.is_frame_threaded()
             {
-                let mut drained = false;
+                let dec_codec = dec.codec();
+                let mut drain_error: Option<anyhow::Error> = None;
                 loop {
                     let drain_started = Instant::now();
                     match dec.receive_sync() {
@@ -1582,13 +3315,11 @@ fn watch(
                                 .as_micros()
                                 .min(u128::from(u32::MAX))
                                 as u32;
-                            in_flight = in_flight.saturating_sub(1);
-                            drained = true;
+                            let meta = submitted_meta.pop_front();
                             state.publish(
                                 picture,
-                                last_codec,
-                                false,
-                                None,
+                                dec_codec,
+                                meta,
                                 rx_started.elapsed().as_micros() as u64,
                                 drain_us,
                                 &mut receiver,
@@ -1599,14 +3330,69 @@ fn watch(
                             );
                         }
                         Ok(None) => {
-                            if !drained {
-                                in_flight = 0;
-                            }
-                            break;
-                        }
-                        Err(_) => {
+                            submitted_meta.clear();
                             in_flight = 0;
                             break;
+                        }
+                        Err(error) => {
+                            submitted_meta.clear();
+                            in_flight = 0;
+                            drain_error = Some(error);
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = drain_error {
+                    if crate::decode::is_corrupt_frame(&error) {
+                        state.corrupt_count += 1;
+                    }
+                    if crate::decode::is_unsupported_format(&error) {
+                        state.failures += 1;
+                        decoder = None;
+                        state.pacer.reset();
+                        state.recovered_escalator.reset();
+                        state.decoder_has_picture = false;
+                        state.decoder_needs_h264_params = false;
+                        state.decoder_needs_hevc_params = false;
+                        state.decoder_needs_av1_params = false;
+                        last_params = None;
+                        h264_params.clear();
+                        hevc_params.clear();
+                        av1_params.clear();
+                        needs_flush = false;
+                        waiting = true;
+                        receiver.reject_codec();
+                    } else {
+                        state.failures += 1;
+                        state.consecutive_failures += 1;
+                        if allows_soft_pli_on_decode_error(dec_codec)
+                            && state.decoder_has_picture
+                            && state.consecutive_failures <= 2
+                        {
+                            state.soft_pli_count += 1;
+                            receiver.request_soft_keyframe_for(last_keyframe_gen);
+                        } else {
+                            waiting = true;
+                            needs_flush = true;
+                            state.pacer.reset();
+                            state.recovered_escalator.reset();
+                            if state.consecutive_failures >= 4
+                                || (!state.decoder_has_picture && dec_codec != Codec::H264)
+                            {
+                                decoder = None;
+                                state.decoder_has_picture = false;
+                                state.decoder_needs_h264_params = dec_codec == Codec::H264;
+                                state.decoder_needs_hevc_params = dec_codec == Codec::H265;
+                                state.decoder_needs_av1_params = dec_codec == Codec::Av1;
+                                last_params = None;
+                                needs_flush = false;
+                            } else if let Some(dec) = decoder.as_mut() {
+                                dec.flush();
+                                state.flush_count += 1;
+                                needs_flush = false;
+                            }
+                            state.hard_pli_count += 1;
+                            receiver.request_keyframe();
                         }
                     }
                 }
@@ -1622,13 +3408,15 @@ fn watch(
             continue;
         }
         if codec_changed {
-            let switched_kind = decoder.as_ref().is_some_and(|d| d.codec() != frame.codec);
+            let switched_kind = last_codec.is_some_and(|prev| prev != frame.codec);
             decoder = Some(Decoder::for_stream(frame.codec)?);
+            submitted_meta.clear();
             in_flight = 0;
             state.decoder_has_picture = false;
             needs_flush = false;
             last_params = None;
-            state.last_rtp_timestamp = None;
+            state.pacer.reset();
+            state.recovered_escalator.reset();
             if switched_kind || frame.codec != Codec::H264 {
                 h264_params.clear();
                 state.decoder_needs_h264_params = false;
@@ -1637,16 +3425,32 @@ fn watch(
                 hevc_params.clear();
                 state.decoder_needs_hevc_params = false;
             }
+            if switched_kind || frame.codec != Codec::Av1 {
+                av1_params.clear();
+                state.decoder_needs_av1_params = false;
+            }
         }
-        last_codec = frame.codec;
-        if frame.keyframe {
+        last_codec = Some(frame.codec);
+        let mut av1_seq_changed = false;
+        let mut params_changed = false;
+        if frame.codec == Codec::Av1
+            && (frame.keyframe || yapfast_discord::rtp::av1_has_sequence_header(&frame.data))
+        {
+            if av1_params.update(&frame.data) {
+                needs_flush = true;
+                av1_seq_changed = true;
+                params_changed = true;
+            }
+        } else if frame.keyframe {
             if frame.codec == Codec::H264 {
                 if h264_params.update(&frame.data) {
                     needs_flush = true;
+                    params_changed = true;
                 }
             } else if frame.codec == Codec::H265 {
                 if hevc_params.update(&frame.data) {
                     needs_flush = true;
+                    params_changed = true;
                 }
             } else if let Some(params) =
                 crate::decode::extract_stream_params(frame.codec, &frame.data)
@@ -1654,183 +3458,307 @@ fn watch(
             {
                 if last_params.is_some() {
                     needs_flush = true;
+                    params_changed = true;
                 }
                 last_params = Some(params);
             }
-            if needs_flush {
-                if let Some(dec) = decoder.as_mut() {
-                    dec.flush();
-                    state.flush_count += 1;
-                }
-                in_flight = 0;
-                needs_flush = false;
+        }
+        if needs_flush && (frame.keyframe || av1_seq_changed) {
+            if let Some(dec) = decoder.as_mut() {
+                dec.flush();
+                state.flush_count += 1;
             }
+            submitted_meta.clear();
+            in_flight = 0;
+            needs_flush = false;
+            state.pacer.reset();
         }
         waiting = false;
+        last_keyframe_gen = frame.keyframe_gen;
         input += 1;
         last_feed_at = Instant::now();
         state.frames_fed_since_picture = state.frames_fed_since_picture.saturating_add(1);
-        let decode_input = if frame.codec == Codec::H264
+        let used_param_buf = if frame.codec == Codec::H264
             && frame.keyframe
             && state.decoder_needs_h264_params
         {
-            h264_params.prepend_missing(&frame.data, &mut h264_param_buf)
+            let slice = h264_params.prepend_missing(&frame.data, &mut h264_param_buf);
+            slice.as_ptr() != frame.data.as_ptr()
         } else if frame.codec == Codec::H265 && frame.keyframe && state.decoder_needs_hevc_params {
-            hevc_params.prepend_missing(&frame.data, &mut hevc_param_buf)
+            let slice = hevc_params.prepend_missing(&frame.data, &mut hevc_param_buf);
+            slice.as_ptr() != frame.data.as_ptr()
+        } else if frame.codec == Codec::Av1 && frame.keyframe && state.decoder_needs_av1_params {
+            let slice = av1_params.prepend_missing(&frame.data, &mut av1_param_buf);
+            slice.as_ptr() != frame.data.as_ptr()
+        } else {
+            false
+        };
+        let decode_input: &[u8] = if used_param_buf {
+            match frame.codec {
+                Codec::H264 => h264_param_buf.as_slice(),
+                Codec::H265 => hevc_param_buf.as_slice(),
+                Codec::Av1 => av1_param_buf.as_slice(),
+                Codec::Vp8 => frame.data.as_slice(),
+            }
         } else {
             frame.data.as_slice()
         };
-        let decode_started = Instant::now();
-        let dec = decoder.as_mut().unwrap();
-        let decode_result = dec.decode(decode_input);
-        let decode_us = decode_started
-            .elapsed()
-            .as_micros()
-            .min(u128::from(u32::MAX)) as u32;
-        if decode_us_samples.len() < 300 {
-            decode_us_samples.push(decode_us);
-        }
-        match decode_result {
-            Ok(Some(picture)) => {
-                state.publish(
-                    picture,
-                    frame.codec,
-                    frame.keyframe,
-                    Some(frame.timestamp),
-                    wait_rx_us,
-                    decode_us,
-                    &mut receiver,
-                    &mut writer,
-                    &mut stall,
-                    stop,
-                    report,
-                );
-                // Drain any additional buffered frames without discarding them.
-                while let Ok(Some(extra)) = dec.receive() {
-                    in_flight = in_flight.saturating_sub(1);
+        let incoming_meta = FrameMeta {
+            timestamp: frame.timestamp,
+            received_at: frame.received_at,
+            keyframe: frame.keyframe,
+            keyframe_gen: frame.keyframe_gen,
+        };
+        let mut attempts = 0u8;
+        let mut decode_error = None;
+        loop {
+            attempts += 1;
+            let decode_started = Instant::now();
+            let dec = decoder.as_mut().unwrap();
+            let decode_result = dec.decode(decode_input);
+            let decode_us = decode_started
+                .elapsed()
+                .as_micros()
+                .min(u128::from(u32::MAX)) as u32;
+            if decode_us_samples.len() < 300 {
+                decode_us_samples.push(decode_us);
+            }
+            match decode_result {
+                Ok(Some(picture)) => {
+                    let retry_input = picture.input_pending;
+                    if !retry_input {
+                        while submitted_meta.len() >= MAX_SUBMITTED_META {
+                            submitted_meta.pop_front();
+                        }
+                        submitted_meta.push_back(incoming_meta);
+                    }
+                    let meta = submitted_meta.pop_front().or(if retry_input {
+                        None
+                    } else {
+                        Some(incoming_meta)
+                    });
+                    in_flight = submitted_meta.len() as u32;
                     state.publish(
-                        extra,
+                        picture,
                         frame.codec,
-                        false,
-                        None,
-                        0,
-                        0,
+                        meta,
+                        if attempts == 1 { wait_rx_us } else { 0 },
+                        decode_us,
                         &mut receiver,
                         &mut writer,
                         &mut stall,
                         stop,
                         report,
                     );
-                }
-            }
-            Ok(None) => {
-                eagain_count += 1;
-                in_flight = in_flight.saturating_add(1);
-                // On the very first keyframe of a frame-threaded decoder, drain
-                // synchronously so the picture displays immediately with DPB intact.
-                if !state.shown && dec.is_frame_threaded() {
-                    let sync_started = Instant::now();
-                    while let Ok(Some(picture)) = dec.receive_sync() {
-                        let sync_us =
-                            sync_started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
-                        in_flight = in_flight.saturating_sub(1);
-                        state.publish(
-                            picture,
-                            frame.codec,
-                            frame.keyframe,
-                            Some(frame.timestamp),
-                            wait_rx_us,
-                            decode_us.saturating_add(sync_us),
-                            &mut receiver,
-                            &mut writer,
-                            &mut stall,
-                            stop,
-                            report,
-                        );
+                    // Drain any additional buffered frames without discarding them or swallowing errors.
+                    loop {
+                        match dec.receive() {
+                            Ok(Some(extra)) => {
+                                let extra_meta = submitted_meta.pop_front();
+                                in_flight = submitted_meta.len() as u32;
+                                state.publish(
+                                    extra,
+                                    frame.codec,
+                                    extra_meta,
+                                    0,
+                                    0,
+                                    &mut receiver,
+                                    &mut writer,
+                                    &mut stall,
+                                    stop,
+                                    report,
+                                );
+                            }
+                            Ok(None) => break,
+                            Err(error) => {
+                                submitted_meta.pop_front();
+                                in_flight = submitted_meta.len() as u32;
+                                decode_error = Some(error);
+                                break;
+                            }
+                        }
                     }
+                    if decode_error.is_some() {
+                        break;
+                    }
+                    if retry_input && attempts < 8 {
+                        continue;
+                    }
+                    break;
                 }
-                continue;
-            }
-            Err(error) => {
-                let is_corrupt = crate::decode::is_corrupt_frame(&error);
-                if is_corrupt {
-                    state.corrupt_count += 1;
+                Ok(None) => {
+                    eagain_count += 1;
+                    while submitted_meta.len() >= MAX_SUBMITTED_META {
+                        submitted_meta.pop_front();
+                    }
+                    submitted_meta.push_back(incoming_meta);
+                    in_flight = submitted_meta.len() as u32;
+                    // On the very first keyframe of a frame-threaded decoder, drain
+                    // synchronously so the picture displays immediately (or unsupported
+                    // formats fail fast) with DPB intact.
+                    if !state.shown && dec.is_frame_threaded() {
+                        let sync_started = Instant::now();
+                        loop {
+                            match dec.receive_sync() {
+                                Ok(Some(picture)) => {
+                                    let sync_us = sync_started
+                                        .elapsed()
+                                        .as_micros()
+                                        .min(u128::from(u32::MAX))
+                                        as u32;
+                                    let meta = submitted_meta.pop_front().or(Some(incoming_meta));
+                                    state.publish(
+                                        picture,
+                                        frame.codec,
+                                        meta,
+                                        wait_rx_us,
+                                        decode_us.saturating_add(sync_us),
+                                        &mut receiver,
+                                        &mut writer,
+                                        &mut stall,
+                                        stop,
+                                        report,
+                                    );
+                                }
+                                Ok(None) => {
+                                    submitted_meta.clear();
+                                    in_flight = 0;
+                                    break;
+                                }
+                                Err(error) => {
+                                    submitted_meta.clear();
+                                    in_flight = 0;
+                                    decode_error = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    break;
                 }
-                if crate::decode::is_unsupported_format(&error) {
-                    state.failures += 1;
-                    decoder = None;
-                    in_flight = 0;
-                    state.decoder_has_picture = false;
-                    state.decoder_needs_h264_params = false;
-                    state.decoder_needs_hevc_params = false;
-                    last_params = None;
-                    h264_params.clear();
-                    hevc_params.clear();
-                    needs_flush = false;
-                    waiting = true;
-                    receiver.reject_codec();
-                    continue;
+                Err(error) => {
+                    decode_error = Some(error);
+                    break;
                 }
-                // Non-reference H264 temporal slices (nal_ref_idc == 0) and
-                // open-GOP H265 RASL/non-ref slices cannot damage future
-                // reference pictures; skip cleanly without flushing or stalling.
-                if state.decoder_has_picture
-                    && !frame.keyframe
-                    && ((frame.codec == Codec::H264
-                        && yapfast_discord::rtp::h264_non_ref_slice(&frame.data))
-                        || (frame.codec == Codec::H265
-                            && yapfast_discord::rtp::h265_non_ref_or_rasl(&frame.data)))
-                {
-                    rasl_skipped += 1;
-                    continue;
-                }
-                state.failures += 1;
-                state.consecutive_failures += 1;
-                // The first of a run, and then now and again.
-                if state.failures == 1 || state.failures.is_multiple_of(100) {
-                    tracing::warn!(
-                        error = format!("{error:#}"),
-                        failures = state.failures,
-                        corrupt = is_corrupt,
-                        keyframe = frame.keyframe,
-                        size = frame.data.len(),
-                        "a stream frame didn't decode"
-                    );
-                }
-                // On isolated H264/H265 glitches during live playback, request a soft PLI
-                // without flushing or freezing playback so intact follow-up frames continue.
-                if matches!(frame.codec, Codec::H264 | Codec::H265)
-                    && state.decoder_has_picture
-                    && state.consecutive_failures <= 2
-                {
-                    state.soft_pli_count += 1;
-                    receiver.request_soft_keyframe();
-                    continue;
-                }
-                // Hold the last clean picture on screen and flush stale references
-                // until a fresh keyframe arrives via immediate PLI+FIR.
-                waiting = true;
-                needs_flush = true;
-                if state.consecutive_failures >= 4
-                    || (!state.decoder_has_picture && frame.codec != Codec::H264)
-                {
-                    decoder = None;
-                    in_flight = 0;
-                    state.decoder_has_picture = false;
-                    state.decoder_needs_h264_params = frame.codec == Codec::H264;
-                    state.decoder_needs_hevc_params = frame.codec == Codec::H265;
-                    last_params = None;
-                    needs_flush = false;
-                } else if let Some(dec) = decoder.as_mut() {
-                    dec.flush();
-                    in_flight = 0;
-                    state.flush_count += 1;
-                }
-                state.hard_pli_count += 1;
-                receiver.request_keyframe();
-                continue;
             }
         }
+        let param_owned = if used_param_buf {
+            match frame.codec {
+                Codec::H264 => Some(std::mem::take(&mut h264_param_buf)),
+                Codec::H265 => Some(std::mem::take(&mut hevc_param_buf)),
+                Codec::Av1 => Some(std::mem::take(&mut av1_param_buf)),
+                Codec::Vp8 => None,
+            }
+        } else {
+            None
+        };
+        if let Some(error) = decode_error {
+            let is_corrupt = crate::decode::is_corrupt_frame(&error);
+            if is_corrupt {
+                state.corrupt_count += 1;
+            }
+            if crate::decode::is_unsupported_format(&error) {
+                state.failures += 1;
+                decoder = None;
+                submitted_meta.clear();
+                in_flight = 0;
+                state.pacer.reset();
+                state.recovered_escalator.reset();
+                state.decoder_has_picture = false;
+                state.decoder_needs_h264_params = false;
+                state.decoder_needs_hevc_params = false;
+                state.decoder_needs_av1_params = false;
+                last_params = None;
+                h264_params.clear();
+                hevc_params.clear();
+                av1_params.clear();
+                needs_flush = false;
+                waiting = true;
+                receiver.reject_codec();
+                continue;
+            }
+            // Non-reference H264 temporal slices (nal_ref_idc == 0) and
+            // open-GOP H265 RASL/non-ref slices cannot damage future
+            // reference pictures; skip cleanly without flushing or stalling.
+            if state.decoder_has_picture
+                && !frame.keyframe
+                && ((frame.codec == Codec::H264
+                    && yapfast_discord::rtp::h264_non_ref_slice(&frame.data))
+                    || (frame.codec == Codec::H265
+                        && yapfast_discord::rtp::h265_non_ref_or_rasl(&frame.data)))
+            {
+                rasl_skipped += 1;
+                continue;
+            }
+            state.failures += 1;
+            state.consecutive_failures += 1;
+            // The first of a run, and then now and again.
+            if state.failures == 1 || state.failures.is_multiple_of(100) {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    failures = state.failures,
+                    corrupt = is_corrupt,
+                    keyframe = frame.keyframe,
+                    size = frame.data.len(),
+                    "a stream frame didn't decode"
+                );
+            }
+            // On isolated H264/H265 glitches during live playback, request a soft PLI
+            // without flushing or freezing playback. AV1 inherits CDF entropy tables
+            // across references, so any dav1d error immediately flushes and requests PLI+FIR.
+            if allows_soft_pli_on_decode_error(frame.codec)
+                && state.decoder_has_picture
+                && state.consecutive_failures <= 2
+            {
+                if is_corrupt {
+                    submitted_meta.pop_front();
+                    in_flight = submitted_meta.len() as u32;
+                }
+                state.soft_pli_count += 1;
+                receiver.request_soft_keyframe_for(frame.keyframe_gen);
+                continue;
+            }
+            // Hold the last clean picture on screen and flush stale references
+            // until a fresh keyframe arrives via immediate PLI+FIR.
+            waiting = true;
+            needs_flush = true;
+            submitted_meta.clear();
+            state.pacer.reset();
+            state.recovered_escalator.reset();
+            if state.consecutive_failures >= 4
+                || (!state.decoder_has_picture && frame.codec != Codec::H264)
+            {
+                decoder = None;
+                in_flight = 0;
+                state.decoder_has_picture = false;
+                state.decoder_needs_h264_params = frame.codec == Codec::H264;
+                state.decoder_needs_hevc_params = frame.codec == Codec::H265;
+                state.decoder_needs_av1_params = frame.codec == Codec::Av1;
+                last_params = None;
+                needs_flush = false;
+            } else if let Some(dec) = decoder.as_mut() {
+                dec.flush();
+                in_flight = 0;
+                state.flush_count += 1;
+                needs_flush = false;
+            }
+            state.hard_pli_count += 1;
+            receiver.request_keyframe();
+            continue;
+        }
+        if params_changed && (frame.keyframe || av1_seq_changed) {
+            replay.reset_video();
+        }
+        let replay_data = param_owned.unwrap_or(frame.data);
+        replay.push_video_owned(
+            frame.codec,
+            0,
+            0,
+            frame.keyframe,
+            frame.received_at,
+            frame.timestamp,
+            replay_data,
+        );
     }
     Ok(())
 }
@@ -2044,7 +3972,8 @@ fn capture_screen(
                     bail!("Screen sharing stopped.");
                 }
                 Err(error) => {
-                    tracing::warn!(error = format!("{error:#}"), "using CPU desktop capture")
+                    tracing::warn!(error = format!("{error:#}"), "using CPU desktop capture");
+                    sink.fallback_to_cpu();
                 }
             }
         }
@@ -2472,6 +4401,9 @@ static ENHANCED_PREVIEW: AtomicBool = AtomicBool::new(true);
 /// Whether outgoing Go Live stream preview thumbnails are suppressed for privacy.
 static HIDE_STREAM_PREVIEW: AtomicBool = AtomicBool::new(false);
 
+/// Whether 30s Stream Clips (Instant Replay) packet buffering is enabled.
+static INSTANT_REPLAY: AtomicBool = AtomicBool::new(false);
+
 /// Encodes streams started from now on with the GPU's encoder, or not.
 pub fn set_hardware_encoding(on: bool) {
     HARDWARE.store(on, Ordering::Relaxed);
@@ -2495,6 +4427,16 @@ pub fn set_hide_stream_preview(hide: bool) {
 /// Whether outgoing Go Live stream preview thumbnails are hidden.
 pub fn hide_stream_preview() -> bool {
     HIDE_STREAM_PREVIEW.load(Ordering::Relaxed)
+}
+
+/// Enables or disables 30s Stream Clips replay buffering for streams started from now on.
+pub fn set_instant_replay(enabled: bool) {
+    INSTANT_REPLAY.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether 30s Stream Clips replay buffering is enabled.
+pub fn instant_replay() -> bool {
+    INSTANT_REPLAY.load(Ordering::Relaxed)
 }
 
 /// Yapfast's handle on a running worker. Dropping it stops the worker.
@@ -2608,6 +4550,7 @@ impl Worker {
             include_audio_pid,
             enhanced_preview,
             hide_preview: HIDE_STREAM_PREVIEW.load(Ordering::Relaxed),
+            replay_enabled: INSTANT_REPLAY.load(Ordering::Relaxed),
         };
         let (worker, reports) = Self::start(&job)?;
         Ok((worker, frames, reports))
@@ -2647,6 +4590,7 @@ impl Worker {
             deafened,
             volume,
             paused,
+            replay_enabled: INSTANT_REPLAY.load(Ordering::Relaxed),
         };
         let (worker, reports) = Self::start(&job)?;
         Ok((worker, frames, reports))
@@ -2700,6 +4644,11 @@ impl Worker {
         self.control(&Control::StreamPaused(paused))
     }
 
+    /// Tells a watching worker to save the last ~30 seconds of the stream.
+    pub fn save_clip(&mut self, path: PathBuf) -> Result<()> {
+        self.control(&Control::SaveClip { path })
+    }
+
     /// Hands the worker the server Discord started the stream on.
     pub fn send(&mut self, server: &StreamServer) -> Result<()> {
         self.control(&Control::Send(server.clone()))
@@ -2718,6 +4667,11 @@ impl Worker {
     /// Suppresses or resumes generating preview thumbnails while sharing.
     pub fn hide_preview(&mut self, hide: bool) -> Result<()> {
         self.control(&Control::HidePreview(hide))
+    }
+
+    /// Enables or disables 30s Stream Clips replay buffering on a running worker.
+    pub fn set_replay_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.control(&Control::ReplayEnabled(enabled))
     }
 
     fn control(&mut self, control: &Control) -> Result<()> {
@@ -3121,6 +5075,8 @@ mod tests {
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
+            thumbnail_rx: None,
+            replay: ReplayRecorder::new(false),
         };
         let probe = I420Buffer::new(320, 180);
         let (offers, encoder) = sink.offers(Input::I420(&probe)).unwrap();
@@ -3160,6 +5116,8 @@ mod tests {
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
+            thumbnail_rx: None,
+            replay: ReplayRecorder::new(false),
         };
         let mut reports = Vec::new();
         sink.lost_link("I/O closed".into(), &mut |report| reports.push(report));
@@ -3203,6 +5161,8 @@ mod tests {
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
+            thumbnail_rx: None,
+            replay: ReplayRecorder::new(false),
         };
         frames.set_preview_visible(false);
         // A 1080p picture, mid-grey: luma and chroma halfway.
@@ -3256,6 +5216,8 @@ mod tests {
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
+            thumbnail_rx: None,
+            replay: ReplayRecorder::new(false),
         };
         let mut full_picture = I420Buffer::new(SHARE_WIDTH, SHARE_HEIGHT);
         full_picture.data_mut().0.fill(126);
@@ -3291,6 +5253,8 @@ mod tests {
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
+            thumbnail_rx: None,
+            replay: ReplayRecorder::new(false),
         };
         let mut report = |_| {};
         assert_eq!(sink.check(&mut report).unwrap(), None);
@@ -3328,6 +5292,8 @@ mod tests {
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
+            thumbnail_rx: None,
+            replay: ReplayRecorder::new(false),
         };
         let mut report = |_| {};
         controls.send(parsed_some).unwrap();
@@ -3362,6 +5328,8 @@ mod tests {
             thumbnail: None,
             lost: None,
             rgba_scratch: Vec::new(),
+            thumbnail_rx: None,
+            replay: ReplayRecorder::new(false),
         };
         let mut picture = I420Buffer::new(SHARE_WIDTH, SHARE_HEIGHT);
         let (y, u, v) = picture.data_mut();
@@ -3374,7 +5342,13 @@ mod tests {
         picture.data_mut().0.fill(126);
         sink.frame(&mut picture).unwrap();
         assert!(frames.take(|_, _, _| ()).is_none());
-        let thumbnail = sink.thumbnail.take().expect("a preview");
+        let thumbnail = sink
+            .thumbnail_rx
+            .take()
+            .expect("background thumbnail job")
+            .recv_timeout(Duration::from_secs(5))
+            .expect("thumbnail result")
+            .expect("valid thumbnail");
         let jpeg = thumbnail
             .strip_prefix("data:image/jpeg;base64,")
             .map(|data| {
@@ -3426,6 +5400,7 @@ mod tests {
             include_audio_pid: None,
             enhanced_preview: false,
             hide_preview: false,
+            replay_enabled: false,
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -3478,6 +5453,7 @@ mod tests {
             include_audio_pid: None,
             enhanced_preview: false,
             hide_preview: false,
+            replay_enabled: false,
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -3616,6 +5592,7 @@ mod tests {
                 include_audio_pid: None,
                 enhanced_preview: false,
                 hide_preview: false,
+                replay_enabled: false,
             };
             let (input, mut feed) = std::io::pipe().unwrap();
             writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -3672,6 +5649,7 @@ mod tests {
             include_audio_pid: None,
             enhanced_preview: false,
             hide_preview: false,
+            replay_enabled: false,
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -3710,6 +5688,7 @@ mod tests {
             include_audio_pid: None,
             enhanced_preview: false,
             hide_preview: false,
+            replay_enabled: false,
         };
         let mut reports = Vec::new();
         let input = format!("{}\n", serde_json::to_string(&gone).unwrap());
@@ -3798,6 +5777,144 @@ mod tests {
     }
 
     #[test]
+    fn playout_pacer_smooths_jitter_spaces_bursts_and_resets_on_idle() {
+        let t0 = Instant::now();
+        let mut pacer = PlayoutPacer::new();
+
+        // First frame displays immediately without waiting.
+        assert_eq!(
+            pacer.compute_wait(t0, Some(0), Some(t0), 0, true),
+            Duration::ZERO
+        );
+
+        // Ramp smoothly across steady 60 FPS frames (1500 ticks = 16.667 ms).
+        let mut last_pub = t0;
+        for i in 1u32..=20 {
+            let ts = i * 1500;
+            let rx = t0 + Duration::from_micros(u64::from(i) * 16_667);
+            let now = last_pub.max(rx);
+            let wait = pacer.compute_wait(now, Some(ts), Some(rx), 2, true);
+            last_pub = now + wait;
+        }
+        assert_eq!(pacer.current_delay_ms(), 35);
+
+        // A 28 ms network jitter spike is absorbed by the 35 ms buffer instead of stalling.
+        let spike_rx = t0 + Duration::from_micros(21 * 16_667 + 28_000);
+        let wait_spike = pacer.compute_wait(spike_rx, Some(21 * 1500), Some(spike_rx), 0, true);
+        assert!(
+            wait_spike >= Duration::from_millis(5),
+            "buffer should absorb 28 ms spike cleanly (wait={wait_spike:?})"
+        );
+        assert!(
+            pacer.target_delay_ms() >= 40,
+            "target delay should expand on jitter spike (got {} ms)",
+            pacer.target_delay_ms()
+        );
+
+        // After a long static screen pause (>250 ms), anchor resets with 0 ms wait.
+        let t_pause = last_pub + Duration::from_millis(400);
+        assert_eq!(
+            pacer.compute_wait(t_pause, Some(100_000), Some(t_pause), 0, true),
+            Duration::ZERO
+        );
+
+        // A burst released together right after a pause is spaced smoothly, not dumped at 0 ms.
+        let burst_rx = t_pause + Duration::from_micros(200);
+        let burst_wait = pacer.compute_wait(
+            t_pause + Duration::from_millis(1),
+            Some(101_500),
+            Some(burst_rx),
+            8,
+            true,
+        );
+        assert!(
+            burst_wait >= Duration::from_millis(8) && burst_wait <= Duration::from_millis(18),
+            "burst catch-up should pace smoothly instead of dumping (wait={burst_wait:?})"
+        );
+
+        // High backlog bypasses pacing so the receive channel never overflows.
+        assert_eq!(
+            pacer.compute_wait(
+                t_pause + Duration::from_millis(15),
+                Some(103_000),
+                Some(burst_rx),
+                PLAYOUT_BYPASS_PENDING,
+                true,
+            ),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn playout_pacer_reanchors_after_frame_threaded_startup_fill() {
+        let t0 = Instant::now();
+        let mut pacer = PlayoutPacer::new();
+        // Frame 0 drained synchronously at startup.
+        assert_eq!(
+            pacer.compute_wait(t0, Some(0), Some(t0), 0, true),
+            Duration::ZERO
+        );
+        // Frame 1 emerges 50 ms later after 3 frame-thread worker slots fill.
+        let rx1 = t0 + Duration::from_micros(16_667);
+        let now1 = t0 + Duration::from_millis(67);
+        assert_eq!(
+            pacer.compute_wait(now1, Some(1500), Some(rx1), 0, true),
+            Duration::ZERO
+        );
+        // Frame 2 arrives 16.667 ms after frame 1 and gets paced instead of staying forever late.
+        let rx2 = t0 + Duration::from_micros(33_333);
+        let now2 = now1 + Duration::from_micros(16_667);
+        let wait2 = pacer.compute_wait(now2, Some(3000), Some(rx2), 0, true);
+        assert!(
+            wait2 >= Duration::from_millis(1),
+            "frame 2 should ramp pacing after startup re-anchor (wait={wait2:?})"
+        );
+    }
+
+    #[test]
+    fn recovered_escalator_throttles_soft_pli_and_escalates_to_fir() {
+        let t0 = Instant::now();
+        let mut esc = RecoveredEscalator::default();
+        assert_eq!(esc.on_picture(t0, false), (false, false));
+        // Entry triggers one soft PLI, then suppresses spam inside 450 ms window.
+        assert_eq!(esc.on_picture(t0, true), (true, false));
+        assert_eq!(
+            esc.on_picture(t0 + Duration::from_millis(16), true),
+            (false, false)
+        );
+        assert_eq!(
+            esc.on_picture(t0 + Duration::from_millis(449), true),
+            (false, false)
+        );
+        assert_eq!(
+            esc.on_picture(t0 + Duration::from_millis(450), true),
+            (true, false)
+        );
+        // Continuous recovery >= 2 s escalates to non-gating FIR nudge every 2 s.
+        assert_eq!(
+            esc.on_picture(t0 + Duration::from_secs(2), true),
+            (false, true)
+        );
+        assert_eq!(
+            esc.on_picture(t0 + Duration::from_millis(2450), true),
+            (true, false)
+        );
+        assert_eq!(
+            esc.on_picture(t0 + Duration::from_secs(4), true),
+            (false, true)
+        );
+        // A clean IDR frame clears escalation state.
+        assert_eq!(
+            esc.on_picture(t0 + Duration::from_millis(4050), false),
+            (false, false)
+        );
+        assert_eq!(
+            esc.on_picture(t0 + Duration::from_millis(4100), true),
+            (true, false)
+        );
+    }
+
+    #[test]
     fn watch_stall_monitor_escalates_three_stages_and_ignores_idle_stream() {
         let t0 = Instant::now();
         let mut monitor = WatchStallMonitor::new(t0, (10, 20, 0));
@@ -3818,23 +5935,23 @@ mod tests {
             "first suspected tick only starts the stall clock"
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_millis(400), true, 0, (18, 20, 0)),
+            monitor.poll(t_static + Duration::from_millis(650), true, 0, (18, 20, 0)),
             None
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_millis(450), true, 0, (20, 20, 0)),
+            monitor.poll(t_static + Duration::from_millis(700), true, 0, (20, 20, 0)),
             Some(StallAction::RequestKeyframe)
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_millis(1900), true, 0, (25, 20, 0)),
+            monitor.poll(t_static + Duration::from_millis(2300), true, 0, (25, 20, 0)),
             None
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_secs(2), true, 0, (30, 20, 0)),
+            monitor.poll(t_static + Duration::from_millis(2400), true, 0, (30, 20, 0)),
             Some(StallAction::ResetPipeline)
         );
         assert_eq!(
-            monitor.poll(t_static + Duration::from_secs(5), true, 0, (40, 20, 0)),
+            monitor.poll(t_static + Duration::from_secs(6), true, 0, (40, 20, 0)),
             Some(StallAction::ReconnectWatch)
         );
 
@@ -3847,7 +5964,7 @@ mod tests {
             "decoder Ok(None) stall starts at t1"
         );
         assert_eq!(
-            monitor.poll(t1 + Duration::from_millis(450), true, 5, (40, 20, 0)),
+            monitor.poll(t1 + Duration::from_millis(700), true, 5, (40, 20, 0)),
             Some(StallAction::RequestKeyframe)
         );
 
@@ -3883,7 +6000,7 @@ mod tests {
         );
         assert_eq!(
             monitor.poll(
-                t3 + Duration::from_secs(16) + Duration::from_millis(450),
+                t3 + Duration::from_secs(16) + Duration::from_millis(700),
                 true,
                 0,
                 (90, 520, 5)
@@ -3905,7 +6022,7 @@ mod tests {
         );
         assert_eq!(
             monitor.poll(
-                t4 + Duration::from_secs(4) + Duration::from_millis(450),
+                t4 + Duration::from_secs(4) + Duration::from_millis(700),
                 true,
                 0,
                 (95, 660, 6)
@@ -3930,6 +6047,43 @@ mod tests {
             startup.poll(t5 + Duration::from_secs(10), false, 0, (0, 250, 0)),
             Some(StallAction::ReconnectWatch)
         );
+
+        // Clean static screen with flowing audio and zero errors must nudge once (Stage 1)
+        // without triggering ResetPipeline or ReconnectWatch every 10 seconds.
+        let t6 = t5 + Duration::from_secs(20);
+        monitor.note_picture(t6, (100, 300, 0));
+        assert_eq!(monitor.poll(t6, true, 0, (100, 310, 0)), None);
+        assert_eq!(
+            monitor.poll(t6 + Duration::from_millis(1500), true, 0, (100, 360, 0)),
+            Some(StallAction::RequestKeyframe)
+        );
+        assert_eq!(
+            monitor.poll(t6 + Duration::from_secs(4), true, 0, (100, 420, 0)),
+            None
+        );
+        assert_eq!(
+            monitor.poll(t6 + Duration::from_secs(25), true, 0, (100, 900, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn pending_keyframe_survives_encoder_eagain_and_non_keyframe_output() {
+        let mut pending = false;
+        // Request arrives, encoder returns Ok(None) (e.g. AMF EAGAIN) -> stays pending.
+        assert!(begin_pending_keyframe(&mut pending, true, false));
+        finish_pending_keyframe(&mut pending, None);
+        assert!(pending);
+        // Next frame emits a buffered P-frame -> still pending.
+        assert!(begin_pending_keyframe(&mut pending, false, false));
+        finish_pending_keyframe(&mut pending, Some(false));
+        assert!(pending);
+        // Once encoder actually produces an IDR -> cleared.
+        assert!(begin_pending_keyframe(&mut pending, false, false));
+        finish_pending_keyframe(&mut pending, Some(true));
+        assert!(!pending);
+        // Subsequent normal frame doesn't ask for a keyframe.
+        assert!(!begin_pending_keyframe(&mut pending, false, false));
     }
 
     #[test]
@@ -3956,5 +6110,686 @@ mod tests {
         // Dimension changes replace `scratch` cleanly.
         let resized = scale_i420_into(&mut src, &mut scratch, 4, 4);
         assert_eq!((resized.width(), resized.height()), (4, 4));
+    }
+
+    #[test]
+    fn av1_decode_errors_escalate_immediately_to_hard_pli_instead_of_soft_pli() {
+        assert!(!allows_soft_pli_on_decode_error(Codec::Av1));
+        assert!(allows_soft_pli_on_decode_error(Codec::H264));
+        assert!(allows_soft_pli_on_decode_error(Codec::H265));
+    }
+
+    #[test]
+    fn replay_buffer_caps_bytes_and_starts_snapshot_at_keyframe() {
+        let mut buf = ReplayBuffer::with_max_bytes(400);
+        let audio = ReplayAudioBuffer::default();
+        let t0 = Instant::now();
+        // Leading non-keyframe is ignored until a keyframe arrives.
+        buf.push_video(Codec::Vp8, false, t0, 0, &[1u8; 64]);
+        assert!(buf.frames.is_empty());
+
+        // Three GOPs of 150 bytes each (100B keyframe + 50B delta) exceed the 400B cap,
+        // forcing eviction of GOP 0 while keeping GOP 1 + GOP 2 cleanly starting at a keyframe.
+        buf.push_video(Codec::Vp8, true, t0, 0, &[0xA0; 100]);
+        buf.push_video(
+            Codec::Vp8,
+            false,
+            t0 + Duration::from_millis(33),
+            3_000,
+            &[0xA1; 50],
+        );
+        buf.push_video(
+            Codec::Vp8,
+            true,
+            t0 + Duration::from_millis(66),
+            6_000,
+            &[0xB0; 100],
+        );
+        buf.push_video(
+            Codec::Vp8,
+            false,
+            t0 + Duration::from_millis(100),
+            9_000,
+            &[0xB1; 50],
+        );
+        buf.push_video(
+            Codec::Vp8,
+            true,
+            t0 + Duration::from_millis(133),
+            12_000,
+            &[0xC0; 100],
+        );
+        buf.push_video(
+            Codec::Vp8,
+            false,
+            t0 + Duration::from_millis(166),
+            15_000,
+            &[0xC1; 50],
+        );
+
+        assert!(buf.bytes <= 400);
+        assert!(buf.frames.front().unwrap().keyframe);
+        let snap = buf.snapshot(1280, 720, &audio).expect("snapshot");
+        assert!(snap.video[0].keyframe);
+        assert_eq!(snap.video[0].pts_ms, 0);
+        assert_eq!(snap.video[0].data[0], 0xB0);
+        assert_eq!(snap.video.len(), 4);
+    }
+
+    #[test]
+    fn replay_buffer_trims_old_packets_and_aligns_audio() {
+        let mut buf = ReplayBuffer::default();
+        let audio = ReplayAudioBuffer::default();
+        let t0 = Instant::now();
+        // Push 40s of 5s GOPs with H.264 SPS/PPS on the first keyframe only.
+        let sps_pps_idr = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, 0, 0, 0, 1,
+            0x65, 0x88, 0x84,
+        ];
+        let idr_only = [0, 0, 0, 1, 0x65, 0x88, 0x84];
+        let p_frame = [0, 0, 0, 1, 0x41, 0x9a, 0x22];
+
+        for sec in 0..=40u64 {
+            let at = t0 + Duration::from_secs(sec);
+            let rtp = (sec * 90_000) as u32;
+            let keyframe = sec % 5 == 0;
+            let payload: &[u8] = if sec == 0 {
+                &sps_pps_idr
+            } else if keyframe {
+                &idr_only
+            } else {
+                &p_frame
+            };
+            buf.push_video(Codec::H264, keyframe, at, rtp, payload);
+            audio.push_at(at, 42, (sec * 48_000) as u32, &[0xFC, 0xFF, 0xFE]);
+        }
+
+        let snap = buf.snapshot(1920, 1080, &audio).expect("snapshot");
+        assert!(snap.video[0].keyframe);
+        assert!(snap.duration_ms >= 30_000 && snap.duration_ms <= 36_000);
+        assert!(
+            !snap.extra_params.is_empty(),
+            "cached SPS/PPS preserved after GOP 0 evicted"
+        );
+        assert!(!snap.audio.is_empty());
+        assert!(
+            snap.audio
+                .iter()
+                .all(|a| a.pts_ms <= snap.duration_ms + 200)
+        );
+    }
+
+    #[test]
+    fn replay_buffer_preserves_av1_sequence_header_after_gop_eviction() {
+        let mut buf = ReplayBuffer::default();
+        let audio = ReplayAudioBuffer::default();
+        let t0 = Instant::now();
+        // OBU_SEQUENCE_HEADER (type 1, has_size_field=1 -> 0x0a, size=3, payload=3 bytes)
+        // followed by a minimal OBU_FRAME (type 6, has_size_field=1 -> 0x32, size=2).
+        let seq_and_key = [0x0a, 0x03, 0x11, 0x22, 0x33, 0x32, 0x02, 0xaa, 0xbb];
+        let key_no_seq = [0x32, 0x02, 0xcc, 0xdd];
+        let delta = [0x32, 0x02, 0xee, 0xff];
+
+        buf.push_video_sized(Codec::Av1, 1920, 1080, true, t0, 0, &seq_and_key);
+        buf.push_video_sized(
+            Codec::Av1,
+            1920,
+            1080,
+            false,
+            t0 + Duration::from_secs(1),
+            90_000,
+            &delta,
+        );
+        // GOP 1 at t+5s omits the sequence header; once video advances past t+35s,
+        // GOP 0 is evicted because GOP 1 alone preserves >= 30s of history.
+        buf.push_video_sized(
+            Codec::Av1,
+            1920,
+            1080,
+            true,
+            t0 + Duration::from_secs(5),
+            5 * 90_000,
+            &key_no_seq,
+        );
+        buf.push_video_sized(
+            Codec::Av1,
+            1920,
+            1080,
+            false,
+            t0 + Duration::from_secs(36),
+            36 * 90_000,
+            &delta,
+        );
+
+        let snap = buf.snapshot(0, 0, &audio).expect("AV1 snapshot");
+        assert_eq!((snap.width, snap.height), (1920, 1080));
+        assert!(snap.video[0].keyframe);
+        assert!(
+            yapfast_discord::rtp::av1_has_sequence_header(&snap.video[0].data),
+            "cached AV1 OBU_SEQUENCE_HEADER must be prepended to evicted-GOP keyframes"
+        );
+        assert!(snap.video[0].data.ends_with(&key_no_seq));
+        let (ext, webm) = crate::mux::mux_for_codec(&crate::mux::MuxInput {
+            codec: crate::mux::VideoCodec::Av1,
+            width: snap.width,
+            height: snap.height,
+            video: &snap.video,
+            audio_channels: 2,
+            audio: &snap.audio,
+            extra_params: None,
+        })
+        .expect("mux AV1 replay clip");
+        assert_eq!(ext, "webm");
+        assert_eq!(&webm[..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+    }
+
+    #[test]
+    fn replay_buffer_resets_cleanly_on_resolution_change() {
+        let mut buf = ReplayBuffer::default();
+        let audio = ReplayAudioBuffer::default();
+        let t0 = Instant::now();
+        let kf_720 = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x11,
+        ];
+        let kf_1080 = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x28, 0, 0, 0, 1, 0x68, 0xcf, 0, 0, 0, 1, 0x65, 0x22,
+        ];
+        let delta = [0, 0, 0, 1, 0x41, 0x9a, 0x22];
+
+        buf.push_video_sized(Codec::H264, 1280, 720, true, t0, 0, &kf_720);
+        buf.push_video_sized(
+            Codec::H264,
+            1280,
+            720,
+            false,
+            t0 + Duration::from_millis(33),
+            3_000,
+            &delta,
+        );
+        // Resolution changes to 1920x1080 on a new keyframe (e.g. window resize / source switch).
+        buf.push_video_sized(
+            Codec::H264,
+            1920,
+            1080,
+            true,
+            t0 + Duration::from_millis(66),
+            6_000,
+            &kf_1080,
+        );
+        buf.push_video_sized(
+            Codec::H264,
+            1920,
+            1080,
+            false,
+            t0 + Duration::from_millis(100),
+            9_000,
+            &delta,
+        );
+
+        let snap = buf.snapshot(1280, 720, &audio).expect("resized snapshot");
+        assert_eq!((snap.width, snap.height), (1920, 1080));
+        assert_eq!(snap.video.len(), 2);
+        assert!(snap.video[0].keyframe);
+        assert_eq!(snap.video[0].data, kf_1080);
+    }
+
+    #[test]
+    fn sink_save_clip_remuxes_own_share_with_and_without_audio() {
+        use crate::video::{Next, Video};
+        use yapfast_discord::opus;
+
+        let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
+        let (controls, received) = channel::channel();
+        let mut sink = Sink {
+            writer: Writer::open(&frames.path().unwrap()).unwrap(),
+            controls: received,
+            server: None,
+            sound: false,
+            include_audio_pid: None,
+            video: None,
+            fps: 30,
+            effort: Effort::Light,
+            hardware: false,
+            preview_bounds: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
+            started: Instant::now(),
+            streaming: true,
+            hide_preview: true,
+            preview_due: None,
+            last_local_preview: None,
+            thumbnail: None,
+            lost: None,
+            rgba_scratch: Vec::new(),
+            thumbnail_rx: None,
+            replay: ReplayRecorder::new(true),
+        };
+
+        let (width, height) = (160u32, 96u32);
+        let mut enc = Encoder::new(Codec::H264, width, height, 30, 400, Effort::Fastest, false)
+            .expect("x264 encoder");
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let t0 = Instant::now();
+        for i in 0..6u64 {
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = (30 + i as u8 * 30).min(240);
+                px[1] = 90;
+                px[2] = 180;
+                px[3] = 255;
+            }
+            let (enc_w, enc_h) = enc.size();
+            if let Some(frame) = enc.encode(&rgba, i * 3_000, i == 0).unwrap() {
+                sink.replay.push_video(
+                    Codec::H264,
+                    enc_w,
+                    enc_h,
+                    frame.keyframe,
+                    t0 + Duration::from_millis(i * 33),
+                    (i * 3_000) as u32,
+                    frame.data,
+                );
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let wait_clip = |sink: &mut Sink| -> (PathBuf, u64) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let mut saved = None;
+                let mut failed = None;
+                sink.check(&mut |report| match report {
+                    Report::ClipSaved { path, duration_ms } => saved = Some((path, duration_ms)),
+                    Report::ClipFailed { error } => failed = Some(error),
+                    _ => {}
+                })
+                .unwrap();
+                if let Some(error) = failed {
+                    panic!("unexpected clip failure: {error}");
+                }
+                if let Some(done) = saved {
+                    return done;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for ClipSaved report");
+        };
+
+        // 1. Video-only own share clip (e.g. silent desktop / no audio capture).
+        controls
+            .send(Control::SaveClip {
+                path: dir.path().join("own-silent"),
+            })
+            .unwrap();
+        let (silent_path, silent_ms) = wait_clip(&mut sink);
+        assert_eq!(
+            silent_path.extension().and_then(|e| e.to_str()),
+            Some("mp4")
+        );
+        assert!(silent_ms > 0);
+        let silent_bytes = std::fs::read(&silent_path).unwrap();
+        let mut decoded = Video::open(std::io::Cursor::new(silent_bytes), true).unwrap();
+        assert_eq!((decoded.width, decoded.height), (width, height));
+        assert_eq!(decoded.sound, None);
+        let mut pictures = 0usize;
+        while let Ok(next) = decoded.decode() {
+            match next {
+                Next::Picture(_) => pictures += 1,
+                Next::Sound(_) => {}
+                Next::End => break,
+            }
+        }
+        assert!(
+            pictures >= 3,
+            "decoded {pictures} frames from video-only own clip"
+        );
+
+        // 2. Own share clip with outgoing Opus audio via `outgoing_audio_tap`.
+        let tap = sink.replay.outgoing_audio_tap();
+        let mut opus_enc = opus::Encoder::new(2, opus::Application::Audio, 64_000).unwrap();
+        let pcm = vec![0.1f32; 960 * 2];
+        let mut pkt_buf = [0u8; 4000];
+        for i in 0..8u32 {
+            let n = opus_enc.encode_float(&pcm, &mut pkt_buf).unwrap();
+            tap(&pkt_buf[..n], i * 960);
+        }
+        controls
+            .send(Control::SaveClip {
+                path: dir.path().join("own-av"),
+            })
+            .unwrap();
+        let (av_path, _) = wait_clip(&mut sink);
+        let av_bytes = std::fs::read(&av_path).unwrap();
+        let mut decoded_av = Video::open(std::io::Cursor::new(av_bytes), true).unwrap();
+        assert_eq!((decoded_av.width, decoded_av.height), (width, height));
+        assert_eq!(decoded_av.sound, Some((48_000, 2)));
+        let (mut av_pics, mut av_snds) = (0usize, 0usize);
+        while let Ok(next) = decoded_av.decode() {
+            match next {
+                Next::Picture(_) => av_pics += 1,
+                Next::Sound(_) => {
+                    if !decoded_av.sound().samples.is_empty() {
+                        av_snds += 1;
+                    }
+                }
+                Next::End => break,
+            }
+        }
+        assert!(
+            av_pics >= 3,
+            "decoded {av_pics} video frames from own AV clip"
+        );
+        assert!(
+            av_snds >= 1,
+            "decoded {av_snds} Opus packets from own AV clip"
+        );
+    }
+
+    #[test]
+    fn replay_recorder_disabled_allocates_zero_and_toggling_off_clears_buffers() {
+        let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
+        let (controls, received) = channel::channel();
+        let mut sink = Sink {
+            writer: Writer::open(&frames.path().unwrap()).unwrap(),
+            controls: received,
+            server: None,
+            sound: false,
+            include_audio_pid: None,
+            video: None,
+            fps: 30,
+            effort: Effort::Light,
+            hardware: false,
+            preview_bounds: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
+            started: Instant::now(),
+            streaming: true,
+            hide_preview: true,
+            preview_due: None,
+            last_local_preview: None,
+            thumbnail: None,
+            lost: None,
+            rgba_scratch: Vec::new(),
+            thumbnail_rx: None,
+            replay: ReplayRecorder::new(false),
+        };
+        let tap = sink.replay.outgoing_audio_tap();
+        let now = Instant::now();
+        let sample_video = [0u8, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e];
+        let sample_audio = [0xf8u8, 0xff, 0xfe, 0x01];
+
+        // 1. Disabled by default: pushing video + audio stores zero packets,
+        // spawns no spool thread, opens no temp files, and allocates zero capacity.
+        sink.replay
+            .push_video(Codec::H264, 160, 96, true, now, 0, &sample_video);
+        tap(&sample_audio, 960);
+        assert!(sink.replay.spool.is_none());
+        assert_eq!(sink.replay.inspect_spool(), (0, 0, 0));
+        {
+            let audio = sink.replay.audio.inner.lock().unwrap();
+            assert!(audio.meta.is_empty());
+            assert_eq!(audio.meta.capacity(), 0);
+            assert!(audio.bytes.is_empty());
+            assert_eq!(audio.bytes.capacity(), 0);
+        }
+        let mut reports = Vec::new();
+        sink.replay.save_clip(
+            160,
+            96,
+            std::env::temp_dir().join("disabled-clip"),
+            &mut |r| reports.push(r),
+        );
+        assert!(matches!(reports.as_slice(), [Report::ClipFailed { .. }]));
+
+        // 2. Enabling live via Control::ReplayEnabled(true) resumes video + audio capture immediately.
+        let serialized = serde_json::to_string(&Control::ReplayEnabled(true)).unwrap();
+        let parsed: Control = serde_json::from_str(&serialized).unwrap();
+        controls.send(parsed).unwrap();
+        sink.check(&mut |_| {}).unwrap();
+        sink.replay
+            .push_video(Codec::H264, 160, 96, true, now, 3000, &sample_video);
+        tap(&sample_audio, 1920);
+        assert!(sink.replay.spool.is_some());
+        assert_eq!(sink.replay.inspect_spool(), (1, sample_video.len(), 1));
+        assert_eq!(sink.replay.audio.inner.lock().unwrap().meta.len(), 1);
+
+        // 3. Disabling live via Control::ReplayEnabled(false) stops the spool thread,
+        // deletes temp segments, and shrinks audio buffers to 0 capacity.
+        controls.send(Control::ReplayEnabled(false)).unwrap();
+        sink.check(&mut |_| {}).unwrap();
+        assert!(sink.replay.spool.is_none());
+        assert_eq!(sink.replay.inspect_spool(), (0, 0, 0));
+        {
+            let audio = sink.replay.audio.inner.lock().unwrap();
+            assert!(audio.meta.is_empty());
+            assert_eq!(audio.meta.capacity(), 0);
+            assert!(audio.bytes.is_empty());
+            assert_eq!(audio.bytes.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn replay_buffer_rotates_reclaims_segments_and_supports_consecutive_saves() {
+        // Tiny 200 B soft / 400 B hard segment limits force rotation across GOPs.
+        let mut buf = ReplayBuffer::with_limits(500, 200, 400);
+        let audio = ReplayAudioBuffer::default();
+        let t0 = Instant::now();
+
+        // GOP 0 (220 B) -> segment 1
+        buf.push_video(Codec::Vp8, true, t0, 0, &[0x10; 150]);
+        buf.push_video(
+            Codec::Vp8,
+            false,
+            t0 + Duration::from_secs(1),
+            90_000,
+            &[0x11; 70],
+        );
+        // GOP 1 (220 B) -> triggers soft rotation onto segment 2
+        buf.push_video(
+            Codec::Vp8,
+            true,
+            t0 + Duration::from_secs(2),
+            180_000,
+            &[0x20; 150],
+        );
+        buf.push_video(
+            Codec::Vp8,
+            false,
+            t0 + Duration::from_secs(3),
+            270_000,
+            &[0x21; 70],
+        );
+        assert!(buf.segment_count() >= 2);
+
+        // Two consecutive saves in the same GOP must both succeed and keep the sealed segment intact.
+        let snap1 = buf.snapshot(640, 360, &audio).expect("first save");
+        let snap2 = buf.snapshot(640, 360, &audio).expect("second save");
+        assert_eq!(snap1.video.len(), 4);
+        assert_eq!(snap2.video.len(), 4);
+        assert_eq!(snap1.video[0].data[0], 0x10);
+        assert_eq!(snap2.video[2].data[0], 0x20);
+
+        // GOP 2 (220 B) exceeds 500 B cap -> evicts GOP 0 and reclaims segment 1.
+        buf.push_video(
+            Codec::Vp8,
+            true,
+            t0 + Duration::from_secs(4),
+            360_000,
+            &[0x30; 150],
+        );
+        buf.push_video(
+            Codec::Vp8,
+            false,
+            t0 + Duration::from_secs(5),
+            450_000,
+            &[0x31; 70],
+        );
+        assert!(buf.bytes <= 500);
+        assert!(
+            !buf.sealed.contains_key(&1),
+            "evicted GOP's sealed segment handle must be released immediately"
+        );
+        let snap3 = buf.snapshot(640, 360, &audio).expect("post-eviction save");
+        assert_eq!(snap3.video.len(), 4);
+        assert_eq!(snap3.video[0].data[0], 0x20);
+        assert_eq!(snap3.video[2].data[0], 0x30);
+    }
+
+    #[test]
+    fn replay_recorder_discontinuity_latch_skips_orphaned_p_frames_until_keyframe() {
+        let mut recorder = ReplayRecorder::new(true);
+        let t0 = Instant::now();
+        recorder.push_video_owned(Codec::Vp8, 320, 180, true, t0, 0, vec![0xA0; 32]);
+        assert_eq!(recorder.inspect_spool(), (1, 32, 1));
+
+        // (a) Simulate a non-blocking `Push` `try_send(Full)` drop: trailing P-frames
+        // are skipped until the next clean keyframe, preserving prior valid GOPs.
+        recorder.dropped_since_keyframe = true;
+        recorder.push_video_owned(
+            Codec::Vp8,
+            320,
+            180,
+            false,
+            t0 + Duration::from_millis(33),
+            3_000,
+            vec![0xA1; 32],
+        );
+        assert_eq!(
+            recorder.inspect_spool(),
+            (1, 32, 1),
+            "orphaned P-frame after Push drop must be ignored"
+        );
+
+        recorder.push_video_owned(
+            Codec::Vp8,
+            320,
+            180,
+            true,
+            t0 + Duration::from_millis(66),
+            6_000,
+            vec![0xB0; 48],
+        );
+        assert!(!recorder.dropped_since_keyframe);
+        assert!(!recorder.pending_reset);
+        assert_eq!(
+            recorder.inspect_spool(),
+            (2, 80, 1),
+            "recovery keyframe after Push drop must preserve earlier valid GOPs"
+        );
+
+        // (b) Simulate a deferred `reset_video()` (`pending_reset` latched): non-keyframes
+        // are skipped, and the next keyframe resets the buffer before appending.
+        recorder.dropped_since_keyframe = true;
+        recorder.pending_reset = true;
+        recorder.push_video_owned(
+            Codec::Vp8,
+            320,
+            180,
+            false,
+            t0 + Duration::from_millis(100),
+            9_000,
+            vec![0xB1; 24],
+        );
+        assert_eq!(
+            recorder.inspect_spool(),
+            (2, 80, 1),
+            "non-keyframe must not sneak in before deferred reset"
+        );
+
+        recorder.push_video_owned(
+            Codec::Vp8,
+            320,
+            180,
+            true,
+            t0 + Duration::from_millis(133),
+            12_000,
+            vec![0xC0; 40],
+        );
+        assert!(!recorder.dropped_since_keyframe);
+        assert!(!recorder.pending_reset);
+        assert_eq!(
+            recorder.inspect_spool(),
+            (1, 40, 1),
+            "pending_reset must clear prior GOPs cleanly before appending the new keyframe"
+        );
+    }
+
+    #[test]
+    fn replay_recorder_watch_owned_path_remuxes_with_incoming_audio() {
+        use crate::video::{Next, Video};
+        use yapfast_discord::opus;
+
+        let mut recorder = ReplayRecorder::new(true);
+        let audio_tap = recorder.incoming_audio_tap();
+        let (width, height) = (160u32, 96u32);
+        let mut enc = Encoder::new(Codec::H264, width, height, 30, 400, Effort::Fastest, false)
+            .expect("x264 encoder");
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let t0 = Instant::now();
+        for i in 0..6u64 {
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = (40 + i as u8 * 25).min(240);
+                px[1] = 120;
+                px[2] = 60;
+                px[3] = 255;
+            }
+            if let Some(frame) = enc.encode(&rgba, i * 3_000, i == 0).unwrap() {
+                recorder.push_video_owned(
+                    Codec::H264,
+                    0,
+                    0,
+                    frame.keyframe,
+                    t0 + Duration::from_millis(i * 33),
+                    (i * 3_000) as u32,
+                    frame.data.to_vec(),
+                );
+            }
+        }
+        let mut opus_enc = opus::Encoder::new(2, opus::Application::Audio, 64_000).unwrap();
+        let pcm = vec![0.15f32; 960 * 2];
+        let mut pkt_buf = [0u8; 4000];
+        for i in 0..8u16 {
+            let n = opus_enc.encode_float(&pcm, &mut pkt_buf).unwrap();
+            audio_tap(&ReceivedSound {
+                ssrc: 77,
+                sequence: i,
+                timestamp: u32::from(i) * 960,
+                data: pkt_buf[..n].to_vec(),
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut saved = None;
+        let mut failed = None;
+        recorder.save_clip(width, height, dir.path().join("watch-av"), &mut |r| {
+            if let Report::ClipFailed { error } = r {
+                failed = Some(error);
+            }
+        });
+        assert!(failed.is_none(), "unexpected immediate failure: {failed:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            recorder.drain_reports(&mut |r| match r {
+                Report::ClipSaved { path, duration_ms } => saved = Some((path, duration_ms)),
+                Report::ClipFailed { error } => failed = Some(error),
+                _ => {}
+            });
+            if failed.is_some() || saved.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(failed.is_none(), "unexpected clip failure: {failed:?}");
+        let (path, duration_ms) = saved.expect("watch clip saved");
+        assert!(duration_ms > 0);
+        let bytes = std::fs::read(&path).unwrap();
+        let mut decoded = Video::open(std::io::Cursor::new(bytes), true).unwrap();
+        assert_eq!((decoded.width, decoded.height), (width, height));
+        assert_eq!(decoded.sound, Some((48_000, 2)));
+        let (mut pics, mut snds) = (0usize, 0usize);
+        while let Ok(next) = decoded.decode() {
+            match next {
+                Next::Picture(_) => pics += 1,
+                Next::Sound(_) if !decoded.sound().samples.is_empty() => snds += 1,
+                Next::Sound(_) => {}
+                Next::End => break,
+            }
+        }
+        assert!(pics >= 3, "decoded {pics} frames");
+        assert!(snds >= 1, "decoded {snds} audio frames");
     }
 }

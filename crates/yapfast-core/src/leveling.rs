@@ -96,6 +96,11 @@ impl Default for Leveler {
 }
 
 impl Leveler {
+    #[cfg(test)]
+    pub(crate) fn usual(&self) -> Option<f32> {
+        self.usual
+    }
+
     /// Levels a block of about 10 ms in place and sets it to `volume`, a
     /// linear gain. Turned off, it eases back to leaving the voice as it is.
     pub fn process(&mut self, samples: &mut [f32], sample_rate: u32, on: bool, volume: f32) {

@@ -287,6 +287,12 @@ impl Application {
             settings.nudge = settings.nudge.wrapping_add(1);
             return vec![];
         }
+        // Not while Discord deletes the server or gives it away.
+        if let Some(Ownership::Delete(DeleteAsk { sending: true, .. }))
+        | Some(Ownership::Transfer(TransferAsk { sending: true, .. })) = &settings.ownership
+        {
+            return vec![];
+        }
         settings.section = section;
         settings.ownership = None;
         settings.page = None;
@@ -337,7 +343,7 @@ impl Application {
                 page.take(&AuditQuery::default(), log, &known);
                 Some(Page::AuditLog(Box::new(page)))
             }
-            page => Page::new(section, page),
+            page => Page::new_for_server(&server, section, page),
         });
         let Some(settings) = self.state.server_settings.as_mut() else {
             return;
@@ -580,6 +586,9 @@ impl Application {
             Ok(bans) => {
                 if let Some(page) = self.bans_page(&server) {
                     page.take(bans, searched);
+                    if let Some(settings) = self.state.server_settings.as_mut() {
+                        settings.error = None;
+                    }
                 }
                 return;
             }
@@ -646,11 +655,12 @@ impl Application {
         kind: ServerPicture,
         path: PathBuf,
     ) -> Vec<Effect> {
-        let rules = self.settings_rules();
-        let creates = self.state.server_settings.as_ref().is_some_and(|settings| {
-            self.may(&settings.server, Permission::CreateExpressions)
-                || self.may(&settings.server, Permission::ManageExpressions)
-        });
+        let rules = (kind == ServerPicture::RoleIcon).then(|| self.settings_rules());
+        let creates = matches!(kind, ServerPicture::Emoji | ServerPicture::Sticker)
+            && self.state.server_settings.as_ref().is_some_and(|settings| {
+                self.may(&settings.server, Permission::CreateExpressions)
+                    || self.may(&settings.server, Permission::ManageExpressions)
+            });
         let Some(settings) = self
             .state
             .server_settings
@@ -664,7 +674,9 @@ impl Application {
             (Some(Page::BoostPerks(page)), ServerPicture::Banner | ServerPicture::Splash) => {
                 page.unlocked(kind)
             }
-            (Some(Page::Roles(page)), ServerPicture::RoleIcon) => page.icon_editable(&rules),
+            (Some(Page::Roles(page)), ServerPicture::RoleIcon) => rules
+                .as_ref()
+                .is_some_and(|rules| page.icon_editable(rules)),
             (Some(Page::Emoji(page)), ServerPicture::Emoji) => {
                 creates && page.upload.is_none() && (page.free(false) > 0 || page.free(true) > 0)
             }
@@ -793,7 +805,7 @@ impl Application {
     /// Removes the server's icon, banner or invite background, as the
     /// pages' Remove buttons do.
     pub(super) fn remove_server_picture(&mut self, kind: ServerPicture) {
-        let rules = self.settings_rules();
+        let rules = (kind == ServerPicture::RoleIcon).then(|| self.settings_rules());
         let Some(settings) = self
             .state
             .server_settings
@@ -823,7 +835,10 @@ impl Application {
                 let kept = page
                     .open_role()
                     .is_some_and(|role| role.icon.is_some() || role.unicode_emoji.is_some());
-                if !page.icon_editable(&rules) {
+                if !rules
+                    .as_ref()
+                    .is_some_and(|rules| page.icon_editable(rules))
+                {
                     return;
                 }
                 let Some(draft) = &mut page.open else {
@@ -912,7 +927,7 @@ impl Application {
         settings.saving = false;
         match result {
             Ok(page) => {
-                let new = Page::new(settings.section, page);
+                let new = Page::new_for_server(&settings.server, settings.section, page);
                 settings.page = match (new, settings.page.take()) {
                     (Some(Page::Roles(new)), Some(Page::Roles(was))) => {
                         Some(Page::Roles(Box::new((*new).carry(*was))))
@@ -943,12 +958,12 @@ impl Application {
         match &mut settings.page {
             Some(Page::Engagement(page)) => page.follow(changed),
             Some(Page::BoostPerks(page)) => page.follow(changed),
+            Some(Page::Emoji(page)) => page.settings = changed,
+            Some(Page::Stickers(page)) => page.settings = changed,
             Some(Page::Safety(page)) => page.settings = changed,
             Some(Page::Invites(page)) => page.settings = changed,
             Some(
                 Page::Profile(_)
-                | Page::Emoji(_)
-                | Page::Stickers(_)
                 | Page::Members(_)
                 | Page::Roles(_)
                 | Page::AuditLog(_)
@@ -1018,7 +1033,12 @@ impl Application {
 }
 
 impl Page {
-    fn new(section: SettingsSection, page: ServerSettingsPage) -> Option<Self> {
+    fn new_for_server(
+        server: &str,
+        section: SettingsSection,
+        page: ServerSettingsPage,
+    ) -> Option<Self> {
+        let guild_id = discord::parse_server(server).map(str::to_owned);
         Some(match (section, page) {
             (SettingsSection::Profile, ServerSettingsPage::Profile(profile)) => {
                 Self::Profile(ProfilePage::new(profile))
@@ -1036,7 +1056,7 @@ impl Page {
                 Self::Stickers(Box::new(StickersPage::new(stickers, settings)))
             }
             (SettingsSection::Roles, ServerSettingsPage::Roles(roles)) => {
-                Self::Roles(Box::new(RolesPage::new(roles)))
+                Self::Roles(Box::new(RolesPage::for_guild(guild_id, roles)))
             }
             (SettingsSection::Safety, ServerSettingsPage::Guild(settings)) => {
                 Self::Safety(SafetyPage::new(settings))
@@ -1060,4 +1080,42 @@ fn load(server: String, section: SettingsSection) -> Vec<Effect> {
     vec![Effect::Backend(Command::Discord(
         DiscordCommand::ServerSettings { server, section },
     ))]
+}
+
+#[cfg(test)]
+mod batch5b_tests {
+    use super::*;
+
+    #[test]
+    fn ownership_sending_blocks_section_switch_and_bans_loaded_ok_clears_error() {
+        let mut app = Application::default();
+        app.state.server_settings = Some(ServerSettings {
+            server: "discord:10".into(),
+            section: SettingsSection::Bans,
+            page: Some(Page::Bans(Box::new(BansPage::new(vec![])))),
+            saving: false,
+            reading: None,
+            error: Some("stale ban error".into()),
+            nudge: 0,
+            ownership: Some(Ownership::Delete(DeleteAsk {
+                name: "Guild".into(),
+                typed: "Guild".into(),
+                sending: true,
+                ..Default::default()
+            })),
+        });
+        app.bans_loaded("discord:10".into(), false, Ok(vec![]));
+        assert!(app.state.server_settings.as_ref().unwrap().error.is_none());
+
+        // Switching section while Ownership::Delete is sending must preserve ownership.
+        let _ = app.server_settings_section(SettingsSection::Profile);
+        assert!(
+            app.state
+                .server_settings
+                .as_ref()
+                .unwrap()
+                .ownership
+                .is_some()
+        );
+    }
 }

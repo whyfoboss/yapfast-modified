@@ -123,7 +123,10 @@ impl Shell {
             return;
         };
         match window.show() {
-            Ok(()) => self.confirm_gpu(&window),
+            Ok(()) => {
+                fullscreen::ensure_main_window_not_topmost(&window);
+                self.confirm_gpu(&window);
+            }
             Err(error) => self.fail_on_gpu(error.to_string()),
         }
     }
@@ -221,6 +224,8 @@ impl Shell {
         adapter.detach(&window);
         drop(adapter);
         window.window().purge_caches();
+        #[cfg(windows)]
+        crate::keybinds::clear_focus_window(window.window());
         crate::icon::detach_window_icons(&window);
         // A shown window keeps itself alive; hide it, then drop the last handle.
         let weak = window.as_weak();
@@ -241,6 +246,7 @@ impl Shell {
             let _ = window.show();
             crate::icon::reapply_window_icon(&window);
             window.window().set_minimized(false);
+            fullscreen::ensure_main_window_not_topmost(&window);
             window.window().with_winit_window(|winit| {
                 winit.focus_window();
                 #[cfg(target_os = "linux")]
@@ -312,6 +318,7 @@ impl Shell {
         }
         drop(adapter);
         window.show()?;
+        fullscreen::ensure_main_window_not_topmost(&window);
         self.confirm_gpu(&window);
         prepare(&window);
         window.set_graphics_notice(self.notice.clone());
@@ -434,7 +441,10 @@ impl Adapter {
     /// The window closed: what only it used stops with it. The models stay, so
     /// the next window shows them without building them again.
     pub(super) fn detach(&mut self, window: &YapfastWindow) {
+        self.flush_layout();
         self.visibility.stop_timers();
+        self.fullscreen.reset();
+        self.popout.close(window);
         self.clear_presented_frames(window);
         self.media_cover_source = None;
         crate::keybinds::pause(false);

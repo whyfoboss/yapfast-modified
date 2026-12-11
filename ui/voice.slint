@@ -42,6 +42,12 @@ export struct WatchedStreamRow {
     name: string,
 }
 
+/// Viewers watching one specific active stream, indexed by `PersonRow.watched-index`.
+export struct StreamViewersRow {
+    viewers: [PersonRow],
+    names: string,
+}
+
 // Marks someone sharing their screen, as Discord's red LIVE tag does.
 // Clickable when it opens the stream.
 export component LivePill inherits Rectangle {
@@ -422,6 +428,7 @@ export component VoiceDock inherits Rectangle {
     in property <bool> can-share;
     in property <bool> sharing;
     in property <bool> share-live;
+    in property <bool> instant-replay-enabled: false;
     in property <string> share-status;
     /// How many watch this account's stream.
     in property <int> share-watchers;
@@ -442,6 +449,7 @@ export component VoiceDock inherits Rectangle {
     callback dismiss-voice-error;
     callback toggle-camera;
     callback toggle-share;
+    callback save-stream-clip(string);
     /// Sharing starts from a menu, opened at this point in the window, and
     /// while sharing, the same menu switches what's shared.
     callback open-share-menu(length, length);
@@ -475,6 +483,7 @@ export component VoiceDock inherits Rectangle {
             }
             Rectangle {
                 horizontal-stretch: 1;
+                min-width: 0px;
                 min-height: status-text.min-height; preferred-height: status-text.preferred-height;
                 status-text := VerticalLayout {
                     alignment: center;
@@ -526,8 +535,9 @@ export component VoiceDock inherits Rectangle {
             }
             if root.voice-active: HorizontalLayout {
                 spacing: 2px;
-                alignment: center;
+                horizontal-stretch: 0;
                 if root.show-fake-deafen: Middle {
+                    horizontal-stretch: 0;
                     IconButton {
                         size: 28px; glyph: 18px; radius: 7px;
                         icon: root.fake-deafened ? @image-url("icons/fake-deafen-on.svg") : @image-url("icons/fake-deafen.svg");
@@ -540,6 +550,7 @@ export component VoiceDock inherits Rectangle {
                 }
                 // Beside leaving, as in Vesktop. Off shows red, so it isn't forgotten.
                 if root.can-noise: Middle {
+                    horizontal-stretch: 0;
                     IconButton {
                         size: 28px; glyph: 18px; radius: 7px;
                         icon: root.noise-on ? @image-url("icons/noise-bars.svg") : @image-url("icons/noise-bars-off.svg");
@@ -549,6 +560,7 @@ export component VoiceDock inherits Rectangle {
                     }
                 }
                 Middle {
+                    horizontal-stretch: 0;
                     IconButton {
                         size: 28px; glyph: 18px; radius: 7px;
                         icon: @image-url("icons/phone-off.svg"); label: I18n.t("Leave voice", "Отключиться"); danger: true;
@@ -569,7 +581,7 @@ export component VoiceDock inherits Rectangle {
                 }
             }
             VerticalLayout {
-                alignment: center; horizontal-stretch: 1;
+                alignment: center; horizontal-stretch: 1; min-width: 0px;
                 Text { text: I18n.t("Your screen", "Ваш экран"); color: Theme.text; font-size: 14px; font-weight: 700; overflow: elide; }
                 Text {
                     text: !root.share-live ? root.share-status
@@ -578,9 +590,26 @@ export component VoiceDock inherits Rectangle {
                     color: Theme.muted; font-size: 13px; overflow: elide;
                 }
             }
-            IconButton {
-                icon: @image-url("icons/screen-share-off.svg"); label: I18n.t("Stop sharing", "Остановить показ"); danger: true;
-                clicked => { root.toggle-share(); }
+            HorizontalLayout {
+                spacing: 2px;
+                horizontal-stretch: 0;
+                if root.instant-replay-enabled && root.share-live: Middle {
+                    horizontal-stretch: 0;
+                    IconButton {
+                        size: 28px; glyph: 18px; radius: 7px;
+                        icon: @image-url("icons/scissors.svg");
+                        label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)");
+                        clicked => { root.save-stream-clip("__local__"); }
+                    }
+                }
+                Middle {
+                    horizontal-stretch: 0;
+                    IconButton {
+                        size: 28px; glyph: 18px; radius: 7px;
+                        icon: @image-url("icons/screen-share-off.svg"); label: I18n.t("Stop sharing", "Остановить показ"); danger: true;
+                        clicked => { root.toggle-share(); }
+                    }
+                }
             }
         }
         if root.voice-active && (root.can-film || root.can-share || root.sharing || root.can-soundboard): HorizontalLayout {
@@ -711,6 +740,8 @@ export component StreamPip inherits Rectangle {
     in property <image> stop-icon;
     /// Stops what it shows; a camera has nothing to stop.
     in property <string> stop-label;
+    /// Whether this PiP stream supports Instant Replay 30s clip saving.
+    in property <bool> can-save-clip: false;
     in property <[PersonRow]> viewers;
     in property <string> viewer-names;
     /// How far the pointer has dragged it from its corner.
@@ -719,6 +750,7 @@ export component StreamPip inherits Rectangle {
     out property <bool> dragging;
     callback open-call;
     callback stop;
+    callback save-clip;
     callback dropped;
     width: 320px; height: 180px; border-radius: 8px; clip: true;
     background: #000000;
@@ -758,9 +790,20 @@ export component StreamPip inherits Rectangle {
         if self.has-hover && !root.dragging: Rectangle {
             background: @linear-gradient(180deg, #00000000 55%, #000000b0 100%);
             Text {
-                x: 12px; y: parent.height - 34px; width: parent.width - 60px; height: 24px;
+                x: 12px; y: parent.height - 34px; width: parent.width - (root.can-save-clip ? 98px : 60px); height: 24px;
                 text: root.title; color: #ffffff; font-size: 14px; font-weight: 700;
                 vertical-alignment: center; overflow: elide;
+            }
+            if root.can-save-clip: IconButton {
+                x: root.stop-label != "" ? (parent.width - self.width * 2 - 14px) : (parent.width - self.width - 8px);
+                y: parent.height - self.size - 8px;
+                height: self.size;
+                icon: @image-url("icons/scissors.svg");
+                label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)");
+                tint: #ffffff;
+                fill: #000000a6;
+                radius: 16px;
+                clicked => { root.save-clip(); }
             }
             if root.stop-label != "": IconButton {
                 x: parent.width - self.width - 8px; y: parent.height - self.size - 8px; height: self.size;
@@ -794,6 +837,8 @@ component StageTile inherits Rectangle {
     in property <bool> can-watch: false;
     /// Whether this tile can pop out into a standalone stream window.
     in property <bool> can-popout: false;
+    /// Whether this tile can save an Instant Replay 30s clip of a watched stream.
+    in property <bool> can-save-clip: false;
     in property <bool> show-live-pill;
     in property <bool> loading;
     in property <bool> is-strip: false;
@@ -807,19 +852,12 @@ component StageTile inherits Rectangle {
     callback watch-stream;
     callback add-stream;
     callback popout;
+    callback save-clip;
     out property <bool> has-hover: root.tile-hovered;
     border-radius: root.full ? 0px : (root.is-strip ? 8px : 12px);
     accessible-role: button; accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
-    property <bool> tile-hovered: touch.has-hover || (root.stop-label != "" && stop-btn.hovered) || ((root.full || (root.focused && !root.is-multi-grid)) && fs-btn.hovered) || (root.can-popout && popout-btn.hovered) || (root.viewers.length > 0 && stack.hovered) || (root.can-watch && (eye-touch.has-hover || watch-touch.has-hover));
-
-    if root.speaking-video && !root.full && root.video-frame.width > 0: Rectangle {
-        property <float> aspect: root.video-frame.width / max(1, root.video-frame.height);
-        width: min(root.width, root.height * self.aspect) + 4px;
-        height: min(root.height, root.width / self.aspect) + 4px;
-        border-radius: min(root.border-radius + 2px, min(self.width, self.height) / 2);
-        border-width: 2px; border-color: Theme.live;
-    }
+    property <bool> tile-hovered: touch.has-hover || (root.stop-label != "" && stop-btn.hovered) || ((root.full || (root.focused && !root.is-multi-grid)) && fs-btn.hovered) || (root.can-popout && popout-btn.hovered) || (root.can-save-clip && clip-btn.hovered) || (root.viewers.length > 0 && stack.hovered) || (root.can-watch && (eye-touch.has-hover || watch-touch.has-hover));
 
     // TouchArea encompasses the tile, children, and overlay controls
     touch := TouchArea {
@@ -837,6 +875,13 @@ component StageTile inherits Rectangle {
         Rectangle {
             border-radius: root.border-radius; clip: !root.full;
             @children
+        }
+        if root.speaking-video && !root.full && root.video-frame.width > 0: Rectangle {
+            property <float> aspect: root.video-frame.width / max(1, root.video-frame.height);
+            width: min(root.width, root.height * self.aspect);
+            height: min(root.height, root.width / self.aspect);
+            border-radius: min(root.border-radius, min(self.width, self.height) / 2);
+            border-width: 2px; border-color: Theme.live;
         }
         if root.loading && root.visible: Rectangle {
             width: 24px; height: 24px;
@@ -879,6 +924,23 @@ component StageTile inherits Rectangle {
                 x: root.stop-label != "" ? (stop-btn.x - self.width - 6px) : (parent.width - self.width - root.top-right-inset);
                 y: stop-btn.y + (stop-btn.height - self.height) / 2;
                 viewers: root.viewers; names: root.viewer-names;
+            }
+            clip-btn := IconButton {
+                visible: root.can-save-clip && !root.is-strip;
+                enabled: root.can-save-clip && !root.is-strip;
+                x: (root.can-popout && !root.is-strip)
+                    ? (popout-btn.x - self.width - 6px)
+                    : ((root.full || (root.focused && !root.is-multi-grid))
+                        ? (fs-btn.x - self.width - 6px)
+                        : (parent.width - self.width - 10px));
+                y: parent.height - self.size - 10px;
+                height: self.size;
+                icon: @image-url("icons/scissors.svg");
+                label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)");
+                tint: #ffffff;
+                fill: #000000a6;
+                radius: 16px;
+                clicked => { root.save-clip(); }
             }
             popout-btn := IconButton {
                 visible: root.can-popout && !root.is-strip;
@@ -1042,6 +1104,7 @@ export component ParticipantGrid inherits Flickable {
     in property <bool> camera-starting;
     in property <bool> sharing;
     in property <bool> share-live;
+    in property <bool> instant-replay-enabled: false;
     in property <string> share-status;
     in property <image> share-frame;
     in property <[PersonRow]> share-viewers;
@@ -1061,6 +1124,7 @@ export component ParticipantGrid inherits Flickable {
     in property <string> watch-status;
     in property <[PersonRow]> watch-viewers;
     in property <string> watch-viewer-names;
+    in property <[StreamViewersRow]> watch-stream-viewers;
     /// The tile shown large, by its place: this account's shared screen
     /// first, then the streams' tiles, then the participants'; -1 for none.
     in property <int> focused: -1;
@@ -1082,6 +1146,7 @@ export component ParticipantGrid inherits Flickable {
     callback stop-watching(string);
     callback stop-watching-all;
     callback popout-stream(string);
+    callback save-stream-clip(string);
     callback set-layout-mode(bool);
     /// A right click on someone, with where it was in the window.
     callback open-volume(PersonRow, length, length);
@@ -1341,13 +1406,16 @@ export component ParticipantGrid inherits Flickable {
         visible: !root.full || self.is-large || (root.is-multi-grid && !self.in-strip);
         focused: !root.compact && (root.is-focus-mode ? self.is-large : (root.focused-active == 0));
         full: root.full;
+        is-strip: self.in-strip;
         is-multi-grid: root.is-multi-grid;
         accept-wheel: !root.interactive;
         background: #000000;
         label: I18n.t("Your screen, ", "Ваш экран, ") + root.share-status;
         viewers: root.share-viewers; viewer-names: root.share-viewer-names;
         can-popout: root.share-frame.width > 0;
+        can-save-clip: root.instant-replay-enabled && root.share-live;
         popout => { root.popout-stream("__local__"); }
+        save-clip => { root.save-stream-clip("__local__"); }
         clicked => {
             if root.compact { root.compact = false; root.focus-tile(self.slot); } else if root.is-focus-mode {
                 if !self.is-large { root.focus-tile(0); }
@@ -1404,16 +1472,26 @@ export component ParticipantGrid inherits Flickable {
         video-frame: self.stream-pic; speaking-video: self.video-ready && self.person.speaking;
         background: self.video-ready ? #000000 : Theme.raised;
         label: self.watched ? I18n.t(self.person.name + "'s screen", "Экран " + self.person.name) : I18n.t("Watch " + self.person.name + "'s stream", "Смотреть стрим " + self.person.name);
-        viewers: self.video-ready ? root.watch-viewers : [];
-        viewer-names: self.video-ready ? root.watch-viewer-names : "";
+        viewers: self.video-ready
+            ? (self.person.watched-index >= 0 && self.person.watched-index < root.watch-stream-viewers.length
+                ? root.watch-stream-viewers[self.person.watched-index].viewers
+                : root.watch-viewers)
+            : [];
+        viewer-names: self.video-ready
+            ? (self.person.watched-index >= 0 && self.person.watched-index < root.watch-stream-viewers.length
+                ? root.watch-stream-viewers[self.person.watched-index].names
+                : root.watch-viewer-names)
+            : "";
         stop-label: self.watched ? I18n.t("Stop watching", "Прекратить просмотр") : "";
         can-watch: !self.watched;
         can-popout: self.video-ready;
+        can-save-clip: root.instant-replay-enabled && self.video-ready;
         show-live-pill: !self.video-ready;
         loading: self.watched && !self.video-ready;
         watch-stream => { root.watch-stream(self.person.id); }
         add-stream => { root.add-stream(self.person.id); }
         popout => { root.popout-stream(self.person.id); }
+        save-clip => { root.save-stream-clip(self.person.id); }
         clicked => {
             if !self.watched {
                 root.watch-stream(self.person.id);
@@ -1499,8 +1577,16 @@ export component ParticipantGrid inherits Flickable {
         video-frame: self.video-ready ? self.stream-pic : @image-url(""); speaking-video: self.video-ready && tile.person.speaking;
         background: self.filmed || self.video-ready ? #000000 : (tile.person.has-tile-color ? tile.person.tile-color : Theme.raised);
         label: self.watched && (self.is-large || self.loading) ? I18n.t(tile.person.name + "'s screen", "Экран " + tile.person.name) : tile.person.name + ", " + tile.person.status + (tile.person.video ? I18n.t(", camera on", ", камера включена") : "");
-        viewers: self.video-ready ? root.watch-viewers : [];
-        viewer-names: self.video-ready ? root.watch-viewer-names : "";
+        viewers: self.video-ready
+            ? (self.person.watched-index >= 0 && self.person.watched-index < root.watch-stream-viewers.length
+                ? root.watch-stream-viewers[self.person.watched-index].viewers
+                : root.watch-viewers)
+            : [];
+        viewer-names: self.video-ready
+            ? (self.person.watched-index >= 0 && self.person.watched-index < root.watch-stream-viewers.length
+                ? root.watch-stream-viewers[self.person.watched-index].names
+                : root.watch-viewer-names)
+            : "";
         stop-label: self.watched ? I18n.t("Stop watching", "Прекратить просмотр") : (self.is-large && !root.full ? I18n.t("Exit focus", "Свернуть") : "");
         can-watch: self.streams-here && !self.watched;
         show-live-pill: self.streams-here && !self.video-ready;
@@ -1693,9 +1779,17 @@ export component CallControls inherits HorizontalLayout {
     /// Right-click soundboard volume popover at this point in the window.
     callback open-soundboard-volume(length, length);
     callback leave-voice;
-    alignment: center; spacing: 12px; padding: 16px; padding-top: 8px;
+    property <bool> tight: self.width > 0px && self.width < 600px;
+    property <length> btn-size: self.tight ? 44px : 52px;
+    property <length> btn-glyph: self.tight ? 19px : 22px;
+    alignment: center;
+    spacing: self.tight ? 8px : 12px;
+    padding-left: self.tight ? 10px : 16px;
+    padding-right: self.tight ? 10px : 16px;
+    padding-top: 8px;
+    padding-bottom: 16px;
     IconButton {
-        size: 52px; glyph: 22px; radius: 26px;
+        size: root.btn-size; glyph: root.btn-glyph; radius: root.btn-size / 2;
         icon: root.server-muted ? @image-url("icons/mic-server-off.svg") : root.muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
         label: root.server-muted ? I18n.t("Server muted", "Микрофон заглушён сервером") : root.muted ? I18n.t("Unmute", "Включить микрофон") : I18n.t("Mute", "Выключить микрофон");
         alert: root.muted || root.server-muted; tint: Theme.text;
@@ -1704,7 +1798,7 @@ export component CallControls inherits HorizontalLayout {
         clicked => { root.toggle-mute(); }
     }
     if root.show-fake-deafen: IconButton {
-        size: 52px; glyph: 22px; radius: 26px;
+        size: root.btn-size; glyph: root.btn-glyph; radius: root.btn-size / 2;
         icon: root.fake-deafened ? @image-url("icons/fake-deafen-on.svg") : @image-url("icons/fake-deafen.svg");
         label: root.fake-deafened ? I18n.t("Disable Fake Deafen", "Откл. ложное заглушение") : I18n.t("Fake Deafen", "Ложное заглушение");
         tint: root.fake-deafened ? Theme.accent : Theme.text;
@@ -1714,7 +1808,7 @@ export component CallControls inherits HorizontalLayout {
         clicked => { root.toggle-fake-deafen(); }
     }
     IconButton {
-        size: 52px; glyph: 22px; radius: 26px;
+        size: root.btn-size; glyph: root.btn-glyph; radius: root.btn-size / 2;
         icon: root.server-deafened ? @image-url("icons/headphone-server-off.svg") : root.deafened ? @image-url("icons/headphone-off.svg") : @image-url("icons/headphones.svg");
         label: root.server-deafened ? I18n.t("Server deafened", "Звук отключён сервером") : root.deafened ? I18n.t("Undeafen", "Включить звук") : I18n.t("Deafen", "Выключить звук");
         alert: root.deafened || root.server-deafened; tint: Theme.text;
@@ -1723,14 +1817,14 @@ export component CallControls inherits HorizontalLayout {
         clicked => { root.toggle-deafen(); }
     }
     if root.can-soundboard: IconButton {
-        size: 52px; glyph: 22px; radius: 26px;
+        size: root.btn-size; glyph: root.btn-glyph; radius: root.btn-size / 2;
         icon: @image-url("icons/soundboard.svg"); label: I18n.t("Open Soundboard (right-click for volume)", "Открыть звуковую панель (ПКМ — громкость)"); tint: Theme.text;
         enabled: root.voice-ready; fill: Theme.raised;
         clicked => { root.open-soundboard(self.absolute-position.x, self.absolute-position.y); }
         right-clicked(x, y) => { root.open-soundboard-volume(x, y); }
     }
     if root.can-film: IconButton {
-        size: 52px; glyph: 22px; radius: 26px;
+        size: root.btn-size; glyph: root.btn-glyph; radius: root.btn-size / 2;
         icon: root.camera-on ? @image-url("icons/video.svg") : @image-url("icons/video-off.svg");
         label: root.camera-starting ? I18n.t("Starting camera...", "Запуск камеры...") : root.camera-on ? I18n.t("Turn off camera", "Выключить камеру") : I18n.t("Turn on camera", "Включить камеру"); tint: Theme.text;
         enabled: root.voice-ready; opacity: root.camera-starting && Motion.playing ? (0.6 + 0.4 * sin(animation-tick() / 1ms * 0.36deg)) : 1;
@@ -1739,7 +1833,7 @@ export component CallControls inherits HorizontalLayout {
         clicked => { root.toggle-camera(); }
     }
     if root.can-share || root.sharing: IconButton {
-        size: 52px; glyph: 22px; radius: 26px;
+        size: root.btn-size; glyph: root.btn-glyph; radius: root.btn-size / 2;
         icon: root.sharing ? @image-url("icons/screen-share-off.svg") : @image-url("icons/screen-share.svg");
         label: root.sharing ? I18n.t("Stop sharing", "Остановить показ") : I18n.t("Share your screen", "Поделиться экраном"); tint: Theme.text;
         enabled: root.voice-ready;
@@ -1754,17 +1848,17 @@ export component CallControls inherits HorizontalLayout {
         }
     }
     if root.watching: stop-watch-pill := Rectangle {
-        width: 96px; height: 52px; border-radius: 26px; clip: true;
+        width: root.tight ? 84px : 96px; height: root.btn-size; border-radius: root.btn-size / 2; clip: true;
         background: stop-watch-touch.has-hover ? Theme.call-danger-hover : Theme.call-danger;
         animate background { duration: Looks.better-animations ? 100ms : 0ms; }
         stop-watch-btn := Rectangle {
-            x: 0px; y: 0px; width: 60px; height: 52px;
+            x: 0px; y: 0px; width: root.tight ? 50px : 60px; height: parent.height;
             accessible-role: button;
             accessible-label: I18n.t("Stop watching", "Прекратить просмотр");
             accessible-action-default => { root.stop-watching(""); }
             Image {
-                x: (parent.width - 22px) / 2; y: (parent.height - 22px) / 2;
-                width: 22px; height: 22px; image-fit: contain;
+                x: (parent.width - root.btn-glyph) / 2; y: (parent.height - root.btn-glyph) / 2;
+                width: root.btn-glyph; height: root.btn-glyph; image-fit: contain;
                 source: @image-url("icons/monitor-x.svg"); colorize: #ffffff;
             }
             stop-watch-touch := TouchArea {
@@ -1786,7 +1880,7 @@ export component CallControls inherits HorizontalLayout {
             }
         }
         watch-menu-btn := Rectangle {
-            x: parent.width - 34px; y: 5px; width: 28px; height: 42px; border-radius: 14px;
+            x: parent.width - 34px; y: 5px; width: 28px; height: parent.height - 10px; border-radius: 14px;
             background: watch-menu-touch.has-hover ? #00000044 : #00000026;
             animate background { duration: Looks.better-animations ? 100ms : 0ms; }
             accessible-role: button;
@@ -1809,12 +1903,12 @@ export component CallControls inherits HorizontalLayout {
         }
     }
     if !root.watching: Rectangle {
-        width: 76px; height: 52px; border-radius: 26px;
+        width: root.tight ? 64px : 76px; height: root.btn-size; border-radius: root.btn-size / 2;
         background: leave-touch.has-hover ? Theme.call-danger-hover : Theme.call-danger;
         opacity: root.voice-leaving ? 0.5 : 1;
         accessible-role: button; accessible-label: I18n.t("Leave voice", "Отключиться"); accessible-enabled: !root.voice-leaving;
         accessible-action-default => { if !root.voice-leaving { root.leave-voice(); } }
-        Image { source: @image-url("icons/phone-off.svg"); width: 22px; height: 22px; colorize: #ffffff; }
+        Image { source: @image-url("icons/phone-off.svg"); width: root.btn-glyph; height: root.btn-glyph; colorize: #ffffff; }
         leave-touch := TouchArea { enabled: !root.voice-leaving; mouse-cursor: MouseCursor.pointer; clicked => { root.leave-voice(); } }
     }
 }
@@ -2441,14 +2535,14 @@ export component Soundboard inherits MenuSurface {
     clip: true;
     accessible-role: groupbox; accessible-label: root.title;
     keys := FocusScope {
+        width: 100%; height: 100%;
         init => { self.focus(); }
         key-pressed(event) => {
             if event.text == Key.Escape { root.close(); return accept; }
             return reject;
         }
-    }
-    VerticalLayout {
-        top := VerticalLayout {
+        VerticalLayout {
+            top := VerticalLayout {
             opacity: root.part(0, 1);
             padding: 14px; padding-bottom: 4px; spacing: 4px;
             Text { text: root.title; color: Theme.text; font-size: 16px; font-weight: 700; }
@@ -2486,6 +2580,7 @@ export component Soundboard inherits MenuSurface {
                 value <=> root.soundboard-volume;
                 committed(value) => { root.soundboard-volume-committed(value); }
             }
+        }
         }
     }
 }

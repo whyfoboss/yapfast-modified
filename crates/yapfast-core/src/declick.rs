@@ -155,6 +155,22 @@ impl Declicker {
         }
     }
 
+    /// Resets transient click-tracking state without reallocating buffers.
+    pub(crate) fn reset(&mut self) {
+        if self.heard == 0 && self.out_frames == 0 {
+            return;
+        }
+        self.levels.clear();
+        self.heard = 0;
+        self.after = 0;
+        self.found.clear();
+        self.out_history.fill(0.0);
+        self.out_levels.clear();
+        self.out_frames = 0;
+        self.holding = None;
+        self.gain = 1.0;
+    }
+
     /// Hears the suppressor's input, in 16-bit range, for clicks.
     pub(crate) fn input(&mut self, block: &[f32]) {
         for frame in block.chunks_exact(FRAME) {

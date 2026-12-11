@@ -618,7 +618,7 @@ export component RolesSection inherits VerticalLayout {
             }
         }
         if root.page.tab == 2: VerticalLayout {
-            spacing: 12px;
+            spacing: 12px; vertical-stretch: 1;
             HorizontalLayout {
                 spacing: 12px;
                 TextField {
@@ -634,9 +634,12 @@ export component RolesSection inherits VerticalLayout {
             if root.page.members-loading: Label { text: I18n.t("Loading...", "Загрузка..."); }
             if root.page.members-error != "": Text { text: root.page.members-error; color: Theme.danger; font-size: 14px; wrap: word-wrap; }
             if !root.page.members-loading && root.page.members-error == "" && root.page.members.length == 0: Label { text: I18n.t("No members were found.", "Участники не найдены."); }
-            for member in root.page.members: RoleMemberLine {
-                member: member; removable: root.ready && root.page.may-add;
-                remove => { root.act(3, member.id); }
+            if root.page.members.length > 0: ListView {
+                vertical-stretch: 1; min-height: 120px;
+                for member in root.page.members: RoleMemberLine {
+                    member: member; removable: root.ready && root.page.may-add;
+                    remove => { root.act(3, member.id); }
+                }
             }
         }
     }
@@ -716,34 +719,30 @@ export component AddMembersDialog inherits Rectangle {
                     init => { self.focus-input(); }
                     edited(text) => { root.search(text); }
                 }
-                Flickable {
+                ListView {
                     vertical-stretch: 1;
-                    content-height: list.preferred-height;
-                    list := VerticalLayout {
-                        alignment: start;
-                        for member in root.page.candidates: Rectangle {
-                            height: 44px; border-radius: 4px;
-                            background: area.has-hover ? Theme.overlay.with-alpha(0.06) : transparent;
-                            accessible-role: checkbox; accessible-label: member.name; accessible-checked: member.chosen;
-                            area := TouchArea { clicked => { root.pick(member.id); } }
-                            HorizontalLayout {
-                                padding-left: 6px; padding-right: 6px; spacing: 10px;
-                                Middle {
-                                    Rectangle {
-                                        width: 18px; height: 18px; border-radius: 4px;
-                                        border-width: 1px; border-color: Theme.line;
-                                        background: member.chosen ? Theme.accent : transparent;
-                                        if member.chosen: Image { width: 14px; height: 14px; source: @image-url("icons/check.svg"); colorize: #ffffff; }
-                                    }
+                    for member in root.page.candidates: Rectangle {
+                        height: 44px; border-radius: 4px;
+                        background: area.has-hover ? Theme.overlay.with-alpha(0.06) : transparent;
+                        accessible-role: checkbox; accessible-label: member.name; accessible-checked: member.chosen;
+                        area := TouchArea { clicked => { root.pick(member.id); } }
+                        HorizontalLayout {
+                            padding-left: 6px; padding-right: 6px; spacing: 10px;
+                            Middle {
+                                Rectangle {
+                                    width: 18px; height: 18px; border-radius: 4px;
+                                    border-width: 1px; border-color: Theme.line;
+                                    background: member.chosen ? Theme.accent : transparent;
+                                    if member.chosen: Image { width: 14px; height: 14px; source: @image-url("icons/check.svg"); colorize: #ffffff; }
                                 }
-                                Middle { Avatar { size: 28px; initial: member.initial; picture-url: member.avatar-url; } }
-                                Middle {
-                                    horizontal-stretch: 1;
-                                    HorizontalLayout {
-                                        spacing: 6px; alignment: start;
-                                        Text { text: member.name; color: Theme.text; font-size: 15px; font-weight: 600; overflow: elide; }
-                                        Text { text: member.username; color: Theme.muted; font-size: 14px; overflow: elide; }
-                                    }
+                            }
+                            Middle { Avatar { size: 28px; initial: member.initial; picture-url: member.avatar-url; } }
+                            Middle {
+                                horizontal-stretch: 1;
+                                HorizontalLayout {
+                                    spacing: 6px; alignment: start;
+                                    Text { text: member.name; color: Theme.text; font-size: 15px; font-weight: 600; overflow: elide; }
+                                    Text { text: member.username; color: Theme.muted; font-size: 14px; overflow: elide; }
                                 }
                             }
                         }

@@ -61,6 +61,7 @@ pub mod stream;
 pub mod stream_connection;
 pub mod themes_catalog;
 pub mod token;
+pub mod translate;
 pub mod unread;
 pub mod updater;
 pub mod verification;

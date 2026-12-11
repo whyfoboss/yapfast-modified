@@ -9,6 +9,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 /// A picture's planes as native code lays them out; see `native/picture.c`.
@@ -327,7 +328,6 @@ pub struct Feed(Arc<Shared>);
 
 type FrameWake = Arc<dyn Fn() + Send + Sync>;
 
-#[derive(Default)]
 struct Shared {
     frame_wake: Mutex<Option<FrameWake>>,
     /// The size shown, in pixels, as width and height in a word; zero while
@@ -339,6 +339,20 @@ struct Shared {
     /// Told whenever the size shown changes, or whether it's large, for a
     /// sender to match.
     shown: Option<Arc<tokio::sync::Notify>>,
+    created_at: Instant,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            frame_wake: Mutex::default(),
+            shown_at: AtomicU64::default(),
+            large: AtomicBool::default(),
+            buffers: Mutex::default(),
+            shown: None,
+            created_at: Instant::now(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -426,6 +440,10 @@ impl Feed {
     pub fn shown_at(&self) -> Option<(u32, u32)> {
         let word = self.0.shown_at.load(Ordering::Relaxed);
         (word != 0).then_some(((word >> 32) as u32, word as u32))
+    }
+
+    pub(crate) fn created_at(&self) -> Instant {
+        self.0.created_at
     }
 
     /// The size a `width` by `height` picture is made at for this feed:

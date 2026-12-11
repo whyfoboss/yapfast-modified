@@ -1472,14 +1472,14 @@ export component ManageAccountsDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.65 * root.motion);
     TouchArea { clicked => { root.close(); } }
     FocusScope {
+        width: 100%; height: 100%;
         init => { self.focus(); }
         key-pressed(event) => {
             if event.text == Key.Escape { root.close(); return accept; }
             return reject;
         }
-    }
-    Rectangle {
-        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        Rectangle {
+            y: (root.height - self.height) / 2 + Popup.lift(root.motion);
         opacity: Popup.opacity(root.motion);
         transform-scale-x: Popup.modal-scale-x(root.motion);
         transform-scale-y: Popup.modal-scale-y(root.motion);
@@ -1605,6 +1605,7 @@ export component ManageAccountsDialog inherits Rectangle {
                 }
             }
         }
+        }
     }
 }
 
@@ -1638,14 +1639,14 @@ export component ShortcutsDialog inherits Rectangle {
     background: rgba(0, 0, 0, 0.65 * root.motion);
     TouchArea { clicked => { root.close(); } }
     FocusScope {
+        width: 100%; height: 100%;
         init => { self.focus(); }
         key-pressed(event) => {
             if event.text == Key.Escape { root.close(); return accept; }
             return reject;
         }
-    }
-    Rectangle {
-        y: (root.height - self.height) / 2 + Popup.lift(root.motion);
+        Rectangle {
+            y: (root.height - self.height) / 2 + Popup.lift(root.motion);
         opacity: Popup.opacity(root.motion);
         transform-scale-x: Popup.modal-scale-x(root.motion);
         transform-scale-y: Popup.modal-scale-y(root.motion);
@@ -1722,6 +1723,7 @@ export component ShortcutsDialog inherits Rectangle {
                     }
                 }
             }
+        }
         }
     }
 }

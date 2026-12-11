@@ -811,7 +811,7 @@ impl DaveSession {
       )
       .map_err(UpdateRatchetsError::ExportingSecretFailed)?;
 
-    trace!("Got base secret for user {:?}: {:?}", user_id, base_secret);
+    trace!("Got base secret for user {:?}", user_id);
     Ok(HashRatchet::new(base_secret))
   }
 

@@ -215,6 +215,12 @@ pub enum Action {
     ToggleDeafen,
     /// Switches between push to talk and voice activity.
     ToggleVoiceMode,
+    /// Toggles the in-game voice overlay on or off.
+    ToggleVoiceOverlay,
+    /// Toggles Fake Deafen while in a Discord voice call.
+    ToggleFakeDeafen,
+    /// Opens or closes the floating Go Live stream popout window.
+    ToggleStreamPopout,
     /// Does nothing, as a keybind just added; an action from a later
     /// build reads as this, so it's last.
     #[default]
@@ -224,13 +230,16 @@ pub enum Action {
 
 impl Action {
     /// The actions settings offer, in Discord's order.
-    pub const OFFERED: [Action; 6] = [
+    pub const OFFERED: [Action; 9] = [
         Action::Unassigned,
         Action::PushToTalk,
         Action::PushToMute,
         Action::ToggleMute,
         Action::ToggleDeafen,
         Action::ToggleVoiceMode,
+        Action::ToggleVoiceOverlay,
+        Action::ToggleFakeDeafen,
+        Action::ToggleStreamPopout,
     ];
 
     /// Its name, as Discord's settings give it; the portal shows it.
@@ -243,6 +252,9 @@ impl Action {
             Action::ToggleMute => "Toggle Mute",
             Action::ToggleDeafen => "Toggle Deafen",
             Action::ToggleVoiceMode => "Toggle VAD",
+            Action::ToggleVoiceOverlay => "Toggle Voice Overlay",
+            Action::ToggleFakeDeafen => "Toggle Fake Deafen",
+            Action::ToggleStreamPopout => "Toggle Stream Popout",
         }
     }
 
@@ -272,6 +284,18 @@ impl Action {
             Action::ToggleVoiceMode => yapfast_core::clock::tr(
                 "Toggle to switch between Push To Talk and Voice Activity mode.",
                 "Переключиться между режимами «Рация» и активации по голосу.",
+            ),
+            Action::ToggleVoiceOverlay => yapfast_core::clock::tr(
+                "Toggle the in-game voice overlay on and off.",
+                "Включить или отключить голосовой оверлей поверх игр.",
+            ),
+            Action::ToggleFakeDeafen => yapfast_core::clock::tr(
+                "Toggle Fake Deafen in a Discord voice call (requires the Fake Deafen plugin).",
+                "Включить или отключить ложное заглушение в голосовом канале Discord (требует плагин Fake Deafen).",
+            ),
+            Action::ToggleStreamPopout => yapfast_core::clock::tr(
+                "Open or close the floating stream popout window for an active Go Live stream.",
+                "Открыть или закрыть отдельное окно стрима для активной трансляции Go Live.",
             ),
         }
     }
@@ -872,6 +896,22 @@ pub fn register_focus_window(window: &slint::Window) {
         Some(handle.hwnd.get())
     }) {
         FOCUS_WINDOW.store(hwnd, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+pub fn clear_focus_window(window: &slint::Window) {
+    use slint::winit_030::{
+        WinitWindowAccessor,
+        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    };
+    if let Some(Some(hwnd)) = window.with_winit_window(|winit| {
+        let RawWindowHandle::Win32(handle) = winit.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        Some(handle.hwnd.get())
+    }) {
+        let _ = FOCUS_WINDOW.compare_exchange(hwnd, 0, Ordering::Relaxed, Ordering::Relaxed);
     }
 }
 
@@ -3043,5 +3083,62 @@ mod tests {
         pause(true);
         assert!(!watcher.reserves_mouse(MouseButton::Back));
         pause(false);
+    }
+
+    #[test]
+    fn new_global_toggle_actions_round_trip_and_dispatch() {
+        let cases = [
+            (Action::ToggleVoiceOverlay, "toggle_voice_overlay"),
+            (Action::ToggleFakeDeafen, "toggle_fake_deafen"),
+            (Action::ToggleStreamPopout, "toggle_stream_popout"),
+        ];
+        assert_eq!(Action::OFFERED.len(), 9);
+        for (action, expected_json) in cases {
+            assert!(Action::OFFERED.contains(&action));
+            assert!(!action.label().is_empty());
+            assert!(!action.description().is_empty());
+            assert!(!action.holds());
+            let encoded = serde_json::to_value(Binding {
+                id: 10,
+                action,
+                keys: None,
+                enabled: true,
+            })
+            .unwrap();
+            assert_eq!(encoded["action"], expected_json);
+            let decoded: Binding = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded.action, action);
+        }
+
+        let mut matcher = Matcher::new(&[
+            watched(Action::ToggleVoiceOverlay, &[LEFT_CTRL, SHIFT, V]),
+            watched(Action::ToggleFakeDeafen, &[LEFT_CTRL, SHIFT, D]),
+            watched(Action::ToggleStreamPopout, &[LEFT_CTRL, SHIFT, M]),
+        ]);
+        let mut fired = Vec::new();
+        let mut press = |code: u32, down: bool| {
+            matcher.key(code, down, &mut |action, active| {
+                fired.push((action, active));
+            });
+        };
+        press(LEFT_CTRL, true);
+        press(SHIFT, true);
+        press(V, true);
+        press(V, true); // repeat ignored
+        press(V, false);
+        press(D, true);
+        press(D, false);
+        press(M, true);
+        press(M, false);
+        press(SHIFT, false);
+        press(LEFT_CTRL, false);
+        assert_eq!(
+            fired,
+            vec![
+                (Action::ToggleVoiceOverlay, true),
+                (Action::ToggleFakeDeafen, true),
+                (Action::ToggleStreamPopout, true),
+            ]
+        );
     }
 }

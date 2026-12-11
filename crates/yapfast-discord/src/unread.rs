@@ -127,10 +127,48 @@ impl Unreads {
         for thread in guild["threads"].as_array().into_iter().flatten() {
             self.learn_thread(thread);
         }
+        let updates = &guild["partial_updates"];
+        for channel in updates["channels"].as_array().into_iter().flatten() {
+            if crate::ready::is_thread(channel) {
+                self.learn_thread(channel);
+            } else {
+                self.learn_channel(channel);
+            }
+        }
+        for thread in updates["threads"].as_array().into_iter().flatten() {
+            self.learn_thread(thread);
+        }
         let level = Level::from(&guild["properties"]["default_message_notifications"])
             .or_else(|| Level::from(&guild["default_message_notifications"]));
         if let (Some(id), Some(level)) = (guild["id"].as_str(), level) {
             self.default_levels.insert(id.to_owned(), level);
+        }
+    }
+
+    /// Restores channel newest-message snowflakes and default notification
+    /// levels from merged servers (needed for `data_mode == "partial"` guilds
+    /// whose `READY` entry omits unchanged channels and `properties`).
+    pub fn learn_servers(&mut self, servers: &[crate::ready::Server]) {
+        for server in servers {
+            if server.unavailable {
+                continue;
+            }
+            self.default_levels
+                .entry(server.id.clone())
+                .or_insert(server.default_level);
+            for channel in server.text_channels.iter().chain(&server.voice_channels) {
+                if channel.last_message > 0 {
+                    self.newer(&channel.id, channel.last_message);
+                }
+            }
+            for thread in &server.threads {
+                let last = thread
+                    .last_message
+                    .max(thread.thread.as_deref().map_or(0, |t| t.last_message));
+                if last > 0 {
+                    self.newer(&thread.id, last);
+                }
+            }
         }
     }
 
@@ -202,6 +240,7 @@ impl Unreads {
                 };
                 let guild = data["guild_id"].as_str().unwrap_or(PRIVATE);
                 let before = self.state(guild, channel);
+                let previous_last = self.last_message(channel);
                 self.newer(channel, id);
                 if data["author"]["id"] == me {
                     // Sending reads the channel.
@@ -214,7 +253,7 @@ impl Unreads {
                     );
                 } else if guild == PRIVATE || self.mentions_me(guild, data, me, roles.get(guild)) {
                     // Every message in a DM counts as a mention, as in Discord.
-                    self.read(guild, channel).mentions += 1;
+                    self.read(guild, channel, previous_last).mentions += 1;
                 }
                 before != self.state(guild, channel)
             }
@@ -367,10 +406,14 @@ impl Unreads {
         user || everyone || role
     }
 
-    fn read(&mut self, guild: &str, channel: &str) -> &mut Read {
-        let joined = self.joined.get(guild).copied().unwrap_or_default();
+    fn read(&mut self, guild: &str, channel: &str, previous_last: u64) -> &mut Read {
+        let initial = if guild == PRIVATE {
+            previous_last
+        } else {
+            self.joined.get(guild).copied().unwrap_or_default()
+        };
         self.reads.entry(channel.to_owned()).or_insert(Read {
-            last: joined,
+            last: initial,
             mentions: 0,
         })
     }
@@ -683,5 +726,27 @@ mod tests {
             &roles,
         );
         assert_eq!(state(&unreads, &mut server)[1..3], [(false, 0), (false, 0)]);
+    }
+
+    #[test]
+    fn dm_without_read_state_preserves_previous_last_message_as_last_read() {
+        let ready = json!({
+            "private_channels": [
+                {"id": "dm1", "type": 1, "last_message_id": "100"}
+            ],
+            "read_state": []
+        });
+        let mut unreads = Unreads::from_ready(&ready);
+        assert_eq!(unreads.last_read(PRIVATE, "dm1"), 100);
+
+        let changed = unreads.apply(
+            &Event::MessageCreate,
+            &json!({"id": "200", "channel_id": "dm1", "author": {"id": "2"}}),
+            "1",
+            &HashMap::new(),
+        );
+        assert!(changed);
+        assert_eq!(unreads.last_read(PRIVATE, "dm1"), 100);
+        assert_eq!(unreads.state(PRIVATE, "dm1"), (true, 1));
     }
 }

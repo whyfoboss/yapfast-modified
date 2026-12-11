@@ -32,6 +32,21 @@ fn cancel_stream_preview_task() {
     }
 }
 
+/// Single in-flight activity feed fetch/sleep task so repeated `ActivityFeed`
+/// commands replace the previous background retry/refresh timer cleanly.
+static ACTIVITY_FEED_TASK: std::sync::LazyLock<std::sync::Mutex<Option<tokio::task::AbortHandle>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+fn replace_activity_feed_task(next: Option<tokio::task::AbortHandle>) {
+    let mut guard = ACTIVITY_FEED_TASK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(previous) = guard.take() {
+        previous.abort();
+    }
+    *guard = next;
+}
+
 /// Carries out a command about the account, or gives back any other.
 pub(super) fn command(
     command: Command,
@@ -117,7 +132,7 @@ pub(super) fn command(
                     role_icon: None,
                 })
                 .collect();
-            members.sort_by_key(|member| member.name.to_lowercase());
+            members.sort_by_cached_key(|member| member.name.to_lowercase());
             let _ = events.send(Event::RoleMembers {
                 name: server
                     .and_then(|server| server.role_names.get(&role))
@@ -153,6 +168,9 @@ pub(super) fn command(
                         return;
                     }
                 };
+                if searches.load(std::sync::atomic::Ordering::Relaxed) != search {
+                    return;
+                }
                 let snapshot = discord.snapshots().borrow().clone();
                 let server = snapshot.servers.iter().find(|server| server.id == guild);
                 let members = found
@@ -194,9 +212,11 @@ pub(super) fn command(
     if let Command::Discord(DiscordCommand::ActivityFeed) = command {
         match discord {
             Ok(discord) => {
-                tokio::spawn(activity_feed(discord.clone(), events.clone()));
+                let handle = tokio::spawn(activity_feed(discord.clone(), events.clone()));
+                replace_activity_feed_task(Some(handle.abort_handle()));
             }
             Err(_) => {
+                replace_activity_feed_task(None);
                 let _ = events.send(Event::ActivityFeed(Arc::default()));
             }
         }
@@ -630,17 +650,20 @@ pub(super) fn command(
                         let mut guard = found_attachments
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.pins.retain(|(r, _), _| r != &room);
-                        for message in &pins {
-                            let item = format!("d:{}", message.id);
-                            let atts = message
-                                .attachments
-                                .iter()
-                                .filter(|a| a.shown == Shown::Message)
-                                .cloned()
-                                .collect();
-                            guard.pins.insert((room.clone(), item), atts);
-                        }
+                        let entries: Vec<_> = pins
+                            .iter()
+                            .map(|message| {
+                                let item = format!("d:{}", message.id);
+                                let atts = message
+                                    .attachments
+                                    .iter()
+                                    .filter(|a| a.shown == Shown::Message)
+                                    .cloned()
+                                    .collect();
+                                (item, atts)
+                            })
+                            .collect();
+                        guard.replace_pins(room.clone(), entries);
                     }
                     // The list shows at once, its pictures as they come.
                     let mut found = found_in(&discord, &room, &pins);
@@ -648,11 +671,12 @@ pub(super) fn command(
                         room: room.clone(),
                         result: Ok(found.clone()),
                     });
-                    with_previews(&discord, &previews, &pins, &mut found).await;
-                    let _ = events.send(Event::Pins {
-                        room,
-                        result: Ok(found),
-                    });
+                    if with_previews(&discord, &previews, &pins, &mut found).await {
+                        let _ = events.send(Event::Pins {
+                            room,
+                            result: Ok(found),
+                        });
+                    }
                 });
             }
             (discord, _) => {
@@ -922,23 +946,23 @@ pub(super) fn command(
                 let (discord, events) = (discord.clone(), events.clone());
                 tokio::spawn(async move {
                     let result = async {
-                        let mut read = Vec::with_capacity(files.len());
+                        let mut uploads = Vec::with_capacity(files.len());
                         for file in files {
                             let name = file
                                 .path
                                 .file_name()
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or_default();
-                            let data = tokio::fs::read(&file.path)
+                            tokio::fs::File::open(&file.path)
                                 .await
                                 .map_err(|_| format!("Yapfast could not read {name}."))?;
-                            read.push((
+                            uploads.push((
                                 super::open_channel::upload_name(&name, file.spoiler),
-                                data,
+                                yapfast_discord::api::UploadSource::File(file.path),
                             ));
                         }
                         discord
-                            .post_in_forum(&guild, &forum, &title, &tags, &body, read)
+                            .post_in_forum_files(&guild, &forum, &title, &tags, &body, uploads)
                             .await
                             .map(|post| discord::room_id(&guild, &post))
                             .map_err(|error| {

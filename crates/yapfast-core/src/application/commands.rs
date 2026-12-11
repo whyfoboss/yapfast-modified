@@ -29,11 +29,23 @@ pub struct AppCommands {
 }
 
 impl AppCommands {
-    /// `room`'s index, once it came.
+    /// `room`'s index, once it came. Channels and threads in the same Discord
+    /// guild share one guild index; DMs match only by exact room.
     pub fn index(&self, room: &str) -> Option<&Arc<CommandIndex>> {
         self.kept
             .as_ref()
-            .filter(|(kept, _)| kept == room)
+            .filter(|(kept, _)| {
+                if kept == room {
+                    return true;
+                }
+                #[cfg(feature = "discord")]
+                if let (Some((kept_guild, _)), Some((room_guild, _))) =
+                    (discord::parse_room(kept), discord::parse_room(room))
+                {
+                    return kept_guild != discord::DM_GUILD && kept_guild == room_guild;
+                }
+                false
+            })
             .map(|(_, index)| index)
     }
 
@@ -280,14 +292,10 @@ impl Application {
     /// doesn't offer for that kind of target, or a message that isn't one
     /// of Discord's own (sending, or only this account's), runs nothing.
     fn run_menu_command(&mut self, command: &str, target: &str) -> Vec<Effect> {
-        let Some(room) = self.state.selected.clone() else {
+        let Some(room) = self.state.room_of(target).cloned() else {
             return vec![];
         };
-        let message = self
-            .state
-            .messages
-            .iter()
-            .find(|message| message.item == target);
+        let message = self.state.message(target);
         let (kind, target) = match message {
             Some(message) => {
                 const EPHEMERAL: u64 = 1 << 6;

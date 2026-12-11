@@ -95,6 +95,7 @@ use yapfast_ui::*;
 pub(super) enum WindowKind {
     Main,
     Popout,
+    #[cfg_attr(any(test, windows), allow(dead_code))]
     Overlay,
 }
 
@@ -228,7 +229,7 @@ pub fn run(
     background: bool,
     open_link: Option<String>,
 ) -> Result<Exit> {
-    let (plan, placement, system_title_bar, active_proxy, mut instance) = {
+    let (plan, placement, system_title_bar, active_proxy, mut instance, startup_layout) = {
         let mut layout = Layout::read(&root);
         let active_proxy = apply_startup_network(&layout);
         let _ = apply_network_prime(&layout);
@@ -265,13 +266,16 @@ pub fn run(
         };
         crate::icon::set_initial_source(app_source);
         crate::tray::set_icon_source(tray_source);
-        title_bar::choose(layout.system_title_bar);
+        let placement = layout.window;
+        let system_title_bar = layout.system_title_bar;
+        title_bar::choose(system_title_bar);
         (
             plan,
-            layout.window,
-            layout.system_title_bar,
+            placement,
+            system_title_bar,
             active_proxy,
             instance,
+            layout,
         )
     };
     decode_into_slint_buffers();
@@ -295,14 +299,27 @@ pub fn run(
         .with_winit_window_attributes_hook(|attributes| match NEXT_WINDOW_KIND.get() {
             WindowKind::Main => crate::instance::attributes(title_bar::attributes(
                 crate::icon::attributes(attributes),
-            )),
+            ))
+            .with_window_level(slint::winit_030::winit::window::WindowLevel::Normal),
             WindowKind::Popout => crate::icon::attributes(attributes)
                 .with_decorations(true)
                 .with_resizable(true),
-            WindowKind::Overlay => attributes
-                .with_transparent(true)
-                .with_decorations(false)
-                .with_resizable(false),
+            WindowKind::Overlay => {
+                let attrs = attributes
+                    .with_transparent(true)
+                    .with_decorations(false)
+                    .with_resizable(false)
+                    .with_active(false);
+                #[cfg(windows)]
+                {
+                    use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
+                    attrs.with_skip_taskbar(true)
+                }
+                #[cfg(not(windows))]
+                {
+                    attrs
+                }
+            }
         })
         .select()
         .context("could not select the Slint desktop backend")?;
@@ -352,7 +369,7 @@ pub fn run(
         }
     }
     prepare(&window);
-    let adapter = Adapter::new(Arc::new(runtime), root, &window)?;
+    let adapter = Adapter::new_with_layout(Arc::new(runtime), root, &window, startup_layout)?;
     {
         let mut guard = adapter.borrow_mut();
         guard.active_proxy = active_proxy;
@@ -429,6 +446,7 @@ pub fn run(
     }
     placement::flush(&adapter);
     // The icon goes before Yapfast does, not when Windows next looks at it.
+    adapter.overlay_track_timer.stop();
     adapter.overlay.hide();
     adapter.tray = None;
     adapter.stop_backend();
@@ -837,6 +855,7 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
         let Some(window) = weak.upgrade() else { return };
         #[cfg(windows)]
         crate::keybinds::register_focus_window(window.window());
+        fullscreen::ensure_main_window_not_topmost(&window);
         // A window that opens focused gets no event saying so, and animation
         // would wait for one; ask it instead.
         let focused = {
@@ -911,6 +930,7 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                         }
                         zoom::apply(window.window(), base.get(), level.get());
                         crate::icon::reapply_window_icon(&window);
+                        fullscreen::ensure_main_window_not_topmost(&window);
                     });
                 }
                 #[cfg(target_os = "linux")]
@@ -997,6 +1017,7 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                         visibility::set_occluded_hint(false);
                     }
                     if let Some(window) = weak.upgrade() {
+                        fullscreen::ensure_main_window_not_topmost(&window);
                         window.set_window_focused(*focused);
                         show_motion(&window);
                         if *focused {
@@ -1010,6 +1031,7 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                                     adapter.close_stream_preview(&window);
                                 }
                                 adapter.action(&window, Action::WindowFocused(*focused));
+                                adapter.sync_overlay(&window);
                             }
                             visibility::refresh_visibility_soon(&adapter, &window);
                         }
@@ -1051,6 +1073,7 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                                     window.set_window_maximized(window.window().is_maximized());
                                     placement::moved(&mut ad, &window);
                                 }
+                                ad.overlay.sync_monitor(Some(&window));
                             }
                             // A window held to one display's density, as by
                             // Windows' HIGHDPIAWARE compatibility setting, is
@@ -1077,10 +1100,16 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                     && std::env::var("SLINT_SCALE_FACTOR").is_err()
                 {
                     base.set(*scale_factor as f32);
-                    let (weak, base, level) = (weak.clone(), base.clone(), level.clone());
+                    let (weak, adapter, base, level) =
+                        (weak.clone(), adapter.clone(), base.clone(), level.clone());
                     slint::Timer::single_shot(Duration::ZERO, move || {
                         if let Some(window) = weak.upgrade() {
                             zoom::apply(window.window(), base.get(), level.get());
+                            if let Some(adapter) = adapter.upgrade()
+                                && let Ok(mut ad) = adapter.try_borrow_mut()
+                            {
+                                ad.overlay.sync_monitor(Some(&window));
+                            }
                         }
                     });
                 }
@@ -1232,7 +1261,8 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                         }
                         let scroll_speed = SCROLL_SPEED.get().clamp(50, 300);
                         let mut scaled_wheel = false;
-                        if scroll_speed != 100
+                        if matches!(outcome, zoom::Outcome::Pass)
+                            && scroll_speed != 100
                             && let Some(position) = cursor
                         {
                             let factor = scroll_speed as f32 / 100.0;
@@ -1416,7 +1446,7 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                     if let Some(adapter) = adapter.upgrade() {
                         let mut adapter = adapter.borrow_mut();
                         adapter.layout.zoom = Some(next);
-                        adapter.layout.write(&adapter.root);
+                        adapter.write_layout_soon();
                     }
                 }
                 EventResult::PreventDefault
@@ -2200,12 +2230,28 @@ struct Layout {
     /// Borderless in-game voice overlay (explicitly disabled by default).
     #[serde(default)]
     voice_overlay_enabled: bool,
-    /// Overlay corner: 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right.
-    #[serde(default)]
+    /// Legacy 4-corner index kept for one-way migration when `voice_overlay_x`/`y` are unset.
+    #[serde(default, skip_serializing)]
     voice_overlay_corner: u8,
     /// Show only actively speaking participants in the voice overlay.
     #[serde(default)]
     voice_overlay_speaking_only: bool,
+    /// Voice overlay opacity percentage (`25..=100`, default `72`).
+    #[serde(default)]
+    voice_overlay_opacity: Option<u8>,
+    /// Voice overlay scale percentage (`70..=150`, default `100`).
+    #[serde(default)]
+    voice_overlay_scale: Option<u16>,
+    /// Normalized horizontal overlay position (`0.0..=1.0`) relative to the target work area.
+    #[serde(default)]
+    voice_overlay_x: Option<f32>,
+    /// Normalized vertical overlay position (`0.0..=1.0`) relative to the target work area.
+    #[serde(default)]
+    voice_overlay_y: Option<f32>,
+    /// Last Adjust Position monitor bounds `[left, top, right, bottom]` used as fallback
+    /// monitor when reopening Adjust Position without a running game.
+    #[serde(default)]
+    voice_overlay_monitor_rect: Option<[i32; 4]>,
     /// Manual Streamer Mode toggle.
     #[serde(default)]
     streamer_mode: bool,
@@ -2246,6 +2292,15 @@ struct Layout {
     /// Experimental Fake Deafen plugin toggle for Discord voice controls.
     #[serde(default)]
     fake_deafen_plugin: Option<bool>,
+    /// Built-in Stream Clips (30s Instant Replay) plugin toggle (off by default -> 0 extra RAM).
+    #[serde(default)]
+    instant_replay_plugin: bool,
+    /// Built-in Message Translator plugin toggle (off by default).
+    #[serde(default)]
+    translator_plugin: bool,
+    /// Built-in Chat Export (HTML / Markdown) plugin toggle (off by default).
+    #[serde(default)]
+    chat_export_plugin: bool,
     /// Automatic check for GitHub release updates on startup (`whyfoboss/yapfast-modified`).
     #[serde(default)]
     auto_update: bool,
@@ -2255,6 +2310,15 @@ struct Layout {
     /// Saved interface language (`"en"` or `"ru"`).
     #[serde(default)]
     language: Option<String>,
+    /// Preferred message translation target language (`"auto"`, `"en"`, `"ru"`, ...).
+    #[serde(default)]
+    translate_target_lang: Option<String>,
+    /// Channels and DMs with auto-translation enabled.
+    #[serde(default)]
+    auto_translate_rooms: std::collections::BTreeSet<String>,
+    /// Auto-compress oversized image/video uploads: Ask (default), Auto, or Off.
+    #[serde(default)]
+    upload_compression: yapfast_core::compress::CompressionMode,
     /// Old typing setting; kept for migration when reading old layouts, not serialized.
     #[serde(default, skip_serializing)]
     share_typing: Option<bool>,
@@ -2691,6 +2755,9 @@ fn show_motion(window: &YapfastWindow) {
     window
         .global::<Motion>()
         .set_surface_paused(paused || minimized);
+    window
+        .global::<Motion>()
+        .set_window_focused(FOCUSED.get() && !paused && !minimized);
     window.global::<Motion>().set_playing(playing);
     window
         .global::<Motion>()
@@ -2818,7 +2885,19 @@ impl Layout {
         if window.get_language() != index {
             window.set_language(index);
         }
+        self.apply_translate_languages(window, ru);
         lang
+    }
+
+    fn apply_translate_languages(&self, window: &YapfastWindow, ru: bool) {
+        let labels: Vec<SharedString> = yapfast_core::translate::TARGET_LANGUAGES
+            .iter()
+            .map(|lang| SharedString::from(if ru { lang.ru } else { lang.en }))
+            .collect();
+        window.set_translate_languages(ModelRc::new(VecModel::from(labels)));
+        let code = self.translate_target_lang.as_deref().unwrap_or("auto");
+        let idx = yapfast_core::translate::target_language_index(code);
+        window.set_translate_language_index(idx as i32);
     }
 
     /// The voice gate's sensitivity, in whole dBFS from -80 to 0.
@@ -2826,6 +2905,46 @@ impl Layout {
         self.input_sensitivity
             .unwrap_or(yapfast_core::noise::DEFAULT_SENSITIVITY as i32)
             .clamp(-80, 0)
+    }
+
+    fn voice_overlay_opacity_pct(&self) -> u8 {
+        self.voice_overlay_opacity
+            .unwrap_or(overlay::DEFAULT_OVERLAY_OPACITY)
+            .clamp(overlay::MIN_OVERLAY_OPACITY, overlay::MAX_OVERLAY_OPACITY)
+    }
+
+    fn voice_overlay_scale_pct(&self) -> u16 {
+        self.voice_overlay_scale
+            .unwrap_or(overlay::DEFAULT_OVERLAY_SCALE)
+            .clamp(overlay::MIN_OVERLAY_SCALE, overlay::MAX_OVERLAY_SCALE)
+    }
+
+    fn voice_overlay_pos(&self) -> (f32, f32) {
+        let (fallback_x, fallback_y) = overlay::normalized_from_corner(self.voice_overlay_corner);
+        let x = self
+            .voice_overlay_x
+            .filter(|v| v.is_finite())
+            .map_or(fallback_x, |v| v.clamp(0.0, 1.0));
+        let y = self
+            .voice_overlay_y
+            .filter(|v| v.is_finite())
+            .map_or(fallback_y, |v| v.clamp(0.0, 1.0));
+        (x, y)
+    }
+
+    fn overlay_config(&self, edit_mode: bool) -> overlay::OverlayConfig {
+        let (pos_x, pos_y) = self.voice_overlay_pos();
+        overlay::OverlayConfig {
+            enabled: self.voice_overlay_enabled,
+            speaking_only: self.voice_overlay_speaking_only,
+            opacity: self.voice_overlay_opacity_pct(),
+            scale: self.voice_overlay_scale_pct(),
+            pos_x,
+            pos_y,
+            monitor_rect: self.voice_overlay_monitor_rect,
+            edit_mode: self.voice_overlay_enabled && edit_mode,
+        }
+        .sanitized()
     }
 
     /// The keybinds to watch: the Voice page's push-to-talk keys and the
@@ -3257,6 +3376,20 @@ impl Layout {
     }
 
     fn apply_icons(&self, root: &std::path::Path, window: &YapfastWindow, write_disk: bool) {
+        self.apply_icons_inner(root, window, write_disk, true);
+    }
+
+    fn apply_icons_startup(&self, root: &std::path::Path, window: &YapfastWindow) {
+        self.apply_icons_inner(root, window, true, false);
+    }
+
+    fn apply_icons_inner(
+        &self,
+        root: &std::path::Path,
+        window: &YapfastWindow,
+        write_disk: bool,
+        reapply_window: bool,
+    ) {
         let ui_theme = theme::chosen_ui_theme(self.ui_theme.as_deref());
         let default_theme = window
             .global::<ClientStyle>()
@@ -3271,7 +3404,11 @@ impl Layout {
         } else {
             self.resolve_icon_source(root, &self.tray_icon, chosen, Some(ui_theme.id))
         };
-        crate::icon::apply_icon_source(window, app_source.clone(), write_disk);
+        if reapply_window {
+            crate::icon::apply_icon_source(window, app_source.clone(), write_disk);
+        } else {
+            crate::icon::apply_icon_source_without_reapply(window, app_source.clone(), write_disk);
+        }
         crate::tray::set_icon_source(tray_source.clone());
         self.sync_icon_ui(window, &app_source, &tray_source);
     }
@@ -3365,6 +3502,7 @@ impl Layout {
         window.set_dm_search_switcher(self.dm_search_switcher.unwrap_or(false));
         window.set_show_nameplates(self.nameplates.unwrap_or(true));
         window.set_collapse_long(self.collapse_long);
+        window.set_upload_compression(self.upload_compression.to_index());
         window.set_animate(choice(&ANIMATES, self.animate));
         ANIMATE.set(self.animate);
         self.show_cosmetics(window);
@@ -3400,8 +3538,10 @@ impl Layout {
         window.set_voice_attenuation(attenuation as i32);
         yapfast_core::push_to_talk::set_attenuation(attenuation);
         window.set_voice_overlay_enabled(self.voice_overlay_enabled);
-        window.set_voice_overlay_corner(self.voice_overlay_corner.min(3) as i32);
         window.set_voice_overlay_speaking_only(self.voice_overlay_speaking_only);
+        window.set_voice_overlay_opacity(i32::from(self.voice_overlay_opacity_pct()));
+        window.set_voice_overlay_scale(i32::from(self.voice_overlay_scale_pct()));
+        window.set_voice_overlay_positioning(false);
         window.set_streamer_mode(self.streamer_mode);
         window.set_streamer_mode_auto_obs(self.streamer_mode_auto_obs);
         window
@@ -3427,6 +3567,9 @@ impl Layout {
         yapfast_core::volume::set_extended(self.extended_volume_plugin);
         window.set_extended_volume_plugin(self.extended_volume_plugin);
         window.set_fake_deafen_plugin(self.fake_deafen_plugin.unwrap_or(false));
+        window.set_instant_replay_plugin(self.instant_replay_plugin);
+        window.set_translator_plugin(self.translator_plugin);
+        window.set_chat_export_plugin(self.chat_export_plugin);
         window.set_auto_update(self.auto_update);
         window.set_read_all_notifications_button(self.read_all_notifications_button);
         window.set_notifications(self.notifications.unwrap_or(true));
@@ -3445,6 +3588,7 @@ impl Layout {
             yapfast_core::stream_worker::set_hardware_encoding(self.gpu_encoding.unwrap_or(true));
             yapfast_core::stream_worker::set_enhanced_live_preview(self.enhanced_live_preview);
             yapfast_core::stream_worker::set_hide_stream_preview(self.hide_stream_preview);
+            yapfast_core::stream_worker::set_instant_replay(self.instant_replay_plugin);
         }
         if autostart::mode() == autostart::Mode::Off {
             window.set_start_minimized(self.start_minimized);
@@ -3643,6 +3787,8 @@ struct Models {
     /// `participants`.
     share_viewers: Rc<VecModel<PersonRow>>,
     watch_viewers: Rc<VecModel<PersonRow>>,
+    /// Per-stream viewers in `voice.watching` order, indexed by `PersonRow.watched-index`.
+    watch_stream_viewers: Rc<VecModel<StreamViewersRow>>,
     /// Each participant's newest camera picture, in the same order.
     participant_frames: Rc<VecModel<slint::Image>>,
     /// Each participant's newest stream picture, in the same order.
@@ -3729,6 +3875,7 @@ impl Models {
         window.set_emoji_rail_sections(ModelRc::from(self.emoji_rail.clone()));
         window.set_share_viewers(ModelRc::from(self.share_viewers.clone()));
         window.set_watch_viewers(ModelRc::from(self.watch_viewers.clone()));
+        window.set_watch_stream_viewers(ModelRc::from(self.watch_stream_viewers.clone()));
         window.set_participant_frames(ModelRc::from(self.participant_frames.clone()));
         window.set_stream_frames(ModelRc::from(self.stream_frames.clone()));
         window.set_stream_tiles(ModelRc::from(self.stream_tiles.clone()));
@@ -3868,6 +4015,8 @@ struct Icons {
     deafen: LazyIcon,
     move_to: LazyIcon,
     disconnect: LazyIcon,
+    translate: LazyIcon,
+    export: LazyIcon,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3996,6 +4145,8 @@ struct Adapter {
     /// The thread's rows are built again at its next showing, as the
     /// timeline's were.
     aside_restyle: bool,
+    translations_version: u64,
+    aside_translations_version: u64,
     /// What the sidebar showed last, so it's built again only once that changes.
     sidebar: Option<SidebarShown>,
     /// What the member roster showed last, so 500+ member rows are skipped on unrelated refreshes.
@@ -4005,6 +4156,8 @@ struct Adapter {
     saved_accounts_sig: u64,
     /// `AppState::picture_changes` last synced to `AVATAR_SOURCES` and `PictureStore.revision`.
     avatar_sources_version: u64,
+    /// `AppState::picture_changes` last synced to `AVATAR_SOURCES` while hidden for the overlay.
+    overlay_avatar_sources_version: u64,
     /// The account's own profile its card showed last, so the card is built
     /// again only once that or one of its pictures changes.
     account_profile_shown: Option<AccountCardShown>,
@@ -4143,8 +4296,10 @@ struct Adapter {
     /// The size the viewer opened an image at, by item and attachment, kept
     /// so the full image replaces the preview without the image moving.
     viewer_size: Option<(String, usize, u32, u32)>,
-    /// One open or save dialog at a time; dropping it cancels the dialog's task.
+    /// One open or save dialog at a time; tracks active dialog state so overlapping
+    /// triggers do not silently abort an open Save dialog.
     dialog: Option<slint::JoinHandle<()>>,
+    dialog_open: Rc<Cell<bool>>,
     /// Reads the microphone while the input menu shows its level.
     meter: Option<InputMeter>,
     /// Films with the chosen camera while voice settings try it.
@@ -4189,8 +4344,25 @@ struct Adapter {
     thumbnails: HashMap<PathBuf, Option<pictures::Thumbnail>>,
     /// Where pasted pictures are saved until they're sent; removed as Yapfast closes.
     pasted: Option<tempfile::TempDir>,
+    /// Number of clipboard paste jobs currently staging files into `pasted`.
+    paste_in_flight: usize,
     /// Files are dragged over the window.
     drag_over: bool,
+    /// Latest consumed Instant Replay clip notice id from `voice::State`.
+    clip_notice_id: u64,
+    /// Transient local notice (e.g. saved clip or auto-compression summary).
+    local_notice: Option<String>,
+    local_notice_timer: slint::Timer,
+    /// Temporary folder holding locally compressed attachments until exit.
+    compressed_dir: Option<tempfile::TempDir>,
+    /// Oversized media waiting for user confirmation in `Ask` compression mode.
+    pending_compression: Option<PendingCompression>,
+    /// Active background compression job cancellation & progress handle.
+    compression_control: Option<Arc<yapfast_core::compress::CompressControl>>,
+    /// `(aside, room_id)` for the currently running background compression job.
+    compression_target: Option<(bool, String)>,
+    compression_run: u64,
+    compression_timer: slint::Timer,
     /// Ringing for a DM call that rings this account.
     #[cfg(feature = "discord")]
     ringer: Option<yapfast_core::ring::Ringer>,
@@ -4224,10 +4396,28 @@ struct Adapter {
     theme_trial: Option<appearance::ThemeTrial>,
     marketplace_query: String,
     /// Populated lazily only when Appearance opens so startup cost stays near zero.
+    appearance_synced: bool,
     fonts_loaded: bool,
     available_fonts: Vec<String>,
+    /// Structural signature for `models.participants` so VAD speaking ticks update
+    /// only changed speaking/status fields without rebuilding every row.
+    participants_structural_sig: u64,
+    /// Cached video/stream stage signature so speaking ticks do not wake stream ticks.
+    stage_video_sig: u64,
+    /// Cached device-list signatures for microphones, speakers, and cameras.
+    voice_devices_sig: [u64; 3],
     popout: popout::PopoutManager,
     overlay: overlay::OverlayManager,
+    overlay_positioning: bool,
+    overlay_game_pids: Vec<u32>,
+    overlay_track_timer: slint::Timer,
+    #[cfg(feature = "discord")]
+    overlay_games_task: Option<slint::JoinHandle<()>>,
+    #[cfg(feature = "discord")]
+    overlay_monitor_wanted: Option<tokio::sync::watch::Sender<bool>>,
+    /// Pending attachment saves `(original_name, chosen_name, item, index)` so
+    /// `Event::Saved` errors surface locally on the matching `FileCard`.
+    pending_saves: std::collections::VecDeque<(String, String, String, i32)>,
     #[cfg(feature = "discord")]
     voice_recorder: Option<yapfast_core::voice_recorder::VoiceRecorder>,
     voice_record_timer: slint::Timer,
@@ -4276,10 +4466,21 @@ impl Adapter {
         self.action(window, action);
     }
 
+    #[cfg(test)]
     fn new(
         runtime: Arc<BackgroundRuntime>,
         root: PathBuf,
         window: &YapfastWindow,
+    ) -> Result<Rc<RefCell<Self>>> {
+        let layout = Layout::read(&root);
+        Self::new_with_layout(runtime, root, window, layout)
+    }
+
+    fn new_with_layout(
+        runtime: Arc<BackgroundRuntime>,
+        root: PathBuf,
+        window: &YapfastWindow,
+        mut layout: Layout,
     ) -> Result<Rc<RefCell<Self>>> {
         #[cfg(test)]
         yapfast_core::silence_audio();
@@ -4359,10 +4560,11 @@ impl Adapter {
             deafen: LazyIcon::new(include_bytes!("../ui/icons/headphone-off.svg")),
             move_to: LazyIcon::new(include_bytes!("../ui/icons/forward.svg")),
             disconnect: LazyIcon::new(include_bytes!("../ui/icons/phone-off.svg")),
+            translate: LazyIcon::new(include_bytes!("../ui/icons/languages.svg")),
+            export: LazyIcon::new(include_bytes!("../ui/icons/download.svg")),
         };
         let models = Models::default();
         models.attach(window);
-        let mut layout = Layout::read(&root);
         Self::restore_theme_font(&mut layout, &root);
         if let Some(font_file) = layout.ui_font_file.as_deref()
             && let Some(family) = font::load_saved_custom_font(&root, font_file)
@@ -4392,7 +4594,7 @@ impl Adapter {
                 .read()
                 .unwrap_or_else(|error| error.into_inner());
             layout.apply(window);
-            layout.apply_icons(&root, window, true);
+            layout.apply_icons_startup(&root, window);
         }
         window.set_custom_sounds(custom_sounds.rows(&root));
         let mut app = Application::default();
@@ -4442,6 +4644,17 @@ impl Adapter {
         app.dispatch(Action::SetPinned(layout.pinned.clone()));
         app.dispatch(Action::SetFakeDeafenPlugin(
             layout.fake_deafen_plugin.unwrap_or(false),
+        ));
+        app.dispatch(Action::SetTranslatorPlugin(layout.translator_plugin));
+        app.dispatch(Action::SetChatExportPlugin(layout.chat_export_plugin));
+        app.dispatch(Action::SetTranslateTargetLang(
+            layout
+                .translate_target_lang
+                .clone()
+                .unwrap_or_else(|| "auto".into()),
+        ));
+        app.dispatch(Action::SetAutoTranslateRooms(
+            layout.auto_translate_rooms.iter().cloned().collect(),
         ));
         let notifier = crate::notify::Notifier::start(open_from_notification, &root);
         let mut activity_manager = yapfast_core::activity::ActivityManager::new();
@@ -4553,6 +4766,7 @@ impl Adapter {
                 #[cfg(feature = "discord")]
                 saved_accounts_sig: u64::MAX,
                 avatar_sources_version: u64::MAX,
+                overlay_avatar_sources_version: u64::MAX,
                 placement_due: slint::Timer::default(),
                 video_quiet_since: Cell::new(None),
                 high_res_timer: None,
@@ -4576,6 +4790,8 @@ impl Adapter {
                 aside_fit: 0,
                 aside_rows: Vec::new(),
                 aside_restyle: false,
+                translations_version: 0,
+                aside_translations_version: 0,
                 mention_at: None,
                 mentions_marked: [None, None],
                 mention_dismissed: None,
@@ -4587,6 +4803,7 @@ impl Adapter {
                 viewer_image: None,
                 viewer_size: None,
                 dialog: None,
+                dialog_open: Rc::new(Cell::new(false)),
                 meter: None,
                 camera_test: None,
                 preview_camera: None,
@@ -4609,7 +4826,17 @@ impl Adapter {
                 keybind_window: Arc::new(std::sync::Mutex::new(window.as_weak())),
                 thumbnails: HashMap::new(),
                 pasted: None,
+                paste_in_flight: 0,
                 drag_over: false,
+                clip_notice_id: 0,
+                local_notice: None,
+                local_notice_timer: slint::Timer::default(),
+                compressed_dir: None,
+                pending_compression: None,
+                compression_control: None,
+                compression_target: None,
+                compression_run: 0,
+                compression_timer: slint::Timer::default(),
                 #[cfg(feature = "discord")]
                 ringer: None,
                 tray: None,
@@ -4630,10 +4857,22 @@ impl Adapter {
                 sound_preview: None,
                 theme_trial: None,
                 marketplace_query: String::new(),
+                appearance_synced: false,
                 fonts_loaded: false,
                 available_fonts: Vec::new(),
+                participants_structural_sig: 0,
+                stage_video_sig: 0,
+                voice_devices_sig: [0; 3],
                 popout: popout::PopoutManager::default(),
                 overlay: overlay::OverlayManager::default(),
+                overlay_positioning: false,
+                overlay_game_pids: Vec::new(),
+                overlay_track_timer: slint::Timer::default(),
+                #[cfg(feature = "discord")]
+                overlay_games_task: None,
+                #[cfg(feature = "discord")]
+                overlay_monitor_wanted: None,
+                pending_saves: std::collections::VecDeque::new(),
                 #[cfg(feature = "discord")]
                 voice_recorder: None,
                 voice_record_timer: slint::Timer::default(),
@@ -4643,12 +4882,17 @@ impl Adapter {
                 invite_cards_sig: 0,
             })
         }))
-        .inspect(|adapter| {
-            let borrowed = adapter.borrow();
-            borrowed.sync_font_ui_state(window);
-            borrowed.refresh_marketplace_model(window);
-            borrowed.sync_editor_base_options(window);
-        })
+    }
+
+    /// Populates Appearance/Marketplace/Font settings models lazily on first open.
+    pub(super) fn ensure_appearance_synced(&mut self, window: &YapfastWindow) {
+        if self.appearance_synced {
+            return;
+        }
+        self.appearance_synced = true;
+        self.sync_font_ui_state(window);
+        self.refresh_marketplace_model(window);
+        self.sync_editor_base_options(window);
     }
 
     pub(super) fn streamer_mode_active(&self) -> bool {
@@ -4705,6 +4949,157 @@ impl Adapter {
                 }
             })
             .ok();
+
+            let (want_tx, want_rx) = tokio::sync::watch::channel(
+                self.layout.voice_overlay_enabled && self.app.state.voice.active(),
+            );
+            self.overlay_monitor_wanted = Some(want_tx);
+            {
+                let _enter = self.runtime.handle().enter();
+                yapfast_core::yapfast_discord::game_detection::start_overlay_monitor(want_rx);
+            }
+            let adapter = self.weak.clone();
+            let mut games_rx =
+                yapfast_core::yapfast_discord::game_detection::subscribe_overlay_games();
+            self.overlay_game_pids = games_rx.borrow().iter().map(|g| g.pid).collect();
+            self.overlay_games_task = slint::spawn_local(async move {
+                while games_rx.changed().await.is_ok() {
+                    let pids: Vec<u32> =
+                        games_rx.borrow_and_update().iter().map(|g| g.pid).collect();
+                    apply_overlay_game_pids(adapter.clone(), pids);
+                }
+            })
+            .ok();
+        }
+    }
+
+    fn overlay_live_color(&self, window: Option<&YapfastWindow>) -> slint::Color {
+        if let Some(window) = window {
+            return theme::Theme::shown(window).live;
+        }
+        let ui_theme = theme::chosen_ui_theme(self.layout.ui_theme.as_deref());
+        let default_theme =
+            (!ui_theme.default_palette.is_empty()).then_some(ui_theme.default_palette);
+        let (_, chosen) = theme::chosen(
+            self.layout.theme.as_deref().or(default_theme),
+            &self.layout.custom_themes,
+        );
+        chosen.live
+    }
+
+    pub(super) fn sync_overlay(&mut self, window: &YapfastWindow) {
+        self.sync_overlay_opt(Some(window));
+    }
+
+    fn sync_overlay_headless(&mut self) {
+        let overlay_active = (self.layout.voice_overlay_enabled
+            && self.app.state.voice.active()
+            && !self.overlay_game_pids.is_empty())
+            || self.overlay_positioning;
+        let changes = self.app.state.picture_changes;
+        if overlay_active
+            && self.avatar_sources_version != changes
+            && self.overlay_avatar_sources_version != changes
+        {
+            pictures::refresh_avatar_sources(&self.app.state);
+            self.overlay_avatar_sources_version = changes;
+        }
+        self.sync_overlay_opt(None);
+    }
+
+    fn sync_overlay_opt(&mut self, window: Option<&YapfastWindow>) {
+        if !self.layout.voice_overlay_enabled && self.overlay_positioning {
+            self.overlay_positioning = false;
+            if let Some(win) = window {
+                win.set_voice_overlay_positioning(false);
+            }
+        }
+        #[cfg(all(feature = "discord", not(test)))]
+        {
+            let active = yapfast_core::yapfast_discord::game_detection::active_overlay_games();
+            if self.overlay_game_pids.len() != active.len()
+                || self
+                    .overlay_game_pids
+                    .iter()
+                    .zip(active.iter())
+                    .any(|(pid, game)| *pid != game.pid)
+            {
+                self.overlay_game_pids.clear();
+                self.overlay_game_pids.extend(active.iter().map(|g| g.pid));
+            }
+        }
+        #[cfg(feature = "discord")]
+        if let Some(wanted) = &self.overlay_monitor_wanted {
+            let need_monitor = self.layout.voice_overlay_enabled && self.app.state.voice.active();
+            let activated = wanted.send_if_modified(|prev| {
+                if *prev == need_monitor {
+                    false
+                } else {
+                    *prev = need_monitor;
+                    true
+                }
+            }) && need_monitor;
+            if activated {
+                yapfast_core::yapfast_discord::game_detection::trigger_scan();
+            }
+        }
+        let config = self.layout.overlay_config(self.overlay_positioning);
+        let live_color = self.overlay_live_color(window);
+        if !self.overlay.has_foreground_callback() {
+            let weak_ad = self.weak.clone();
+            self.overlay.set_on_foreground_changed(Rc::new(move || {
+                let Some(ad_rc) = weak_ad.upgrade() else {
+                    return;
+                };
+                if let Ok(mut ad) = ad_rc.try_borrow_mut() {
+                    let win = ad.window.upgrade();
+                    ad.sync_overlay_opt(win.as_ref());
+                } else {
+                    let weak_ad = weak_ad.clone();
+                    slint::Timer::single_shot(Duration::ZERO, move || {
+                        if let Some(ad_rc) = weak_ad.upgrade()
+                            && let Ok(mut ad) = ad_rc.try_borrow_mut()
+                        {
+                            let win = ad.window.upgrade();
+                            ad.sync_overlay_opt(win.as_ref());
+                        }
+                    });
+                }
+            }));
+        }
+        let weak_ad = self.weak.clone();
+        let on_position_saved: overlay::PositionSavedCb = Rc::new(move |nx, ny, monitor_rect| {
+            save_overlay_position(weak_ad.clone(), nx, ny, monitor_rect);
+        });
+        self.overlay.sync(
+            window,
+            live_color,
+            &self.app.state.voice,
+            config,
+            &self.overlay_game_pids,
+            &on_position_saved,
+        );
+        if self.overlay.needs_game_tracking() {
+            if !self.overlay_track_timer.running() {
+                let weak_ad = self.weak.clone();
+                self.overlay_track_timer.start(
+                    slint::TimerMode::Repeated,
+                    Duration::from_millis(1500),
+                    move || {
+                        if let Some(ad_rc) = weak_ad.upgrade()
+                            && let Ok(mut ad) = ad_rc.try_borrow_mut()
+                        {
+                            let win = ad.window.upgrade();
+                            ad.overlay.sync_monitor(win.as_ref());
+                            if !ad.overlay.needs_game_tracking() {
+                                ad.overlay_track_timer.stop();
+                            }
+                        }
+                    },
+                );
+            }
+        } else if self.overlay_track_timer.running() {
+            self.overlay_track_timer.stop();
         }
     }
 
@@ -4834,6 +5229,7 @@ impl Adapter {
     /// pictures on the clipboard wait to go with the message, and anything
     /// else is pasted as text.
     fn paste(&mut self, aside: bool) {
+        let mut created = false;
         if self.pasted.is_none() {
             self.pasted = tempfile::Builder::new()
                 .prefix("yapfast-pasted-")
@@ -4842,8 +5238,15 @@ impl Adapter {
                     |error| tracing::warn!(%error, "could not make a folder for pasted pictures"),
                 )
                 .ok();
+            created = self.pasted.is_some();
         }
         let folder = self.pasted.as_ref().map(|dir| dir.path().to_owned());
+        if created && let Some(current) = folder.clone() {
+            self.runtime.spawn_blocking(move || {
+                cleanup_orphaned_pasted_dirs(&current);
+            });
+        }
+        self.paste_in_flight = self.paste_in_flight.saturating_add(1);
         let reading = self
             .runtime
             .spawn_blocking(move || match crate::paste::read() {
@@ -4856,7 +5259,10 @@ impl Adapter {
                         .ok()?
                         .keep();
                     let path = folder.join(format!("image.{extension}"));
-                    std::fs::write(&path, bytes).ok()?;
+                    if std::fs::write(&path, bytes).is_err() {
+                        let _ = std::fs::remove_dir_all(&folder);
+                        return None;
+                    }
                     Some(vec![path])
                 }
                 crate::paste::Clipboard::Other => None,
@@ -4867,21 +5273,69 @@ impl Adapter {
             let Some(adapter) = weak.upgrade() else {
                 return;
             };
+            {
+                let mut adapter = adapter.borrow_mut();
+                adapter.paste_in_flight = adapter.paste_in_flight.saturating_sub(1);
+            }
             let window = adapter.borrow().window.upgrade();
             let Some(window) = window else {
                 return;
             };
             match files {
-                Some(files) if aside => adapter
+                Some(files) => adapter
                     .borrow_mut()
-                    .action(&window, Action::StageAside(files)),
-                Some(files) => adapter.borrow_mut().action(&window, Action::Stage(files)),
+                    .stage_or_compress(&window, files, aside),
                 None if aside => window.set_aside_paste_tick(window.get_aside_paste_tick() + 1),
                 None => window.invoke_paste_composer_text(),
             }
         });
         if let Err(error) = task {
+            self.paste_in_flight = self.paste_in_flight.saturating_sub(1);
             tracing::error!(%error, "could not read the clipboard");
+        }
+    }
+
+    /// Removes per-paste subdirectories inside `self.pasted` that are no longer
+    /// referenced by any staged composer attachment, forum post, or command/modal file.
+    fn prune_pasted_files(&self) {
+        if self.paste_in_flight > 0
+            || self.app.state.sending.is_some()
+            || self
+                .app
+                .state
+                .new_post
+                .as_ref()
+                .is_some_and(|post| post.posting)
+        {
+            return;
+        }
+        let Some(root) = self.pasted.as_ref().map(|dir| dir.path()) else {
+            return;
+        };
+        let mut active: std::collections::HashSet<&std::path::Path> =
+            self.app.state.all_staged_paths().collect();
+        if let Some(modal) = self.app.state.interaction_modal.as_ref() {
+            for field in &modal.fields {
+                for file in &field.files {
+                    active.insert(file.as_path());
+                }
+            }
+        }
+        if let Some(command) = self.app.state.command_draft() {
+            for option in &command.options {
+                if let Some(path) = option.file.as_deref() {
+                    active.insert(path);
+                }
+            }
+        }
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !active.iter().any(|path| path.starts_with(&dir)) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 
@@ -4919,10 +5373,20 @@ impl Adapter {
                 self.drag_over = false;
                 window.set_dragging(false);
                 let aside = window.get_drop_aside();
-                let (can_attach, refusal) = if aside {
-                    (state.aside_can_attach(), state.aside_drop_refusal(&paths))
+                let (can_attach, refusal, limit, staged_count) = if aside {
+                    (
+                        state.aside_can_attach(),
+                        state.aside_drop_refusal(&paths),
+                        state.aside_room().map_or(0, |r| r.upload_limit),
+                        state.aside_staged().len(),
+                    )
                 } else {
-                    (state.can_attach(), state.drop_refusal(&paths))
+                    (
+                        state.can_attach(),
+                        state.drop_refusal(&paths),
+                        state.selected_room().map_or(0, |r| r.upload_limit),
+                        state.staged().len(),
+                    )
                 };
                 let stage = if aside {
                     Action::StageAside
@@ -4933,8 +5397,34 @@ impl Adapter {
                 if !can_attach {
                     self.action(window, stage(paths));
                 } else if let Some(refusal) = refusal {
-                    window.set_drop_refusal(refusal.title().into());
-                    window.set_drop_refusal_help(refusal.help().into());
+                    let can_auto_compress = limit > 0
+                        && self.layout.upload_compression
+                            != yapfast_core::compress::CompressionMode::Off
+                        && staged_count + paths.len() <= yapfast_core::chat::MAX_FILES
+                        && paths
+                            .iter()
+                            .any(|p| yapfast_core::compress::needs_compression(p, limit).is_some())
+                        && {
+                            let rest: Vec<PathBuf> = paths
+                                .iter()
+                                .filter(|p| {
+                                    yapfast_core::compress::needs_compression(p, limit).is_none()
+                                })
+                                .cloned()
+                                .collect();
+                            yapfast_core::chat::Refusal::of(&rest, staged_count, limit).is_none()
+                        };
+                    if can_auto_compress {
+                        self.stage_or_compress(window, paths, aside);
+                        if aside {
+                            window.invoke_focus_aside_composer();
+                        } else {
+                            window.invoke_focus_composer();
+                        }
+                    } else {
+                        window.set_drop_refusal(refusal.title().into());
+                        window.set_drop_refusal_help(refusal.help().into());
+                    }
                 } else {
                     self.action(window, stage(paths));
                     if aside {
@@ -4944,6 +5434,413 @@ impl Adapter {
                     }
                 }
             }
+        }
+    }
+
+    pub(super) fn show_local_notice(&mut self, window: &YapfastWindow, text: String, seconds: u64) {
+        self.local_notice = Some(text);
+        self.sync_notice(window);
+        self.local_notice_timer.stop();
+        let weak = self.weak.clone();
+        self.local_notice_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_secs(seconds.max(2)),
+            move || {
+                if let Some(adapter) = weak.upgrade()
+                    && let Ok(mut ad) = adapter.try_borrow_mut()
+                    && let Some(window) = ad.window.upgrade()
+                {
+                    ad.clear_local_notice(&window);
+                }
+            },
+        );
+    }
+
+    pub(super) fn clear_local_notice(&mut self, window: &YapfastWindow) {
+        self.local_notice = None;
+        self.local_notice_timer.stop();
+        self.sync_notice(window);
+    }
+
+    fn sync_notice(&self, window: &YapfastWindow) {
+        let notice = self
+            .app
+            .state
+            .notice
+            .as_deref()
+            .or(self.local_notice.as_deref())
+            .unwrap_or_default();
+        window.set_notice(notice.into());
+    }
+
+    fn current_compression_room_id(&self, aside: bool) -> Option<&str> {
+        if aside {
+            self.app.state.aside_room().map(|r| r.id.as_str())
+        } else {
+            self.app.state.selected_room().map(|r| r.id.as_str())
+        }
+    }
+
+    /// Dismisses an open prompt or cancels an active compression job if its
+    /// originating channel/thread was switched away from or closed.
+    pub(super) fn reconcile_compression_target(&mut self, window: &YapfastWindow) {
+        if let Some(pending) = self.pending_compression.as_ref()
+            && self.current_compression_room_id(pending.aside) != Some(pending.room_id.as_str())
+        {
+            self.dismiss_compression_prompt(window);
+        }
+        if let Some((aside, room_id)) = self.compression_target.as_ref()
+            && self.current_compression_room_id(*aside) != Some(room_id.as_str())
+        {
+            self.stop_active_compression(window, false);
+        }
+    }
+
+    /// Stages attachments directly when within the server upload limit; only
+    /// engages auto-compression UI when a compressible image/video exceeds it.
+    pub(super) fn stage_or_compress(
+        &mut self,
+        window: &YapfastWindow,
+        paths: Vec<PathBuf>,
+        aside: bool,
+    ) {
+        let (can_attach, room_id, limit) = if aside {
+            let room = self.app.state.aside_room();
+            (
+                self.app.state.aside_can_attach(),
+                room.map(|r| r.id.clone()),
+                room.map_or(0, |r| r.upload_limit),
+            )
+        } else {
+            let room = self.app.state.selected_room();
+            (
+                self.app.state.can_attach(),
+                room.map(|r| r.id.clone()),
+                room.map_or(0, |r| r.upload_limit),
+            )
+        };
+        let stage_action = if aside {
+            Action::StageAside
+        } else {
+            Action::Stage
+        };
+        let Some(room_id) = room_id else {
+            self.action(window, stage_action(paths));
+            return;
+        };
+        if !can_attach
+            || limit == 0
+            || self.layout.upload_compression == yapfast_core::compress::CompressionMode::Off
+        {
+            self.action(window, stage_action(paths));
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut oversized: Vec<(PathBuf, u64)> = Vec::new();
+        for path in paths {
+            if let Some((_, size)) = yapfast_core::compress::needs_compression(&path, limit) {
+                oversized.push((path, size));
+            } else {
+                ready.push(path);
+            }
+        }
+        if oversized.is_empty() {
+            self.action(window, stage_action(ready));
+            return;
+        }
+        if !ready.is_empty() {
+            self.action(window, stage_action(ready));
+        }
+        let first_name = oversized[0]
+            .0
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let display_name = if oversized.len() > 1 {
+            format!("{first_name} (+{})", oversized.len() - 1)
+        } else {
+            first_name
+        };
+        let detail = format!("{} / {}", format_mb(oversized[0].1), format_mb(limit));
+        let pending = PendingCompression {
+            paths: oversized.into_iter().map(|(p, _)| p).collect(),
+            aside,
+            room_id,
+            limit,
+        };
+        match self.layout.upload_compression {
+            yapfast_core::compress::CompressionMode::Ask => {
+                self.pending_compression = Some(pending);
+                window.set_compression_aside(aside);
+                window.set_compression_prompt_file(display_name.into());
+                window.set_compression_prompt_detail(detail.into());
+                window.set_compression_prompt_open(true);
+            }
+            yapfast_core::compress::CompressionMode::Auto => {
+                self.start_compression(window, pending);
+            }
+            yapfast_core::compress::CompressionMode::Off => {}
+        }
+    }
+
+    pub(super) fn dismiss_compression_prompt(&mut self, window: &YapfastWindow) {
+        self.pending_compression = None;
+        window.set_compression_prompt_open(false);
+        window.set_compression_prompt_file(SharedString::default());
+        window.set_compression_prompt_detail(SharedString::default());
+        if self.compression_control.is_none() {
+            window.set_compression_aside(false);
+        }
+    }
+
+    pub(super) fn confirm_compression_prompt(&mut self, window: &YapfastWindow) {
+        let Some(pending) = self.pending_compression.take() else {
+            window.set_compression_prompt_open(false);
+            return;
+        };
+        window.set_compression_prompt_open(false);
+        if self.current_compression_room_id(pending.aside) != Some(pending.room_id.as_str()) {
+            if self.compression_control.is_none() {
+                window.set_compression_aside(false);
+            }
+            return;
+        }
+        self.start_compression(window, pending);
+    }
+
+    pub(super) fn cancel_compression(&mut self, window: &YapfastWindow) {
+        self.stop_active_compression(window, true);
+    }
+
+    fn stop_active_compression(&mut self, window: &YapfastWindow, notify: bool) {
+        if let Some(control) = self.compression_control.take() {
+            control.cancel();
+        }
+        self.compression_target = None;
+        self.compression_run = self.compression_run.wrapping_add(1);
+        self.compression_timer.stop();
+        window.set_compression_active(false);
+        window.set_compression_progress(0.0);
+        window.set_compression_detail(SharedString::default());
+        if self.pending_compression.is_none() {
+            window.set_compression_aside(false);
+        }
+        if notify {
+            self.show_local_notice(
+                window,
+                i18n::tr("Compression cancelled.", "Сжатие отменено.").to_owned(),
+                4,
+            );
+        }
+    }
+
+    fn start_compression(&mut self, window: &YapfastWindow, pending: PendingCompression) {
+        if let Some(prev) = self.compression_control.take() {
+            prev.cancel();
+        }
+        self.compression_run = self.compression_run.wrapping_add(1);
+        let run_id = self.compression_run;
+        self.compression_timer.stop();
+        if self.compressed_dir.is_none() {
+            self.compressed_dir = tempfile::Builder::new()
+                .prefix("yapfast-compressed-")
+                .tempdir()
+                .ok();
+        }
+        let Some(out_dir) = self.compressed_dir.as_ref().map(|d| d.path().to_owned()) else {
+            self.compression_target = None;
+            window.set_compression_aside(false);
+            self.show_local_notice(
+                window,
+                i18n::tr(
+                    "Could not create a temporary folder for compression.",
+                    "Не удалось создать временную папку для сжатия.",
+                )
+                .to_owned(),
+                6,
+            );
+            return;
+        };
+        let control = Arc::new(yapfast_core::compress::CompressControl::new());
+        self.compression_control = Some(control.clone());
+        self.compression_target = Some((pending.aside, pending.room_id.clone()));
+        let first_name = pending
+            .paths
+            .first()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let active_name = Arc::new(std::sync::Mutex::new(first_name.clone()));
+        let total = pending.paths.len().max(1);
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        window.set_compression_aside(pending.aside);
+        window.set_compression_file(first_name.into());
+        window.set_compression_progress(0.0);
+        window.set_compression_detail("0%".into());
+        window.set_compression_active(true);
+
+        {
+            let weak_win = window.as_weak();
+            let poll_control = control.clone();
+            let poll_name = active_name.clone();
+            let poll_done = completed.clone();
+            self.compression_timer.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(100),
+                move || {
+                    let Some(window) = weak_win.upgrade() else {
+                        return;
+                    };
+                    let done = poll_done.load(std::sync::atomic::Ordering::Relaxed);
+                    let cur = f32::from(poll_control.progress_pct().min(100) as u16) / 100.0;
+                    let overall = ((done as f32 + cur) / total as f32).clamp(0.0, 1.0);
+                    let pct = (overall * 100.0).round() as u32;
+                    window.set_compression_progress(overall);
+                    window.set_compression_detail(format!("{pct}%").into());
+                    if let Ok(name) = poll_name.lock()
+                        && window.get_compression_file().as_str() != name.as_str()
+                    {
+                        window.set_compression_file(name.as_str().into());
+                    }
+                },
+            );
+        }
+
+        let job_control = control.clone();
+        let job_name = active_name.clone();
+        let job_done = completed.clone();
+        let paths = pending.paths;
+        let limit = pending.limit;
+        let aside = pending.aside;
+        let room_id = pending.room_id;
+        let job = self.runtime.spawn_blocking(move || {
+            let mut outputs = Vec::new();
+            let mut first_err: Option<String> = None;
+            let mut was_cancelled = false;
+            for path in paths {
+                if job_control.is_cancelled() {
+                    was_cancelled = true;
+                    break;
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_owned();
+                if let Ok(mut guard) = job_name.lock() {
+                    *guard = name;
+                }
+                job_control.set_progress(0);
+                match yapfast_core::compress::compress_to_limit(
+                    &path,
+                    limit,
+                    &out_dir,
+                    &job_control,
+                ) {
+                    Ok(done) => outputs.push(done),
+                    Err(err) if yapfast_core::compress::is_cancelled(&err) => {
+                        was_cancelled = true;
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = format!("{err:#}"), "upload compression failed");
+                        if first_err.is_none() {
+                            first_err = Some(format!("{err:#}"));
+                        }
+                    }
+                }
+                job_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            (outputs, first_err, was_cancelled)
+        });
+
+        let weak = self.weak.clone();
+        if slint::spawn_local(async move {
+            let result = job.await;
+            let Some(adapter) = weak.upgrade() else {
+                return;
+            };
+            let mut ad = adapter.borrow_mut();
+            if ad.compression_run != run_id {
+                return;
+            }
+            ad.compression_timer.stop();
+            ad.compression_control = None;
+            ad.compression_target = None;
+            let Some(window) = ad.window.upgrade() else {
+                return;
+            };
+            window.set_compression_active(false);
+            window.set_compression_progress(0.0);
+            window.set_compression_detail(SharedString::default());
+            if ad.pending_compression.is_none() {
+                window.set_compression_aside(false);
+            }
+            let Ok((outputs, first_err, was_cancelled)) = result else {
+                return;
+            };
+            if was_cancelled {
+                return;
+            }
+            // Drop output if the originating channel or thread was switched/closed mid-encode.
+            if ad.current_compression_room_id(aside) != Some(room_id.as_str()) {
+                return;
+            }
+            if !outputs.is_empty() {
+                let stage = if aside {
+                    Action::StageAside
+                } else {
+                    Action::Stage
+                };
+                let notice = if outputs.len() == 1 {
+                    let f = &outputs[0];
+                    let name = f
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file");
+                    if i18n::is_ru() {
+                        format!(
+                            "Сжато {name}: {} → {} ({})",
+                            format_mb(f.original_bytes),
+                            format_mb(f.compressed_bytes),
+                            f.engine
+                        )
+                    } else {
+                        format!(
+                            "Compressed {name}: {} → {} ({})",
+                            format_mb(f.original_bytes),
+                            format_mb(f.compressed_bytes),
+                            f.engine
+                        )
+                    }
+                } else if i18n::is_ru() {
+                    format!("Сжато файлов: {}", outputs.len())
+                } else {
+                    format!("Compressed {} files", outputs.len())
+                };
+                let staged_paths: Vec<PathBuf> = outputs.into_iter().map(|f| f.path).collect();
+                ad.action(&window, stage(staged_paths));
+                ad.show_local_notice(&window, notice, 6);
+            }
+            if let Some(err) = first_err {
+                let msg = if i18n::is_ru() {
+                    format!("Не удалось сжать файл: {err}")
+                } else {
+                    format!("Could not compress file: {err}")
+                };
+                ad.show_local_notice(&window, msg, 7);
+            }
+        })
+        .is_err()
+        {
+            self.compression_timer.stop();
+            self.compression_control = None;
+            self.compression_target = None;
+            window.set_compression_active(false);
+            window.set_compression_aside(false);
         }
     }
 
@@ -4960,14 +5857,27 @@ impl Adapter {
         }
     }
 
-    /// Run a native file dialog on Slint's executor, replacing any open one.
+    /// Run a native file dialog on Slint's executor without silently aborting
+    /// an already-open dialog.
     fn dialog(&mut self, task: impl std::future::Future<Output = ()> + 'static) {
-        if let Some(previous) = self.dialog.take() {
-            previous.abort();
+        if self.dialog_open.get() {
+            return;
         }
-        match slint::spawn_local(task) {
+        let flag = self.dialog_open.clone();
+        flag.set(true);
+        struct DialogGuard(Rc<Cell<bool>>);
+        impl Drop for DialogGuard {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        match slint::spawn_local(async move {
+            let _guard = DialogGuard(flag);
+            task.await;
+        }) {
             Ok(handle) => self.dialog = Some(handle),
             Err(error) => {
+                self.dialog_open.set(false);
                 tracing::error!(%error, "could not open the file dialog");
                 self.app.state.notice = Some("Yapfast could not open a file dialog.".into());
             }
@@ -5034,7 +5944,10 @@ impl Adapter {
                                     adapter.show(&window, reach);
                                     adapter.open_pending_link(&window);
                                 }
-                                None => adapter.ring(),
+                                None => {
+                                    adapter.ring();
+                                    adapter.sync_overlay_headless();
+                                }
                             }
                             adapter.show_tray();
                         }
@@ -5099,7 +6012,20 @@ impl Adapter {
                     self.link_discord(Some(token));
                 }
                 Effect::OpenPage(page) => browser::open(&page),
-                Effect::CopyPicture(picture) => crate::copy::picture(picture),
+                Effect::CopyPicture(picture) => {
+                    let window = self.window.clone();
+                    crate::copy::picture(picture, move |_| {
+                        let _ = window.upgrade_in_event_loop(move |window| {
+                            window.set_notice(
+                                i18n::tr(
+                                    "Could not copy image to clipboard.",
+                                    "Не удалось скопировать изображение в буфер обмена.",
+                                )
+                                .into(),
+                            );
+                        });
+                    });
+                }
                 Effect::StopDiscordLink => {
                     #[cfg(feature = "discord")]
                     {
@@ -5149,6 +6075,187 @@ impl Adapter {
                         self.app.backend_failed(&command);
                     }
                 }
+                Effect::TranslateMessage {
+                    request_id,
+                    room,
+                    item,
+                    text,
+                    target_lang,
+                } => {
+                    #[cfg(all(feature = "discord", not(test)))]
+                    {
+                        let weak = self.weak.clone();
+                        let target = target_lang.clone();
+                        let pending = self.runtime.spawn(async move {
+                            yapfast_core::yapfast_discord::translate::translate(&text, &target)
+                                .await
+                                .map(|out| (out.text, out.source_lang))
+                                .map_err(|err| err.to_string())
+                        });
+                        let fallback_room = room.clone();
+                        let fallback_item = item.clone();
+                        let fallback_lang = target_lang.clone();
+                        if slint::spawn_local(async move {
+                            let result = pending
+                                .await
+                                .unwrap_or_else(|_| Err("Translation cancelled.".into()));
+                            Self::deliver_translation(
+                                &weak,
+                                request_id,
+                                room,
+                                item,
+                                target_lang,
+                                result,
+                            );
+                        })
+                        .is_err()
+                        {
+                            self.app.dispatch(Action::TranslationReady {
+                                request_id,
+                                room: fallback_room,
+                                item: fallback_item,
+                                target_lang: fallback_lang,
+                                result: Err("Translation could not be scheduled.".into()),
+                            });
+                        }
+                    }
+                    #[cfg(all(feature = "discord", test))]
+                    {
+                        let _ = (request_id, room, item, text, target_lang);
+                    }
+                    #[cfg(not(feature = "discord"))]
+                    {
+                        let _ = text;
+                        let weak = self.weak.clone();
+                        let unavailable = i18n::tr(
+                            "Translation is unavailable in this build.",
+                            "Перевод недоступен в этой сборке.",
+                        )
+                        .to_owned();
+                        let fallback_room = room.clone();
+                        let fallback_item = item.clone();
+                        let fallback_lang = target_lang.clone();
+                        let fallback_err = unavailable.clone();
+                        if slint::spawn_local(async move {
+                            Self::deliver_translation(
+                                &weak,
+                                request_id,
+                                room,
+                                item,
+                                target_lang,
+                                Err(unavailable),
+                            );
+                        })
+                        .is_err()
+                        {
+                            self.app.dispatch(Action::TranslationReady {
+                                request_id,
+                                room: fallback_room,
+                                item: fallback_item,
+                                target_lang: fallback_lang,
+                                result: Err(fallback_err),
+                            });
+                        }
+                    }
+                }
+                Effect::ExportChat(data) => {
+                    let weak = self.weak.clone();
+                    let runtime = self.runtime.clone();
+                    let suggested =
+                        yapfast_core::export::suggested_filename(&data.room_name, "html");
+                    self.dialog(async move {
+                        let file = rfd::AsyncFileDialog::new()
+                            .set_title(i18n::tr("Export Chat", "Экспортировать чат"))
+                            .set_file_name(&suggested)
+                            .add_filter(
+                                i18n::tr("HTML Document", "HTML-документ"),
+                                &["html", "htm"],
+                            )
+                            .add_filter("Markdown", &["md", "markdown"])
+                            .save_file()
+                            .await;
+                        let Some(file) = file else {
+                            return;
+                        };
+                        let path = file.path().to_path_buf();
+                        let format = yapfast_core::export::ExportFormat::from_path(&path);
+                        let write_path = path.clone();
+                        let result = runtime
+                            .spawn_blocking(move || {
+                                let content = yapfast_core::export::render(&data, format);
+                                std::fs::write(&write_path, content.as_bytes())
+                                    .map_err(|err| err.to_string())
+                            })
+                            .await
+                            .unwrap_or_else(|err| Err(err.to_string()));
+                        Self::deliver_export_notice(&weak, &path, result);
+                    });
+                }
+            }
+        }
+    }
+
+    fn deliver_translation(
+        weak: &std::rc::Weak<RefCell<Self>>,
+        request_id: u64,
+        room: String,
+        item: String,
+        target_lang: String,
+        result: Result<(String, Option<String>), String>,
+    ) {
+        let Some(adapter) = weak.upgrade() else {
+            return;
+        };
+        // Drop the immutable Ref before taking borrow_mut() below.
+        let window = adapter.borrow().window.upgrade();
+        if let Some(window) = window {
+            adapter.borrow_mut().action(
+                &window,
+                Action::TranslationReady {
+                    request_id,
+                    room,
+                    item,
+                    target_lang,
+                    result,
+                },
+            );
+        }
+    }
+
+    fn deliver_export_notice(
+        weak: &std::rc::Weak<RefCell<Self>>,
+        path: &std::path::Path,
+        result: Result<(), String>,
+    ) {
+        let Some(adapter) = weak.upgrade() else {
+            return;
+        };
+        // Drop the immutable Ref before taking borrow_mut() below.
+        let window = adapter.borrow().window.upgrade();
+        let Some(window) = window else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("chat.html");
+                let notice = if i18n::is_ru() {
+                    format!("Чат экспортирован: {name}")
+                } else {
+                    format!("Chat exported: {name}")
+                };
+                adapter.borrow_mut().show_local_notice(&window, notice, 6);
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to export chat");
+                let notice = if i18n::is_ru() {
+                    format!("Не удалось экспортировать чат: {err}")
+                } else {
+                    format!("Could not export chat: {err}")
+                };
+                adapter.borrow_mut().show_local_notice(&window, notice, 6);
             }
         }
     }
@@ -5893,11 +7000,22 @@ impl Adapter {
             action,
             Action::FetchStreamPreview { .. } | Action::ClearStreamPreview
         );
+        let maybe_prune_pasted = matches!(
+            action,
+            Action::Unstage(_)
+                | Action::UnstageAside(_)
+                | Action::CloseNewPost
+                | Action::RemoveModalFile { .. }
+        );
         #[cfg(windows)]
         let previous_heap = self.media_heap_state();
         let effects = self.app.dispatch(action);
+        if maybe_prune_pasted {
+            self.prune_pasted_files();
+        }
         let had_effects = !effects.is_empty();
         self.execute(effects);
+        self.reconcile_compression_target(window);
         #[cfg(windows)]
         self.update_media_heap_release(previous_heap);
         if quiet {
@@ -5943,8 +7061,9 @@ impl Adapter {
     }
 
     /// Keeps non-visual side effects (ringing, call timer bookkeeping, solo-DM
-    /// leave timer, high-res audio timer, taskbar badge) current while the
-    /// window is in low-memory mode without mutating Slint properties.
+    /// leave timer, high-res audio timer, taskbar badge) and separate floating
+    /// windows (in-game voice overlay, stream popout) current while the main
+    /// window is in low-memory mode without mutating main-window Slint models.
     fn defer_hidden_update(&mut self, window: &YapfastWindow) {
         self.visibility.mark_deferred_refresh();
         self.sync_high_res_timer();
@@ -5958,14 +7077,60 @@ impl Adapter {
         self.time_call(window, timed.as_deref());
         self.sync_solo_dm_leave(window);
         self.show_taskbar_badge(window);
+        self.popout.sync_call(window, &self.app.state.voice);
+        let overlay_active = (self.layout.voice_overlay_enabled
+            && self.app.state.voice.active()
+            && !self.overlay_game_pids.is_empty())
+            || self.overlay_positioning;
+        let changes = self.app.state.picture_changes;
+        if overlay_active
+            && self.avatar_sources_version != changes
+            && self.overlay_avatar_sources_version != changes
+        {
+            pictures::refresh_avatar_sources(&self.app.state);
+            self.overlay_avatar_sources_version = changes;
+        }
+        self.sync_overlay(window);
     }
 
     /// Applies a backend event; the caller shows what it can have changed after.
     fn apply(&mut self, event: Event) -> Reach {
+        if let Event::Saved { name, result, .. } = &event {
+            let matched = self
+                .pending_saves
+                .iter()
+                .position(|(orig, chosen, _, _)| orig == name || chosen == name)
+                .and_then(|pos| self.pending_saves.remove(pos))
+                .or_else(|| self.pending_saves.pop_front());
+            if let (Some((_, _, item, index)), Some(window)) = (matched, self.window.upgrade()) {
+                let errors = window.global::<AttachmentErrors>();
+                match result {
+                    Ok(()) => {
+                        if errors.get_item().as_str() == item && errors.get_index() == index {
+                            errors.set_item(SharedString::default());
+                            errors.set_index(-1);
+                            errors.set_message(SharedString::default());
+                        }
+                    }
+                    Err(err) => {
+                        errors.set_item(item.into());
+                        errors.set_index(index);
+                        errors.set_message((*err).into());
+                    }
+                }
+            }
+        }
+        let maybe_prune_pasted = matches!(
+            event,
+            Event::SendResult { result: Ok(()), .. } | Event::ForumPosted { result: Ok(_), .. }
+        );
         #[cfg(windows)]
         let previous_heap = self.media_heap_state();
         let reach = Reach::of_for_state(&event, &self.app.state);
         let effects = self.app.apply(event);
+        if maybe_prune_pasted {
+            self.prune_pasted_files();
+        }
         #[cfg(windows)]
         self.update_media_heap_release(previous_heap);
         // What it set off, such as opening a DM that just started, can change
@@ -6079,26 +7244,23 @@ impl Adapter {
                 if let Some(adapter) = weak_adapter.upgrade()
                     && let Ok(mut adapter) = adapter.try_borrow_mut()
                 {
-                    if adapter.app.state.voice.active() {
-                        active_call = true;
-                    } else {
-                        let Adapter { app, pictures, .. } = &mut *adapter;
-                        app.trim_offscreen_pictures(false);
-                        pictures.retain(|url, _| app.state.pictures.contains_key(url));
-                        if pictures.capacity() > pictures.len().saturating_mul(2) + 64 {
-                            pictures.shrink_to_fit();
-                        }
-                        pictures::sweep_now(false);
-                        #[cfg(windows)]
-                        {
-                            let runtime = adapter.runtime.clone();
-                            adapter.voice_heap_release = Some(runtime.spawn(async {
-                                let _ = tokio::task::spawn_blocking(|| {
-                                    trim();
-                                })
-                                .await;
-                            }));
-                        }
+                    active_call = adapter.app.state.voice.active();
+                    let Adapter { app, pictures, .. } = &mut *adapter;
+                    app.trim_offscreen_pictures(false);
+                    pictures.retain(|url, _| app.state.pictures.contains_key(url));
+                    if pictures.capacity() > pictures.len().saturating_mul(2) + 64 {
+                        pictures.shrink_to_fit();
+                    }
+                    pictures::sweep_now(false);
+                    #[cfg(windows)]
+                    {
+                        let runtime = adapter.runtime.clone();
+                        adapter.voice_heap_release = Some(runtime.spawn(async {
+                            let _ = tokio::task::spawn_blocking(|| {
+                                trim();
+                            })
+                            .await;
+                        }));
                     }
                 }
                 if active_call {
@@ -6114,6 +7276,71 @@ impl Adapter {
                 }
             },
         );
+    }
+}
+
+#[cfg(feature = "discord")]
+fn apply_overlay_game_pids(weak_ad: std::rc::Weak<RefCell<Adapter>>, pids: Vec<u32>) {
+    let apply = |ad: &mut Adapter, pids: Vec<u32>| {
+        if ad.overlay_game_pids != pids {
+            ad.overlay_game_pids = pids;
+            let win = ad.window.upgrade();
+            ad.sync_overlay_opt(win.as_ref());
+        }
+    };
+    let Some(ad_rc) = weak_ad.upgrade() else {
+        return;
+    };
+    if let Ok(mut ad) = ad_rc.try_borrow_mut() {
+        apply(&mut ad, pids);
+    } else {
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(ad_rc) = weak_ad.upgrade() {
+                let mut ad = ad_rc.borrow_mut();
+                apply(&mut ad, pids);
+            }
+        });
+    }
+}
+
+fn save_overlay_position(
+    weak_ad: std::rc::Weak<RefCell<Adapter>>,
+    nx: f32,
+    ny: f32,
+    monitor_rect: Option<[i32; 4]>,
+) {
+    let nx = if nx.is_finite() {
+        nx.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ny = if ny.is_finite() {
+        ny.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let persist = move |ad: &mut Adapter| {
+        ad.layout.voice_overlay_x = Some(nx);
+        ad.layout.voice_overlay_y = Some(ny);
+        if let Some(rect) = monitor_rect {
+            ad.layout.voice_overlay_monitor_rect = Some(rect);
+        }
+        ad.layout.write(&ad.root);
+        let win = ad.window.upgrade();
+        ad.sync_overlay_opt(win.as_ref());
+    };
+    let Some(ad_rc) = weak_ad.upgrade() else {
+        return;
+    };
+    if let Ok(mut ad) = ad_rc.try_borrow_mut() {
+        persist(&mut ad);
+    } else {
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(ad_rc) = weak_ad.upgrade() {
+                let mut ad = ad_rc.borrow_mut();
+                persist(&mut ad);
+            }
+        });
     }
 }
 
@@ -6170,6 +7397,86 @@ impl Drop for Adapter {
             self.media_listener = None;
         }
         self.stop_backend();
+    }
+}
+
+struct PendingCompression {
+    paths: Vec<PathBuf>,
+    aside: bool,
+    room_id: String,
+    limit: u64,
+}
+
+fn format_mb(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if i18n::is_ru() {
+        format!("{mb:.1} МБ")
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
+
+pub(super) fn default_clip_base_path(root: &std::path::Path) -> PathBuf {
+    let base_dir = {
+        #[cfg(windows)]
+        {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .map(|home| {
+                    let videos = home.join("Videos");
+                    if videos.is_dir() {
+                        videos.join("Yapfast Clips")
+                    } else {
+                        home.join("Downloads").join("Yapfast Clips")
+                    }
+                })
+        }
+        #[cfg(not(windows))]
+        {
+            std::env::var_os("HOME").map(PathBuf::from).map(|home| {
+                let videos = home.join("Videos");
+                if videos.is_dir() {
+                    videos.join("Yapfast Clips")
+                } else {
+                    home.join("Yapfast Clips")
+                }
+            })
+        }
+    }
+    .unwrap_or_else(|| root.join("clips"));
+    let stamp = chrono::Local::now().format("clip-%Y%m%d-%H%M%S");
+    base_dir.join(stamp.to_string())
+}
+
+/// Removes orphaned `yapfast-pasted-*` temp directories left behind by earlier
+/// crashed runs once they are older than 24 hours, leaving `current` untouched.
+fn cleanup_orphaned_pasted_dirs(current: &std::path::Path) {
+    let cutoff = std::time::Duration::from_secs(24 * 3600);
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current {
+            continue;
+        }
+        let is_pasted = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("yapfast-pasted-"));
+        if !is_pasted {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(|meta| meta.is_dir())
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= cutoff);
+        if stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
     }
 }
 

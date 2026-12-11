@@ -66,6 +66,9 @@ fn bits(permission: Permission) -> u64 {
     }
 }
 
+/// Maximum cached server invite previews retained in memory per session.
+const MAX_SERVER_PREVIEWS: usize = 128;
+
 impl Application {
     /// The Discord server a place names, its channel or category if it
     /// names one, and this account's id.
@@ -328,11 +331,46 @@ impl Application {
     ) {
         match result {
             Ok(preview) => {
+                if !self.state.server_previews.contains_key(&server) {
+                    while self.state.server_previews.len() >= MAX_SERVER_PREVIEWS {
+                        let Some(oldest) = self.server_preview_order.pop_front() else {
+                            break;
+                        };
+                        self.state.server_previews.remove(&oldest);
+                    }
+                    self.server_preview_order.push_back(server.clone());
+                }
                 self.state.server_previews.insert(server, preview);
             }
             Err(error) => {
                 tracing::warn!(%error, "could not show what a server's card shows");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_previews_cache_is_bounded() {
+        let mut app = Application::default();
+        for idx in 0..(MAX_SERVER_PREVIEWS + 32) {
+            app.show_server_preview(
+                format!("discord:{idx}"),
+                Ok(ServerPreview {
+                    online: Some(idx as u64),
+                    discoverable: false,
+                }),
+            );
+        }
+        assert_eq!(app.state.server_previews.len(), MAX_SERVER_PREVIEWS);
+        assert!(!app.state.server_previews.contains_key("discord:0"));
+        assert!(
+            app.state
+                .server_previews
+                .contains_key(&format!("discord:{}", MAX_SERVER_PREVIEWS + 31))
+        );
     }
 }

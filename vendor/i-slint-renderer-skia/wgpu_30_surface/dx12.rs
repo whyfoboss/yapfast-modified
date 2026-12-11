@@ -106,11 +106,12 @@ pub unsafe fn import_dx12_texture(
 ) -> Option<skia_safe::Image> {
     unsafe {
         let color_space = super::sampled_texture_color_space(&texture);
-        let dx12_texture = texture.as_hal::<wgpu::wgc::api::Dx12>();
-
-        let resource: ID3D12Resource = windows_core::Interface::from_raw(
-            windows_core::Interface::into_raw(dx12_texture.unwrap().raw_resource().clone()),
-        );
+        let resource: ID3D12Resource = {
+            let dx12_texture = texture.as_hal::<wgpu::wgc::api::Dx12>()?;
+            windows_core::Interface::from_raw(windows_core::Interface::into_raw(
+                dx12_texture.raw_resource().clone(),
+            ))
+        };
 
         let dxgi_texture_format = resource.GetDesc().Format;
 
@@ -139,16 +140,14 @@ pub unsafe fn import_dx12_texture(
             "slint_imported_wgpu_texture",
         );
 
-        Some(
-            skia_safe::image::Image::from_texture(
-                canvas.recording_context().as_mut().unwrap(),
-                &backend_texture,
-                skia_safe::gpu::SurfaceOrigin::TopLeft,
-                color_type,
-                skia_safe::AlphaType::Unpremul,
-                color_space,
-            )
-            .unwrap(),
+        let mut recording_context = canvas.recording_context()?;
+        skia_safe::image::Image::from_texture(
+            &mut recording_context,
+            &backend_texture,
+            skia_safe::gpu::SurfaceOrigin::TopLeft,
+            color_type,
+            skia_safe::AlphaType::Unpremul,
+            color_space,
         )
     }
 }
@@ -159,35 +158,30 @@ pub unsafe fn make_dx12_context(
     queue: &wgpu::Queue,
 ) -> Option<skia_safe::gpu::DirectContext> {
     let backend = unsafe {
-        let maybe_dx12_queue = queue.as_hal::<wgpu::wgc::api::Dx12>();
-        let dx12_adapter = adapter.as_hal::<wgpu::wgc::api::Dx12>().unwrap();
+        let dx12_queue = queue.as_hal::<wgpu::wgc::api::Dx12>()?;
+        let dx12_adapter = adapter.as_hal::<wgpu::wgc::api::Dx12>()?;
+        let dx12_queue_raw = dx12_queue.as_raw();
+        let mut dx12_device_old: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> = None;
+        dx12_queue_raw.GetDevice(&mut dx12_device_old as _).ok()?;
+        let dx12_device_old = dx12_device_old?;
+        let dx12_device =
+            windows_core::Interface::from_raw(windows_core::Interface::into_raw(dx12_device_old));
 
-        maybe_dx12_queue.map(|dx12_queue| {
-            let dx12_queue_raw = dx12_queue.as_raw();
-            let mut dx12_device_old: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> =
-                None;
-            dx12_queue_raw.GetDevice(&mut dx12_device_old as _).unwrap();
-            let dx12_device_old = dx12_device_old.unwrap();
-            let dx12_device = windows_core::Interface::from_raw(windows_core::Interface::into_raw(
-                dx12_device_old,
-            ));
+        let idxgiadapter_3: windows::Win32::Graphics::Dxgi::IDXGIAdapter3 =
+            dx12_adapter.as_raw().clone().into();
 
-            let idxgiadapter_3: windows::Win32::Graphics::Dxgi::IDXGIAdapter3 =
-                dx12_adapter.as_raw().clone().into();
-
-            skia_safe::gpu::d3d::BackendContext {
-                adapter: windows_core::Interface::from_raw(windows_core::Interface::into_raw(
-                    idxgiadapter_3,
-                )),
-                device: dx12_device,
-                queue: windows_core::Interface::from_raw(windows_core::Interface::into_raw(
-                    dx12_queue_raw.clone(),
-                )),
-                memory_allocator: None,
-                protected_context: skia_safe::gpu::Protected::No,
-            }
-        })
+        skia_safe::gpu::d3d::BackendContext {
+            adapter: windows_core::Interface::from_raw(windows_core::Interface::into_raw(
+                idxgiadapter_3,
+            )),
+            device: dx12_device,
+            queue: windows_core::Interface::from_raw(windows_core::Interface::into_raw(
+                dx12_queue_raw.clone(),
+            )),
+            memory_allocator: None,
+            protected_context: skia_safe::gpu::Protected::No,
+        }
     };
 
-    unsafe { skia_safe::gpu::direct_contexts::make_d3d(&backend.unwrap(), None) }
+    unsafe { skia_safe::gpu::direct_contexts::make_d3d(&backend, None) }
 }

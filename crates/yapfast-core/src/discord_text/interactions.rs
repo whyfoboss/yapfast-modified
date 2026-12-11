@@ -53,6 +53,23 @@ pub(super) fn command(
     }
 }
 
+/// Upper bound checked via `metadata().len()` before reading an interaction
+/// attachment into RAM (matches Discord's maximum Nitro upload tier).
+const MAX_INTERACTION_UPLOAD_BYTES: u64 = 500 * 1024 * 1024;
+
+async fn read_interaction_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|_| format!("Yapfast could not read {name}."))?;
+    if meta.len() > MAX_INTERACTION_UPLOAD_BYTES {
+        return Err(format!("{name} is too large to upload."));
+    }
+    tokio::fs::read(path)
+        .await
+        .map_err(|_| format!("Yapfast could not read {name}."))
+}
+
 /// Sends `interaction`, with the files a form carries read in, then says if
 /// Discord refused it, or if the gateway never answered it. The answer
 /// itself comes as a live event; see [`live`].
@@ -84,14 +101,10 @@ fn interact(
         } else {
             let mut files = Vec::with_capacity(paths.len());
             for path in &paths {
-                match tokio::fs::read(path).await {
+                match read_interaction_file(path).await {
                     Ok(data) => files.push(data),
-                    Err(_) => {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        let _ = events.send(Event::InteractionFailed {
-                            nonce,
-                            reason: format!("Yapfast could not read {name}."),
-                        });
+                    Err(reason) => {
+                        let _ = events.send(Event::InteractionFailed { nonce, reason });
                         return;
                     }
                 }
@@ -140,14 +153,10 @@ fn run_command(run: CommandRun, discord: Result<&Discord, &str>, events: &Unboun
     tokio::spawn(async move {
         let mut files = Vec::with_capacity(paths.len());
         for path in &paths {
-            match tokio::fs::read(path).await {
+            match read_interaction_file(path).await {
                 Ok(data) => files.push(data),
-                Err(_) => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    let _ = events.send(Event::InteractionFailed {
-                        nonce,
-                        reason: format!("Yapfast could not read {name}."),
-                    });
+                Err(reason) => {
+                    let _ = events.send(Event::InteractionFailed { nonce, reason });
                     return;
                 }
             }

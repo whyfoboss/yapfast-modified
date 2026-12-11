@@ -456,17 +456,41 @@ impl Application {
         if input == ChannelInput::Delete {
             return self.delete_from_channel_settings(room);
         }
-        let sections = self.channel_sections(&room);
-        let rules = self.overwrite_rules(&room);
-        let synced = self.synced(&room);
-        let category = self.category_of(&room);
-        let category_overwrites = category
-            .as_deref()
-            .and_then(|category| self.snapshot_overwrites(category));
+        let needs_sections = matches!(
+            input,
+            ChannelInput::Section(_)
+                | ChannelInput::Set(_, _)
+                | ChannelInput::Private(_)
+                | ChannelInput::Adding(_)
+                | ChannelInput::Add(_, _)
+                | ChannelInput::Remove
+                | ChannelInput::Sync
+                | ChannelInput::Confirm
+        );
+        let sections = if needs_sections {
+            self.channel_sections(&room)
+        } else {
+            Vec::new()
+        };
+        let rules = matches!(input, ChannelInput::Set(_, _) | ChannelInput::Private(_))
+            .then(|| self.overwrite_rules(&room));
+        let synced = matches!(input, ChannelInput::Sync) && self.synced(&room);
+        let needs_category = matches!(input, ChannelInput::Sync)
+            || (matches!(input, ChannelInput::Confirm)
+                && self.state.channel_settings.as_ref().is_some_and(|screen| {
+                    matches!(screen.permissions.confirm, Some(OverwriteConfirm::Sync))
+                }));
+        let category_overwrites = if needs_category {
+            self.category_of(&room)
+                .as_deref()
+                .and_then(|category| self.snapshot_overwrites(category))
+        } else {
+            None
+        };
         // Discord's client refuses a change that would take a permission
         // from this account in the channel, unless it has every one.
-        let refusal = match &input {
-            ChannelInput::Set(bit, state) if !rules.all => {
+        let refusal = match (&input, &rules) {
+            (ChannelInput::Set(bit, state), Some(rules)) if !rules.all => {
                 self.state.channel_settings.as_ref().and_then(|screen| {
                     let page = &screen.permissions;
                     let changed = page.with(&page.shown(), *bit, *state);
@@ -516,24 +540,31 @@ impl Application {
                 screen.error = None;
             }
             ChannelInput::Name(text) => {
-                if let Some((_, draft)) = &mut screen.overview {
+                if !screen.saving
+                    && let Some((_, draft)) = &mut screen.overview
+                {
                     draft.name = text;
                 }
             }
             ChannelInput::Topic(text) => {
-                if let Some((_, draft)) = &mut screen.overview {
+                if !screen.saving
+                    && let Some((_, draft)) = &mut screen.overview
+                {
                     draft.topic = text;
                 }
             }
             ChannelInput::Slowmode(seconds) => {
-                if let Some((_, draft)) = &mut screen.overview
+                if !screen.saving
+                    && let Some((_, draft)) = &mut screen.overview
                     && places::SLOWMODES.contains(&seconds)
                 {
                     draft.slowmode = seconds;
                 }
             }
             ChannelInput::Nsfw(on) => {
-                if let Some((_, draft)) = &mut screen.overview {
+                if !screen.saving
+                    && let Some((_, draft)) = &mut screen.overview
+                {
                     draft.nsfw = on;
                 }
             }
@@ -544,6 +575,9 @@ impl Application {
                 }
             }
             ChannelInput::Set(bit, state) => {
+                let Some(rules) = rules.as_ref() else {
+                    return vec![];
+                };
                 if !editable || rules.locked(bit) {
                     return vec![];
                 }
@@ -556,6 +590,9 @@ impl Application {
                 page.edit(changed);
             }
             ChannelInput::Private(on) => {
+                let Some(rules) = rules.as_ref() else {
+                    return vec![];
+                };
                 let access = match screen.kind {
                     ChannelKind::Voice => VIEW_CHANNEL | CONNECT,
                     _ => VIEW_CHANNEL,
@@ -564,7 +601,7 @@ impl Application {
                 if !editable || locked {
                     return vec![];
                 }
-                screen.permissions.make_private(on, access, &rules);
+                screen.permissions.make_private(on, access, rules);
             }
             ChannelInput::Adding(open) => {
                 if !editable {
@@ -891,5 +928,49 @@ impl Application {
         vec![Effect::Backend(Command::Discord(
             DiscordCommand::OverwriteNames { room, members },
         ))]
+    }
+}
+
+#[cfg(test)]
+mod batch5b_tests {
+    use super::*;
+
+    #[test]
+    fn overview_edits_are_ignored_while_saving() {
+        let mut app = Application::default();
+        let initial = ChannelSettings {
+            name: "general".into(),
+            topic: "old".into(),
+            slowmode: 0,
+            nsfw: false,
+            ..Default::default()
+        };
+        app.state.channel_settings = Some(ChannelSettingsScreen {
+            room: "discord:10:1".into(),
+            server: "discord:10".into(),
+            kind: ChannelKind::Text,
+            section: ChannelSection::Overview,
+            overview: Some((initial.clone(), initial)),
+            permissions: Overwrites::new(vec![], "10".into()),
+            saving: true,
+            error: None,
+            nudge: 0,
+        });
+        app.channel_input(ChannelInput::Name("changed".into()));
+        app.channel_input(ChannelInput::Topic("new".into()));
+        app.channel_input(ChannelInput::Slowmode(5));
+        app.channel_input(ChannelInput::Nsfw(true));
+        let (_, draft) = app
+            .state
+            .channel_settings
+            .as_ref()
+            .unwrap()
+            .overview
+            .as_ref()
+            .unwrap();
+        assert_eq!(draft.name, "general");
+        assert_eq!(draft.topic, "old");
+        assert_eq!(draft.slowmode, 0);
+        assert!(!draft.nsfw);
     }
 }

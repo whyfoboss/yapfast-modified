@@ -909,10 +909,12 @@ fn remote_icon_url(candidate: Option<&str>) -> SharedString {
 }
 
 #[cfg(windows)]
-fn extract_exe_icon(id: &str, name: &str) -> Option<slint::Image> {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
+fn extract_exe_icon_rgba(id: &str, name: &str) -> Option<(u32, u32, Vec<u8>)> {
+    use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
         GetDIBits, GetObjectW, ReleaseDC,
@@ -920,17 +922,19 @@ fn extract_exe_icon(id: &str, name: &str) -> Option<slint::Image> {
     use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
 
-    thread_local! {
-        static CACHE: RefCell<HashMap<String, Option<slint::Image>>> = RefCell::new(HashMap::new());
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: paired with a successful `CoInitializeEx` on this worker thread.
+                unsafe { CoUninitialize() };
+            }
+        }
     }
-
-    let key = id.trim().to_ascii_lowercase();
-    if key.is_empty() {
-        return None;
-    }
-    if let Some(cached) = CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
-        return cached;
-    }
+    // SAFETY: initializes COM STA for `SHGetFileInfoW` on this blocking worker thread.
+    let com_ok =
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok() };
+    let _com = ComGuard(com_ok);
 
     #[cfg(feature = "discord")]
     let path: Option<PathBuf> = yapfast_discord::game_detection::executable_path(id)
@@ -942,12 +946,12 @@ fn extract_exe_icon(id: &str, name: &str) -> Option<slint::Image> {
         p.is_file().then(|| p.to_path_buf())
     };
 
-    let image = path.and_then(|exe_path| {
-        use std::os::windows::ffi::OsStrExt;
+    path.and_then(|exe_path| {
         struct IconGuard(windows_sys::Win32::UI::WindowsAndMessaging::HICON);
         impl Drop for IconGuard {
             fn drop(&mut self) {
                 if !self.0.is_null() {
+                    // SAFETY: `self.0` is an HICON owned by this guard.
                     unsafe { DestroyIcon(self.0) };
                 }
             }
@@ -956,6 +960,7 @@ fn extract_exe_icon(id: &str, name: &str) -> Option<slint::Image> {
         impl Drop for ObjGuard {
             fn drop(&mut self) {
                 if !self.0.is_null() {
+                    // SAFETY: `self.0` is an HBITMAP owned by this guard.
                     unsafe { DeleteObject(self.0) };
                 }
             }
@@ -964,6 +969,7 @@ fn extract_exe_icon(id: &str, name: &str) -> Option<slint::Image> {
         impl Drop for DcGuard {
             fn drop(&mut self) {
                 if !self.0.is_null() {
+                    // SAFETY: `self.0` was obtained from `GetDC(NULL)`.
                     unsafe { ReleaseDC(std::ptr::null_mut(), self.0) };
                 }
             }
@@ -1058,22 +1064,83 @@ fn extract_exe_icon(id: &str, name: &str) -> Option<slint::Image> {
                 0
             };
         }
-        let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&pixels, w, h);
-        Some(slint::Image::from_rgba8(buffer))
-    });
+        Some((w, h, pixels))
+    })
+}
 
-    CACHE.with(|cache| {
+#[cfg(windows)]
+fn extract_exe_icon(adapter: &Adapter, id: &str, name: &str) -> Option<slint::Image> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    #[derive(Clone)]
+    enum Entry {
+        Pending,
+        Ready(Option<slint::Image>),
+    }
+
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, Entry>> = RefCell::new(HashMap::new());
+    }
+
+    let key = id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let hit = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
+        match cache.get(&key) {
+            Some(Entry::Ready(img)) => return Some(img.clone()),
+            Some(Entry::Pending) => return Some(None),
+            None => {}
+        }
+        if cfg!(test) {
+            return Some(None);
+        }
         if cache.len() >= 64 {
             cache.clear();
         }
-        cache.insert(key, image.clone());
+        cache.insert(key.clone(), Entry::Pending);
+        None
     });
-    image
+    if let Some(resolved) = hit {
+        return resolved;
+    }
+
+    let id_owned = id.to_owned();
+    let name_owned = name.to_owned();
+    let window_weak = adapter.window.clone();
+    adapter.runtime.handle().spawn_blocking(move || {
+        let extracted = extract_exe_icon_rgba(&id_owned, &name_owned);
+        let _ = slint::invoke_from_event_loop(move || {
+            let image = extracted.map(|(w, h, pixels)| {
+                let buffer =
+                    slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&pixels, w, h);
+                slint::Image::from_rgba8(buffer)
+            });
+            CACHE.with(|cache| {
+                cache.borrow_mut().insert(key, Entry::Ready(image.clone()));
+            });
+            if let (Some(img), Some(window)) = (image, window_weak.upgrade()) {
+                let model = window.get_detected_apps();
+                for row_idx in 0..model.row_count() {
+                    if let Some(mut row) = model.row_data(row_idx)
+                        && row.id.as_str() == id_owned
+                        && row.icon_url.is_empty()
+                    {
+                        row.icon_image = img;
+                        model.set_row_data(row_idx, row);
+                        break;
+                    }
+                }
+            }
+        });
+    });
+    None
 }
 
 #[cfg(not(windows))]
-fn extract_exe_icon(_id: &str, _name: &str) -> Option<slint::Image> {
+fn extract_exe_icon(_adapter: &Adapter, _id: &str, _name: &str) -> Option<slint::Image> {
     None
 }
 
@@ -1147,7 +1214,7 @@ fn build_priority_rows(adapter: &Adapter) -> Vec<DetectedAppRow> {
                 }
             };
             let icon_image = if icon_url.is_empty() && !is_media {
-                extract_exe_icon(&app.id, &app.display_name).unwrap_or_default()
+                extract_exe_icon(adapter, &app.id, &app.display_name).unwrap_or_default()
             } else {
                 Default::default()
             };

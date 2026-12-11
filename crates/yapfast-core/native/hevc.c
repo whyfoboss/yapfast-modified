@@ -9,6 +9,8 @@
 
 #include "libavcodec/avcodec.h"
 
+extern void yapfast_hwenc_init_logging(void);
+
 /* The widest or tallest picture a stream may send, as in decode.c. */
 enum { MAX_SIDE = 8192 };
 
@@ -46,7 +48,7 @@ void yapfast_hevc_free(struct yapfast_hevc *decoder) {
 struct yapfast_hevc *yapfast_hevc_new_ex(unsigned threads, int frame_threading) {
   struct yapfast_hevc *decoder = calloc(1, sizeof *decoder);
   if (!decoder) return NULL;
-  av_log_set_level(AV_LOG_ERROR);
+  yapfast_hwenc_init_logging();
   const AVCodec *hevc = avcodec_find_decoder(AV_CODEC_ID_HEVC);
   decoder->context = hevc ? avcodec_alloc_context3(hevc) : NULL;
   decoder->packet = av_packet_alloc();
@@ -55,18 +57,30 @@ struct yapfast_hevc *yapfast_hevc_new_ex(unsigned threads, int frame_threading) 
     yapfast_hevc_free(decoder);
     return NULL;
   }
+  int use_frame = frame_threading && threads > 1;
   decoder->context->thread_count = (int)threads;
   decoder->context->thread_type =
-      (frame_threading && threads > 1) ? (FF_THREAD_FRAME | FF_THREAD_SLICE) : FF_THREAD_SLICE;
+      use_frame ? (FF_THREAD_FRAME | FF_THREAD_SLICE) : FF_THREAD_SLICE;
   decoder->context->max_pixels = (int64_t)MAX_SIDE * MAX_SIDE;
   /* Keep decoding complete pictures whose references went missing on RTP via
-   * nearby_reference while soft PLI fetches a clean IDR, instead of stalling. */
-  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_OUTPUT_CORRUPT;
+   * nearby_reference while soft PLI fetches a clean IDR, instead of stalling.
+   * Leave AV_CODEC_FLAG_LOW_DELAY unset when requesting FF_THREAD_FRAME because
+   * FFmpeg's validate_thread_parameters() otherwise silently drops frame
+   * threading back to single-core slice threading. */
+  decoder->context->flags |= AV_CODEC_FLAG_OUTPUT_CORRUPT;
+  if (!use_frame) {
+    decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY;
+  }
   if (avcodec_open2(decoder->context, hevc, NULL) < 0) {
     yapfast_hevc_free(decoder);
     return NULL;
   }
   return decoder;
+}
+
+int yapfast_hevc_is_frame_threaded(const struct yapfast_hevc *decoder) {
+  if (!decoder || !decoder->context) return 0;
+  return (decoder->context->active_thread_type & FF_THREAD_FRAME) != 0;
 }
 
 struct yapfast_hevc *yapfast_hevc_new(unsigned threads) {
@@ -113,6 +127,11 @@ static int export_hevc_frame(struct yapfast_hevc *decoder, struct yapfast_pictur
   int cw = (w + 1) / 2;
   int ch = (h + 1) / 2;
   if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
+    if (!frame->data[0] || !frame->data[1] || !frame->data[2] ||
+        frame->linesize[0] < w || frame->linesize[1] < cw || frame->linesize[2] < cw) {
+      av_frame_unref(decoder->frame);
+      return -2;
+    }
     picture->width = w;
     picture->height = h;
     picture->y = frame->data[0];
@@ -124,6 +143,11 @@ static int export_hevc_frame(struct yapfast_hevc *decoder, struct yapfast_pictur
     return recovered ? 2 : 1;
   }
   if (frame->format == AV_PIX_FMT_NV12) {
+    if (!frame->data[0] || !frame->data[1] ||
+        frame->linesize[0] < w || frame->linesize[1] < cw * 2) {
+      av_frame_unref(decoder->frame);
+      return -2;
+    }
     size_t chroma = (size_t)cw * (size_t)ch;
     unsigned char *buf = ensure_conv(decoder, chroma * 2);
     if (!buf) return -3;
@@ -149,6 +173,11 @@ static int export_hevc_frame(struct yapfast_hevc *decoder, struct yapfast_pictur
     return recovered ? 2 : 1;
   }
   if (frame->format == AV_PIX_FMT_YUV420P10LE) {
+    if (!frame->data[0] || !frame->data[1] || !frame->data[2] ||
+        frame->linesize[0] < w * 2 || frame->linesize[1] < cw * 2 || frame->linesize[2] < cw * 2) {
+      av_frame_unref(decoder->frame);
+      return -2;
+    }
     size_t luma = (size_t)w * (size_t)h;
     size_t chroma = (size_t)cw * (size_t)ch;
     unsigned char *buf = ensure_conv(decoder, luma + chroma * 2);
@@ -195,7 +224,7 @@ static int export_hevc_frame(struct yapfast_hevc *decoder, struct yapfast_pictur
  * frame-threaded picture immediately without flushing DPB references. */
 int yapfast_hevc_receive(struct yapfast_hevc *decoder, struct yapfast_picture *picture,
                          int synchronous) {
-  if (!decoder || !decoder->context) return -1;
+  if (!decoder || !decoder->context || !picture) return -1;
   av_frame_unref(decoder->frame);
   unsigned flags = synchronous ? AV_CODEC_RECEIVE_FRAME_FLAG_SYNCHRONOUS : 0u;
   int received = avcodec_receive_frame_flags(decoder->context, decoder->frame, flags);
@@ -211,6 +240,7 @@ int yapfast_hevc_receive(struct yapfast_hevc *decoder, struct yapfast_picture *p
  * never discarded; callers drain any additional frames with yapfast_hevc_receive. */
 int yapfast_hevc_decode(struct yapfast_hevc *decoder, const unsigned char *data, size_t size,
                         struct yapfast_picture *picture) {
+  if (!decoder || !decoder->context || !data || !size || !picture) return -1;
   if (size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) return -1;
   /* The previous picture is valid only until this call. Return its buffer
    * to the decoder before it draws another one. */
@@ -247,11 +277,22 @@ int yapfast_hevc_decode(struct yapfast_hevc *decoder, const unsigned char *data,
   }
   if (!got) {
     int received = avcodec_receive_frame(decoder->context, decoder->frame);
-    if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) return 0;
+    if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) {
+      return (sent == AVERROR(EAGAIN)) ? -1 : 0;
+    }
     if (received < 0) {
       av_frame_unref(decoder->frame);
       return -1;
     }
   }
-  return export_hevc_frame(decoder, picture);
+  int res = export_hevc_frame(decoder, picture);
+  /* Return 3 (clean) / 4 (recovered) whenever the new input packet was not
+   * accepted (either EAGAIN or a send error after draining a prior frame) so
+   * the caller publishes the drained frame without pushing rejected metadata
+   * and retries the input packet cleanly. */
+  if (sent < 0) {
+    if (res == 1) return 3;
+    if (res == 2) return 4;
+  }
+  return res;
 }

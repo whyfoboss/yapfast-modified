@@ -450,7 +450,20 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
         }};
     }
     act!(on_open_gifs() => Action::OpenGifs);
-    act!(on_close_gifs() => Action::CloseGifs);
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_close_gifs(move || {
+            if let Some(window) = weak.upgrade() {
+                let open = state.borrow().app.state.gifs.open;
+                state.borrow_mut().action(&window, Action::CloseGifs);
+                if open {
+                    pictures::sweep_now(true);
+                    let_go_after_picker(&window);
+                }
+            }
+        });
+    }
     act!(on_gif_search(text) => Action::SearchGifs(text.into()));
     act!(on_gif_view_chosen(view) => Action::ShowGifs(match view {
         1 => GifView::Trending,
@@ -461,10 +474,25 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
     act!(on_gif_category(name) => Action::SearchGifCategory(
         name.into()
     ));
-    act!(on_gif_pick(url, insert) => Action::PickGif {
-        url: url.into(),
-        insert,
-    });
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_gif_pick(move |url, insert| {
+            if let Some(window) = weak.upgrade() {
+                state.borrow_mut().action(
+                    &window,
+                    Action::PickGif {
+                        url: url.into(),
+                        insert,
+                    },
+                );
+                if !state.borrow().app.state.gifs.open {
+                    pictures::sweep_now(true);
+                    let_go_after_picker(&window);
+                }
+            }
+        });
+    }
     act!(on_gif_favorite(url) => Action::FavoriteGif(url.into()));
     let favorites = window.global::<GifFavorites>();
     favorites.on_is_favorite(|url, _| FAVORITES.with_borrow(|set| set.contains(url.as_str())));

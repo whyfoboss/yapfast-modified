@@ -221,7 +221,11 @@ impl Application {
                 known
                     .text_channels()
                     .chain(known.voice_channels())
-                    .filter(|known| known.marks.access != Access::Hidden && known.id != channel)
+                    .filter(|known| {
+                        known.marks.access != Access::Hidden
+                            && known.id != channel
+                            && known.parent.as_deref() != Some(channel)
+                    })
                     .map(|known| known.channel.id.as_str())
                     .chain(follow.then_some(channel))
                     .map(|id| (id.to_owned(), settings.of(id).follow_flags(true)))
@@ -236,5 +240,98 @@ impl Application {
             ))];
         }
         vec![]
+    }
+}
+
+#[cfg(all(test, feature = "discord"))]
+mod tests {
+    use super::*;
+    use yapfast_discord::{
+        marked::{ChannelMarks, MarkedServer, ServerMarks},
+        ready::{Access, Category, Channel, Server},
+    };
+
+    #[test]
+    fn unfollowing_category_in_show_all_mode_excludes_its_children() {
+        let mut app = Application::default();
+        app.state.discord_online = true;
+        let mut categories = HashMap::new();
+        categories.insert(
+            "cat1".into(),
+            Category {
+                name: "Games".into(),
+                position: 0,
+                overwrites: Arc::default(),
+            },
+        );
+        let server = Arc::new(Server {
+            id: "g1".into(),
+            name: "Guild".into(),
+            community: true,
+            categories: Arc::new(categories),
+            text_channels: vec![
+                Channel {
+                    id: "c_in_cat".into(),
+                    name: "dota".into(),
+                    parent: Some("cat1".into()),
+                    ..Default::default()
+                },
+                Channel {
+                    id: "c_other".into(),
+                    name: "general".into(),
+                    parent: None,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let marks = Arc::new(ServerMarks {
+            channels: vec![
+                ChannelMarks {
+                    access: Access::Join,
+                    ..Default::default()
+                },
+                ChannelMarks {
+                    access: Access::Join,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let snapshot = Arc::new(yapfast_discord::service::Snapshot {
+            status: yapfast_discord::service::Status::Online,
+            user_id: Some("u1".into()),
+            servers: vec![MarkedServer { server, marks }],
+            ..Default::default()
+        });
+        let _ = app.apply(Event::Discord(snapshot));
+        app.state.discord_online = true;
+        app.state.navigation = Navigation::Server(discord::server_id("g1"));
+        let _ = app.open_browse();
+        let cat_room = discord::room_id("g1", "cat1");
+        assert!(
+            app.state.browse.is_some(),
+            "open_browse should populate browse rows"
+        );
+        assert!(
+            app.discord_place(&cat_room).is_some(),
+            "discord_place should resolve category room"
+        );
+
+        let effects = app.browse_follow(cat_room, false);
+        assert_eq!(effects.len(), 1);
+        match &effects[0] {
+            Effect::Backend(Command::Discord(DiscordCommand::ShowAllChannels {
+                follow, ..
+            })) => {
+                let ids: Vec<&str> = follow.iter().map(|(id, _)| id.as_str()).collect();
+                assert!(ids.contains(&"c_other"));
+                assert!(
+                    !ids.contains(&"c_in_cat"),
+                    "child channels of an unfollowed category must not be added to follow"
+                );
+            }
+            _ => panic!("expected ShowAllChannels effect"),
+        }
     }
 }

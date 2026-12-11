@@ -1,4 +1,4 @@
-import { Theme, Middle, Label, I18n } from "theme.slint";
+import { Theme, Middle, Label, Popup, I18n } from "theme.slint";
 import { ActionButton, Avatar, TextField, PictureStore } from "controls.slint";
 import { Choices, Picker, SettingsCard, SettingsFrame, SettingsRow, SettingsTitle, SettingsHeading, SettingsSwitch, UnsavedBar } from "settings.slint";
 import { AddMembersDialog, RoleConfirmDialog, RolesPrompt, RolesSection } from "roles.slint";
@@ -410,8 +410,8 @@ export component ServerSettingsScreen inherits Rectangle {
         frame := SettingsFrame {
             rows: root.prompt.rows; selected: root.prompt.section; label: I18n.t("Server settings", "Настройки сервера");
             bottom: root.bar ? 140px : 56px;
-            // A role's permissions are a list view.
-            fill: root.prompt.loaded && ((root.prompt.section == 3 && root.prompt.roles.open && root.prompt.roles.tab == 1) || root.prompt.section == 5 || root.prompt.section == 6 || root.prompt.section == 7 || root.prompt.section == 8 || root.prompt.section == 9);
+            // A role's permissions and members tabs are list views.
+            fill: root.prompt.loaded && ((root.prompt.section == 3 && root.prompt.roles.open && (root.prompt.roles.tab == 1 || root.prompt.roles.tab == 2)) || root.prompt.section == 5 || root.prompt.section == 6 || root.prompt.section == 7 || root.prompt.section == 8 || root.prompt.section == 9);
             chose(id) => { root.choose(id); }
             close => { root.close(); }
             if root.prompt.loading: Label { text: I18n.t("Loading...", "Загрузка..."); }
@@ -483,7 +483,10 @@ export component ServerSettingsScreen inherits Rectangle {
         if root.bar: UnsavedBar {
             x: frame.content-x + 24px; width: min(700px, frame.content-width - 48px);
             y: frame.height - self.height - 24px;
-            border-radius: 8px; drop-shadow-blur: 16px; drop-shadow-color: #00000066; drop-shadow-offset-y: 4px;
+            border-radius: 8px;
+            drop-shadow-blur: Popup.shadow-blur(16px, root.motion >= 0.999);
+            drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+            drop-shadow-offset-y: 4px;
             saving: root.prompt.saving; may-save: root.prompt.may-save; nudge: root.prompt.nudge;
             // The fields go still while Discord takes the change, so Escape
             // goes to the frame.

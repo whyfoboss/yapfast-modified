@@ -14,6 +14,9 @@ use super::{VoiceServer, server, tracker::Tracker};
 use crate::{event::Event, gateway::Dispatch};
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Grace window before accepting a server-side move (e.g. Join-to-Create bot)
+/// that redirected our join to another channel in the same guild.
+const MOVE_SETTLE: Duration = Duration::from_millis(1500);
 
 /// The voice join under way, if any.
 pub(super) struct VoiceJoin {
@@ -26,6 +29,9 @@ struct Pending {
     channel: String,
     reply: oneshot::Sender<Result<VoiceServer>>,
     session_id: Option<String>,
+    /// `(user_id, session_id)` if this gateway session landed in another channel
+    /// of the same guild while joining (e.g. a Join-to-Create bot moved it).
+    moved_session: Option<(String, String)>,
     server: Option<(String, String)>,
 }
 
@@ -61,6 +67,7 @@ impl VoiceJoin {
             channel,
             reply,
             session_id: None,
+            moved_session: None,
             server: None,
         };
         if let Some(previous) = self.pending.replace(pending) {
@@ -107,13 +114,18 @@ impl VoiceJoin {
             Event::VoiceStateUpdate
                 if data["user_id"] == me
                     && waiting.answers(data)
-                    && data["channel_id"] == waiting.channel.as_str()
                     && tracker
                         .session
                         .as_deref()
                         .is_none_or(|session| data["session_id"] == session) =>
             {
-                waiting.session_id = data["session_id"].as_str().map(str::to_owned);
+                if data["channel_id"] == waiting.channel.as_str() {
+                    waiting.session_id = data["session_id"].as_str().map(str::to_owned);
+                } else if data["channel_id"].as_str().is_some()
+                    && let Some(session) = data["session_id"].as_str()
+                {
+                    waiting.moved_session = Some((me.to_owned(), session.to_owned()));
+                }
             }
             // The endpoint is null while Discord is still allocating a server.
             Event::VoiceServerUpdate if waiting.answers(data) => {
@@ -121,6 +133,8 @@ impl VoiceJoin {
                     (data["token"].as_str(), data["endpoint"].as_str())
                 {
                     waiting.server = Some((token.into(), endpoint.into()));
+                } else if data["endpoint"].is_null() {
+                    waiting.server = None;
                 }
             }
             _ => {}
@@ -136,12 +150,35 @@ impl VoiceJoin {
             if let Some(done) = self.pending.take() {
                 let _ = done.reply.send(Ok(server));
             }
+        } else if waiting.session_id.is_none()
+            && waiting.moved_session.is_some()
+            && waiting.server.is_some()
+        {
+            let settle = (Instant::now() + MOVE_SETTLE).min(self.deadline.deadline());
+            self.deadline.as_mut().reset(settle);
         }
     }
 
-    /// Gives up on the join once Discord took too long to assign a server.
+    /// Gives up on the join once Discord took too long to assign a server, or
+    /// resolves a server-side move (e.g. Join-to-Create bot) once the original
+    /// channel did not arrive within [`MOVE_SETTLE`].
     pub(super) async fn timed_out(&mut self) {
         self.deadline.as_mut().await;
+        if let Some(waiting) = self.pending.as_ref()
+            && let (Some((user_id, session_id)), Some((token, endpoint))) =
+                (&waiting.moved_session, &waiting.server)
+        {
+            let server = VoiceServer {
+                user_id: user_id.clone(),
+                session_id: session_id.clone(),
+                token: token.clone(),
+                endpoint: endpoint.clone(),
+            };
+            if let Some(done) = self.pending.take() {
+                let _ = done.reply.send(Ok(server));
+            }
+            return;
+        }
         self.fail("Discord didn't assign a voice server. Try again.");
     }
 
@@ -201,10 +238,67 @@ mod tests {
             channel: "20".into(),
             reply,
             session_id: None,
+            moved_session: None,
             server: None,
         };
         assert!(waiting.answers(&json!({"guild_id": null, "channel_id": "20"})));
         assert!(!waiting.answers(&json!({"guild_id": null, "channel_id": "21"})));
         assert!(!waiting.answers(&json!({"guild_id": "10", "channel_id": "20"})));
+    }
+
+    #[tokio::test]
+    async fn resolves_join_to_create_redirect_and_clears_null_endpoint() {
+        let tracker = Tracker::from_ready(
+            "1".into(),
+            &json!({"session_id": "here", "user": {"id": "1"}}),
+            Default::default(),
+        );
+        let (reply, mut answer) = oneshot::channel();
+        let mut join = VoiceJoin::new();
+        join.start("10".into(), "11".into(), reply);
+        let dispatch = |event, data| Dispatch { event, data };
+
+        // Stale server update followed by reallocation (endpoint: null) must not stick.
+        join.apply(
+            &tracker,
+            &dispatch(
+                Event::VoiceServerUpdate,
+                json!({"guild_id": "10", "token": "old", "endpoint": "old.e"}),
+            ),
+        );
+        join.apply(
+            &tracker,
+            &dispatch(
+                Event::VoiceServerUpdate,
+                json!({"guild_id": "10", "token": "old", "endpoint": null}),
+            ),
+        );
+        // Bot moved the user from "11" to newly created channel "99" in the same guild.
+        join.apply(
+            &tracker,
+            &dispatch(
+                Event::VoiceStateUpdate,
+                json!({"guild_id": "10", "user_id": "1", "channel_id": "99", "session_id": "here"}),
+            ),
+        );
+        assert!(join.waiting(), "stale null endpoint cleared old server");
+        join.apply(
+            &tracker,
+            &dispatch(
+                Event::VoiceServerUpdate,
+                json!({"guild_id": "10", "token": "fresh", "endpoint": "new.e"}),
+            ),
+        );
+        assert!(
+            join.waiting(),
+            "waits briefly in case requested channel arrives"
+        );
+        join.deadline.as_mut().reset(Instant::now());
+        join.timed_out().await;
+        let server = answer.try_recv().unwrap().unwrap();
+        assert_eq!(server.session_id, "here");
+        assert_eq!(server.token, "fresh");
+        assert_eq!(server.endpoint, "new.e");
+        assert!(!join.waiting());
     }
 }

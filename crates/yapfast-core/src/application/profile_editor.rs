@@ -693,7 +693,7 @@ impl Application {
             .state
             .profile_editor
             .as_mut()
-            .filter(|editor| !editor.saving && editor.reading.is_none())
+            .filter(|editor| !editor.saving && !editor.refreshing && editor.reading.is_none())
         else {
             return vec![];
         };
@@ -785,5 +785,36 @@ impl Application {
             return vec![];
         }
         vec![Effect::OpenPage(NITRO_PAGE.into())]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_profile_while_refreshing_keeps_editor_open() {
+        let mut app = Application::default();
+        let mut editor = ProfileEditor::default();
+        editor.name = "New Name".into();
+        editor.saving = true;
+        app.state.profile_editor = Some(editor);
+
+        let _ = app.profile_saved(None, Err("rate limited".into()));
+        let editor = app.state.profile_editor.as_ref().expect("editor open");
+        assert!(editor.refreshing);
+        assert_eq!(editor.error.as_deref(), Some("rate limited"));
+
+        // Pressing Save again while OwnProfile refresh is in flight must be a no-op,
+        // NOT close the editor and discard edits/error.
+        let effects = app.save_profile();
+        assert!(effects.is_empty());
+        let still_open = app
+            .state
+            .profile_editor
+            .as_ref()
+            .expect("editor must remain open while refreshing");
+        assert_eq!(still_open.name, "New Name");
+        assert_eq!(still_open.error.as_deref(), Some("rate limited"));
     }
 }

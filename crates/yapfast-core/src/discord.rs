@@ -5,7 +5,7 @@
 //! The ids are known in every build; listing needs the `discord` feature.
 #[cfg(feature = "discord")]
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -1193,6 +1193,44 @@ pub(crate) struct Pictures {
     tasks: JoinSet<()>,
 }
 
+/// Maximum permanent-failure picture URLs remembered per session.
+#[cfg(feature = "discord")]
+const MAX_FAILED_URLS: usize = 2048;
+
+/// Bounded FIFO set of URLs that permanently failed download or decoding.
+#[cfg(feature = "discord")]
+#[derive(Default)]
+struct FailedUrls {
+    set: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
+}
+
+#[cfg(feature = "discord")]
+impl FailedUrls {
+    fn contains(&self, url: &str) -> bool {
+        self.set.contains(url)
+    }
+
+    fn insert(&mut self, url: String) {
+        if self.set.contains(url.as_str()) {
+            return;
+        }
+        let key: Arc<str> = url.into();
+        self.set.insert(key.clone());
+        self.order.push_back(key);
+        while self.order.len() > MAX_FAILED_URLS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
 /// Foreground and background share jobs by URL, as well as all their limits.
 #[cfg(feature = "discord")]
 struct PictureLoads {
@@ -1206,7 +1244,7 @@ struct PictureLoads {
     /// The pictures that failed for good, which aren't tried again: Discord
     /// said there is none, or what came doesn't decode. One that failed only
     /// while Discord or the network was down is tried again when asked for.
-    failed: Mutex<HashSet<String>>,
+    failed: Mutex<FailedUrls>,
 }
 
 /// A picture on its way: the batch it goes in, what calls it off, and where
@@ -1253,16 +1291,14 @@ struct Turns {
 #[cfg(feature = "discord")]
 struct TurnState {
     free: usize,
+    next_seq: u64,
     /// With their batch, which can move to a newer one while it waits, in
-    /// the order they came.
-    waiting: Vec<TurnWaiter>,
+    /// the order they came (keyed by monotonic `seq` for O(log N) cancel/pop).
+    waiting: BTreeMap<u64, TurnWaiter>,
 }
 
 #[cfg(feature = "discord")]
 struct TurnWaiter {
-    /// A batch can be shared by several waits; cancellation names this wait
-    /// alone, even if another for the same batch has since been registered.
-    identity: Arc<()>,
     batch: Arc<AtomicU64>,
     ready: tokio::sync::oneshot::Sender<Turn>,
 }
@@ -1271,16 +1307,13 @@ struct TurnWaiter {
 #[cfg(feature = "discord")]
 struct QueuedTurn {
     turns: Arc<Turns>,
-    identity: Arc<()>,
+    seq: u64,
 }
 
 #[cfg(feature = "discord")]
 impl Drop for QueuedTurn {
     fn drop(&mut self) {
-        self.turns
-            .state()
-            .waiting
-            .retain(|wait| !Arc::ptr_eq(&wait.identity, &self.identity));
+        self.turns.state().waiting.remove(&self.seq);
     }
 }
 
@@ -1296,7 +1329,8 @@ impl Turns {
         Arc::new(Self {
             state: Mutex::new(TurnState {
                 free: turns,
-                waiting: Vec::new(),
+                next_seq: 0,
+                waiting: BTreeMap::new(),
             }),
         })
     }
@@ -1315,16 +1349,19 @@ impl Turns {
                 return Some(Turn(Some(self.clone())));
             }
             let (ready, waiting) = tokio::sync::oneshot::channel();
-            let identity = Arc::new(());
-            state.waiting.push(TurnWaiter {
-                identity: identity.clone(),
-                batch: batch.clone(),
-                ready,
-            });
+            let seq = state.next_seq;
+            state.next_seq = seq.wrapping_add(1);
+            state.waiting.insert(
+                seq,
+                TurnWaiter {
+                    batch: batch.clone(),
+                    ready,
+                },
+            );
             (
                 QueuedTurn {
                     turns: self.clone(),
-                    identity,
+                    seq,
                 },
                 waiting,
             )
@@ -1343,14 +1380,18 @@ impl Drop for Turn {
     fn drop(&mut self) {
         let Some(turns) = self.0.take() else { return };
         let mut state = turns.state();
-        let batch = |waiting: &TurnWaiter| waiting.batch.load(Ordering::Relaxed);
-        while let Some(newest) = state.waiting.iter().map(batch).max() {
-            let next = state
-                .waiting
-                .iter()
-                .position(|waiting| batch(waiting) == newest)
-                .expect("the newest batch waits");
-            let waiting = state.waiting.remove(next);
+        loop {
+            let mut best: Option<(u64, u64)> = None;
+            for (&seq, waiter) in &state.waiting {
+                let batch = waiter.batch.load(Ordering::Relaxed);
+                if best.is_none_or(|(_, best_batch)| batch > best_batch) {
+                    best = Some((seq, batch));
+                }
+            }
+            let Some((seq, _)) = best else {
+                break;
+            };
+            let waiting = state.waiting.remove(&seq).expect("the newest batch waits");
             match waiting.ready.send(Turn(Some(turns.clone()))) {
                 Ok(()) => return,
                 // Cancellation raced the handoff. This drop still owns the
@@ -1688,6 +1729,14 @@ impl Prefetch {
         let mut queue = locked(&self.queue);
         while let Some(url) = queue.urls.pop_front() {
             queue.queued.remove(&url);
+            if queue.urls.is_empty() {
+                if queue.urls.capacity() > 128 {
+                    queue.urls.shrink_to_fit();
+                }
+                if queue.queued.capacity() > 128 {
+                    queue.queued.shrink_to_fit();
+                }
+            }
             // Register while still holding the queue lock: overlapping
             // prefetch calls cannot slip this URL between the two maps.
             if let Some(job) = loads.register(url.to_string(), 0, None) {
@@ -1737,6 +1786,9 @@ impl Pending {
         let events = waiting.events.clone();
         if events.is_none() {
             pending.remove(&self.url);
+            if pending.is_empty() && pending.capacity() > 128 {
+                pending.shrink_to_fit();
+            }
         }
         events
     }
@@ -1766,6 +1818,9 @@ impl Drop for Pending {
             .is_some_and(|waiting| Arc::ptr_eq(&waiting.batch, &self.batch))
         {
             pending.remove(&self.url);
+            if pending.is_empty() && pending.capacity() > 128 {
+                pending.shrink_to_fit();
+            }
         }
     }
 }
@@ -1937,11 +1992,16 @@ mod tests {
         for _ in 0..256 {
             let (ready, receiver) = tokio::sync::oneshot::channel();
             drop(receiver);
-            turns.state().waiting.push(TurnWaiter {
-                identity: Arc::new(()),
-                batch: batch.clone(),
-                ready,
-            });
+            let mut state = turns.state();
+            let seq = state.next_seq;
+            state.next_seq = seq.wrapping_add(1);
+            state.waiting.insert(
+                seq,
+                TurnWaiter {
+                    batch: batch.clone(),
+                    ready,
+                },
+            );
         }
         let mut live = Box::pin(turns.take(&batch));
         assert!(futures_util::poll!(&mut live).is_pending());
@@ -1978,6 +2038,52 @@ mod tests {
         drop(turns.take(&batch).await.unwrap());
         drop(downloading);
         assert_eq!(Arc::strong_count(&turns), 1);
+    }
+
+    #[test]
+    fn failed_urls_is_fifo_bounded() {
+        let mut failed = FailedUrls::default();
+        let total = MAX_FAILED_URLS + 500;
+        for i in 0..total {
+            failed.insert(format!("https://cdn.discordapp.com/attachments/1/{i}.png"));
+        }
+        assert_eq!(failed.len(), MAX_FAILED_URLS);
+        assert!(!failed.contains("https://cdn.discordapp.com/attachments/1/0.png"));
+        assert!(!failed.contains("https://cdn.discordapp.com/attachments/1/499.png"));
+        assert!(failed.contains("https://cdn.discordapp.com/attachments/1/500.png"));
+        assert!(failed.contains(&format!(
+            "https://cdn.discordapp.com/attachments/1/{}.png",
+            total - 1
+        )));
+    }
+
+    #[tokio::test]
+    async fn cancelling_500_queued_turns_empties_waiters_and_preserves_fifo() {
+        let turns = Turns::new(1);
+        let batch = Arc::new(AtomicU64::new(1));
+        let held = turns.take(&batch).await.unwrap();
+        let mut queued = Vec::with_capacity(500);
+        for _ in 0..500 {
+            let mut fut = Box::pin(turns.take(&batch));
+            assert!(futures_util::poll!(&mut fut).is_pending());
+            queued.push(fut);
+        }
+        assert_eq!(turns.state().waiting.len(), 500);
+        queued.clear();
+        assert!(turns.state().waiting.is_empty());
+
+        let mut first = Box::pin(turns.take(&batch));
+        let mut second = Box::pin(turns.take(&batch));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(held);
+        let got_first = first.await.unwrap();
+        assert_eq!(turns.state().waiting.len(), 1);
+        drop(got_first);
+        let got_second = second.await.unwrap();
+        drop(got_second);
+        assert!(turns.state().waiting.is_empty());
+        assert_eq!(turns.state().free, 1);
     }
 
     #[test]

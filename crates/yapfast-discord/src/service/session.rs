@@ -944,7 +944,10 @@ impl Session<'_> {
                     .watch(gateway, &self.tracker, stream_key, reset, reply)
                     .await
             }
-            Request::EndStream { stream_key } => self.streams.end(gateway, &stream_key).await,
+            Request::EndStream { stream_key } => {
+                self.tracker.forget_stream(&stream_key);
+                self.streams.end(gateway, &stream_key).await
+            }
             Request::PauseStream { stream_key, paused } => {
                 gateway.pause_stream(&stream_key, paused).await
             }
@@ -1202,6 +1205,13 @@ impl Session<'_> {
                         user: user.to_owned(),
                         presence,
                     });
+                }
+            }
+            Event::GuildDelete => {
+                if data["unavailable"].as_bool() != Some(true)
+                    && let Some(guild) = data["id"].as_str()
+                {
+                    self.shared.lists.guild_deleted(guild);
                 }
             }
             Event::GuildMemberListUpdate => {

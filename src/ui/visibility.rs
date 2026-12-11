@@ -16,7 +16,9 @@ use super::{Adapter, YapfastWindow};
 pub(super) const MINIMIZED_DEBOUNCE: Duration = Duration::from_millis(650);
 const OCCLUSION_DEBOUNCE: Duration = Duration::from_millis(1_800);
 #[cfg(any(windows, test))]
-const OCCLUSION_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const OCCLUSION_ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1_500);
+#[cfg(any(windows, test))]
+const OCCLUSION_LOW_MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(4);
 #[cfg(windows)]
 const MEMORY_RELEASE_RETRY: Duration = Duration::from_millis(800);
 #[cfg(windows)]
@@ -86,16 +88,23 @@ pub(super) const fn evaluate_debounce_expiry(phase: Phase, hidden_now: bool) -> 
 }
 
 /// Chooses whether Windows occlusion polling should run, and at what cadence.
+/// Polls every 1.5s while unfocused and active/debouncing so occlusion triggers
+/// promptly, and relaxes to 4s once already in low-memory mode to minimize
+/// steady-state Win32 DWM/Z-order wakeups.
 #[cfg(any(windows, test))]
 const fn occlusion_poll_interval(
     focused: bool,
     has_window: bool,
     minimized: bool,
+    phase: Phase,
 ) -> Option<Duration> {
     if focused || !has_window || minimized {
         return None;
     }
-    Some(OCCLUSION_POLL_INTERVAL)
+    Some(match phase {
+        Phase::LowMemory => OCCLUSION_LOW_MEMORY_POLL_INTERVAL,
+        Phase::Active | Phase::Debouncing => OCCLUSION_ACTIVE_POLL_INTERVAL,
+    })
 }
 
 #[derive(Default)]
@@ -106,6 +115,8 @@ pub(super) struct Tracker {
     deferred_refresh: bool,
     #[cfg(windows)]
     poll: slint::Timer,
+    #[cfg(windows)]
+    poll_interval: Option<Duration>,
     #[cfg(windows)]
     purge_settle: slint::Timer,
     #[cfg(windows)]
@@ -143,6 +154,7 @@ impl Tracker {
         #[cfg(windows)]
         {
             self.poll.stop();
+            self.poll_interval = None;
             self.purge_settle.stop();
             self.memory_release = None;
         }
@@ -643,14 +655,17 @@ impl Adapter {
             focused,
             win32::has_native_window(window),
             is_minimized(window),
+            self.visibility.phase,
         );
         let Some(interval) = desired else {
             self.visibility.poll.stop();
+            self.visibility.poll_interval = None;
             return;
         };
-        if self.visibility.poll.running() {
+        if self.visibility.poll.running() && self.visibility.poll_interval == Some(interval) {
             return;
         }
+        self.visibility.poll_interval = Some(interval);
         let weak_adapter = self.weak.clone();
         let weak_window = window.as_weak();
         self.visibility
@@ -715,7 +730,6 @@ impl Adapter {
         crate::twemoji::forget();
 
         self.clear_presented_frames(window);
-        i_slint_renderer_skia::yapfast_let_go_of_caches();
         window.window().purge_caches();
 
         #[cfg(windows)]
@@ -736,7 +750,6 @@ impl Adapter {
                         return;
                     };
                     if adapter.borrow().visibility.is_low_memory() {
-                        i_slint_renderer_skia::yapfast_let_go_of_caches();
                         window.window().purge_caches();
                     }
                 },
@@ -954,13 +967,30 @@ mod tests {
     }
 
     #[test]
-    fn occlusion_poll_runs_every_second_while_unfocused_and_not_minimized() {
-        assert_eq!(occlusion_poll_interval(true, true, false), None);
-        assert_eq!(occlusion_poll_interval(false, false, false), None);
-        assert_eq!(occlusion_poll_interval(false, true, true), None);
+    fn occlusion_poll_adapts_interval_for_active_and_low_memory_phases() {
         assert_eq!(
-            occlusion_poll_interval(false, true, false),
-            Some(Duration::from_secs(1))
+            occlusion_poll_interval(true, true, false, Phase::Active),
+            None
+        );
+        assert_eq!(
+            occlusion_poll_interval(false, false, false, Phase::Active),
+            None
+        );
+        assert_eq!(
+            occlusion_poll_interval(false, true, true, Phase::Active),
+            None
+        );
+        assert_eq!(
+            occlusion_poll_interval(false, true, false, Phase::Active),
+            Some(OCCLUSION_ACTIVE_POLL_INTERVAL)
+        );
+        assert_eq!(
+            occlusion_poll_interval(false, true, false, Phase::Debouncing),
+            Some(OCCLUSION_ACTIVE_POLL_INTERVAL)
+        );
+        assert_eq!(
+            occlusion_poll_interval(false, true, false, Phase::LowMemory),
+            Some(OCCLUSION_LOW_MEMORY_POLL_INTERVAL)
         );
         assert_eq!(Hidden::Occluded.debounce(), Duration::from_millis(1_800));
     }

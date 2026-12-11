@@ -152,6 +152,11 @@ impl Drop for IncludedProcess {
     }
 }
 
+/// Optional listener receiving each encoded outgoing 20 ms Opus packet and its
+/// 48 kHz RTP timestamp before it is sent on the stream connection (used by
+/// own-screen Go Live Instant Replay).
+pub type OutgoingSoundTap = Arc<dyn Fn(&[u8], u32) + Send + Sync>;
+
 /// Captures and sends the stream's sound until dropped.
 pub struct Capture {
     stop: Arc<AtomicBool>,
@@ -164,6 +169,16 @@ impl Capture {
     /// Starts capturing other applications' sound and optional internal playback
     /// process `include_pid`, mixing and sending them as Opus.
     pub fn start(sound: SoundSender, include_pid: Option<u32>) -> Result<Self> {
+        Self::start_with_tap(sound, include_pid, None)
+    }
+
+    /// Like [`Capture::start`], also forwarding each encoded outgoing 20 ms
+    /// Opus packet and its 48 kHz timestamp to `tap`.
+    pub fn start_with_tap(
+        sound: SoundSender,
+        include_pid: Option<u32>,
+        tap: Option<OutgoingSoundTap>,
+    ) -> Result<Self> {
         let inputs = Inputs::default();
         let stop = Arc::new(AtomicBool::new(false));
         let capture = listen(inputs.clone(), stop.clone())?;
@@ -200,10 +215,16 @@ impl Capture {
                     );
                     if heard {
                         match encoder.encode_float(&frame, &mut opus) {
-                            Ok(size) => sound.send(Sound {
-                                opus: opus[..size].to_vec(),
-                                timestamp,
-                            }),
+                            Ok(size) => {
+                                let encoded = &opus[..size];
+                                if let Some(tap) = &tap {
+                                    tap(encoded, timestamp);
+                                }
+                                sound.send(Sound {
+                                    opus: encoded.to_vec(),
+                                    timestamp,
+                                });
+                            }
                             Err(error) => {
                                 tracing::warn!(%error, "could not encode the stream's sound")
                             }
@@ -313,6 +334,10 @@ fn scale(pcm: &mut [i16], volume: f32) {
     }
 }
 
+/// Optional listener receiving each raw compressed Opus packet as it arrives
+/// from the stream connection (used by Go Live Instant Replay).
+pub type SoundTap = Arc<dyn Fn(&yapfast_discord::stream_connection::ReceivedSound) + Send + Sync>;
+
 impl Player {
     /// Plays `sounds` on `speakers`, or the default output, at `volume`, while
     /// `hearing` is set: being deafened silences streams too.
@@ -322,8 +347,20 @@ impl Player {
         hearing: Arc<AtomicBool>,
         volume: Arc<Volume>,
     ) -> Result<Self> {
+        Self::start_with_tap(sounds, speakers, hearing, volume, None)
+    }
+
+    /// Like [`Player::start`], also forwarding each received compressed Opus
+    /// packet to `tap` before playback volume or local deafening is applied.
+    pub fn start_with_tap(
+        sounds: std::sync::mpsc::Receiver<yapfast_discord::stream_connection::ReceivedSound>,
+        speakers: Option<String>,
+        hearing: Arc<AtomicBool>,
+        volume: Arc<Volume>,
+        tap: Option<SoundTap>,
+    ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = play(sounds, speakers, hearing, volume, stop.clone())?;
+        let thread = play(sounds, speakers, hearing, volume, stop.clone(), tap)?;
         Ok(Self {
             stop,
             thread: Some(thread),
@@ -346,6 +383,7 @@ fn play(
     hearing: Arc<AtomicBool>,
     volume: Arc<Volume>,
     stop: Arc<AtomicBool>,
+    tap: Option<SoundTap>,
 ) -> Result<JoinHandle<()>> {
     use std::sync::mpsc;
     let (ready, started) = mpsc::sync_channel(1);
@@ -386,6 +424,11 @@ fn play(
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
+                if !opus.data.is_empty()
+                    && let Some(tap) = &tap
+                {
+                    tap(&opus);
+                }
                 if !hearing.load(Ordering::Relaxed) {
                     timeline = SoundTimeline::default();
                     continue;

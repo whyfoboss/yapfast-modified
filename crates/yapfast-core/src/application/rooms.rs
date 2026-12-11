@@ -131,6 +131,10 @@ pub enum MenuChoice {
     /// Open a Discord server's settings, to the pages this account may
     /// change.
     ServerSettings,
+    /// Toggle optional auto-translation of incoming messages in this room.
+    AutoTranslate,
+    /// Export loaded chat history of this room to a local HTML or Markdown file.
+    ExportChat,
 }
 
 /// How long [`MenuChoice::Mute`] mutes for, as Discord's client offers.
@@ -1076,6 +1080,9 @@ impl Application {
                 .iter()
                 .any(|room| room.id == *room_id && room.direct)
         });
+        self.state
+            .typing_colors
+            .retain(|room_id, _| self.state.typing.contains_key(room_id));
         self.state.peek = None;
         self.state.locked_roles.clear();
         self.state.mention_query = None;

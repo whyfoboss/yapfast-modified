@@ -241,6 +241,13 @@ pub(super) fn toggled(window: &YapfastWindow, action: KeyAction) {
             window.set_input_mode(if window.get_input_mode() == 1 { 0 } else { 1 });
             window.invoke_preferences_changed();
         }
+        KeyAction::ToggleVoiceOverlay => {
+            let next = !window.get_voice_overlay_enabled();
+            window.set_voice_overlay_enabled(next);
+            window.invoke_preferences_changed();
+        }
+        KeyAction::ToggleFakeDeafen => window.invoke_toggle_fake_deafen(),
+        KeyAction::ToggleStreamPopout => window.invoke_toggle_stream_popout(),
         KeyAction::Unassigned | KeyAction::PushToTalk | KeyAction::PushToMute => {}
     }
 }

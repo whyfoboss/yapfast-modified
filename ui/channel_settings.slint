@@ -2,11 +2,10 @@
 // do: Overview, its name and a text channel's topic, slowmode and age
 // restriction; and Permissions, its overwrites, each permission allowed,
 // denied or left to the roles for a role or member.
-import { Theme, Middle, Label, Tip, I18n } from "theme.slint";
+import { Theme, ThemeStyle, Middle, Label, Tip, Popup, I18n } from "theme.slint";
 import { ActionButton, Avatar, IconButton, TextField } from "controls.slint";
 import { SettingsCard, SettingsFrame, SettingsRow, SettingsTitle, SettingsHeading, SettingsSwitch, UnsavedBar } from "settings.slint";
 import { ListView } from "scrollview.slint";
-import { RoleMemberRow } from "roles.slint";
 
 /// A role or member with an overwrite, in Permissions' list, or one to add.
 export struct OverwriteRow {
@@ -28,6 +27,17 @@ export struct ThreeStateRow {
     state: int,
     /// Why it can't change, in Discord's words; empty when it can.
     lock-text: string,
+}
+
+/// A row in AddOverwriteDialog's virtualized list: heading (0), role (1), or member (2).
+export struct OverwriteCandidateRow {
+    kind: int,
+    id: string,
+    name: string,
+    username: string,
+    initial: string,
+    avatar-url: string,
+    color: color,
 }
 
 /// What a channel's settings show besides what's written in them.
@@ -65,10 +75,9 @@ export struct ChannelSettingsPrompt {
     permissions: [ThreeStateRow],
     /// This account may change the overwrites at all.
     may-edit: bool,
-    /// Add's picker: the roles without an overwrite, and the members found.
+    /// Add's picker: unified headings, roles without an overwrite, and found members.
     adding: bool,
-    roles-to-add: [OverwriteRow],
-    members-found: [RoleMemberRow],
+    add-candidates: [OverwriteCandidateRow],
     /// What it asks: 0 nothing, 1 removing the shown overwrite, 2 syncing,
     /// 3 a change refused for taking the permission from this account.
     confirm: int,
@@ -81,15 +90,19 @@ component ThreeState inherits Rectangle {
     in property <bool> enabled;
     in property <string> title;
     callback chose(int);
-    width: 108px; height: 28px; border-radius: 6px;
-    border-width: 1px; border-color: Theme.line;
+    width: 108px; height: ThemeStyle.tui-chrome ? 30px : 28px;
+    border-radius: ThemeStyle.tui-chrome ? 0px : 6px;
+    border-width: ThemeStyle.choice-border-width;
+    border-color: ThemeStyle.tui-chrome ? Theme.outline : Theme.line;
     HorizontalLayout {
         for choice[index] in [
             { icon: @image-url("icons/x.svg"), label: I18n.t("Deny", "Запретить"), fill: Theme.danger },
             { icon: @image-url("icons/slash.svg"), label: I18n.t("Passthrough", "Наследовать"), fill: Theme.faint },
             { icon: @image-url("icons/check.svg"), label: I18n.t("Allow", "Разрешить"), fill: Theme.live },
         ]: Rectangle {
-            border-radius: 5px;
+            border-radius: ThemeStyle.tui-chrome ? 0px : 5px;
+            border-width: ThemeStyle.tui-chrome ? (root.state == index ? 2px : 1px) : 0px;
+            border-color: ThemeStyle.tui-chrome ? (root.state == index ? Theme.accent : Theme.line) : transparent;
             background: root.state == index ? choice.fill : area.has-hover && root.enabled ? Theme.hover : transparent;
             accessible-role: button; accessible-label: root.title + ", " + choice.label;
             accessible-checked: root.state == index;
@@ -389,38 +402,45 @@ component AddOverwriteDialog inherits Rectangle {
                     init => { self.focus-input(); }
                     edited(text) => { root.search(text); }
                 }
-                Flickable {
+                ListView {
                     vertical-stretch: 1;
-                    content-height: list.preferred-height;
-                    list := VerticalLayout {
-                        alignment: start;
-                        if root.prompt.roles-to-add.length > 0: SettingsHeading { text: I18n.t("ROLES", "РОЛИ"); }
-                        for role in root.prompt.roles-to-add: Rectangle {
-                            height: 36px; border-radius: 4px;
+                    for row in root.prompt.add-candidates: Rectangle {
+                        height: row.kind == 0 ? 28px : row.kind == 1 ? 36px : 40px;
+                        if row.kind == 0: HorizontalLayout {
+                            padding-top: 6px; padding-bottom: 2px;
+                            SettingsHeading { text: row.name; vertical-alignment: center; }
+                        }
+                        if row.kind == 1: Rectangle {
+                            width: 100%; height: 100%; border-radius: 4px;
                             background: role-area.has-hover ? Theme.hover : transparent;
-                            accessible-role: button; accessible-label: role.name;
-                            role-area := TouchArea { clicked => { root.role(role.id); } }
+                            accessible-role: button; accessible-label: row.name;
+                            role-area := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.role(row.id); }
+                            }
                             HorizontalLayout {
                                 padding-left: 8px; spacing: 10px;
-                                Middle { Rectangle { width: 10px; height: 10px; border-radius: 5px; background: role.color; } }
-                                Text { text: role.name; color: Theme.text; font-size: 15px; vertical-alignment: center; overflow: elide; }
+                                Middle { Rectangle { width: 10px; height: 10px; border-radius: 5px; background: row.color; } }
+                                Text { text: row.name; color: Theme.text; font-size: 15px; vertical-alignment: center; overflow: elide; }
                             }
                         }
-                        if root.prompt.members-found.length > 0: SettingsHeading { text: I18n.t("MEMBERS", "УЧАСТНИКИ"); }
-                        for member in root.prompt.members-found: Rectangle {
-                            height: 40px; border-radius: 4px;
+                        if row.kind == 2: Rectangle {
+                            width: 100%; height: 100%; border-radius: 4px;
                             background: member-area.has-hover ? Theme.hover : transparent;
-                            accessible-role: button; accessible-label: member.name;
-                            member-area := TouchArea { clicked => { root.member(member.id); } }
+                            accessible-role: button; accessible-label: row.name;
+                            member-area := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.member(row.id); }
+                            }
                             HorizontalLayout {
                                 padding-left: 6px; spacing: 10px;
-                                Middle { Avatar { size: 26px; initial: member.initial; picture-url: member.avatar-url; } }
+                                Middle { Avatar { size: 26px; initial: row.initial; picture-url: row.avatar-url; } }
                                 Middle {
                                     horizontal-stretch: 1;
                                     HorizontalLayout {
                                         spacing: 6px; alignment: start;
-                                        Text { text: member.name; color: Theme.text; font-size: 15px; font-weight: 600; overflow: elide; }
-                                        Text { text: member.username; color: Theme.muted; font-size: 14px; overflow: elide; }
+                                        Text { text: row.name; color: Theme.text; font-size: 15px; font-weight: 600; overflow: elide; }
+                                        Text { text: row.username; color: Theme.muted; font-size: 14px; overflow: elide; }
                                     }
                                 }
                             }
@@ -480,7 +500,10 @@ export component ChannelSettingsScreen inherits Rectangle {
         if root.bar: UnsavedBar {
             x: frame.content-x + 24px; width: min(700px, frame.content-width - 48px);
             y: frame.height - self.height - 24px;
-            border-radius: 8px; drop-shadow-blur: 16px; drop-shadow-color: #00000066; drop-shadow-offset-y: 4px;
+            border-radius: 8px;
+            drop-shadow-blur: Popup.shadow-blur(16px, root.motion >= 0.999);
+            drop-shadow-color: Popup.shadow-color(#00000066, root.motion >= 0.999);
+            drop-shadow-offset-y: 4px;
             saving: root.prompt.saving; may-save: root.prompt.may-save; nudge: root.prompt.nudge;
             undo => { frame.focus-keys(); root.input(30, "", 0); }
             save => { frame.focus-keys(); root.input(31, "", 0); }

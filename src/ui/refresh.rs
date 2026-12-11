@@ -913,6 +913,7 @@ impl Adapter {
     }
 
     pub(super) fn refresh(&mut self, window: &YapfastWindow) {
+        self.reconcile_compression_target(window);
         self.sync_picture_store(window);
         self.show_viewer(window);
         self.show_profile(window);
@@ -1021,9 +1022,11 @@ impl Adapter {
         self.show_tray();
         self.show_title(window);
         window.set_tray_available(self.tray.as_ref().is_some_and(crate::tray::Tray::available));
+        let save_channels = changes.selection && !state.preview && state.account.is_some();
+        let mut layout_changed = false;
         if self.app.reaction_uses() != &self.layout.reactions {
             self.layout.reactions = self.app.reaction_uses().clone();
-            self.layout.write(&self.root);
+            layout_changed = true;
         }
         // The stickers sent and those kept, for Frequently Used and Favorites
         // at the next start: compared in place, as this runs on every event,
@@ -1057,7 +1060,7 @@ impl Adapter {
                     uses: used.uses,
                 })
                 .collect();
-            self.layout.write(&self.root);
+            layout_changed = true;
         }
         let favorites = self.app.sticker_favorites();
         let same_favorites = favorites.len() == self.layout.sticker_favorites.len()
@@ -1075,15 +1078,18 @@ impl Adapter {
                     picture: sticker.picture.clone(),
                 })
                 .collect();
-            self.layout.write(&self.root);
+            layout_changed = true;
         }
-        if changes.selection && !state.preview && state.account.is_some() {
-            let mut layout = self.layout.clone();
-            layout.channels.extend(self.app.last_channels());
-            if layout != self.layout {
-                layout.write(&self.root);
-                self.layout = layout;
+        if save_channels {
+            for (server, channel) in self.app.last_channels() {
+                if self.layout.channels.get(&server) != Some(&channel) {
+                    self.layout.channels.insert(server, channel);
+                    layout_changed = true;
+                }
             }
+        }
+        if layout_changed {
+            self.write_layout_soon();
         }
     }
 
@@ -2333,7 +2339,11 @@ impl Adapter {
             other => other,
         };
         window.set_storage(storage.into());
-        let notice = state.notice.as_deref().unwrap_or_default();
+        let notice = state
+            .notice
+            .as_deref()
+            .or(self.local_notice.as_deref())
+            .unwrap_or_default();
         let connecting = notice == connecting_label || notice == "Connecting to Discord...";
         if connecting
             != (window.get_notice() == connecting_label
@@ -5157,6 +5167,10 @@ impl Adapter {
             self.aside_fit = fit;
             self.aside_restyle = true;
         }
+        if self.aside_translations_version != state.translations_version {
+            self.aside_translations_version = state.translations_version;
+            self.aside_restyle = true;
+        }
         if Arc::ptr_eq(&self.aside_messages, &aside.messages) && !self.aside_restyle {
             return;
         }
@@ -5198,6 +5212,7 @@ impl Adapter {
                     message.color_gradient,
                 );
                 messages::mark_reportable(&mut row, Some(room), message, marks.revealed);
+                messages::apply_translation(&mut row, state.translations.get(&message.item));
                 row
             },
         );
@@ -5643,6 +5658,10 @@ impl Adapter {
             self.invite_cards_sig = invite_sig;
             self.restyle = true;
         }
+        if self.translations_version != state.translations_version {
+            self.translations_version = state.translations_version;
+            self.restyle = true;
+        }
         let restyle = std::mem::take(&mut self.restyle);
         // The thread beside builds its rows again with the timeline's.
         self.aside_restyle |= restyle;
@@ -5727,6 +5746,7 @@ impl Adapter {
                     if !invite_codes.is_empty() {
                         row.server_invites = messages::server_invite_cards(state, &invite_codes);
                     }
+                    messages::apply_translation(&mut row, state.translations.get(&message.item));
                     row
                 },
             );
@@ -5937,15 +5957,39 @@ impl Adapter {
         });
         window.set_pip_slot(slot(stage.pip_slot(pip, primary_watching)));
         // A feed may arrive after its placeholder, without changing Slint visibility.
-        if let Some(wake) = &self.stream_wake
-            && (voice.sharing.is_some()
-                || !voice.watching.is_empty()
-                || voice
-                    .participants
-                    .iter()
-                    .any(|person| person.video.is_some()))
-        {
-            wake();
+        // Only wake the stream loop when stage video/stream state changed (not on pure speaking ticks).
+        let has_video = voice.sharing.is_some()
+            || !voice.watching.is_empty()
+            || voice
+                .participants
+                .iter()
+                .any(|person| person.video.is_some());
+        let stage_sig = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            voice.sharing.is_some().hash(&mut hasher);
+            voice.watching.len().hash(&mut hasher);
+            for w in &voice.watching {
+                w.user.hash(&mut hasher);
+                w.frames.is_some().hash(&mut hasher);
+            }
+            for person in &voice.participants {
+                person.id.hash(&mut hasher);
+                person.video.is_some().hash(&mut hasher);
+            }
+            window.get_grid_shown().hash(&mut hasher);
+            window.get_pip_shown().hash(&mut hasher);
+            window.get_pip_kind().hash(&mut hasher);
+            window.get_pip_person().hash(&mut hasher);
+            window.get_watch_user().as_str().hash(&mut hasher);
+            self.popout.active_target().hash(&mut hasher);
+            hasher.finish()
+        };
+        if stage_sig != self.stage_video_sig {
+            self.stage_video_sig = stage_sig;
+            if has_video && let Some(wake) = &self.stream_wake {
+                wake();
+            }
         }
     }
 
@@ -5955,15 +5999,17 @@ impl Adapter {
         self.sync_high_res_timer();
         self.popout.sync_call(window, &self.app.state.voice);
         self.sync_streamer_mode(window);
-        self.overlay.sync(
-            window,
-            &self.app.state.voice,
-            self.layout.voice_overlay_enabled,
-            self.layout.voice_overlay_corner,
-            self.layout.voice_overlay_speaking_only,
-        );
+        self.sync_overlay(window);
         self.show_stage(window);
         self.ring();
+        if let Some(clip) = self.app.state.voice.clip_notice.clone()
+            && clip.id != self.clip_notice_id
+        {
+            self.clip_notice_id = clip.id;
+            let text = format_clip_notice(&clip, super::i18n::is_ru());
+            self.popout.show_clip_notice(&text, clip.ok);
+            self.show_local_notice(window, text, 6);
+        }
         let rc = self.layout.role_colors();
         let call_role_colors = rc.voice_call();
         let role_colors = rc.voice_call() || rc.voice_stage();
@@ -6414,146 +6460,235 @@ impl Adapter {
                 wake();
             }
         }
-        update_model(
-            &self.models.participants,
-            if voice.active() {
-                let mut unwatched_count = 0;
+        let is_ru = super::i18n::is_ru();
+        let structural_sig = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            voice.active().hash(&mut hasher);
+            role_colors.hash(&mut hasher);
+            is_ru.hash(&mut hasher);
+            self.layout.show_stream_stats.hash(&mut hasher);
+            state.picture_changes.hash(&mut hasher);
+            account.hash(&mut hasher);
+            voice.room.hash(&mut hasher);
+            voice.watching.len().hash(&mut hasher);
+            for w in &voice.watching {
+                w.user.hash(&mut hasher);
+                w.name.hash(&mut hasher);
+                w.frames.is_some().hash(&mut hasher);
                 voice
-                    .participants
-                    .iter()
-                    .map(|person| {
-                        let watching_pos = voice.watching.iter().position(|w| w.user == person.id);
-                        let watched = watching_pos.is_some();
-                        let stream_ready = if watched {
-                            voice
-                                .participants
-                                .iter()
-                                .position(|p| p.id == person.id)
-                                .is_some_and(|pos| {
-                                    pos < stream_frames.row_count()
-                                        && stream_frames
-                                            .row_data(pos)
-                                            .as_ref()
-                                            .is_some_and(|img| img.size().width > 0)
-                                })
-                        } else {
-                            false
-                        };
-                        let watched_index = watching_pos.map_or(-1, |i| i as i32);
-                        let unwatched_index = if watched || !person.streaming || person.local {
-                            -1
-                        } else {
-                            let idx = unwatched_count;
-                            unwatched_count += 1;
-                            idx
-                        };
-                        let stream_status =
-                            if let Some(w) = watching_pos.and_then(|i| voice.watching.get(i)) {
-                                if super::i18n::is_ru() {
-                                    if voice.reconnecting_watches.contains(&w.user) {
-                                        format!("Переподключение к стриму {}...", w.name).into()
-                                    } else if w.frames.is_none() {
-                                        format!("Подключение к стриму {}...", w.name).into()
-                                    } else {
-                                        format!("Ожидание видеопотока {}...", w.name).into()
-                                    }
-                                } else if voice.reconnecting_watches.contains(&w.user) {
-                                    format!("Reconnecting to {}'s stream...", w.name).into()
-                                } else if w.frames.is_none() {
-                                    format!("Connecting to {}'s stream...", w.name).into()
-                                } else {
-                                    format!("Waiting for {}'s picture...", w.name).into()
-                                }
+                    .reconnecting_watches
+                    .contains(&w.user)
+                    .hash(&mut hasher);
+            }
+            if voice.active() {
+                voice.participants.len().hash(&mut hasher);
+                for (pos, person) in voice.participants.iter().enumerate() {
+                    person.id.hash(&mut hasher);
+                    person.local.hash(&mut hasher);
+                    person.user.hash(&mut hasher);
+                    person.color.hash(&mut hasher);
+                    person.avatar.hash(&mut hasher);
+                    person.person.hash(&mut hasher);
+                    person.streaming.hash(&mut hasher);
+                    person.video.is_some().hash(&mut hasher);
+                    let ready = pos < stream_frames.row_count()
+                        && stream_frames
+                            .row_data(pos)
+                            .as_ref()
+                            .is_some_and(|img| img.size().width > 0);
+                    ready.hash(&mut hasher);
+                    if self.layout.show_stream_stats {
+                        voice
+                            .watch_stats
+                            .get(&person.id)
+                            .map(voice::WatchStats::format_label)
+                            .hash(&mut hasher);
+                    }
+                }
+            }
+            hasher.finish()
+        };
+        let fast_updated = voice.active()
+            && self.participants_structural_sig == structural_sig
+            && self.models.participants.row_count() == voice.participants.len();
+        if fast_updated {
+            for (index, person) in voice.participants.iter().enumerate() {
+                if let Some(mut row) = self.models.participants.row_data(index) {
+                    let speaking = person.speaking && !person.muted && person.connected;
+                    let status: SharedString = if let Some(problem) = &person.problem {
+                        problem.as_str()
+                    } else if !person.connected {
+                        super::i18n::tr("Connection lost", "Соединение потеряно")
+                    } else if person.deafened {
+                        super::i18n::tr("Deafened", "Звук отключён")
+                    } else if person.muted {
+                        super::i18n::tr("Muted", "Микрофон отключён")
+                    } else if person.speaking {
+                        super::i18n::tr("Speaking", "Говорит")
+                    } else {
+                        super::i18n::tr("Listening", "Слушает")
+                    }
+                    .into();
+                    if row.speaking != speaking
+                        || row.connected != person.connected
+                        || row.muted != person.muted
+                        || row.deafened != person.deafened
+                        || row.server_muted != person.server_muted
+                        || row.server_deafened != person.server_deafened
+                        || row.status != status
+                    {
+                        row.speaking = speaking;
+                        row.connected = person.connected;
+                        row.muted = person.muted;
+                        row.deafened = person.deafened;
+                        row.server_muted = person.server_muted;
+                        row.server_deafened = person.server_deafened;
+                        row.status = status;
+                        self.models.participants.set_row_data(index, row);
+                    }
+                }
+            }
+        } else {
+            self.participants_structural_sig = structural_sig;
+            update_model(
+                &self.models.participants,
+                if voice.active() {
+                    let mut unwatched_count = 0;
+                    voice
+                        .participants
+                        .iter()
+                        .enumerate()
+                        .map(|(pos, person)| {
+                            let watching_pos =
+                                voice.watching.iter().position(|w| w.user == person.id);
+                            let watched = watching_pos.is_some();
+                            let stream_ready = watched
+                                && pos < stream_frames.row_count()
+                                && stream_frames
+                                    .row_data(pos)
+                                    .as_ref()
+                                    .is_some_and(|img| img.size().width > 0);
+                            let watched_index = watching_pos.map_or(-1, |i| i as i32);
+                            let unwatched_index = if watched || !person.streaming || person.local {
+                                -1
                             } else {
-                                SharedString::default()
+                                let idx = unwatched_count;
+                                unwatched_count += 1;
+                                idx
                             };
-                        #[cfg(feature = "discord")]
-                        let decoration = if person.local {
-                            state.account_decoration.clone()
-                        } else {
-                            state.discord_names.as_ref().and_then(|names| {
-                                let (guild, _) =
-                                    yapfast_core::discord::parse_room(voice.room.as_deref()?)?;
-                                names.read().decoration(Some(guild), &person.id)
-                            })
-                        };
-                        let picture =
-                            cached_picture(&mut self.pictures, state, person.avatar.as_deref());
-                        let tile_bg =
-                            profile::voice_tile_color(state, &mut self.pictures, person, &picture);
-                        PersonRow {
+                            let stream_status =
+                                if let Some(w) = watching_pos.and_then(|i| voice.watching.get(i)) {
+                                    if is_ru {
+                                        if voice.reconnecting_watches.contains(&w.user) {
+                                            format!("Переподключение к стриму {}...", w.name).into()
+                                        } else if w.frames.is_none() {
+                                            format!("Подключение к стриму {}...", w.name).into()
+                                        } else {
+                                            format!("Ожидание видеопотока {}...", w.name).into()
+                                        }
+                                    } else if voice.reconnecting_watches.contains(&w.user) {
+                                        format!("Reconnecting to {}'s stream...", w.name).into()
+                                    } else if w.frames.is_none() {
+                                        format!("Connecting to {}'s stream...", w.name).into()
+                                    } else {
+                                        format!("Waiting for {}'s picture...", w.name).into()
+                                    }
+                                } else {
+                                    SharedString::default()
+                                };
                             #[cfg(feature = "discord")]
-                            decoration_url: state
-                                .cosmetics
-                                .decoration(decoration.as_deref())
-                                .unwrap_or_default()
-                                .into(),
-                            #[cfg(not(feature = "discord"))]
-                            decoration_url: Default::default(),
-                            id: person.id.clone().into(),
-                            local: person.local,
-                            name: display_part(&person.user).into(),
-                            initial: initial(display_part(&person.user)),
-                            tint: tint(display_part(if person.local {
-                                account
+                            let decoration = if person.local {
+                                state.account_decoration.clone()
                             } else {
-                                &person.user
-                            })),
-                            color: if role_colors {
-                                role_color(person.color)
-                            } else {
-                                Default::default()
-                            },
-                            has_color: role_colors && person.color.is_some(),
-                            speaking: person.speaking && !person.muted && person.connected,
-                            connected: person.connected,
-                            status: if let Some(problem) = &person.problem {
-                                problem.as_str()
-                            } else if !person.connected {
-                                super::i18n::tr("Connection lost", "Соединение потеряно")
-                            } else if person.deafened {
-                                super::i18n::tr("Deafened", "Звук отключён")
-                            } else if person.muted {
-                                super::i18n::tr("Muted", "Микрофон отключён")
-                            } else if person.speaking {
-                                super::i18n::tr("Speaking", "Говорит")
-                            } else {
-                                super::i18n::tr("Listening", "Слушает")
-                            }
-                            .into(),
-                            muted: person.muted,
-                            deafened: person.deafened,
-                            live: person.streaming,
-                            video: person.video.is_some(),
-                            elsewhere: false,
-                            server_muted: person.server_muted,
-                            server_deafened: person.server_deafened,
-                            person: person.person.clone().into(),
-                            picture,
-                            watched,
-                            watched_index,
-                            unwatched_index,
-                            stream_status,
-                            stream_stats: if self.layout.show_stream_stats {
-                                voice
-                                    .watch_stats
-                                    .get(&person.id)
-                                    .map(voice::WatchStats::format_label)
+                                state.discord_names.as_ref().and_then(|names| {
+                                    let (guild, _) =
+                                        yapfast_core::discord::parse_room(voice.room.as_deref()?)?;
+                                    names.read().decoration(Some(guild), &person.id)
+                                })
+                            };
+                            let picture =
+                                cached_picture(&mut self.pictures, state, person.avatar.as_deref());
+                            let tile_bg = profile::voice_tile_color(
+                                state,
+                                &mut self.pictures,
+                                person,
+                                &picture,
+                            );
+                            PersonRow {
+                                #[cfg(feature = "discord")]
+                                decoration_url: state
+                                    .cosmetics
+                                    .decoration(decoration.as_deref())
                                     .unwrap_or_default()
-                                    .into()
-                            } else {
-                                SharedString::default()
-                            },
-                            stream_ready,
-                            tile_color: role_color(tile_bg),
-                            has_tile_color: tile_bg.is_some(),
-                        }
-                    })
-                    .collect()
-            } else {
-                vec![]
-            },
-        );
+                                    .into(),
+                                #[cfg(not(feature = "discord"))]
+                                decoration_url: Default::default(),
+                                id: person.id.clone().into(),
+                                local: person.local,
+                                name: display_part(&person.user).into(),
+                                initial: initial(display_part(&person.user)),
+                                tint: tint(display_part(if person.local {
+                                    account
+                                } else {
+                                    &person.user
+                                })),
+                                color: if role_colors {
+                                    role_color(person.color)
+                                } else {
+                                    Default::default()
+                                },
+                                has_color: role_colors && person.color.is_some(),
+                                speaking: person.speaking && !person.muted && person.connected,
+                                connected: person.connected,
+                                status: if let Some(problem) = &person.problem {
+                                    problem.as_str()
+                                } else if !person.connected {
+                                    super::i18n::tr("Connection lost", "Соединение потеряно")
+                                } else if person.deafened {
+                                    super::i18n::tr("Deafened", "Звук отключён")
+                                } else if person.muted {
+                                    super::i18n::tr("Muted", "Микрофон отключён")
+                                } else if person.speaking {
+                                    super::i18n::tr("Speaking", "Говорит")
+                                } else {
+                                    super::i18n::tr("Listening", "Слушает")
+                                }
+                                .into(),
+                                muted: person.muted,
+                                deafened: person.deafened,
+                                live: person.streaming,
+                                video: person.video.is_some(),
+                                elsewhere: false,
+                                server_muted: person.server_muted,
+                                server_deafened: person.server_deafened,
+                                person: person.person.clone().into(),
+                                picture,
+                                watched,
+                                watched_index,
+                                unwatched_index,
+                                stream_status,
+                                stream_stats: if self.layout.show_stream_stats {
+                                    voice
+                                        .watch_stats
+                                        .get(&person.id)
+                                        .map(voice::WatchStats::format_label)
+                                        .unwrap_or_default()
+                                        .into()
+                                } else {
+                                    SharedString::default()
+                                },
+                                stream_ready,
+                                tile_color: role_color(tile_bg),
+                                has_tile_color: tile_bg.is_some(),
+                            }
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                },
+            );
+        }
         // Viewers in the call's order, as their rows show them.
         let viewers = |ids: &[String], streamer: Option<&str>| -> Vec<PersonRow> {
             self.models
@@ -6564,27 +6699,11 @@ impl Adapter {
                 })
                 .collect()
         };
-        update_model(
-            &self.models.share_viewers,
-            voice
-                .sharing
-                .as_ref()
-                .map(|sharing| viewers(&sharing.viewers, None))
-                .unwrap_or_default(),
-        );
-        update_model(
-            &self.models.watch_viewers,
-            voice
-                .watching
-                .first()
-                .map(|watching| viewers(&watching.viewers, Some(&watching.user)))
-                .unwrap_or_default(),
-        );
-        let names = |model: &VecModel<PersonRow>| -> SharedString {
-            if model.row_count() == 0 {
+        let format_viewer_names = |rows: &[PersonRow]| -> SharedString {
+            if rows.is_empty() {
                 return SharedString::new();
             }
-            let names: Vec<String> = model.iter().map(|row| row.name.to_string()).collect();
+            let names: Vec<String> = rows.iter().map(|row| row.name.to_string()).collect();
             format!(
                 "{}: {}",
                 super::i18n::tr("Watching", "Смотрят"),
@@ -6592,8 +6711,73 @@ impl Adapter {
             )
             .into()
         };
-        window.set_share_viewer_names(names(&self.models.share_viewers));
-        window.set_watch_viewer_names(names(&self.models.watch_viewers));
+        let focused_watching = match &self.call_focus {
+            Some(Focus::Stream(user)) => voice.watching.iter().find(|w| &w.user == user),
+            _ => None,
+        }
+        .or_else(|| voice.watching.first());
+        let share_viewer_rows = voice
+            .sharing
+            .as_ref()
+            .map(|sharing| viewers(&sharing.viewers, None))
+            .unwrap_or_default();
+        let share_viewer_names = format_viewer_names(&share_viewer_rows);
+        update_model(&self.models.share_viewers, share_viewer_rows);
+        let primary_watch_rows = focused_watching
+            .map(|watching| viewers(&watching.viewers, Some(&watching.user)))
+            .unwrap_or_default();
+        let primary_watch_names = format_viewer_names(&primary_watch_rows);
+        update_model(&self.models.watch_viewers, primary_watch_rows);
+        let per_stream_viewers: Vec<StreamViewersRow> = voice
+            .watching
+            .iter()
+            .map(|watching| {
+                let rows = viewers(&watching.viewers, Some(&watching.user));
+                let names = format_viewer_names(&rows);
+                StreamViewersRow {
+                    viewers: ModelRc::new(VecModel::from(rows)),
+                    names,
+                }
+            })
+            .collect();
+        let stream_viewers_changed = self.models.watch_stream_viewers.row_count()
+            != per_stream_viewers.len()
+            || self
+                .models
+                .watch_stream_viewers
+                .iter()
+                .zip(per_stream_viewers.iter())
+                .any(|(old, new)| {
+                    old.names != new.names
+                        || old.viewers.row_count() != new.viewers.row_count()
+                        || old.viewers.iter().zip(new.viewers.iter()).any(|(a, b)| {
+                            a.id != b.id || a.name != b.name || a.picture != b.picture
+                        })
+                });
+        if stream_viewers_changed {
+            update_model(&self.models.watch_stream_viewers, per_stream_viewers);
+        }
+        window.set_share_viewer_names(share_viewer_names);
+        window.set_watch_viewer_names(primary_watch_names);
+        if let Some(target) = self.popout.active_target() {
+            if target == "__local__" {
+                let status = window.get_share_status();
+                self.popout.sync_status(status.as_str(), "");
+            } else if let Some(row) = self
+                .models
+                .participants
+                .iter()
+                .find(|row| row.id.as_str() == target)
+            {
+                let watch_status = window.get_watch_status();
+                let status = if row.stream_status.is_empty() {
+                    watch_status.as_str()
+                } else {
+                    row.stream_status.as_str()
+                };
+                self.popout.sync_status(status, row.stream_stats.as_str());
+            }
+        }
         self.show_soundboard(window);
         self.show_soundboard_settings(window);
         let state = &self.app.state;
@@ -6672,16 +6856,40 @@ impl Adapter {
             }
         });
         window.set_switch_prompt(prompt.unwrap_or_default().into());
+        let device_sig = |devices: &[voice::Device], selected: Option<&str>| -> u64 {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            is_ru.hash(&mut hasher);
+            selected.hash(&mut hasher);
+            devices.len().hash(&mut hasher);
+            for dev in devices {
+                dev.id.hash(&mut hasher);
+                dev.name.hash(&mut hasher);
+            }
+            hasher.finish()
+        };
         let names = &mut self.models.device_names;
-        let (rows, index) = device_rows(&voice.microphones, voice.microphone.as_deref(), names);
-        update_model(&self.models.microphones, rows);
-        window.set_microphone_index(index);
-        let (rows, index) = device_rows(&voice.speakers, voice.speaker.as_deref(), names);
-        update_model(&self.models.speakers, rows);
-        window.set_speaker_index(index);
-        let (rows, index) = device_rows(&voice.cameras, voice.camera.as_deref(), names);
-        update_model(&self.models.cameras, rows);
-        window.set_camera_index(index);
+        let mic_sig = device_sig(&voice.microphones, voice.microphone.as_deref());
+        if self.voice_devices_sig[0] != mic_sig || self.models.microphones.row_count() == 0 {
+            self.voice_devices_sig[0] = mic_sig;
+            let (rows, index) = device_rows(&voice.microphones, voice.microphone.as_deref(), names);
+            update_model(&self.models.microphones, rows);
+            window.set_microphone_index(index);
+        }
+        let spk_sig = device_sig(&voice.speakers, voice.speaker.as_deref());
+        if self.voice_devices_sig[1] != spk_sig || self.models.speakers.row_count() == 0 {
+            self.voice_devices_sig[1] = spk_sig;
+            let (rows, index) = device_rows(&voice.speakers, voice.speaker.as_deref(), names);
+            update_model(&self.models.speakers, rows);
+            window.set_speaker_index(index);
+        }
+        let cam_sig = device_sig(&voice.cameras, voice.camera.as_deref());
+        if self.voice_devices_sig[2] != cam_sig || self.models.cameras.row_count() == 0 {
+            self.voice_devices_sig[2] = cam_sig;
+            let (rows, index) = device_rows(&voice.cameras, voice.camera.as_deref(), names);
+            update_model(&self.models.cameras, rows);
+            window.set_camera_index(index);
+        }
         if let Some((room, user, local)) = self
             .stream_preview_active
             .as_ref()
@@ -9158,4 +9366,68 @@ fn sound_rows(
         }
     }
     rows
+}
+
+fn format_clip_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+    let mut parts: Vec<&str> = Vec::new();
+    for component in std::path::Path::new(stripped).components() {
+        if let std::path::Component::Normal(os) = component
+            && let Some(segment) = os.to_str()
+        {
+            for piece in segment.split(['\\', '/']) {
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("clip")
+            .to_owned();
+    }
+    let sep = if stripped.starts_with('/') && !stripped.contains('\\') {
+        "/"
+    } else if cfg!(windows) || stripped.contains('\\') || stripped.as_bytes().get(1) == Some(&b':')
+    {
+        "\\"
+    } else {
+        "/"
+    };
+    if parts[0].eq_ignore_ascii_case("users") && parts.len() >= 3 {
+        return parts[1..].join(sep);
+    }
+    if parts[0].eq_ignore_ascii_case("home") && parts.len() >= 3 {
+        return parts[1..].join(sep);
+    }
+    let start = parts.len().saturating_sub(4);
+    parts[start..].join(sep)
+}
+
+pub(super) fn format_clip_notice(clip: &yapfast_core::voice::ClipNotice, ru: bool) -> String {
+    if clip.ok {
+        let secs = (clip.duration_ms + 500) / 1000;
+        let location = clip
+            .path
+            .as_deref()
+            .map(format_clip_path)
+            .unwrap_or_else(|| "clip".to_owned());
+        if ru {
+            format!("Клип сохранён ({secs}с): {location}")
+        } else {
+            format!("Saved {secs}s clip: {location}")
+        }
+    } else {
+        let err = clip.error.as_deref().unwrap_or("unknown error");
+        if ru {
+            format!("Не удалось сохранить клип: {err}")
+        } else {
+            format!("Could not save clip: {err}")
+        }
+    }
 }

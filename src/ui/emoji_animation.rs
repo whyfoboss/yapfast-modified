@@ -219,17 +219,21 @@ impl Cache {
     }
 
     /// Drops the frames shown longest ago until the budget is met again,
-    /// never one pinned.
-    pub(super) fn evict(&mut self) {
-        self.evict_to(Self::BUDGET);
+    /// never one pinned or in `protected`.
+    pub(super) fn evict_except(&mut self, protected: &HashSet<String>) {
+        self.evict_to_except(Self::BUDGET, Some(protected));
     }
 
     /// The budget is a constant, so the tests lower it rather than fill
     /// megabytes of pictures to make eviction happen.
     fn evict_to(&mut self, budget: usize) {
+        self.evict_to_except(budget, None);
+    }
+
+    fn evict_to_except(&mut self, budget: usize, protected: Option<&HashSet<String>>) {
         while self.bytes > budget {
-            let Some(key) = self.longest_unshown() else {
-                // Only pinned emoji are left, and they are never taken.
+            let Some(key) = self.longest_unshown(protected) else {
+                // Only pinned / protected visible emoji are left.
                 return;
             };
             if let Some(taken) = self.entries.remove(&key) {
@@ -243,11 +247,14 @@ impl Cache {
         }
     }
 
-    /// The key shown longest ago, of those not pinned.
-    fn longest_unshown(&self) -> Option<String> {
+    /// The key shown longest ago, of those neither pinned nor in `protected`.
+    fn longest_unshown(&self, protected: Option<&HashSet<String>>) -> Option<String> {
         self.entries
             .iter()
-            .filter(|(key, _)| !self.pinned.contains(*key))
+            .filter(|(key, _)| {
+                !self.pinned.contains(*key)
+                    && !protected.is_some_and(|visible| visible.contains(*key))
+            })
             .min_by_key(|(_, kept)| kept.shown)
             .map(|(key, _)| key.clone())
     }
@@ -410,7 +417,7 @@ impl Animations {
             wanted.push((key, glyph, address));
         }
         self.cache.pin(keys.iter().map(String::as_str));
-        self.cache.evict();
+        self.cache.evict_except(&self.picker);
         for (key, glyph, address) in wanted {
             self.queue.want(Job {
                 key,
@@ -418,6 +425,7 @@ impl Animations {
                 address,
             });
         }
+        self.cache.evict_except(&self.picker);
         self.prune_waiting();
         self.visible_delay = self.cache.register_visible(&self.picker);
     }
@@ -446,6 +454,7 @@ impl Animations {
                 address,
             });
         }
+        self.cache.evict_except(&self.picker);
         self.prune_waiting();
         self.visible_delay = self.cache.register_visible(&self.picker);
     }
@@ -529,7 +538,7 @@ impl Animations {
             }
             let frames = Frames::new(buffers, &decoded.delays);
             self.cache.insert(decoded.key, decoded.glyph, frames);
-            self.cache.evict();
+            self.cache.evict_except(&self.picker);
             registered_changed = true;
         }
         if registered_changed {
@@ -835,6 +844,44 @@ mod tests {
             after_close, 0,
             "a closed picker retains no unpinned animation pixels"
         );
+    }
+
+    #[test]
+    fn visible_picker_slots_at_hidpi_do_not_evict_each_other() {
+        let mut animations = Animations::new();
+        animations.side = 96;
+        let keys: Vec<String> = (0..16).map(|n| format!("hidpi-picker:{n}")).collect();
+        let bytes_per_animation = 16 * 96 * 96 * 4;
+        assert!(keys.len() * bytes_per_animation > Cache::BUDGET);
+        // All 16 emojis are simultaneously visible in the picker.
+        animations.picker = keys.iter().cloned().collect();
+        for key in &keys {
+            animations
+                .done
+                .send(Decoded {
+                    key: key.clone(),
+                    glyph: None,
+                    frames: vec![vec![0; 96 * 96 * 4]; 16],
+                    delays: vec![50; 16],
+                })
+                .unwrap();
+            animations.drain();
+        }
+        for key in &keys {
+            assert!(
+                animations.cache.contains(key),
+                "visible picker emoji {key} must not be evicted while on screen"
+            );
+        }
+        // Scrolling to a single visible emoji evicts off-screen slots back within budget.
+        animations.also([(keys[15].clone(), None, String::new())], &HashMap::new());
+        assert!(animations.cache.bytes() <= Cache::BUDGET);
+
+        animations.hide_picker();
+        assert_eq!(animations.cache.bytes(), 0);
+        for key in &keys {
+            i_slint_core::yapfast_emoji::remove(key);
+        }
     }
 
     /// Run alone under an external process-memory sampler. The phase pauses

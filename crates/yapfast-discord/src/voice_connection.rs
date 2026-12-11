@@ -31,16 +31,38 @@ pub(crate) const IO_TIMEOUT: Duration = Duration::from_millis(500);
 /// half-open TCP/TLS socket is detected promptly even with long intervals.
 const HEARTBEAT_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// Target UDP socket receive/send buffer sizes for high-bitrate Go Live bursts.
-const UDP_RECV_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-const UDP_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const UDP_RECV_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+const UDP_SEND_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
-/// Transient ICMP "port unreachable" errors that Windows delivers to the
-/// next receive on a connected UDP socket (`WSAECONNRESET` / `ConnectionRefused`).
+/// Transient ICMP "port unreachable" or kernel buffer errors that Windows
+/// delivers on a connected UDP socket (`WSAECONNRESET` / `WSAENOBUFS`).
 pub(crate) fn is_transient_udp_error(error: &std::io::Error) -> bool {
-    matches!(
+    let transient_kind = matches!(
         error.kind(),
-        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
-    )
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+    );
+    #[cfg(windows)]
+    let transient_os = matches!(error.raw_os_error(), Some(10055));
+    #[cfg(not(windows))]
+    let transient_os = false;
+    transient_kind || transient_os
+}
+
+/// Sends a UDP datagram, ignoring transient socket errors on connected sockets
+/// (Windows `WSAECONNRESET` / `WSAENOBUFS`) so a single ICMP reset or buffer
+/// spike does not tear down an active media session.
+pub(crate) async fn send_udp(udp: &UdpSocket, buf: &[u8]) -> std::io::Result<()> {
+    match udp.send(buf).await {
+        Ok(_) => Ok(()),
+        Err(error) if is_transient_udp_error(&error) => {
+            tracing::debug!(%error, "ignoring transient UDP send error");
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Receives a UDP datagram, ignoring transient ICMP reset/refused errors on
@@ -247,7 +269,7 @@ async fn discover_waiting(udp: &UdpSocket, ssrc: u32, wait: Duration) -> Result<
     let mut answer = [0u8; 1500];
     let mut unreadable = None;
     for ask in 1..=DISCOVERY_ASKS {
-        udp.send(&request)
+        send_udp(udp, &request)
             .await
             .context("couldn't send address discovery to the voice server")?;
         let next = tokio::time::Instant::now() + wait;
@@ -973,6 +995,15 @@ mod tests {
             .unwrap();
         let len = recv_udp(&receiver, &mut buf).await.unwrap();
         assert_eq!(&buf[..len], b"hello");
+
+        // Sending to a closed loopback port must also tolerate transient reset/refused errors.
+        for _ in 0..4 {
+            send_udp(&client, b"probe").await.unwrap();
+        }
+        #[cfg(windows)]
+        assert!(is_transient_udp_error(&std::io::Error::from_raw_os_error(
+            10055
+        )));
     }
 
     #[tokio::test]

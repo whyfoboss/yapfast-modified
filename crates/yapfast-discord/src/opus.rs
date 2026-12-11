@@ -166,9 +166,16 @@ impl Decoder {
     }
 
     fn run(&mut self, packet: Option<&[u8]>, pcm: &mut [i16], fec: bool) -> Result<usize> {
-        let (data, length) = packet.map_or((std::ptr::null(), 0), |packet| {
-            (packet.as_ptr(), packet.len() as i32)
-        });
+        let (data, length) = match packet {
+            Some(packet) => (
+                packet.as_ptr(),
+                i32::try_from(packet.len())
+                    .map_err(|_| anyhow::anyhow!("Opus packet exceeds i32::MAX bytes"))?,
+            ),
+            None => (std::ptr::null(), 0),
+        };
+        let frame_size = c_int::try_from(pcm.len() / self.channels)
+            .map_err(|_| anyhow::anyhow!("Opus PCM buffer exceeds c_int::MAX frames"))?;
         // SAFETY: `pcm` holds this many samples per channel; a null packet
         // asks for concealment.
         let samples = unsafe {
@@ -177,7 +184,7 @@ impl Decoder {
                 data,
                 length,
                 pcm.as_mut_ptr(),
-                (pcm.len() / self.channels) as c_int,
+                frame_size,
                 c_int::from(fec),
             )
         };

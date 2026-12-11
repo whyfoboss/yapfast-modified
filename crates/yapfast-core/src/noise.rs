@@ -266,7 +266,11 @@ mod denoise {
         pub(crate) fn block(&mut self, block: &mut [f32], sent: Sent) -> bool {
             match &mut self.network {
                 Network::DeepFilterNet(network) => {
-                    if super::declick() {
+                    if sent == Sent::Never {
+                        if let Some(declicker) = &mut self.declicker {
+                            declicker.reset();
+                        }
+                    } else if super::declick() {
                         self.declicker
                             .get_or_insert_with(|| {
                                 crate::declick::Declicker::new(DEEP_FILTER_NET_LAG)
@@ -297,7 +301,9 @@ mod denoise {
                     for (sample, value) in block.iter_mut().zip(&self.clean) {
                         *sample = value * FULL_SCALE;
                     }
-                    if let Some(declicker) = &mut self.declicker {
+                    if sent != Sent::Never
+                        && let Some(declicker) = &mut self.declicker
+                    {
                         declicker.output(block);
                     }
                     self.noise = if snr < NOISE_ONLY {

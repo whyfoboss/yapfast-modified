@@ -237,10 +237,12 @@ impl Application {
             }
             Progress::Failed(error) => *link = DiscordLink::Failed(error),
             Progress::Linked(saved) => {
+                let relinking_active =
+                    adding && self.state.discord_user.as_deref() == Some(saved.id.as_str());
                 self.state.discord_link = None;
                 self.state.discord_linked = true;
                 self.state.manage_accounts_adding = false;
-                self.state.manage_accounts_open = adding;
+                self.state.manage_accounts_open = adding && !relinking_active;
                 self.state.manage_accounts_error = None;
                 if let Some(account) = self
                     .state
@@ -252,8 +254,19 @@ impl Application {
                 } else {
                     self.state.discord_accounts.push(saved.clone());
                 }
-                if adding {
+                if adding && !relinking_active {
                     return vec![];
+                }
+                if relinking_active {
+                    let next_gen = self.next_discord_generation.0.wrapping_add(1).max(2);
+                    self.next_discord_generation.0 = next_gen;
+                    self.state.switching_account = true;
+                    return vec![Effect::Backend(Command::Discord(
+                        DiscordCommand::SwitchAccount {
+                            user_id: saved.id,
+                            generation: next_gen,
+                        },
+                    ))];
                 }
                 // A running Yapfast switches or connects the account; one without Matrix
                 // signs in with it.
@@ -352,9 +365,10 @@ impl Application {
     /// menu as a server member, fetching the note it shows. A server's own
     /// dialogs open through [`Self::ask_member`].
     pub(super) fn ask_person(&mut self, user: String, ask: PersonAsk) -> Vec<Effect> {
+        let is_me = self.state.relation(&user) == Relation::Me;
         if self.state.discord_user.is_none()
             || self.state.preview
-            || self.state.relation(&user) == Relation::Me
+            || (is_me && ask != PersonAsk::Note)
             || user.starts_with('@')
         {
             return vec![];
@@ -383,6 +397,20 @@ impl Application {
                     .flatten()
                     .find(|view| view.profile.id == user)
                     .map(|view| view.profile.name.clone())
+            })
+            .or_else(|| {
+                is_me
+                    .then(|| {
+                        self.state
+                            .account_name
+                            .clone()
+                            .or_else(|| {
+                                (!self.state.account_settings.name.is_empty())
+                                    .then(|| self.state.account_settings.name.clone())
+                            })
+                            .or_else(|| self.state.account_username.clone())
+                    })
+                    .flatten()
             });
         let Some(name) = name else {
             return vec![];
@@ -759,6 +787,13 @@ impl Application {
         self.state.discord_linked = false;
         self.state.discord_online = false;
         self.state.discord_user = None;
+        self.state.switching_account = false;
+        self.state.manage_accounts_adding = false;
+        self.state.manage_accounts_error = None;
+        self.state.account_settings = Default::default();
+        self.state.account_profile = None;
+        self.state.account_restriction = None;
+        self.state.account_restriction_dismissed = false;
         self.state.discord_friends = Arc::default();
         self.state.discord_blocked.clear();
         self.state.discord_ignored = Arc::default();
@@ -784,6 +819,29 @@ impl Application {
         }
         self.state.join_sounds.clear();
         self.state.sound_catalog = None;
+        self.state.gifs = Default::default();
+        self.state.favorite_gifs = None;
+        self.state.stickers = Default::default();
+        self.state.typing_colors.clear();
+        self.state.invite_cards.clear();
+        self.state.profile_tile_colors.clear();
+        self.state.profile_effects.clear();
+        self.state.voice_statuses.clear();
+        self.state.places_used = Default::default();
+        self.state.discord_emojis = Default::default();
+        self.state.app_commands = Default::default();
+        self.state.server_previews.clear();
+        self.peek_cache.clear();
+        self.state.peek = None;
+        self.state.stream_preview = None;
+        self.visible_messages.clear();
+        self.aside_visible.clear();
+        self.state.found_members.clear();
+        self.state.mention_groups.clear();
+        self.state.locked_roles.clear();
+        self.clear_translations();
+        self.pending_export = None;
+        self.state.picture_changes = self.state.picture_changes.wrapping_add(1);
         let mut effects = Vec::new();
         if self
             .state
@@ -1011,6 +1069,8 @@ impl Application {
         self.pending_call = false;
         self.pending_message = None;
         self.sent_draft = None;
+        self.quick_sent_gif = None;
+        self.server_preview_order.clear();
         self.sent_files.clear();
         self.search_request = self.search_request.wrapping_add(1);
         self.next_report_request = self.next_report_request.wrapping_add(1);
@@ -1029,6 +1089,13 @@ impl Application {
             self.state.account_decoration = None;
             self.state.account_nameplate = None;
             self.state.account_status = Some("Connecting to Discord...".into());
+        } else if active.is_none() {
+            self.state.account_name = None;
+            self.state.account_username = None;
+            self.state.account_avatar = None;
+            self.state.account_decoration = None;
+            self.state.account_nameplate = None;
+            self.state.account_status = None;
         }
 
         let effects = self.forget_discord();
@@ -1036,5 +1103,160 @@ impl Application {
         self.state.discord_linked = active.is_some();
         self.state.discord_user = active;
         effects
+    }
+}
+
+#[cfg(all(test, feature = "discord"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discord_switched_clears_all_per_account_caches_and_profile_when_none() {
+        let mut app = Application::default();
+        app.state.gifs.open = true;
+        app.state.favorite_gifs = Some(vec![]);
+        app.state.stickers.open = true;
+        app.state
+            .typing_colors
+            .insert("r1".into(), HashMap::from([("alice".into(), 0xff0000)]));
+        app.state
+            .voice_statuses
+            .insert("v1".into(), "chilling".into());
+        app.state.profile_tile_colors.insert("u1".into(), 0x123456);
+        app.state.locked_roles.push("role1".into());
+        app.visible_messages.push("m1".into());
+        app.aside_visible.push("m2".into());
+        app.peek_cache.push_back(("r1".into(), 1, vec![]));
+        app.state.account_name = Some("Alice".into());
+        app.state.account_username = Some("alice".into());
+        app.state.account_avatar = Some("https://cdn/a.png".into());
+        app.state.account_status = Some("Online".into());
+        app.state.translations.insert(
+            "d:1".into(),
+            crate::translate::MessageTranslation {
+                room: "discord:1:2".into(),
+                status: crate::translate::TranslationStatus::Ready {
+                    text: "Привет".into(),
+                    source_lang: Some("en".into()),
+                    target_lang: "ru".into(),
+                },
+                visible: true,
+                source_text: "Hello".into(),
+            },
+        );
+        app.translate_order.push_back("d:1".into());
+        app.translate_in_flight.insert(
+            7,
+            crate::application::translate::PendingTranslation {
+                room: "discord:1:2".into(),
+                item: "d:2".into(),
+                target_lang: "ru".into(),
+                source_text: "Secret".into(),
+            },
+        );
+        app.translate_cache.insert(
+            "ru".into(),
+            "Hello".into(),
+            "Привет".into(),
+            Some("en".into()),
+        );
+        app.auto_translated_items.insert("d:1".into());
+        let translations_version_before = app.state.translations_version;
+        let changes_before = app.state.picture_changes;
+
+        app.discord_switched(2, None, vec![]);
+
+        assert!(!app.state.gifs.open);
+        assert!(app.state.favorite_gifs.is_none());
+        assert!(!app.state.stickers.open);
+        assert!(app.state.typing_colors.is_empty());
+        assert!(app.state.voice_statuses.is_empty());
+        assert!(app.state.profile_tile_colors.is_empty());
+        assert!(app.state.locked_roles.is_empty());
+        assert!(app.state.translations.is_empty());
+        assert!(app.translate_order.is_empty());
+        assert!(app.translate_in_flight.is_empty());
+        assert!(app.translate_cache.is_empty());
+        assert!(app.auto_translated_items.is_empty());
+        assert_ne!(app.state.translations_version, translations_version_before);
+        assert!(app.visible_messages.is_empty());
+        assert!(app.aside_visible.is_empty());
+        assert!(app.peek_cache.is_empty());
+        assert_ne!(app.state.picture_changes, changes_before);
+        #[cfg(not(feature = "matrix"))]
+        {
+            assert!(app.state.account_name.is_none());
+            assert!(app.state.account_username.is_none());
+            assert!(app.state.account_avatar.is_none());
+            assert!(app.state.account_status.is_none());
+        }
+    }
+
+    #[test]
+    fn relinking_active_account_via_add_account_dispatches_switch_account() {
+        let mut app = Application::default();
+        app.state.discord_linked = true;
+        app.state.discord_user = Some("100".into());
+        app.state.manage_accounts_open = true;
+        app.state.manage_accounts_adding = true;
+        app.state.discord_link = Some(DiscordLink::Starting);
+        let saved = yapfast_discord::token::SavedAccount {
+            id: "100".into(),
+            name: "Alice".into(),
+            username: "alice".into(),
+            avatar: None,
+        };
+        let effects = app.linking(crate::discord_link::Progress::Linked(saved));
+        assert!(!app.state.manage_accounts_open);
+        assert!(app.state.switching_account);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Backend(Command::Discord(DiscordCommand::SwitchAccount { user_id, .. }))
+                if user_id == "100"
+        )));
+    }
+
+    #[test]
+    fn forget_discord_clears_account_settings_and_switching_account() {
+        let mut app = Application::default();
+        app.state.discord_linked = true;
+        app.state.discord_online = true;
+        app.state.discord_user = Some("100".into());
+        app.state.account_settings.name = "Alice".into();
+        let _ = app.account_settings_action(account_settings::AccountSettingsAction::Visible(true));
+        assert!(app.state.account_settings.busy());
+        app.state.switching_account = true;
+        app.state.manage_accounts_adding = true;
+        app.state.manage_accounts_error = Some("err".into());
+
+        app.forget_discord();
+
+        assert!(!app.state.switching_account);
+        assert!(!app.state.manage_accounts_adding);
+        assert!(app.state.manage_accounts_error.is_none());
+        assert!(!app.state.account_settings.busy());
+        assert!(app.state.account_settings.name.is_empty());
+    }
+
+    #[test]
+    fn ask_person_allows_editing_own_note_only() {
+        let mut app = Application::default();
+        app.state.discord_user = Some("100".into());
+        app.state.account_name = Some("Alice".into());
+
+        // Block/Unfriend on self remains rejected.
+        assert!(app.ask_person("100".into(), PersonAsk::Block).is_empty());
+        assert!(app.state.person_dialog.is_none());
+
+        // Note on self opens dialog and fetches note.
+        let effects = app.ask_person("100".into(), PersonAsk::Note);
+        assert!(matches!(
+            app.state.person_dialog.as_ref(),
+            Some(dialog) if dialog.user == "100" && dialog.name == "Alice" && dialog.ask == PersonAsk::Note
+        ));
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Backend(Command::Discord(DiscordCommand::Note { user })) if user == "100"
+        )));
     }
 }

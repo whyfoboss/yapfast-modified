@@ -311,6 +311,8 @@ impl Adapter {
     /// carries the old mention colour in its markup: message rows, the
     /// topic, pins and search results.
     pub(super) fn set_theme(&mut self, window: &YapfastWindow, theme: &theme::Theme) {
+        self.overlay.apply_theme(theme);
+        self.popout.apply_theme(theme);
         if theme.apply(window) {
             self.restyle_mentions();
             self.refresh(window);

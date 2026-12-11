@@ -82,6 +82,11 @@ impl Filming {
         self.camera = Some(camera);
     }
 
+    /// The resolved id of the currently filming camera, if open.
+    pub fn active_id(&self) -> Option<&str> {
+        self.camera.as_ref().and_then(Camera::id)
+    }
+
     /// Closes the camera, and tells the call it stopped.
     pub fn stop(mut self, call: &mut Call) {
         self.camera = None;
@@ -169,7 +174,10 @@ impl Watching {
             let request_keyframe = request_keyframe.clone();
             if let Err(error) = std::thread::Builder::new()
                 .name("yapfast-discord-video".into())
-                .spawn(move || pool.decode(request_keyframe.as_ref()))
+                .spawn(move || {
+                    crate::timer::boost_media_thread_priority();
+                    pool.decode(request_keyframe.as_ref());
+                })
             {
                 tracing::warn!(%error, "could not start a camera decode worker");
             }
@@ -339,13 +347,18 @@ impl DecodePool {
     }
 
     fn push(&self, frame: VideoFrame, feed: Feed) {
+        self.push_at(frame, feed, Instant::now());
+    }
+
+    fn push_at(&self, frame: VideoFrame, feed: Feed, now: Instant) {
         let mut state = lock(&self.state);
         if state.stopped {
             return;
         }
         let user = frame.user;
         let shown = feed.shown_at().is_some();
-        if !shown && !state.cameras.contains_key(&user) {
+        let grace = now.saturating_duration_since(feed.created_at()) < PRUNE;
+        if !shown && !grace && !state.cameras.contains_key(&user) {
             return;
         }
         let camera = state.cameras.entry(user).or_insert_with(|| CameraJobs {
@@ -354,24 +367,26 @@ impl DecodePool {
             bytes: 0,
             busy: false,
             gap: false,
-            hidden_since: None,
+            hidden_since: (!shown).then(|| feed.created_at()),
             decoder: None,
         });
-        if shown {
-            camera.hidden_since = None;
-        } else {
-            let now = Instant::now();
-            let hidden = *camera.hidden_since.get_or_insert(now);
-            if now - hidden >= PRUNE {
-                return;
-            }
-        }
-        let schedule = !camera.busy && camera.frames.is_empty();
+        let was_empty = camera.frames.is_empty();
         if camera.feed != feed {
             camera.feed = feed;
             camera.frames.clear();
             camera.bytes = 0;
+            camera.gap = false;
+            camera.hidden_since = (!shown).then(|| camera.feed.created_at());
         }
+        if shown {
+            camera.hidden_since = None;
+        } else {
+            let hidden = *camera.hidden_since.get_or_insert(now);
+            if now.saturating_duration_since(hidden) >= PRUNE {
+                return;
+            }
+        }
+        let schedule = !camera.busy && was_empty;
         let size = frame.data.len();
         while camera.frames.len() == CAMERA_BACKLOG || camera.bytes + size > CAMERA_BACKLOG_BYTES {
             let Some(old) = camera.frames.pop_front() else {
@@ -469,17 +484,27 @@ impl DecodePool {
     fn decode(&self, request_keyframe: &impl Fn(u64, u32, KeyframeRequest)) {
         while let Some(mut job) = self.next() {
             let now = Instant::now();
-            if job.feed.shown_at().is_some()
-                || job
-                    .decoder
-                    .as_ref()
-                    .is_some_and(|decoder| decoder.feed == job.feed)
-            {
-                // Keep reference frames current during a brief layout change.
-                // The sink skips scaling and conversion while the tile is hidden.
-                job.play(now, request_keyframe);
-            }
+            self.run_job(&mut job, now, request_keyframe);
             self.finish(job.frame.user, job.decoder);
+        }
+    }
+
+    fn run_job(
+        &self,
+        job: &mut DecodeJob,
+        now: Instant,
+        request_keyframe: &impl Fn(u64, u32, KeyframeRequest),
+    ) {
+        if job.feed.shown_at().is_some()
+            || now.saturating_duration_since(job.feed.created_at()) < PRUNE
+            || job
+                .decoder
+                .as_ref()
+                .is_some_and(|decoder| decoder.feed == job.feed)
+        {
+            // Keep reference frames current during initial startup and brief
+            // layout changes. The sink skips scaling and conversion while hidden.
+            job.play(now, request_keyframe);
         }
     }
 }
@@ -490,15 +515,18 @@ struct CameraDecoder {
     feed: Feed,
     ssrc: u32,
     codec: Codec,
-    threads: u32,
     decoder: Option<Decoder>,
     sink: Sink,
     last_params: Option<Vec<u8>>,
     h264_params: crate::decode::H264ParamCache,
     hevc_params: crate::decode::HevcParamCache,
+    av1_params: crate::decode::Av1ParamCache,
     param_buf: Vec<u8>,
     needs_params: bool,
     has_picture: bool,
+    started_at: Instant,
+    last_wait_log: Option<Instant>,
+    last_soft_pli: Option<Instant>,
     recovery: Recovery,
 }
 
@@ -555,15 +583,18 @@ impl DecodeJob {
                 feed: self.feed.clone(),
                 ssrc: frame.ssrc,
                 codec: frame.codec,
-                threads: 0,
                 decoder: None,
                 sink: Box::new(self.feed.sink()),
                 last_params: None,
                 h264_params: crate::decode::H264ParamCache::default(),
                 hevc_params: crate::decode::HevcParamCache::default(),
+                av1_params: crate::decode::Av1ParamCache::default(),
                 param_buf: Vec::new(),
                 needs_params: false,
                 has_picture: false,
+                started_at: now,
+                last_wait_log: None,
+                last_soft_pli: None,
                 recovery: Recovery::new(now),
             });
         }
@@ -571,18 +602,33 @@ impl DecodeJob {
             return;
         };
         if !frame.keyframe && (self.gap || entry.recovery.waiting || entry.decoder.is_none()) {
+            if !entry.has_picture
+                && now.saturating_duration_since(entry.started_at) >= Duration::from_secs(3)
+                && entry
+                    .last_wait_log
+                    .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(5))
+            {
+                entry.last_wait_log = Some(now);
+                tracing::info!(
+                    user = frame.user,
+                    ssrc = frame.ssrc,
+                    codec = ?frame.codec,
+                    gap = self.gap,
+                    waiting = entry.recovery.waiting,
+                    "camera decoder still waiting for initial keyframe"
+                );
+            }
             if let Some(feedback) = entry.recovery.damage(now, true) {
                 request(feedback);
             }
             return;
         }
         if frame.keyframe {
-            let threads = if self.feed.shown_large() { 4 } else { 2 };
-            if entry.decoder.is_none() || entry.threads != threads {
+            if entry.decoder.is_none() {
+                let threads = if self.feed.shown_large() { 4 } else { 2 };
                 match Decoder::with_threads(frame.codec, threads) {
                     Ok(decoder) => {
                         entry.decoder = Some(decoder);
-                        entry.threads = threads;
                         entry.last_params = None;
                         entry.needs_params = true;
                         entry.has_picture = false;
@@ -611,6 +657,10 @@ impl DecodeJob {
                 if entry.hevc_params.update(&frame.data) {
                     flush = true;
                 }
+            } else if frame.codec == Codec::Av1 {
+                if entry.av1_params.update(&frame.data) {
+                    flush = true;
+                }
             } else if let Some(params) =
                 crate::decode::extract_stream_params(frame.codec, &frame.data)
                 && entry.last_params.as_deref() != Some(params.as_slice())
@@ -635,46 +685,101 @@ impl DecodeJob {
             entry
                 .hevc_params
                 .prepend_missing(&frame.data, &mut entry.param_buf)
+        } else if frame.codec == Codec::Av1 && frame.keyframe && entry.needs_params {
+            entry
+                .av1_params
+                .prepend_missing(&frame.data, &mut entry.param_buf)
         } else {
             frame.data.as_slice()
         };
-        match decoder.decode(decode_input) {
-            Ok(Some(picture)) => {
-                entry.has_picture = true;
-                entry.needs_params = false;
-                entry.recovery.picture(now);
-                (entry.sink)(&picture.i420());
-            }
-            Ok(None) if now - entry.recovery.last_picture < PRUNE => {}
-            Ok(None) => {
-                if let Some(feedback) = entry.recovery.damage(now, true) {
-                    request(feedback);
-                }
-            }
-            Err(error) => {
-                if entry.has_picture
-                    && !frame.keyframe
-                    && ((frame.codec == Codec::H264
-                        && yapfast_discord::rtp::h264_non_ref_slice(&frame.data))
-                        || (frame.codec == Codec::H265
-                            && yapfast_discord::rtp::h265_non_ref_or_rasl(&frame.data)))
-                {
-                    return;
-                }
-                if let Some(feedback) = entry.recovery.damage(now, false) {
-                    tracing::warn!(
-                        %error,
-                        ?feedback,
-                        user = frame.user,
-                        ssrc = frame.ssrc,
-                        codec = ?frame.codec,
-                        keyframe = frame.keyframe,
-                        "a camera frame didn't decode"
+        let mut attempts = 0u8;
+        loop {
+            attempts += 1;
+            match decoder.decode(decode_input) {
+                Ok(Some(picture)) => {
+                    let retry = picture.input_pending;
+                    let first = !entry.has_picture;
+                    entry.has_picture = true;
+                    entry.needs_params = false;
+                    entry.recovery.picture(now);
+                    if first {
+                        tracing::info!(
+                            user = frame.user,
+                            ssrc = frame.ssrc,
+                            codec = ?frame.codec,
+                            width = picture.width,
+                            height = picture.height,
+                            "showing remote camera"
+                        );
+                    }
+                    maybe_request_soft_pli(
+                        picture.recovered,
+                        &mut entry.last_soft_pli,
+                        now,
+                        &request,
                     );
-                    request(feedback);
+                    (entry.sink)(&picture.i420());
+                    while let Ok(Some(extra)) = decoder.receive() {
+                        maybe_request_soft_pli(
+                            extra.recovered,
+                            &mut entry.last_soft_pli,
+                            now,
+                            &request,
+                        );
+                        (entry.sink)(&extra.i420());
+                    }
+                    if retry && attempts < 4 {
+                        continue;
+                    }
+                    break;
+                }
+                Ok(None) if now - entry.recovery.last_picture < PRUNE => break,
+                Ok(None) => {
+                    if let Some(feedback) = entry.recovery.damage(now, true) {
+                        request(feedback);
+                    }
+                    break;
+                }
+                Err(error) => {
+                    if entry.has_picture
+                        && !frame.keyframe
+                        && ((frame.codec == Codec::H264
+                            && yapfast_discord::rtp::h264_non_ref_slice(&frame.data))
+                            || (frame.codec == Codec::H265
+                                && yapfast_discord::rtp::h265_non_ref_or_rasl(&frame.data)))
+                    {
+                        break;
+                    }
+                    if let Some(feedback) = entry.recovery.damage(now, false) {
+                        tracing::warn!(
+                            %error,
+                            ?feedback,
+                            user = frame.user,
+                            ssrc = frame.ssrc,
+                            codec = ?frame.codec,
+                            keyframe = frame.keyframe,
+                            "a camera frame didn't decode"
+                        );
+                        request(feedback);
+                    }
+                    break;
                 }
             }
         }
+    }
+}
+
+fn maybe_request_soft_pli(
+    recovered: bool,
+    last_soft_pli: &mut Option<Instant>,
+    now: Instant,
+    request: &impl Fn(KeyframeRequest),
+) {
+    if recovered
+        && last_soft_pli.is_none_or(|at| now.saturating_duration_since(at) >= KEYFRAME_COOLDOWN)
+    {
+        *last_soft_pli = Some(now);
+        request(KeyframeRequest::Soft);
     }
 }
 
@@ -771,5 +876,199 @@ mod tests {
         assert_eq!(after_gap.frame.user, 1);
         assert_eq!(after_gap.frame.data, [2]);
         assert!(after_gap.gap);
+    }
+
+    fn encode_h264_idr_and_p_frame() -> (Vec<u8>, Vec<u8>) {
+        let (width, height) = (64u32, 64u32);
+        let mut encoder = Encoder::new(Codec::H264, width, height, 30, 300, Effort::Fastest, true)
+            .expect("H264 test encoder starts");
+        let y1 = vec![60u8; (width * height) as usize];
+        let y2 = vec![180u8; (width * height) as usize];
+        let uv = vec![128u8; (width * height / 4) as usize];
+        let pic1 = I420 {
+            width,
+            height,
+            y: &y1,
+            u: &uv,
+            v: &uv,
+            strides: [width, width / 2, width / 2],
+        };
+        let pic2 = I420 {
+            width,
+            height,
+            y: &y2,
+            u: &uv,
+            v: &uv,
+            strides: [width, width / 2, width / 2],
+        };
+        let idr = encoder
+            .encode_picture(&pic1, 0, true)
+            .expect("encode IDR")
+            .expect("IDR produced");
+        assert!(idr.keyframe);
+        let idr_bytes = idr.data.to_vec();
+        let p_frame = encoder
+            .encode_picture(&pic2, 3000, false)
+            .expect("encode P-frame")
+            .expect("P-frame produced");
+        assert!(!p_frame.keyframe);
+        (idr_bytes, p_frame.data.to_vec())
+    }
+
+    #[test]
+    fn initial_idr_before_show_at_warms_decoder_for_following_p_frame() {
+        let (idr, p_frame) = encode_h264_idr_and_p_frame();
+        let pool = DecodePool::new();
+        let feed = Feed::new();
+        assert_eq!(feed.shown_at(), None);
+
+        let requests = std::sync::Mutex::new(Vec::new());
+        let record = |user, ssrc, req| {
+            requests.lock().unwrap().push((user, ssrc, req));
+        };
+
+        pool.push(
+            VideoFrame {
+                user: 42,
+                ssrc: 7,
+                codec: Codec::H264,
+                data: idr,
+                keyframe: true,
+            },
+            feed.clone(),
+        );
+        let mut job = pool
+            .next()
+            .expect("initial IDR queued during startup grace");
+        pool.run_job(&mut job, Instant::now(), &record);
+        assert!(
+            job.decoder
+                .as_ref()
+                .is_some_and(|decoder| decoder.has_picture),
+            "initial IDR should decode even before feed.show_at is called"
+        );
+        assert!(
+            feed.take(|_| ()).is_none(),
+            "RGBA conversion stays skipped while feed is not shown"
+        );
+        pool.finish(42, job.decoder);
+
+        feed.show_at(Some((320, 180)));
+        pool.push(
+            VideoFrame {
+                user: 42,
+                ssrc: 7,
+                codec: Codec::H264,
+                data: p_frame,
+                keyframe: false,
+            },
+            feed.clone(),
+        );
+        let mut job = pool.next().expect("P-frame queued after show_at");
+        pool.run_job(&mut job, Instant::now(), &record);
+        pool.finish(42, job.decoder);
+
+        let rendered = feed.take(|frame| frame.size());
+        assert_eq!(
+            rendered,
+            Some((64, 64)),
+            "P-frame must decode and render without needing a second IDR"
+        );
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "no PLI should be requested when initial IDR warmed the decoder"
+        );
+    }
+
+    #[test]
+    fn hidden_feed_past_startup_grace_is_ignored() {
+        let pool = DecodePool::new();
+        let feed = Feed::new();
+        let stale_now = feed.created_at() + PRUNE + Duration::from_millis(10);
+        pool.push_at(
+            VideoFrame {
+                user: 99,
+                ssrc: 1,
+                codec: Codec::H264,
+                data: vec![0, 0, 0, 1, 0x65],
+                keyframe: true,
+            },
+            feed,
+            stale_now,
+        );
+        assert!(lock(&pool.state).cameras.is_empty());
+    }
+
+    #[test]
+    fn toggling_shown_large_preserves_live_decoder_and_extra_recovered_triggers_soft_pli() {
+        let (idr, _) = encode_h264_idr_and_p_frame();
+        let pool = DecodePool::new();
+        let feed = Feed::new();
+        feed.show_at(Some((320, 180)));
+        feed.show_large(false);
+
+        let no_op = |_, _, _| {};
+        pool.push(
+            VideoFrame {
+                user: 7,
+                ssrc: 11,
+                codec: Codec::H264,
+                data: idr.clone(),
+                keyframe: true,
+            },
+            feed.clone(),
+        );
+        let mut job = pool.next().unwrap();
+        pool.run_job(&mut job, Instant::now(), &no_op);
+        let ptr_before = job
+            .decoder
+            .as_ref()
+            .and_then(|entry| entry.decoder.as_ref())
+            .expect("decoder started")
+            .raw_ptr();
+        pool.finish(7, job.decoder);
+
+        feed.show_large(true);
+        pool.push(
+            VideoFrame {
+                user: 7,
+                ssrc: 11,
+                codec: Codec::H264,
+                data: idr,
+                keyframe: true,
+            },
+            feed.clone(),
+        );
+        let mut job = pool.next().unwrap();
+        pool.run_job(&mut job, Instant::now(), &no_op);
+        let ptr_after = job
+            .decoder
+            .as_ref()
+            .and_then(|entry| entry.decoder.as_ref())
+            .expect("decoder kept")
+            .raw_ptr();
+        assert_eq!(
+            ptr_before, ptr_after,
+            "toggling shown_large must not destroy and recreate a live decoder"
+        );
+        pool.finish(7, job.decoder);
+
+        let now = Instant::now();
+        let mut last_soft_pli = None;
+        let sent = std::cell::RefCell::new(Vec::new());
+        let send = |req| sent.borrow_mut().push(req);
+        maybe_request_soft_pli(false, &mut last_soft_pli, now, &send);
+        assert!(sent.borrow().is_empty());
+        maybe_request_soft_pli(true, &mut last_soft_pli, now, &send);
+        assert_eq!(*sent.borrow(), vec![KeyframeRequest::Soft]);
+        maybe_request_soft_pli(
+            true,
+            &mut last_soft_pli,
+            now + Duration::from_millis(50),
+            &send,
+        );
+        assert_eq!(sent.borrow().len(), 1, "respects soft PLI cooldown");
+        maybe_request_soft_pli(true, &mut last_soft_pli, now + KEYFRAME_COOLDOWN, &send);
+        assert_eq!(sent.borrow().len(), 2);
     }
 }

@@ -385,8 +385,8 @@ export component AccountSwitcherFlyout inherits Rectangle {
     background: ThemeStyle.night-chrome ? Theme.sidebar : Theme.raised;
     border-radius: ThemeStyle.night-chrome ? 4px : 8px;
     border-width: 1px; border-color: Theme.edge;
-    drop-shadow-blur: 20px;
-    drop-shadow-color: #00000066;
+    drop-shadow-blur: Popup.shadow-blur(20px, true);
+    drop-shadow-color: Popup.shadow-color(#00000066, true);
     drop-shadow-offset-y: 6px;
     flyout-touch := TouchArea {
         changed has-hover => {

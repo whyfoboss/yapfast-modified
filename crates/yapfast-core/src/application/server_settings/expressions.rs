@@ -80,11 +80,16 @@ impl EmojiUpload {
 pub struct EmojiPage {
     /// In Discord's order, oldest first.
     pub emojis: Vec<ServerEmoji>,
+    /// Last server-confirmed emoji list for rollback on failed optimistic edits.
+    committed: Vec<ServerEmoji>,
     pub settings: GuildSettings,
     pub upload: Option<EmojiUpload>,
     /// Requests sent whose answers haven't come: the list waits for the
     /// last, so one answer doesn't undo another's change.
     pending: usize,
+    /// Subset of `pending` that are background `EmojiAction::Reload` requests,
+    /// whose `Ok(())` must not clear a prior edit's error banner.
+    pending_reloads: usize,
     /// The snapshot's emoji when the list came: a new list means
     /// GUILD_EMOJIS_UPDATE, and the page asks again, as Discord's does.
     #[cfg(feature = "discord")]
@@ -94,10 +99,12 @@ pub struct EmojiPage {
 impl EmojiPage {
     pub fn new(emojis: Vec<ServerEmoji>, settings: GuildSettings) -> Self {
         Self {
+            committed: emojis.clone(),
             emojis,
             settings,
             upload: None,
             pending: 0,
+            pending_reloads: 0,
             #[cfg(feature = "discord")]
             seen: None,
         }
@@ -128,11 +135,22 @@ impl EmojiPage {
         self.slots().saturating_sub(self.count(animated))
     }
 
-    /// A list Discord sent, unless more answers are still to come.
-    fn answered(&mut self, emojis: Option<Vec<ServerEmoji>>) {
+    /// A list Discord sent, unless more answers are still to come. Returns
+    /// whether a server-confirmed list was applied.
+    fn answered(&mut self, emojis: Option<Vec<ServerEmoji>>, failed: bool) -> bool {
         self.pending = self.pending.saturating_sub(1);
-        if let Some(emojis) = emojis.filter(|_| self.pending == 0) {
+        if self.pending != 0 {
+            return false;
+        }
+        if let Some(emojis) = emojis {
+            self.committed = emojis.clone();
             self.emojis = emojis;
+            true
+        } else {
+            if failed {
+                self.emojis = self.committed.clone();
+            }
+            false
         }
     }
 }
@@ -185,9 +203,14 @@ impl StickerDraft {
 pub struct StickersPage {
     /// In Discord's order, which fills the levels' slots.
     pub stickers: Vec<ServerSticker>,
+    /// Last server-confirmed sticker list for rollback on failed optimistic edits.
+    committed: Vec<ServerSticker>,
     pub settings: GuildSettings,
     pub draft: Option<StickerDraft>,
     pending: usize,
+    /// Subset of `pending` that are background `StickerAction::Reload` requests,
+    /// whose `Ok(())` must not clear a prior edit's error banner.
+    pending_reloads: usize,
 }
 
 /// A boost level's card on Stickers: the stickers in its slots, how many
@@ -205,10 +228,12 @@ pub struct StickerCard<'a> {
 impl StickersPage {
     pub fn new(stickers: Vec<ServerSticker>, settings: GuildSettings) -> Self {
         Self {
+            committed: stickers.clone(),
             stickers,
             settings,
             draft: None,
             pending: 0,
+            pending_reloads: 0,
         }
     }
 
@@ -266,10 +291,19 @@ impl StickersPage {
         }
     }
 
-    fn answered(&mut self, stickers: Option<Vec<ServerSticker>>) {
+    fn answered(&mut self, stickers: Option<Vec<ServerSticker>>, failed: bool) -> bool {
         self.pending = self.pending.saturating_sub(1);
-        if let Some(stickers) = stickers.filter(|_| self.pending == 0) {
+        if self.pending != 0 {
+            return false;
+        }
+        if let Some(stickers) = stickers {
             self.follow(stickers);
+            true
+        } else {
+            if failed {
+                self.stickers = self.committed.clone();
+            }
+            false
         }
     }
 
@@ -285,6 +319,7 @@ impl StickersPage {
                 sticker.user = known.user.clone();
             }
         }
+        self.committed = stickers.clone();
         self.stickers = stickers;
     }
 }
@@ -417,23 +452,35 @@ impl Application {
         upload: bool,
         result: Result<(), String>,
         emojis: Option<Vec<ServerEmoji>>,
-    ) {
+    ) -> Vec<Effect> {
         if self.settings_server().as_deref() != Some(&server) {
-            return;
+            return vec![];
         }
         #[cfg(feature = "discord")]
         let seen = self
             .discord_place(&server)
             .map(|(known, _, _)| known.emojis.clone());
+        let online = self.state.discord_online;
+        let failed = result.is_err();
         let mut error = None;
         let Some(page) = self.emoji_page() else {
-            return;
+            return vec![];
         };
+        let mut was_reload = false;
+        if !upload && page.pending_reloads > 0 {
+            page.pending_reloads -= 1;
+            was_reload = result.is_ok();
+        }
+        let applied = page.answered(emojis, failed);
         #[cfg(feature = "discord")]
-        if emojis.is_some() {
+        if applied {
             page.seen = seen;
         }
-        page.answered(emojis);
+        let reload = !applied && failed && page.pending == 0 && online;
+        if reload {
+            page.pending += 1;
+            page.pending_reloads += 1;
+        }
         match (upload, result) {
             (true, Ok(())) => page.upload = None,
             (true, Err(why)) => {
@@ -444,8 +491,19 @@ impl Application {
             }
             (false, result) => error = result.err(),
         }
-        if let Some(settings) = &mut self.state.server_settings {
+        if !upload
+            && !was_reload
+            && let Some(settings) = &mut self.state.server_settings
+        {
             settings.error = error;
+        }
+        if reload {
+            vec![Effect::Backend(Command::Discord(DiscordCommand::Emoji {
+                server,
+                action: EmojiAction::Reload,
+            }))]
+        } else {
+            vec![]
         }
     }
 
@@ -558,15 +616,27 @@ impl Application {
         form: bool,
         result: Result<(), String>,
         stickers: Option<Vec<ServerSticker>>,
-    ) {
+    ) -> Vec<Effect> {
         if self.settings_server().as_deref() != Some(&server) {
-            return;
+            return vec![];
         }
+        let online = self.state.discord_online;
+        let failed = result.is_err();
         let mut error = None;
         let Some(page) = self.stickers_page() else {
-            return;
+            return vec![];
         };
-        page.answered(stickers);
+        let mut was_reload = false;
+        if !form && page.pending_reloads > 0 {
+            page.pending_reloads -= 1;
+            was_reload = result.is_ok();
+        }
+        let applied = page.answered(stickers, failed);
+        let reload = !applied && failed && page.pending == 0 && online;
+        if reload {
+            page.pending += 1;
+            page.pending_reloads += 1;
+        }
         match (form, result) {
             (true, Ok(())) => page.draft = None,
             (true, Err(why)) => {
@@ -577,8 +647,21 @@ impl Application {
             }
             (false, result) => error = result.err(),
         }
-        if let Some(settings) = &mut self.state.server_settings {
+        if !form
+            && !was_reload
+            && let Some(settings) = &mut self.state.server_settings
+        {
             settings.error = error;
+        }
+        if reload {
+            vec![Effect::Backend(Command::Discord(
+                DiscordCommand::Stickers {
+                    server,
+                    action: Box::new(StickerAction::Reload),
+                },
+            ))]
+        } else {
+            vec![]
         }
     }
 
@@ -627,6 +710,7 @@ impl Application {
         }
         page.seen = Some(now);
         page.pending += 1;
+        page.pending_reloads += 1;
         vec![Effect::Backend(Command::Discord(DiscordCommand::Emoji {
             server,
             action: EmojiAction::Reload,
@@ -652,5 +736,101 @@ impl Application {
             Page::Stickers(page) => Some(page),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_optimistic_delete_rolls_back_and_upload_keeps_page_error() {
+        let mut app = Application::default();
+        app.state.discord_online = true;
+        let emoji = ServerEmoji {
+            id: "e1".into(),
+            name: "wave".into(),
+            ..Default::default()
+        };
+        let mut page = EmojiPage::new(vec![emoji.clone()], GuildSettings::default());
+        page.emojis.clear();
+        page.pending = 1;
+        app.state.server_settings = Some(ServerSettings {
+            server: "discord:10".into(),
+            section: SettingsSection::Emoji,
+            page: Some(Page::Emoji(Box::new(page))),
+            saving: false,
+            reading: None,
+            error: None,
+            nudge: 0,
+            ownership: None,
+        });
+        let effects = app.emojis_changed("discord:10".into(), false, Err("boom".into()), None);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Backend(Command::Discord(DiscordCommand::Emoji {
+                action: EmojiAction::Reload,
+                ..
+            }))
+        )));
+        let settings = app.state.server_settings.as_ref().unwrap();
+        assert_eq!(settings.error.as_deref(), Some("boom"));
+        let Some(Page::Emoji(page)) = settings.page.as_ref() else {
+            panic!("emoji page");
+        };
+        assert_eq!(page.emojis.len(), 1);
+        assert_eq!(page.emojis[0].id, "e1");
+
+        // Upload failure/success must not clobber page-level `settings.error`.
+        app.emojis_changed("discord:10".into(), true, Ok(()), None);
+        assert_eq!(
+            app.state.server_settings.as_ref().unwrap().error.as_deref(),
+            Some("boom")
+        );
+
+        // Background auto-Reload returning `Ok(())` must not wipe the failure banner.
+        app.emojis_changed("discord:10".into(), false, Ok(()), Some(vec![emoji]));
+        assert_eq!(
+            app.state.server_settings.as_ref().unwrap().error.as_deref(),
+            Some("boom")
+        );
+    }
+
+    #[test]
+    fn failed_sticker_delete_error_survives_auto_reload() {
+        let mut app = Application::default();
+        app.state.discord_online = true;
+        let sticker = ServerSticker {
+            id: "s1".into(),
+            ..Default::default()
+        };
+        let mut page = StickersPage::new(vec![sticker.clone()], GuildSettings::default());
+        page.stickers.clear();
+        page.pending = 1;
+        app.state.server_settings = Some(ServerSettings {
+            server: "discord:10".into(),
+            section: SettingsSection::Stickers,
+            page: Some(Page::Stickers(Box::new(page))),
+            saving: false,
+            reading: None,
+            error: None,
+            nudge: 0,
+            ownership: None,
+        });
+        let effects = app.stickers_changed("discord:10".into(), false, Err("nope".into()), None);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Backend(Command::Discord(DiscordCommand::Stickers { action, .. }))
+                if matches!(action.as_ref(), StickerAction::Reload)
+        )));
+        assert_eq!(
+            app.state.server_settings.as_ref().unwrap().error.as_deref(),
+            Some("nope")
+        );
+        app.stickers_changed("discord:10".into(), false, Ok(()), Some(vec![sticker]));
+        assert_eq!(
+            app.state.server_settings.as_ref().unwrap().error.as_deref(),
+            Some("nope")
+        );
     }
 }

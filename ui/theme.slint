@@ -166,6 +166,19 @@ export global ThemeStyle {
     in-out property <bool> rail-cards: false;
     in-out property <bool> square-scrollbars: false;
     in-out property <bool> focus-only-input-borders: false;
+    out property <length> choice-radius: root.tui-chrome ? 0px : 8px;
+    out property <length> choice-item-radius: root.tui-chrome ? 0px : 6px;
+    out property <length> choice-border-width: root.tui-chrome ? 2px : 1px;
+}
+
+// Active jump target and highlight state for Settings search auto-scroll.
+export global SettingsJump {
+    in-out property <string> active-key: "";
+    in-out property <bool> lit: false;
+    in-out property <int> locate-tick: 0;
+    in-out property <length> target-y: 0px;
+    in-out property <length> target-height: 0px;
+    in-out property <int> located-tick: 0;
 }
 
 /// Windows SMTC and preview transport state shared by the themed media docks.

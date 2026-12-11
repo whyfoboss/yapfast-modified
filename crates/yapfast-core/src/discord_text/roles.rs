@@ -27,7 +27,9 @@ pub(super) fn command(
     let (Ok(discord), Some(guild)) = (discord, discord::parse_server(&server)) else {
         let why = discord.err().unwrap_or(NOT_DISCORD).to_owned();
         let _ = match action {
-            RoleAction::Members(role) => events.send(Event::RoleHolders {
+            RoleAction::Members(role)
+            | RoleAction::AddMembers { role, .. }
+            | RoleAction::RemoveMember { role, .. } => events.send(Event::RoleHolders {
                 server,
                 role,
                 result: Err(why),
@@ -70,6 +72,9 @@ pub(super) fn command(
                         return;
                     }
                 };
+                if searches.load(Ordering::Relaxed) != search {
+                    return;
+                }
                 let members = found
                     .into_iter()
                     .map(|user| member(&discord, &guild, user))
@@ -309,7 +314,7 @@ async fn holders(discord: &Discord, guild: &str, role: &str) -> Result<Vec<RoleM
         .into_iter()
         .map(|user| member(discord, guild, user))
         .collect();
-    members.sort_by_key(|member| member.name.to_lowercase());
+    members.sort_by_cached_key(|member| member.name.to_lowercase());
     Ok(members)
 }
 
@@ -380,5 +385,45 @@ mod tests {
         };
         assert_eq!(role_body(&removed)["icon"], Value::Null);
         assert!(role_body(&removed).get("icon").is_some());
+    }
+
+    #[test]
+    fn add_and_remove_role_members_without_discord_emit_role_holders_error() {
+        let searches = Arc::new(AtomicU64::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        for action in [
+            RoleAction::AddMembers {
+                role: "r1".into(),
+                members: vec!["u1".into()],
+            },
+            RoleAction::RemoveMember {
+                role: "r1".into(),
+                member: "u1".into(),
+            },
+        ] {
+            assert!(
+                command(
+                    Command::Discord(DiscordCommand::RoleAction {
+                        server: "discord:10".into(),
+                        action,
+                    }),
+                    Err("offline"),
+                    &searches,
+                    &tx,
+                )
+                .is_none()
+            );
+            let event = rx.try_recv().expect("RoleHolders error event");
+            assert!(matches!(
+                event,
+                Event::RoleHolders {
+                    server,
+                    role,
+                    result: Err(ref why),
+                    count: None,
+                } if server == "discord:10" && role == "r1" && why == "offline"
+            ));
+        }
     }
 }

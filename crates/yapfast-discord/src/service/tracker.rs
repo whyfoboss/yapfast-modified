@@ -210,6 +210,8 @@ impl Tracker {
         } else {
             ready::servers_with_earlier(ready, earlier)
         };
+        let mut unreads = Unreads::from_ready(ready);
+        unreads.learn_servers(&servers);
         let mut tracker = Self {
             me,
             persistent_version: 1,
@@ -226,7 +228,7 @@ impl Tracker {
             calls: HashMap::new(),
             my_roles: HashMap::new(),
             my_pending: HashSet::new(),
-            unreads: Unreads::from_ready(ready),
+            unreads,
             private: Vec::new(),
             presences: HashMap::new(),
             guild_presences: Default::default(),
@@ -925,7 +927,7 @@ impl Tracker {
             }
             // A thread counts its messages, which its first message in its
             // channel shows; Discord doesn't send the thread again for it.
-            Event::MessageCreate | Event::MessageDelete => {
+            Event::MessageCreate | Event::MessageDelete | Event::MessageDeleteBulk => {
                 let (Some(guild), Some(channel)) =
                     (data["guild_id"].as_str(), data["channel_id"].as_str())
                 else {
@@ -945,20 +947,63 @@ impl Tracker {
                 else {
                     return false;
                 };
-                // Its first message isn't counted: one pointing at the
-                // message it was started from, or a forum post's own, which
-                // has the post's id.
-                let starter = data["type"] == 21;
-                let counted = !starter && data["id"].as_str() != Some(channel);
-                if *event == Event::MessageCreate {
-                    thread.messages += u64::from(counted);
-                    if !starter {
-                        thread.sent(data);
+                match event {
+                    Event::MessageCreate => {
+                        // Its first message isn't counted: one pointing at the
+                        // message it was started from, or a forum post's own, which
+                        // has the post's id.
+                        let starter = data["type"] == 21;
+                        let counted = !starter && data["id"].as_str() != Some(channel);
+                        thread.messages += u64::from(counted);
+                        if !starter {
+                            thread.sent(data);
+                        }
+                        // A message opens an archived thread again.
+                        thread.archived = false;
                     }
-                    // A message opens an archived thread again.
-                    thread.archived = false;
-                } else if counted {
-                    thread.messages = thread.messages.saturating_sub(1);
+                    Event::MessageDelete => {
+                        let deleted_id = data["id"].as_str();
+                        if deleted_id != Some(channel) {
+                            thread.messages = thread.messages.saturating_sub(1);
+                        }
+                        if deleted_id
+                            .and_then(|id| id.parse::<u64>().ok())
+                            .is_some_and(|id| {
+                                thread.recent.as_ref().is_some_and(|recent| recent.id == id)
+                            })
+                        {
+                            thread.recent = None;
+                        }
+                    }
+                    Event::MessageDeleteBulk => {
+                        let mut removed = 0u64;
+                        let mut cleared_recent = false;
+                        for deleted_id in data["ids"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                        {
+                            if deleted_id != channel {
+                                removed += 1;
+                            }
+                            if !cleared_recent
+                                && deleted_id.parse::<u64>().ok().is_some_and(|id| {
+                                    thread.recent.as_ref().is_some_and(|recent| recent.id == id)
+                                })
+                            {
+                                cleared_recent = true;
+                            }
+                        }
+                        if removed == 0 && !cleared_recent {
+                            return false;
+                        }
+                        thread.messages = thread.messages.saturating_sub(removed);
+                        if cleared_recent {
+                            thread.recent = None;
+                        }
+                    }
+                    _ => unreachable!(),
                 }
                 self.mark_persistent();
                 true
@@ -974,7 +1019,7 @@ impl Tracker {
                 for member in members.into_iter().flatten() {
                     self.learn_member(guild, member);
                 }
-                if *event == Event::PassiveUpdateV1 {
+                if *event == Event::PassiveUpdateV1 && data["voice_states"].is_array() {
                     self.voice.retain(|(server, _), _| server != guild);
                 }
                 let states = data["voice_states"]
@@ -1088,6 +1133,10 @@ impl Tracker {
         self.streams.get(key).map(String::as_str)
     }
 
+    pub(super) fn forget_stream(&mut self, key: &str) {
+        self.streams.remove(key);
+    }
+
     /// Whether this account's voice state in `guild` belongs to this
     /// session, so that leaving there ends this session's call rather than
     /// another client's.
@@ -1125,7 +1174,15 @@ impl Tracker {
                 );
             }
             None => {
-                self.voice.remove(&key);
+                let incoming = state["session_id"].as_str();
+                let matches_existing = self.voice.get(&key).is_some_and(|existing| {
+                    incoming.is_none()
+                        || existing.session.is_none()
+                        || existing.session.as_deref() == incoming
+                });
+                if matches_existing {
+                    self.voice.remove(&key);
+                }
             }
         }
     }
@@ -1176,6 +1233,8 @@ impl Tracker {
             .map(|private| private.id.as_str())
             .collect();
         self.previews.retain(|id, _| requests.contains(id.as_str()));
+        self.previews_asked
+            .retain(|id| requests.contains(id.as_str()));
         let wanted: Vec<String> = requests
             .into_iter()
             .filter(|id| !self.previews.contains_key(*id) && !self.previews_asked.contains(*id))
@@ -3424,6 +3483,35 @@ mod tests {
         assert_eq!(counted(&tracker), (1, 601));
         tracker.apply(&Event::MessageDelete, &message("600"));
         assert_eq!(counted(&tracker).0, 1);
+
+        // Deleting the latest message clears thread.recent and decrements thread.messages.
+        assert_eq!(
+            tracker.servers[0].threads[0]
+                .thread
+                .as_deref()
+                .and_then(|t| t.recent.as_deref())
+                .map(|r| r.id),
+            Some(601)
+        );
+        tracker.apply(
+            &Event::MessageDelete,
+            &json!({"id": "601", "channel_id": "600", "guild_id": "10"}),
+        );
+        let details = tracker.servers[0].threads[0].thread.as_deref().unwrap();
+        assert_eq!(details.messages, 0);
+        assert!(details.recent.is_none());
+
+        // Bulk delete decrements counted messages (ignoring starter id) and clears recent.
+        tracker.apply(&Event::MessageCreate, &message("602"));
+        tracker.apply(&Event::MessageCreate, &message("603"));
+        assert_eq!(counted(&tracker), (2, 603));
+        assert!(tracker.apply(
+            &Event::MessageDeleteBulk,
+            &json!({"ids": ["600", "602", "603"], "channel_id": "600", "guild_id": "10"}),
+        ));
+        let details = tracker.servers[0].threads[0].thread.as_deref().unwrap();
+        assert_eq!(details.messages, 0);
+        assert!(details.recent.is_none());
     }
 
     #[test]
@@ -3790,5 +3878,138 @@ mod tests {
                 .insert(&format!("u{id}"), super::super::KnownPresence::default());
         }
         assert!(cache.read().unwrap().len() <= super::super::MAX_PRESENCE_CACHE);
+    }
+
+    #[test]
+    fn partial_ready_preserves_unreads_and_default_level_from_earlier_servers() {
+        let initial_ready = json!({
+            "user": {"id": "1"},
+            "guilds": [{
+                "id": "10",
+                "version": "v1",
+                "properties": {"name": "One", "default_message_notifications": 0},
+                "channels": [{"id": "11", "name": "general", "type": 0, "position": 0, "last_message_id": "200"}],
+                "members": [{"user": {"id": "1", "username": "me"}, "roles": []}],
+            }],
+            "read_state": [{"id": "11", "last_message_id": "100", "mention_count": 0}],
+        });
+        let mut first = Tracker::from_ready("1".into(), &initial_ready, Default::default());
+        let earlier = first.snapshot().servers;
+
+        // Second READY omits `channels` and `properties` because guild is `partial`.
+        let partial_ready = json!({
+            "user": {"id": "1"},
+            "guilds": [{
+                "id": "10",
+                "data_mode": "partial",
+                "version": "v1",
+                "partial_updates": {},
+                "members": [{"user": {"id": "1", "username": "me"}, "roles": []}],
+            }],
+            "read_state": [{"id": "11", "last_message_id": "100", "mention_count": 0}],
+        });
+        let mut second = Tracker::from_ready_with_earlier(
+            "1".into(),
+            &partial_ready,
+            Default::default(),
+            &earlier,
+        );
+        let snap = second.snapshot();
+        let server = &snap.servers[0];
+        assert_eq!(server.default_level, crate::notifications::Level::All);
+        assert!(server.marks.channels[0].unread);
+        // Notification check must still see Level::All (not downgraded to Mentions).
+        assert!(second.notifies(&json!({
+            "guild_id": "10",
+            "channel_id": "11",
+            "id": "201",
+            "author": {"id": "2"},
+            "content": "hello without mention",
+            "mentions": [],
+            "mention_roles": [],
+            "mention_everyone": false,
+        })));
+    }
+
+    #[test]
+    fn previews_wanted_prunes_previews_asked_when_request_is_removed() {
+        let ready = json!({
+            "user": {"id": "1"},
+            "private_channels": [{
+                "id": "dm-req",
+                "type": 1,
+                "is_message_request": true,
+                "recipients": [{"id": "2", "username": "stranger"}]
+            }]
+        });
+        let mut tracker = Tracker::from_ready("1".into(), &ready, Default::default());
+        assert_eq!(tracker.previews_wanted(), vec!["dm-req".to_owned()]);
+        assert!(tracker.previews_asked.contains("dm-req"));
+        tracker.private[0].request = false;
+        assert!(tracker.previews_wanted().is_empty());
+        assert!(!tracker.previews_asked.contains("dm-req"));
+    }
+
+    #[test]
+    fn other_clients_voice_disconnect_does_not_clear_this_sessions_voice_state() {
+        let mut tracker = Tracker::from_ready(
+            "1".into(),
+            &json!({"session_id": "here", "user": {"id": "1"}}),
+            Default::default(),
+        );
+        tracker.apply(
+            &Event::VoiceStateUpdate,
+            &json!({"guild_id": "10", "user_id": "1", "channel_id": "11", "session_id": "here"}),
+        );
+        assert!(tracker.in_voice_here("10"));
+        assert_eq!(tracker.voice_channel("10"), Some("11"));
+
+        // Another client (e.g. phone) disconnecting must NOT wipe Yapfast's active voice state.
+        tracker.apply(
+            &Event::VoiceStateUpdate,
+            &json!({"guild_id": "10", "user_id": "1", "channel_id": null, "session_id": "phone"}),
+        );
+        assert!(tracker.in_voice_here("10"));
+        assert_eq!(tracker.voice_channel("10"), Some("11"));
+        assert_eq!(tracker.voice_session("10"), Some("here"));
+
+        // Matching session disconnect clears it normally.
+        tracker.apply(
+            &Event::VoiceStateUpdate,
+            &json!({"guild_id": "10", "user_id": "1", "channel_id": null, "session_id": "here"}),
+        );
+        assert!(!tracker.in_voice_here("10"));
+        assert_eq!(tracker.voice_channel("10"), None);
+    }
+
+    #[test]
+    fn passive_update_v1_without_voice_states_preserves_guild_voice() {
+        let mut tracker = Tracker::from_ready(
+            "1".into(),
+            &json!({
+                "session_id": "here",
+                "user": {"id": "1"},
+                "guilds": [{"id": "10", "properties": {"name": "G"}, "channels": [
+                    {"id": "11", "name": "Lounge", "type": 2, "position": 0}
+                ]}]
+            }),
+            Default::default(),
+        );
+        tracker.apply(
+            &Event::VoiceStateUpdate,
+            &json!({"guild_id": "10", "user_id": "2", "channel_id": "11", "session_id": "s2"}),
+        );
+        assert_eq!(tracker.snapshot().voice.get("11").map(Vec::len), Some(1));
+
+        // PASSIVE_UPDATE_V1 omitting `voice_states` keeps existing voice entries.
+        tracker.apply(&Event::PassiveUpdateV1, &json!({"guild_id": "10"}));
+        assert_eq!(tracker.snapshot().voice.get("11").map(Vec::len), Some(1));
+
+        // Explicit empty `voice_states: []` clears them.
+        tracker.apply(
+            &Event::PassiveUpdateV1,
+            &json!({"guild_id": "10", "voice_states": []}),
+        );
+        assert!(!tracker.snapshot().voice.contains_key("11"));
     }
 }

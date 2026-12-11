@@ -303,6 +303,34 @@ async fn picture(discord: &Discord, url: &str, width: u32, height: u32) -> Optio
         .ok()
         .flatten();
     }
+    let target = url.to_owned();
+    let temp = tokio::task::spawn_blocking(move || yapfast_discord::cache::gif_download(&target))
+        .await
+        .ok()
+        .flatten();
+    if let Some((download, file)) = temp {
+        let mut file = tokio::fs::File::from_std(file);
+        match discord
+            .download_into(url, &mut file, MAX_GIF_BYTES as u64)
+            .await
+        {
+            Ok(_) => {
+                drop(file);
+                return tokio::task::spawn_blocking(move || {
+                    crate::chat::decode_picture_temp(download, width, height)
+                })
+                .await
+                .ok()
+                .flatten();
+            }
+            Err(error) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&download).await;
+                tracing::debug!(%error, %url, "could not download a GIF");
+                return None;
+            }
+        }
+    }
     match discord.download(url, MAX_GIF_BYTES).await {
         Ok(data) => {
             tokio::task::spawn_blocking(move || crate::chat::decode_picture(&data, width, height))
@@ -385,18 +413,19 @@ async fn download_gif(
     video_limit: u64,
     limit: u64,
 ) -> Result<PathBuf, NoDownload> {
-    use std::io::Seek;
+    use tokio::io::AsyncSeekExt;
     let target = url.to_owned();
-    let (download, mut file) =
+    let (download, file) =
         tokio::task::spawn_blocking(move || yapfast_discord::cache::gif_download(&target))
             .await
             .ok()
             .flatten()
             .ok_or(NoDownload::Failed)?;
+    let mut file = tokio::fs::File::from_std(file);
     let video = yapfast_discord::gifs::small_video(url).map(|video| (video, video_limit));
     let mut end = NoDownload::Failed;
     for (source, limit) in video.into_iter().chain([(url.to_owned(), limit)]) {
-        if file.set_len(0).and_then(|()| file.rewind()).is_err() {
+        if file.set_len(0).await.is_err() || file.seek(std::io::SeekFrom::Start(0)).await.is_err() {
             break;
         }
         match discord.download_into(&source, &mut file, limit).await {
@@ -411,7 +440,7 @@ async fn download_gif(
         }
     }
     drop(file);
-    let _ = std::fs::remove_file(&download);
+    let _ = tokio::fs::remove_file(&download).await;
     Err(end)
 }
 

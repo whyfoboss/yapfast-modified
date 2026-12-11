@@ -53,12 +53,15 @@ pub(crate) fn as_skia_image(
     canvas: &skia_safe::Canvas,
     surface: Option<&dyn crate::Surface>,
 ) -> Option<skia_safe::Image> {
+    let is_gpu = canvas.recording_context().is_some();
     let image_inner: &ImageInner = (&image).into();
     match image_inner {
         ImageInner::None => None,
         ImageInner::EmbeddedImage { buffer, cache_key } => {
-            let result = image_buffer_to_skia_image(buffer);
-            if let Some(img) = result.as_ref() {
+            let result = image_buffer_to_skia_image(buffer, is_gpu);
+            if *cache_key != ImageCacheKey::Invalid
+                && let Some(img) = result.as_ref()
+            {
                 core_cache::replace_cached_image(
                     cache_key.clone(),
                     ImageInner::BackendStorage(vtable::VRc::into_dyn(vtable::VRc::new(
@@ -126,18 +129,30 @@ pub(crate) fn as_skia_image(
         }
         _ => image_inner
             .render_to_buffer(None)
-            .and_then(|buffer| image_buffer_to_skia_image(&buffer)),
+            .and_then(|buffer| image_buffer_to_skia_image(&buffer, is_gpu)),
     }
 }
 
-fn image_buffer_to_skia_image(buffer: &SharedImageBuffer) -> Option<skia_safe::Image> {
+fn image_buffer_to_skia_image(
+    buffer: &SharedImageBuffer,
+    is_gpu: bool,
+) -> Option<skia_safe::Image> {
     // Report fully opaque images as such to Skia. This allows Skia to skip
     // reading destination pixels back when blending, which is particularly
     // important for the software renderer when it renders directly into
     // write-combined (uncached) frame buffer memory, where CPU reads are an
-    // order of magnitude slower than writes. The scan happens once per image;
-    // the resulting skia_safe::Image is cached.
-    fn opaque_or(rgba_bytes: &[u8], alpha_type: skia_safe::AlphaType) -> skia_safe::AlphaType {
+    // order of magnitude slower than writes. On GPU backends, skip scanning
+    // large transient buffers (such as 60 FPS video frames whose cache key is
+    // invalid) to avoid burning UI-thread CPU memory bandwidth every redraw.
+    fn opaque_or(
+        rgba_bytes: &[u8],
+        alpha_type: skia_safe::AlphaType,
+        is_gpu: bool,
+    ) -> skia_safe::AlphaType {
+        const GPU_ALPHA_SCAN_MAX_BYTES: usize = 512 * 512 * 4;
+        if is_gpu && rgba_bytes.len() > GPU_ALPHA_SCAN_MAX_BYTES {
+            return alpha_type;
+        }
         if rgba_bytes.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
             skia_safe::AlphaType::Opaque
         } else {
@@ -166,14 +181,14 @@ fn image_buffer_to_skia_image(buffer: &SharedImageBuffer) -> Option<skia_safe::I
             pixels.width() as usize * 4,
             pixels.size(),
             skia_safe::ColorType::RGBA8888,
-            opaque_or(pixels.as_bytes(), skia_safe::AlphaType::Unpremul),
+            opaque_or(pixels.as_bytes(), skia_safe::AlphaType::Unpremul, is_gpu),
         ),
         SharedImageBuffer::RGBA8Premultiplied(pixels) => (
             shared_pixel_data(pixels),
             pixels.width() as usize * 4,
             pixels.size(),
             skia_safe::ColorType::RGBA8888,
-            opaque_or(pixels.as_bytes(), skia_safe::AlphaType::Premul),
+            opaque_or(pixels.as_bytes(), skia_safe::AlphaType::Premul, is_gpu),
         ),
         #[cfg(feature = "image-pixel-format-rgb565")]
         SharedImageBuffer::RGB565(pixels) => (

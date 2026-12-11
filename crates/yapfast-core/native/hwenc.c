@@ -27,6 +27,8 @@
 #define COBJMACROS
 #include <d3d10_1.h>
 #include "libavutil/hwcontext_d3d11va.h"
+#else
+#include <pthread.h>
 #endif
 
 /* The codecs, as Rust numbers them. */
@@ -60,6 +62,28 @@ static void keep_error(void *context, int level, const char *format, va_list arg
   size_t length = strlen(first_error);
   if (length && first_error[length - 1] == '\n') first_error[length - 1] = 0;
 }
+
+#ifdef _WIN32
+static INIT_ONCE hwenc_log_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK init_hwenc_log_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+  (void)once;
+  (void)param;
+  (void)ctx;
+  av_log_set_level(AV_LOG_ERROR);
+  av_log_set_callback(keep_error);
+  return TRUE;
+}
+void yapfast_hwenc_init_logging(void) {
+  InitOnceExecuteOnce(&hwenc_log_once, init_hwenc_log_cb, NULL, NULL);
+}
+#else
+static pthread_once_t hwenc_log_once = PTHREAD_ONCE_INIT;
+static void init_hwenc_log_cb(void) {
+  av_log_set_level(AV_LOG_ERROR);
+  av_log_set_callback(keep_error);
+}
+void yapfast_hwenc_init_logging(void) { pthread_once(&hwenc_log_once, init_hwenc_log_cb); }
+#endif
 
 static void set_rate(AVCodecContext *codec, unsigned kbps) {
   codec->bit_rate = (int64_t)kbps * 1000;
@@ -334,8 +358,7 @@ struct yapfast_hwenc *yapfast_hwenc_new(unsigned codec_id, unsigned width, unsig
                                         size_t report_size) {
   if (report_size) report[0] = 0;
   if (codec_id > CODEC_AV1) return NULL;
-  av_log_set_level(AV_LOG_ERROR);
-  av_log_set_callback(keep_error);
+  yapfast_hwenc_init_logging();
   struct opening o = {codec_id, width, height, fps, kbps, report, report_size, 0};
   for (const char *const *name = ENCODERS[codec_id]; *name; name++) {
     const AVCodec *found = avcodec_find_encoder_by_name(*name);
@@ -375,8 +398,7 @@ struct yapfast_hwenc *yapfast_hwenc_new_d3d11(unsigned codec_id, unsigned width,
   if (!found) return NULL;
   struct yapfast_hwenc *h = av_mallocz(sizeof *h);
   if (!h) return NULL;
-  av_log_set_level(AV_LOG_ERROR);
-  av_log_set_callback(keep_error);
+  yapfast_hwenc_init_logging();
   first_error[0] = 0;
   int ret = open_encoder(h, found, (struct va_device){0}, codec_id,
                          width, height, fps, kbps, 0, device, context);

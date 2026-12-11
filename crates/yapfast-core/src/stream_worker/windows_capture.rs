@@ -31,10 +31,11 @@ use windows::{
             Direct3D11::*,
             Dxgi::{Common::*, *},
             Gdi::{
-                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
                 DIB_RGB_COLORS, DISPLAY_DEVICEW, DeleteDC, DeleteObject, EnumDisplayDevicesW,
-                GdiFlush, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST,
-                MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow, SelectObject,
+                GdiFlush, GetDC, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+                MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+                MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
             },
         },
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
@@ -59,6 +60,23 @@ const YUV: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
 const CAPTURE_SURFACES: usize = 3;
 const MAX_CURSOR_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WINDOW_DIM: u32 = 16_384;
+/// Seed a static desktop frame if DXGI AcquireNextFrame reports no initial present
+/// within this window so completely static monitors never fall back to CPU capture.
+const STATIC_INITIAL_SEED_AFTER: Duration = Duration::from_millis(400);
+const DXGI_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const DXGI_RETRY_MAX: Duration = Duration::from_secs(5);
+
+fn is_supported_encoder_vendor(vendor: u32) -> bool {
+    matches!(vendor, 0x10de | 0x1002)
+}
+
+fn encoder_vendor_priority(vendor: u32) -> Option<u8> {
+    match vendor {
+        0x10de => Some(0),
+        0x1002 => Some(1),
+        _ => None,
+    }
+}
 
 #[derive(Debug)]
 struct SourceClosed;
@@ -89,7 +107,7 @@ pub(super) struct Gpu {
 }
 
 impl Gpu {
-    fn open(adapter: &IDXGIAdapter1) -> Result<Self> {
+    fn open_any(adapter: &IDXGIAdapter1) -> Result<Self> {
         let mut device = None;
         let mut context = None;
         // SAFETY: the adapter is live and both outputs are writable COM slots.
@@ -110,16 +128,38 @@ impl Gpu {
             let lock = context.cast::<ID3D10Multithread>()?;
             let _ = lock.SetMultithreadProtected(true);
             let vendor = adapter.GetDesc1()?.VendorId;
-            ensure!(
-                matches!(vendor, 0x10de | 0x1002),
-                "adapter {vendor:#x} has no supported D3D11 encoder"
-            );
             Ok(Self {
                 device,
                 context,
                 vendor,
             })
         }
+    }
+
+    fn find_encoder() -> Result<Self> {
+        let mut best: Option<(u8, IDXGIAdapter1)> = None;
+        // SAFETY: DXGI factory and enumerated adapters own their COM references.
+        unsafe {
+            let factory = CreateDXGIFactory1::<IDXGIFactory1>()?;
+            for index in 0.. {
+                let adapter = match factory.EnumAdapters1(index) {
+                    Ok(adapter) => adapter,
+                    Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(error) => return Err(error.into()),
+                };
+                let desc = adapter.GetDesc1()?;
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
+                if let Some(priority) = encoder_vendor_priority(desc.VendorId)
+                    && best.as_ref().is_none_or(|(cur, _)| priority < *cur)
+                {
+                    best = Some((priority, adapter));
+                }
+            }
+        }
+        let (_, adapter) = best.context("no supported NVIDIA/AMD D3D11 encoder adapter found")?;
+        Self::open_any(&adapter)
     }
 
     fn texture(
@@ -250,21 +290,48 @@ impl Wgc {
         let size = item.Size()?;
         ensure!(size.Width > 0 && size.Height > 0, "the WGC source is empty");
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, WGC_FORMAT, 2, size)?;
-        let session = pool.CreateCaptureSession(&item)?;
+        let mut session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(true);
         // On Windows 11 22H2+ `SetIsBorderRequired(false)` works directly when allowed.
-        // On Windows 11 21H2, requesting Borderless access first unlocks it.
-        // On Windows 10 (build < 20348), the interface does not exist and borderless is false.
-        let mut borderless = session.SetIsBorderRequired(false).is_ok()
-            && session.IsBorderRequired().is_ok_and(|required| !required);
+        // On Windows 11 21H2+, requesting Borderless access and recreating the session
+        // unlocks it when access wasn't cached on the initial session.
+        let first_set = session.SetIsBorderRequired(false);
+        let first_required = session.IsBorderRequired();
+        let mut borderless =
+            first_set.is_ok() && first_required.as_ref().is_ok_and(|&required| !required);
         if !borderless {
-            if let Ok(op) =
+            let access_status =
                 GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
-            {
-                let _ = op.join();
+                    .and_then(|op| op.join());
+            let _ = session.Close();
+            session = pool.CreateCaptureSession(&item)?;
+            let _ = session.SetIsCursorCaptureEnabled(true);
+            let second_set = session.SetIsBorderRequired(false);
+            let second_required = session.IsBorderRequired();
+            borderless =
+                second_set.is_ok() && second_required.as_ref().is_ok_and(|&required| !required);
+            if borderless {
+                tracing::info!(
+                    is_window = window.is_some(),
+                    ?access_status,
+                    "WGC borderless capture enabled after RequestAccessAsync"
+                );
+            } else {
+                tracing::warn!(
+                    is_window = window.is_some(),
+                    first_set = ?first_set.as_ref().err().map(|e| format!("{:#x} ({e})", e.code().0)),
+                    first_required = ?first_required,
+                    ?access_status,
+                    second_set = ?second_set.as_ref().err().map(|e| format!("{:#x} ({e})", e.code().0)),
+                    second_required = ?second_required,
+                    "WGC borderless capture unavailable; OS may show a capture border"
+                );
             }
-            borderless = session.SetIsBorderRequired(false).is_ok()
-                && session.IsBorderRequired().is_ok_and(|required| !required);
+        } else {
+            tracing::debug!(
+                is_window = window.is_some(),
+                "WGC borderless capture enabled"
+            );
         }
         if require_borderless && !borderless {
             let _ = session.Close();
@@ -294,29 +361,55 @@ impl Wgc {
         if self.closed.load(Ordering::Relaxed) {
             return Err(SourceClosed.into());
         }
-        let frame = match self.pool.TryGetNextFrame() {
-            Ok(frame) => frame,
-            // windows-rs reports a successful null result as an error.
-            Err(error) if error.code().is_ok() || error.code().0 == 0x8000_4003u32 as i32 => {
-                return Ok(None);
+        // Drain the 2-buffer pool to the latest frame so high-refresh displays
+        // (120-180 Hz) do not lag one frame behind.
+        let mut latest = None;
+        loop {
+            match self.pool.TryGetNextFrame() {
+                Ok(next) => {
+                    if let Some(stale) = latest.replace(next) {
+                        let _ = stale.Close();
+                    }
+                }
+                // windows-rs reports a successful null result as an error.
+                Err(error) if error.code().is_ok() || error.code().0 == 0x8000_4003u32 as i32 => {
+                    break;
+                }
+                Err(error) => {
+                    if let Some(stale) = latest {
+                        let _ = stale.Close();
+                    }
+                    return Err(error.into());
+                }
             }
-            Err(error) => return Err(error.into()),
+        }
+        let Some(frame) = latest else {
+            return Ok(None);
         };
-        let content = frame.ContentSize()?;
+        let content = match frame.ContentSize() {
+            Ok(content) => content,
+            Err(error) => {
+                let _ = frame.Close();
+                return Err(error.into());
+            }
+        };
         if content.Width <= 0 || content.Height <= 0 {
+            let _ = frame.Close();
             return Ok(None);
         }
         if content != self.size {
-            frame.Close()?;
+            let _ = frame.Close();
             self.pool.Recreate(&self.device, WGC_FORMAT, 2, content)?;
             self.size = content;
             return Ok(None);
         }
-        let access = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?;
-        // SAFETY: frame keeps the WGC texture leased until the copy is queued.
-        let texture = unsafe { access.GetInterface::<ID3D11Texture2D>()? };
-        let captured = ring.copy(gpu, &texture, (content.Width as u32, content.Height as u32));
-        frame.Close()?;
+        let captured = (|| -> Result<Option<Arc<Surface>>> {
+            let access = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?;
+            // SAFETY: frame keeps the WGC texture leased until the copy is queued.
+            let texture = unsafe { access.GetInterface::<ID3D11Texture2D>()? };
+            ring.copy(gpu, &texture, (content.Width as u32, content.Height as u32))
+        })();
+        let _ = frame.Close();
         captured
     }
 }
@@ -609,31 +702,131 @@ fn blend_dxgi_cursor(
 
 struct DxgiCapture {
     duplication: IDXGIOutputDuplication,
+    monitor: HMONITOR,
+    opened_at: Instant,
     clean: Option<(ID3D11Texture2D, (u32, u32))>,
     cursor: DxgiCursor,
 }
 
 impl DxgiCapture {
-    fn new(duplication: IDXGIOutputDuplication) -> Self {
+    fn new(duplication: IDXGIOutputDuplication, monitor: HMONITOR) -> Self {
         Self {
             duplication,
+            monitor,
+            opened_at: Instant::now(),
             clean: None,
             cursor: DxgiCursor::default(),
+        }
+    }
+
+    /// Captures one initial monitor frame via GDI when DXGI Desktop Duplication
+    /// reports zero presents on a completely static monitor at startup.
+    fn seed_static_monitor(&mut self, gpu: &Gpu) -> Result<bool> {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info.cbSize` is initialized and `self.monitor` is a valid HMONITOR.
+        if !unsafe { GetMonitorInfoW(self.monitor, &mut info).as_bool() } {
+            return Ok(false);
+        }
+        let rect = info.rcMonitor;
+        let width = (rect.right - rect.left).max(0) as u32;
+        let height = (rect.bottom - rect.top).max(0) as u32;
+        if width == 0 || height == 0 || width > MAX_WINDOW_DIM || height > MAX_WINDOW_DIM {
+            return Ok(false);
+        }
+        // SAFETY: all GDI handles are checked and released before returning.
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return Ok(false);
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
+                return Ok(false);
+            }
+            let header = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let dib = CreateDIBSection(Some(mem_dc), &header, DIB_RGB_COLORS, &mut bits, None, 0);
+            let Ok(bitmap) = dib else {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Ok(false);
+            };
+            if bits.is_null() {
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Ok(false);
+            }
+            let previous = SelectObject(mem_dc, bitmap.into());
+            let copied = BitBlt(
+                mem_dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                Some(screen_dc),
+                rect.left,
+                rect.top,
+                SRCCOPY,
+            )
+            .is_ok();
+            let _ = GdiFlush();
+            let result = if copied {
+                gpu.texture((width, height), BGRA, false).map(|clean_tex| {
+                    gpu.context
+                        .UpdateSubresource(&clean_tex, 0, None, bits.cast(), width * 4, 0);
+                    self.clean = Some((clean_tex, (width, height)));
+                    true
+                })
+            } else {
+                Ok(false)
+            };
+            SelectObject(mem_dc, previous);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            result
         }
     }
 
     fn capture(&mut self, ring: &mut CaptureRing, gpu: &Gpu) -> Result<Option<Arc<Surface>>> {
         let mut resource = None;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let timeout_ms = if self.clean.is_none() { 100 } else { 0 };
         // SAFETY: the output slots are valid and each successful acquire is released below.
         match unsafe {
             self.duplication
-                .AcquireNextFrame(0, &mut info, &mut resource)
+                .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
         } {
             Ok(()) => {}
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                if self.clean.is_none()
+                    && self.opened_at.elapsed() >= STATIC_INITIAL_SEED_AFTER
+                    && self.seed_static_monitor(gpu)?
+                    && let Some((clean_tex, size)) = self.clean.as_ref()
+                {
+                    return ring.copy(gpu, clean_tex, *size);
+                }
+                return Ok(None);
+            }
             Err(error) => return Err(error.into()),
         }
+        let mut grabbed_surface = false;
         let acquired = (|| -> Result<()> {
             if info.LastMouseUpdateTime != 0 {
                 self.cursor.visible = info.PointerPosition.Visible.as_bool();
@@ -663,6 +856,7 @@ impl DxgiCapture {
                 let (clean_tex, _) = self.clean.as_ref().expect("allocated above");
                 // SAFETY: `clean_tex` and `texture` share identical size and BGRA format on `gpu`.
                 unsafe { gpu.context.CopyResource(clean_tex, &texture) };
+                grabbed_surface = true;
             }
             Ok(())
         })();
@@ -671,7 +865,14 @@ impl DxgiCapture {
         acquired?;
         release?;
 
-        if info.LastPresentTime == 0 && info.LastMouseUpdateTime == 0 {
+        if !grabbed_surface
+            && self.clean.is_none()
+            && self.opened_at.elapsed() >= STATIC_INITIAL_SEED_AFTER
+            && self.seed_static_monitor(gpu)?
+        {
+            grabbed_surface = true;
+        }
+        if !grabbed_surface && info.LastMouseUpdateTime == 0 {
             return Ok(None);
         }
         let Some((clean_tex, size)) = self.clean.as_ref() else {
@@ -881,28 +1082,104 @@ impl Drop for BorderlessWindow {
     }
 }
 
+#[derive(Default)]
+struct CrossGpuBridge {
+    staging: Option<(ID3D11Texture2D, (u32, u32))>,
+}
+
+impl CrossGpuBridge {
+    fn transfer(
+        &mut self,
+        src_gpu: &Gpu,
+        dst_gpu: &Gpu,
+        src: &Surface,
+        dst_ring: &mut CaptureRing,
+    ) -> Result<Option<Arc<Surface>>> {
+        let size = src.size;
+        if self.staging.as_ref().is_none_or(|(_, s)| *s != size) {
+            self.staging = Some((src_gpu.texture(size, BGRA, true)?, size));
+        }
+        let (staging, _) = self.staging.as_ref().expect("allocated above");
+        let Some(dst) = dst_ring.acquire(dst_gpu, size)? else {
+            return Ok(None);
+        };
+        // SAFETY: `staging` is a STAGING BGRA texture matching `src.texture` on `src_gpu`;
+        // `dst.texture` is a DEFAULT BGRA texture of identical `size` on `dst_gpu`.
+        unsafe {
+            src_gpu.context.CopyResource(staging, &src.texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            src_gpu
+                .context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let min_pitch = size.0.saturating_mul(4);
+            let uploaded = if !mapped.pData.is_null() && mapped.RowPitch >= min_pitch {
+                dst_gpu.context.UpdateSubresource(
+                    &dst.texture,
+                    0,
+                    None,
+                    mapped.pData,
+                    mapped.RowPitch,
+                    0,
+                );
+                true
+            } else {
+                false
+            };
+            src_gpu.context.Unmap(staging, 0);
+            ensure!(uploaded, "invalid D3D11 cross-GPU staging pitch");
+        }
+        Ok(Some(dst))
+    }
+}
+
 enum Acquisition {
     Dxgi(DxgiCapture),
     Wgc(Wgc),
     Window(BorderlessWindow),
+    Pending,
 }
 
 struct Desktop {
-    gpu: Arc<Gpu>,
+    capture_gpu: Arc<Gpu>,
+    encode_gpu: Arc<Gpu>,
+    cross_gpu: Option<CrossGpuBridge>,
+    capture_ring: CaptureRing,
     backend: Acquisition,
     output: IDXGIOutput,
     monitor: HMONITOR,
+    is_monitor: bool,
+    dxgi_retry: Option<Instant>,
+    dxgi_retry_attempts: u32,
     ring: CaptureRing,
 }
 
 impl Desktop {
     fn open(source: &Source) -> Result<Self> {
         let (adapter, output, monitor) = output_for(source)?;
-        let gpu = Arc::new(Gpu::open(&adapter)?);
+        let capture_gpu = Arc::new(Gpu::open_any(&adapter)?);
+        let encode_gpu = if is_supported_encoder_vendor(capture_gpu.vendor) {
+            capture_gpu.clone()
+        } else {
+            let encoder = Arc::new(Gpu::find_encoder().with_context(|| {
+                format!(
+                    "adapter {:#x} has no supported D3D11 encoder and no discrete encoder GPU is available",
+                    capture_gpu.vendor
+                )
+            })?);
+            tracing::info!(
+                capture_vendor = format_args!("{:#x}", capture_gpu.vendor),
+                encode_vendor = format_args!("{:#x}", encoder.vendor),
+                "bridging hybrid display GPU capture to discrete D3D11 encoder"
+            );
+            encoder
+        };
+        let cross_gpu = (!Arc::ptr_eq(&capture_gpu, &encode_gpu)).then(CrossGpuBridge::default);
+        let is_monitor = !matches!(source, Source::Window(_));
+        let mut dxgi_retry = None;
         let backend = match source {
             Source::Window(id) => {
                 let hwnd = HWND(*id as usize as _);
-                match Wgc::open(&gpu, Some(hwnd), monitor, true) {
+                match Wgc::open(&capture_gpu, Some(hwnd), monitor, true) {
                     Ok(wgc) => Acquisition::Wgc(wgc),
                     Err(error) => {
                         tracing::info!(
@@ -913,24 +1190,86 @@ impl Desktop {
                     }
                 }
             }
-            _ => Self::monitor_backend(&gpu, &output, monitor)?,
+            _ => {
+                let (backend, retry) = Self::monitor_backend(&capture_gpu, &output, monitor)?;
+                dxgi_retry = retry;
+                backend
+            }
         };
         Ok(Self {
-            gpu,
+            capture_gpu,
+            encode_gpu,
+            cross_gpu,
+            capture_ring: CaptureRing::default(),
             backend,
             output,
             monitor,
+            is_monitor,
+            dxgi_retry,
+            dxgi_retry_attempts: 0,
             ring: CaptureRing::default(),
         })
     }
 
-    fn monitor_backend(gpu: &Gpu, output: &IDXGIOutput, monitor: HMONITOR) -> Result<Acquisition> {
+    fn monitor_backend(
+        gpu: &Gpu,
+        output: &IDXGIOutput,
+        monitor: HMONITOR,
+    ) -> Result<(Acquisition, Option<Instant>)> {
         // Desktop Duplication has no OS capture border on Windows 10 or 11.
         // Fall back to WGC only for rotated outputs or when duplication is unavailable.
-        if let Ok(duplication) = Self::duplicate(gpu, output) {
-            return Ok(Acquisition::Dxgi(DxgiCapture::new(duplication)));
+        match Self::duplicate(gpu, output) {
+            Ok(duplication) => Ok((
+                Acquisition::Dxgi(DxgiCapture::new(duplication, monitor)),
+                None,
+            )),
+            Err(error) => {
+                let rotated = Self::is_rotated_error(&error);
+                tracing::info!(
+                    error = format!("{error:#}"),
+                    rotated,
+                    "DXGI desktop duplication unavailable; opening WGC fallback"
+                );
+                let retry = (!rotated).then(|| Instant::now() + DXGI_RETRY_INITIAL);
+                Ok((
+                    Acquisition::Wgc(Wgc::open(gpu, None, monitor, false)?),
+                    retry,
+                ))
+            }
         }
-        Ok(Acquisition::Wgc(Wgc::open(gpu, None, monitor, false)?))
+    }
+
+    fn is_rotated_error(error: &anyhow::Error) -> bool {
+        error.to_string().contains("desktop output is rotated")
+    }
+
+    fn refresh_output(&mut self) {
+        // SAFETY: `self.capture_gpu.device` owns its live DXGI adapter and outputs.
+        let refreshed = unsafe {
+            let Ok(dxgi_device) = self.capture_gpu.device.cast::<IDXGIDevice>() else {
+                return;
+            };
+            let Ok(adapter) = dxgi_device.GetAdapter() else {
+                return;
+            };
+            let mut found = None;
+            for index in 0.. {
+                let Ok(output) = adapter.EnumOutputs(index) else {
+                    break;
+                };
+                if let Ok(desc) = output.GetDesc()
+                    && desc.AttachedToDesktop.as_bool()
+                    && desc.Monitor == self.monitor
+                {
+                    found = Some(output);
+                    break;
+                }
+            }
+            found
+        };
+        if let Some(output) = refreshed {
+            self.output = output;
+        }
     }
 
     fn duplicate(gpu: &Gpu, output: &IDXGIOutput) -> Result<IDXGIOutputDuplication> {
@@ -946,30 +1285,182 @@ impl Desktop {
         }
     }
 
+    fn duplicate_with_retry(&mut self) -> Result<IDXGIOutputDuplication> {
+        const DELAYS_MS: [u64; 3] = [0, 50, 120];
+        let mut last_error = None;
+        for (attempt, &delay_ms) in DELAYS_MS.iter().enumerate() {
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            if attempt > 0 {
+                self.refresh_output();
+            }
+            match Self::duplicate(&self.capture_gpu, &self.output) {
+                Ok(duplication) => return Ok(duplication),
+                Err(error) => {
+                    if Self::is_rotated_error(&error) {
+                        return Err(error);
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.expect("at least one attempt"))
+    }
+
     fn name(&self) -> &'static str {
         match self.backend {
             Acquisition::Dxgi(_) => "dxgi",
             Acquisition::Wgc(_) => "wgc",
             Acquisition::Window(_) => "printwindow",
+            Acquisition::Pending => "pending",
         }
     }
 
     fn capture(&mut self) -> Result<Option<Arc<Surface>>> {
-        match &mut self.backend {
-            Acquisition::Wgc(capture) => capture.capture(&mut self.ring, &self.gpu),
-            Acquisition::Window(capture) => capture.capture(&mut self.ring, &self.gpu),
-            Acquisition::Dxgi(capture) => match capture.capture(&mut self.ring, &self.gpu) {
-                Ok(frame) => Ok(frame),
+        if self.is_monitor
+            && matches!(self.backend, Acquisition::Wgc(_) | Acquisition::Pending)
+            && self.dxgi_retry.is_some_and(|due| Instant::now() >= due)
+        {
+            let was_pending = matches!(self.backend, Acquisition::Pending);
+            self.refresh_output();
+            match Self::duplicate(&self.capture_gpu, &self.output) {
+                Ok(duplication) => {
+                    self.backend = Acquisition::Dxgi(DxgiCapture::new(duplication, self.monitor));
+                    self.dxgi_retry = None;
+                    self.dxgi_retry_attempts = 0;
+                    tracing::info!(
+                        from = if was_pending { "pending" } else { "wgc" },
+                        "recovered DXGI desktop duplication"
+                    );
+                    return Ok(None);
+                }
+                Err(error) if Self::is_rotated_error(&error) => {
+                    if was_pending {
+                        match Wgc::open(&self.capture_gpu, None, self.monitor, false) {
+                            Ok(wgc) => {
+                                self.backend = Acquisition::Wgc(wgc);
+                                self.dxgi_retry = None;
+                                self.dxgi_retry_attempts = 0;
+                            }
+                            Err(wgc_error) => {
+                                self.dxgi_retry_attempts =
+                                    self.dxgi_retry_attempts.saturating_add(1);
+                                let delay = DXGI_RETRY_INITIAL
+                                    .saturating_mul(self.dxgi_retry_attempts.min(3))
+                                    .min(DXGI_RETRY_MAX);
+                                self.dxgi_retry = Some(Instant::now() + delay);
+                                tracing::debug!(
+                                    error = format!("{wgc_error:#}"),
+                                    retry_ms = delay.as_millis() as u64,
+                                    "WGC fallback not ready yet on rotated monitor; retrying"
+                                );
+                            }
+                        }
+                    } else {
+                        self.dxgi_retry = None;
+                    }
+                }
+                Err(error) => {
+                    if was_pending
+                        && let Ok(wgc) = Wgc::open(&self.capture_gpu, None, self.monitor, false)
+                    {
+                        self.backend = Acquisition::Wgc(wgc);
+                        self.dxgi_retry_attempts = 0;
+                        self.dxgi_retry = Some(Instant::now() + DXGI_RETRY_INITIAL);
+                        tracing::info!(
+                            "recovered monitor capture via WGC while awaiting DXGI desktop duplication"
+                        );
+                        return Ok(None);
+                    }
+                    self.dxgi_retry_attempts = self.dxgi_retry_attempts.saturating_add(1);
+                    let delay = DXGI_RETRY_INITIAL
+                        .saturating_mul(self.dxgi_retry_attempts.min(3))
+                        .min(DXGI_RETRY_MAX);
+                    self.dxgi_retry = Some(Instant::now() + delay);
+                    tracing::debug!(
+                        error = format!("{error:#}"),
+                        retry_ms = delay.as_millis() as u64,
+                        backend = self.name(),
+                        "DXGI desktop duplication not ready yet; will retry"
+                    );
+                }
+            }
+        }
+        let ring = if self.cross_gpu.is_some() {
+            &mut self.capture_ring
+        } else {
+            &mut self.ring
+        };
+        let frame = match &mut self.backend {
+            Acquisition::Wgc(capture) => capture.capture(ring, &self.capture_gpu)?,
+            Acquisition::Window(capture) => {
+                // PrintWindow uploads directly from CPU memory into the encode GPU ring.
+                return capture.capture(&mut self.ring, &self.encode_gpu);
+            }
+            Acquisition::Pending => return Ok(None),
+            Acquisition::Dxgi(capture) => match capture.capture(ring, &self.capture_gpu) {
+                Ok(frame) => frame,
                 Err(error)
                     if error
                         .downcast_ref::<windows::core::Error>()
                         .is_some_and(|err| err.code() == DXGI_ERROR_ACCESS_LOST) =>
                 {
-                    self.backend = Self::monitor_backend(&self.gpu, &self.output, self.monitor)?;
-                    Ok(None)
+                    tracing::info!(
+                        "DXGI output duplication access lost; releasing and retrying DXGI"
+                    );
+                    // Drop the old IDXGIOutputDuplication before calling DuplicateOutput again.
+                    self.backend = Acquisition::Pending;
+                    match self.duplicate_with_retry() {
+                        Ok(duplication) => {
+                            self.backend =
+                                Acquisition::Dxgi(DxgiCapture::new(duplication, self.monitor));
+                            self.dxgi_retry = None;
+                            self.dxgi_retry_attempts = 0;
+                            tracing::info!("recovered DXGI desktop duplication after access lost");
+                        }
+                        Err(dxgi_error) => {
+                            let rotated = Self::is_rotated_error(&dxgi_error);
+                            tracing::warn!(
+                                error = format!("{dxgi_error:#}"),
+                                rotated,
+                                "DXGI retry failed after access lost; trying WGC fallback"
+                            );
+                            match Wgc::open(&self.capture_gpu, None, self.monitor, false) {
+                                Ok(wgc) => {
+                                    self.backend = Acquisition::Wgc(wgc);
+                                    self.dxgi_retry_attempts = 0;
+                                    self.dxgi_retry =
+                                        (!rotated).then(|| Instant::now() + DXGI_RETRY_INITIAL);
+                                }
+                                Err(wgc_error) => {
+                                    // UAC Secure Desktop, lock screen, or display mode blanking blocks
+                                    // both DXGI and WGC transiently; stay pending and retry GPU capture
+                                    // instead of permanently downgrading to CPU capture + x264.
+                                    tracing::warn!(
+                                        error = format!("{wgc_error:#}"),
+                                        "WGC fallback unavailable during desktop transition; holding GPU capture pending"
+                                    );
+                                    self.backend = Acquisition::Pending;
+                                    self.dxgi_retry_attempts = 0;
+                                    self.dxgi_retry = Some(Instant::now() + DXGI_RETRY_INITIAL);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(None);
                 }
-                Err(error) => Err(error),
+                Err(error) => return Err(error),
             },
+        };
+        match (frame, self.cross_gpu.as_mut()) {
+            (Some(surface), Some(bridge)) => bridge.transfer(
+                &self.capture_gpu,
+                &self.encode_gpu,
+                &surface,
+                &mut self.ring,
+            ),
+            (other, _) => Ok(other),
         }
     }
 }
@@ -1115,7 +1606,7 @@ impl Producer {
                         if let Some(surface) = captured {
                             into.lock().unwrap_or_else(|error| error.into_inner()).frame =
                                 Some(Captured {
-                                    gpu: desktop.gpu.clone(),
+                                    gpu: desktop.encode_gpu.clone(),
                                     surface,
                                 });
                         }
@@ -1603,7 +2094,7 @@ mod tests {
         let Ok((adapter, _, _)) = output_for(&Source::Screen) else {
             return;
         };
-        let Ok(gpu) = Gpu::open(&adapter) else {
+        let Ok(gpu) = Gpu::open_any(&adapter) else {
             return;
         };
         let (src_w, src_h) = (640u32, 360u32);
@@ -1817,5 +2308,15 @@ mod tests {
             .err()
             .expect("null hwnd must fail");
         assert!(is_source_closed(&err));
+    }
+
+    #[test]
+    fn encoder_vendor_selection_prefers_nvidia_then_amd_and_bridges_intel_igpu() {
+        assert!(is_supported_encoder_vendor(0x10de));
+        assert!(is_supported_encoder_vendor(0x1002));
+        assert!(!is_supported_encoder_vendor(0x8086));
+        assert_eq!(encoder_vendor_priority(0x10de), Some(0));
+        assert_eq!(encoder_vendor_priority(0x1002), Some(1));
+        assert_eq!(encoder_vendor_priority(0x8086), None);
     }
 }

@@ -11508,7 +11508,7 @@ checksum = "aee1b19627c7c60102ab80d3a9cbe18de90bfe03bfa6c3715447681f0e8c8af6"
 
 [[package]]
 name = "yapfast"
-version = "0.7.1-modified"
+version = "0.8.0-modified"
 dependencies = [
  "anyhow",
  "arboard",

@@ -592,13 +592,20 @@ impl crate::Surface for WGPUSurface {
     }
 
     fn free_gpu_resources(&self) {
-        let mut gr_context = self.gr_context.borrow_mut();
+        let _ = self.try_free_gpu_resources();
+    }
+
+    fn try_free_gpu_resources(&self) -> bool {
+        let Ok(mut gr_context) = self.gr_context.try_borrow_mut() else {
+            return false;
+        };
         gr_context.perform_deferred_cleanup(
             std::time::Duration::ZERO,
             Some(skia_safe::gpu::PurgeResourceOptions::AllResources),
         );
         gr_context.purge_unlocked_resources(skia_safe::gpu::PurgeResourceOptions::AllResources);
         gr_context.free_gpu_resources();
+        true
     }
 }
 

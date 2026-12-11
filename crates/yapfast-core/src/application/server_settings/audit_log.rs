@@ -319,11 +319,19 @@ impl AuditLogPage {
             users,
             names,
         } = log;
+        let mut actor_index: HashMap<String, usize> = self
+            .actors
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, _))| (id.clone(), idx))
+            .collect();
         for id in entries.iter().filter_map(|entry| entry.user.as_ref()) {
             if let Some(user) = users.get(id)
-                && !self.actors.iter().any(|(known, _)| known == id)
+                && !actor_index.contains_key(id.as_str())
             {
+                let idx = self.actors.len();
                 self.actors.push((id.clone(), user.clone()));
+                actor_index.insert(id.clone(), idx);
             }
         }
         for entry in &entries {
@@ -335,7 +343,7 @@ impl AuditLogPage {
         }
         let render = Render {
             users: &users,
-            actors: &self.actors,
+            actor_index: &actor_index,
             names: &names,
             deleted: &self.deleted,
             known,
@@ -721,7 +729,7 @@ fn line(pieces: Vec<Piece>) -> AuditLine {
 /// Words a page's rows.
 struct Render<'a> {
     users: &'a HashMap<String, AuditUser>,
-    actors: &'a [(String, AuditUser)],
+    actor_index: &'a HashMap<String, usize>,
     names: &'a HashMap<String, String>,
     deleted: &'a HashMap<String, String>,
     known: &'a Known<'a>,
@@ -752,7 +760,7 @@ impl Render<'_> {
                 .user
                 .as_ref()
                 .filter(|_| !automod)
-                .and_then(|id| self.actors.iter().position(|(known, _)| known == id))
+                .and_then(|id| self.actor_index.get(id).copied())
                 .and_then(|index| u32::try_from(index).ok()),
             title: Words::new(self.title(
                 entry,
@@ -1340,7 +1348,8 @@ impl Render<'_> {
                     .guild_id()
                     .parse::<u64>()
                     .ok()
-                    .map(|guild| (guild - 1).to_string());
+                    .and_then(|guild| guild.checked_sub(1))
+                    .map(|guild| guild.to_string());
                 if all.as_deref() == Some(id) {
                     Some("all channels".to_owned())
                 } else {

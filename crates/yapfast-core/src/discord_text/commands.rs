@@ -2,10 +2,18 @@
 //! events, carried out on the channels.
 
 use super::{
-    render::{chat_member, mention_groups, notification, publish, send_topic, sent_id},
+    render::{
+        chat_member, mention_groups, notification, publish, send_topic, sent_id, system_body,
+    },
     *,
 };
-use crate::chat::{EditHistoryData, ForwardFailure, HistoricalVersion, VersionLabel};
+use crate::{
+    chat::{EditHistoryData, ForwardFailure, HistoricalVersion, VersionLabel},
+    export::{
+        ExportAttachment, ExportEmbed, ExportEmbedField, ExportMessage, ExportPoll,
+        ExportPollAnswer, ExportReply,
+    },
+};
 use yapfast_discord::server_settings::GuildSettings as DiscordSettings;
 
 /// Why a Discord command fails for a room that isn't Discord's.
@@ -26,6 +34,19 @@ pub fn command(
     }
     if let Command::Discord(DiscordCommand::EditHistory { room, item }) = &command {
         handle_edit_history(room, item, discord, channels, events);
+        return;
+    }
+    if let Command::Discord(DiscordCommand::ExportHistory {
+        room,
+        request,
+        include_logger,
+    }) = &command
+    {
+        handle_export_history(room, *request, *include_logger, discord, channels, events);
+        return;
+    }
+    if let Command::Discord(DiscordCommand::CancelExport) = &command {
+        channels.cancel_export();
         return;
     }
     if let Command::Discord(DiscordCommand::MemberRange { room, start, end }) = &command {
@@ -91,7 +112,7 @@ pub fn command(
     if let Command::Discord(DiscordCommand::ViewPicture { room, item, url }) = command {
         match discord {
             Ok(discord) => {
-                open_channel::fetch_view_image(discord, done, room, item, 0, Some(url), None);
+                open_channel::fetch_view_image(discord, done, room, item, 0, Some(url), None, None);
             }
             Err(_) => {
                 let _ = done.send(Done::Image {
@@ -106,7 +127,7 @@ pub fn command(
     }
     if let Command::Discord(DiscordCommand::SavePicture { room, url, path }) = command {
         if let Ok(discord) = discord {
-            open_channel::save_attachment(discord, done, room, Some(Arc::from(url)), path);
+            open_channel::save_attachment(discord, done, room, Some(Arc::from(url)), None, path);
         } else {
             let name = path
                 .file_name()
@@ -122,7 +143,7 @@ pub fn command(
     }
     if let Command::Discord(DiscordCommand::CopyPicture { room, url }) = command {
         if let Ok(discord) = discord {
-            open_channel::copy_attachment(discord, done, room, Some(url), None);
+            open_channel::copy_attachment(discord, done, room, Some(url), None, None);
         } else {
             let _ = done.send(Done::Copied {
                 room,
@@ -211,9 +232,6 @@ pub fn command(
     let Some(command) = super::ownership::command(command, discord, events) else {
         return;
     };
-    let Some(command) = super::interactions::command(command, discord, events) else {
-        return;
-    };
     let Some(command) = super::app_commands::command(command, discord, events) else {
         return;
     };
@@ -265,13 +283,49 @@ pub fn command(
                 room: room.clone(),
                 message: why.into(),
             });
-            // History asked for says it failed, so nothing waits on it.
-            if let Some(direction) = direction(&command) {
-                let _ = events.send(Event::HistoryLoaded {
+            // History and reactor pages asked for say they failed, so nothing waits on them.
+            match command {
+                Command::Reactors {
                     room,
-                    direction,
-                    history: History::Failed,
-                });
+                    item,
+                    key,
+                    after,
+                    limit,
+                } => {
+                    let _ = events.send(Event::Reactors {
+                        room,
+                        item,
+                        key,
+                        after,
+                        limit,
+                        result: Err(why.into()),
+                    });
+                }
+                Command::Voters {
+                    room,
+                    item,
+                    answer,
+                    after,
+                    limit,
+                } => {
+                    let _ = events.send(Event::Reactors {
+                        room,
+                        item,
+                        key: answer.to_string(),
+                        after,
+                        limit,
+                        result: Err(why.into()),
+                    });
+                }
+                command => {
+                    if let Some(direction) = direction(&command) {
+                        let _ = events.send(Event::HistoryLoaded {
+                            room,
+                            direction,
+                            history: History::Failed,
+                        });
+                    }
+                }
             }
             return;
         }
@@ -338,30 +392,44 @@ pub fn command(
     if matches!(command, Command::Send { .. }) {
         channels.typed = None;
     }
+    if let Command::SaveAttachment {
+        room,
+        item,
+        index,
+        path,
+        fallback_url,
+    } = command
+    {
+        let url = channels
+            .find_attachment(&room, &item, index)
+            .map(|a| a.url)
+            .or_else(|| fallback_url.map(Arc::from));
+        let source = discord::parse_room(&room).and_then(|(_, channel)| {
+            sent_id(&item).map(|id| (channel.to_owned(), id.to_owned(), index))
+        });
+        open_channel::save_attachment(discord, done, room, url, source, path);
+        return;
+    }
     if channels.shown_mut(&room).is_none() {
         match command {
-            Command::SaveAttachment {
-                room,
-                item,
-                index,
-                path,
-            } => {
-                let url = channels.find_attachment(&room, &item, index).map(|a| a.url);
-                open_channel::save_attachment(discord, done, room, url, path);
-                return;
-            }
             Command::CopyAttachment { room, item, index } => {
                 let url = channels
                     .find_attachment(&room, &item, index)
                     .map(|a| a.still_url.as_deref().unwrap_or(&a.url).to_owned());
-                open_channel::copy_attachment(discord, done, room, url, None);
+                let source = discord::parse_room(&room).and_then(|(_, channel)| {
+                    sent_id(&item).map(|id| (channel.to_owned(), id.to_owned(), index))
+                });
+                open_channel::copy_attachment(discord, done, room, url, source, None);
                 return;
             }
             Command::ViewImage { room, item, index } => {
                 let url = channels
                     .find_attachment(&room, &item, index)
                     .and_then(|a| a.view_url);
-                open_channel::fetch_view_image(discord, done, room, item, index, url, None);
+                let source = discord::parse_room(&room).and_then(|(_, channel)| {
+                    sent_id(&item).map(|id| (channel.to_owned(), id.to_owned(), index))
+                });
+                open_channel::fetch_view_image(discord, done, room, item, index, url, source, None);
                 return;
             }
             _ => {}
@@ -378,6 +446,34 @@ pub fn command(
             Command::Edit { room, item, .. } => events.send(Event::EditResult {
                 room,
                 item,
+                result: Err(again.into()),
+            }),
+            Command::Reactors {
+                room,
+                item,
+                key,
+                after,
+                limit,
+            } => events.send(Event::Reactors {
+                room,
+                item,
+                key,
+                after,
+                limit,
+                result: Err(again.into()),
+            }),
+            Command::Voters {
+                room,
+                item,
+                answer,
+                after,
+                limit,
+            } => events.send(Event::Reactors {
+                room,
+                item,
+                key: answer.to_string(),
+                after,
+                limit,
                 result: Err(again.into()),
             }),
             command => match direction(&command) {
@@ -454,9 +550,6 @@ pub fn command(
                 });
             }
         }
-        Command::SaveAttachment {
-            item, index, path, ..
-        } => channel.save(discord, done, &item, index, path),
         Command::CopyAttachment { item, index, .. } => channel.copy(discord, done, &item, index),
         Command::ViewImage { item, index, .. } => channel.view_image(discord, done, item, index),
         Command::Earlier(room) if !channel.earlier(discord, done) => {
@@ -1115,6 +1208,342 @@ fn handle_edit_history(
         item: item.to_owned(),
         history: Some(history),
     });
+}
+
+const EXPORT_PAGE_LIMIT: usize = 100;
+const EXPORT_MAX_PAGES: usize = 100;
+const EXPORT_PAGE_PACE: Duration = Duration::from_millis(120);
+const EXPORT_PROGRESS_STEP: usize = 500;
+const EXPORT_MAX_429_RETRIES: usize = 2;
+const EXPORT_MAX_429_WAIT: Duration = Duration::from_secs(15);
+
+fn snapshot_logger_histories(
+    channels: &Channels,
+    channel_id: &str,
+) -> HashMap<String, Vec<HistoricalVersion>> {
+    let mut histories = HashMap::new();
+    for entry in channels.logger.entries.values() {
+        if entry.channel_id != channel_id || entry.versions.is_empty() {
+            continue;
+        }
+        let prev_count = entry.versions.len();
+        let mut versions = Vec::with_capacity(prev_count);
+        for (idx, v) in entry.versions.iter().rev().enumerate() {
+            let is_earliest = idx == prev_count - 1;
+            let label = if is_earliest {
+                if entry.original_known {
+                    VersionLabel::Original
+                } else {
+                    VersionLabel::EarliestRecorded
+                }
+            } else {
+                VersionLabel::Previous
+            };
+            versions.push(HistoricalVersion {
+                content: v.content.clone(),
+                timestamp: v.timestamp,
+                edited_at: v.edited_at,
+                is_observed_time: v.is_observed_time,
+                truncated: v.truncated,
+                label,
+            });
+        }
+        histories.insert(entry.message_id.clone(), versions);
+    }
+    histories
+}
+
+fn snapshot_retained_deleted(channels: &Channels, room: &str) -> BTreeMap<u64, Message> {
+    let mut retained = BTreeMap::new();
+    for ch in channels
+        .open
+        .iter()
+        .chain(&channels.aside)
+        .chain(&channels.recent)
+        .filter(|ch| ch.room == room)
+    {
+        for (&order, msg) in ch
+            .shown
+            .messages
+            .iter()
+            .chain(ch.latest.iter().flat_map(|run| run.messages.iter()))
+        {
+            if msg.deleted {
+                retained.entry(order).or_insert_with(|| msg.clone());
+            }
+        }
+    }
+    retained
+}
+
+fn discord_message_to_export(
+    discord: &Discord,
+    server: Option<&yapfast_discord::ready::Server>,
+    guild: &str,
+    msg: &Message,
+    edit_history: Vec<HistoricalVersion>,
+) -> ExportMessage {
+    let author = discord
+        .name(guild, &msg.author_id)
+        .unwrap_or_else(|| msg.author.clone());
+    let body = match &msg.system {
+        Some(system) => system_body(&author, system),
+        None => discord.render(server, &msg.content),
+    };
+    let reply = msg.reply.as_ref().map(|reply| match reply {
+        DiscordReply::Message {
+            author_id,
+            author: fallback,
+            content,
+            ..
+        } => ExportReply {
+            author: discord
+                .name(guild, author_id)
+                .unwrap_or_else(|| fallback.clone()),
+            body: plain_snippet(&crate::spoiler::hide(&discord.render(server, content))),
+        },
+        DiscordReply::Deleted => ExportReply {
+            author: String::new(),
+            body: "The original message was deleted.".into(),
+        },
+        DiscordReply::Unknown { .. } => ExportReply {
+            author: String::new(),
+            body: "Original message unavailable.".into(),
+        },
+    });
+    let attachments = msg
+        .attachments
+        .iter()
+        .map(|att| ExportAttachment {
+            name: att.name.clone(),
+            url: Some(
+                att.link_url
+                    .as_deref()
+                    .unwrap_or(att.url.as_ref())
+                    .to_owned(),
+            ),
+            kind: if att.shown == Shown::Sticker {
+                "sticker".to_owned()
+            } else if att.video_url.is_some() {
+                "video".to_owned()
+            } else if att.image {
+                "image".to_owned()
+            } else if att.voice_ms.is_some() {
+                "voice".to_owned()
+            } else {
+                "file".to_owned()
+            },
+            size: att.size,
+        })
+        .collect();
+    let embeds = msg
+        .embeds
+        .iter()
+        .map(|embed| ExportEmbed {
+            author: embed.author.clone().unwrap_or_default(),
+            title: embed.title.clone().unwrap_or_default(),
+            url: embed.url.clone().unwrap_or_default(),
+            description: embed
+                .description
+                .as_deref()
+                .map(|desc| discord.render(server, desc))
+                .unwrap_or_default(),
+            fields: embed
+                .fields
+                .iter()
+                .map(|field| ExportEmbedField {
+                    name: field.name.clone(),
+                    value: discord.render(server, &field.value),
+                })
+                .collect(),
+            footer: embed.footer.clone().unwrap_or_default(),
+        })
+        .filter(|embed| !embed.is_empty())
+        .collect();
+    let poll = msg.poll.as_ref().map(|poll| ExportPoll {
+        question: poll.question.clone(),
+        answers: poll
+            .answers
+            .iter()
+            .map(|ans| ExportPollAnswer {
+                text: ans.text.clone(),
+                votes: ans.votes as u64,
+            })
+            .collect(),
+        total_votes: poll.answers.iter().map(|ans| ans.votes as u64).sum(),
+        closed: poll.finalized,
+    });
+    let card_texts = msg
+        .components
+        .iter()
+        .flat_map(yapfast_discord::components::Card::texts)
+        .map(|text| discord.render(server, text))
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    let timestamp = msg.timestamp();
+    let time_display = crate::clock::full_datetime(timestamp);
+    ExportMessage {
+        item: format!("d:{}", msg.id),
+        author,
+        bot: msg.bot,
+        timestamp,
+        time_display,
+        body,
+        edited: msg.edited,
+        deleted: msg.deleted,
+        forwarded: msg.forwarded,
+        reply,
+        attachments,
+        embeds,
+        poll,
+        card_texts,
+        edit_history,
+    }
+}
+
+fn handle_export_history(
+    room: &str,
+    request: u64,
+    include_logger: bool,
+    discord: Result<&Discord, &str>,
+    channels: &mut Channels,
+    events: &UnboundedSender<Event>,
+) {
+    channels.cancel_export();
+    let Some((guild, channel_id)) = discord::parse_room(room) else {
+        let _ = events.send(Event::ExportHistoryReady {
+            room: room.to_owned(),
+            request,
+            messages: Vec::new(),
+            truncated: false,
+            error: Some(NOT_DISCORD.to_owned()),
+        });
+        return;
+    };
+    let discord = match discord {
+        Ok(discord) => discord,
+        Err(why) => {
+            let _ = events.send(Event::ExportHistoryReady {
+                room: room.to_owned(),
+                request,
+                messages: Vec::new(),
+                truncated: false,
+                error: Some(why.to_owned()),
+            });
+            return;
+        }
+    };
+
+    let histories = if include_logger {
+        snapshot_logger_histories(channels, channel_id)
+    } else {
+        HashMap::new()
+    };
+    let local_deleted = if include_logger {
+        snapshot_retained_deleted(channels, room)
+    } else {
+        BTreeMap::new()
+    };
+    let discord = discord.clone();
+    let events = events.clone();
+    let room = room.to_owned();
+    let guild = guild.to_owned();
+    let channel_id = channel_id.to_owned();
+
+    let handle = tokio::spawn(async move {
+        let mut by_id: BTreeMap<u64, Message> = local_deleted;
+        let mut before: Option<u64> = None;
+        let mut pages = 0usize;
+        let mut truncated = false;
+        let mut last_progress = 0usize;
+        let mut fetch_error: Option<String> = None;
+
+        while pages < EXPORT_MAX_PAGES {
+            let before_str = before.map(|id| id.to_string());
+            let mut attempt = 0usize;
+            let page = loop {
+                match discord
+                    .export_history_page(
+                        &guild,
+                        &channel_id,
+                        before_str.as_deref(),
+                        EXPORT_PAGE_LIMIT,
+                    )
+                    .await
+                {
+                    Ok(page) => break Ok(page),
+                    Err(err) => {
+                        if let Some(wait) = yapfast_discord::api::rate_limit_wait(&err)
+                            && attempt < EXPORT_MAX_429_RETRIES
+                        {
+                            attempt += 1;
+                            tokio::time::sleep(wait.min(EXPORT_MAX_429_WAIT)).await;
+                            continue;
+                        }
+                        break Err(err);
+                    }
+                }
+            };
+            match page {
+                Ok(page) => {
+                    pages += 1;
+                    for msg in page.messages {
+                        by_id.entry(msg.order()).or_insert(msg);
+                    }
+                    if by_id.len() >= last_progress + EXPORT_PROGRESS_STEP {
+                        last_progress = by_id.len();
+                        let _ = events.send(Event::ExportProgress {
+                            room: room.clone(),
+                            request,
+                            fetched: by_id.len(),
+                        });
+                    }
+                    if page.raw_count < EXPORT_PAGE_LIMIT {
+                        break;
+                    }
+                    let Some(next_oldest) = page.oldest_raw_id else {
+                        break;
+                    };
+                    // Strict monotonic cursor guard prevents infinite loops on malformed pages.
+                    if before.is_some_and(|prev| next_oldest >= prev) {
+                        break;
+                    }
+                    before = Some(next_oldest);
+                    if pages >= EXPORT_MAX_PAGES {
+                        truncated = true;
+                        break;
+                    }
+                    tokio::time::sleep(EXPORT_PAGE_PACE).await;
+                }
+                Err(err) => {
+                    fetch_error = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+
+        let snapshot = discord.snapshots().borrow().clone();
+        let server = snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == guild)
+            .map(|s| &*s.server);
+        let messages = by_id
+            .values()
+            .map(|msg| {
+                let history = histories.get(&msg.id).cloned().unwrap_or_default();
+                discord_message_to_export(&discord, server, &guild, msg, history)
+            })
+            .collect();
+        let _ = events.send(Event::ExportHistoryReady {
+            room,
+            request,
+            messages,
+            truncated,
+            error: fetch_error,
+        });
+    });
+    channels.export_task.replace(handle.abort_handle());
 }
 
 fn purge_deleted(

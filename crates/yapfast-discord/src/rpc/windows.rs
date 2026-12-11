@@ -30,6 +30,195 @@ fn pipe_options(first: bool) -> ServerOptions {
     options
 }
 
+mod security {
+    use std::ffi::c_void;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+
+    #[repr(C)]
+    pub(super) struct SecurityAttributes {
+        pub n_length: u32,
+        pub lp_security_descriptor: *mut c_void,
+        pub b_inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+    }
+
+    struct HandleGuard(*mut c_void);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an open Win32 token handle owned by this guard.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalMemGuard(*mut c_void);
+
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `ConvertSidToStringSidW` or
+                // `ConvertStringSecurityDescriptorToSecurityDescriptorW` and must be freed via `LocalFree`.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) struct PipeSecurity {
+        _sd: LocalMemGuard,
+        attrs: SecurityAttributes,
+    }
+
+    impl PipeSecurity {
+        /// Builds a `SECURITY_ATTRIBUTES` restricting the pipe DACL solely to
+        /// the current user's SID and requiring Medium Integrity or higher.
+        pub(super) fn current_user() -> std::io::Result<Self> {
+            let sid = current_user_sid()?;
+            let sddl = format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;ME)\0");
+            let wide: Vec<u16> = sddl.encode_utf16().collect();
+            let mut sd: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `wide` is NUL-terminated UTF-16 and `sd` receives a LocalAlloc descriptor.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || sd.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self {
+                _sd: LocalMemGuard(sd),
+                attrs: SecurityAttributes {
+                    n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                    lp_security_descriptor: sd,
+                    b_inherit_handle: 0,
+                },
+            })
+        }
+
+        pub(super) fn as_mut_ptr(&mut self) -> *mut c_void {
+            std::ptr::from_mut(&mut self.attrs).cast()
+        }
+    }
+
+    fn current_user_sid() -> std::io::Result<String> {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for `OpenProcessToken`.
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok == 0 || token.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _token_guard = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        // SAFETY: First call queries required buffer size for `TokenUser`.
+        unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Align buffer to pointer size for `TokenUser`.
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        // SAFETY: `buf` is pointer-aligned and has at least `needed` bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `GetTokenInformation(TokenUser)` wrote a valid `TokenUser` struct at start of `buf`.
+        let sid_ptr = unsafe { (*buf.as_ptr().cast::<TokenUser>()).user.sid };
+        let mut wide_sid: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `sid_ptr` points to the SID inside `buf`; `wide_sid` is freed via `LocalMemGuard`.
+        let ok = unsafe { ConvertSidToStringSidW(sid_ptr, &mut wide_sid) };
+        if ok == 0 || wide_sid.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _sid_guard = LocalMemGuard(wide_sid.cast());
+        let mut len = 0usize;
+        // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
+        unsafe {
+            while *wide_sid.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(wide_sid, len);
+            Ok(String::from_utf16_lossy(slice))
+        }
+    }
+}
+
+fn create_pipe_instance(first: bool, pipe_name: &str) -> std::io::Result<NamedPipeServer> {
+    let mut sec = security::PipeSecurity::current_user()?;
+    // SAFETY: `sec.as_mut_ptr()` points to a valid `SECURITY_ATTRIBUTES` whose security descriptor
+    // stays alive for the duration of `create_with_security_attributes_raw`.
+    unsafe { pipe_options(first).create_with_security_attributes_raw(pipe_name, sec.as_mut_ptr()) }
+}
+
 /// Selects a free named pipe slot from 0 to 9 without interfering with
 /// existing servers (such as the official Discord client).
 fn select_pipe_slot(prefix: &str) -> Result<(String, NamedPipeServer)> {
@@ -38,7 +227,7 @@ fn select_pipe_slot(prefix: &str) -> Result<(String, NamedPipeServer)> {
         // first_pipe_instance(true) ensures that if another process (like official Discord)
         // has already created this pipe, Windows rejects the call with an error.
         // We do not hijack or replace it; we gracefully proceed to the next slot.
-        let server = match pipe_options(true).create(&pipe_name) {
+        let server = match create_pipe_instance(true, &pipe_name) {
             Ok(s) => s,
             Err(_) => continue,
         };
@@ -70,7 +259,7 @@ async fn serve_windows(
             connected_client = current_server.connect(), if clients.len() < MAX_CLIENTS => {
                 if connected_client.is_ok() {
                     // Client connected. Create next pipe instance to accept subsequent clients.
-                    let next_server = match pipe_options(false).create(pipe_name) {
+                    let next_server = match create_pipe_instance(false, pipe_name) {
                         Ok(s) => s,
                         Err(error) => {
                             tracing::warn!(%error, "could not create next named pipe instance");
@@ -170,4 +359,22 @@ pub(crate) fn start(
         activity.closed().await;
     });
     receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn sddl_restricted_pipe_accepts_same_user_client() {
+        let pipe_name = format!(r"\\.\pipe\yapfast-rpc-sec-test-{}", std::process::id());
+        let server = create_pipe_instance(true, &pipe_name).expect("create secured pipe");
+        let accept = tokio::spawn(async move { server.connect().await });
+        let _client = ClientOptions::new()
+            .open(&pipe_name)
+            .expect("same-user client should connect to SDDL-restricted pipe");
+        accept.await.unwrap().expect("server accept");
+    }
 }

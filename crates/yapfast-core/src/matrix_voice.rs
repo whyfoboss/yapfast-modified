@@ -487,6 +487,12 @@ async fn connected(
                         #[cfg(not(feature = "discord"))]
                         let _ = hide;
                     }
+                    Some(Command::SetInstantReplay(enabled)) => {
+                        #[cfg(feature = "discord")]
+                        crate::stream_worker::set_instant_replay(enabled);
+                        #[cfg(not(feature = "discord"))]
+                        let _ = enabled;
+                    }
                     Some(Command::Devices) => {
                         collect_devices(&audio, state);
                         state.cameras = crate::camera::list();
@@ -537,7 +543,7 @@ async fn connected(
                         state.camera_phase = CameraPhase::Off;
                     }
                     Some(Command::GoLive(_)) => state.error = Some("Screen sharing works in Discord calls for now.".into()),
-                    Some(Command::StopLive | Command::SwitchLive | Command::FakeDeafen(_) | Command::Watch(_) | Command::AddStream(_) | Command::StopWatching(_) | Command::FocusStream(_) | Command::Soundboard(_) | Command::PreviewSound(_) | Command::FavoriteSound(..) | Command::LeaveStale) => {}
+                    Some(Command::StopLive | Command::SwitchLive | Command::FakeDeafen(_) | Command::Watch(_) | Command::AddStream(_) | Command::StopWatching(_) | Command::FocusStream(_) | Command::SaveClip { .. } | Command::Soundboard(_) | Command::PreviewSound(_) | Command::FavoriteSound(..) | Command::LeaveStale) => {}
                 },
                 result = camera::opened(&mut opening) => {
                     opening = None;

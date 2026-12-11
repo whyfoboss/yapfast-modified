@@ -4,7 +4,8 @@
 // lists its "Apps" from CommandChoice rows too (see MessageMenu in
 // messages.slint). See docs/discord/messages.md, "Apps' commands".
 
-import { Theme, MenuSurface, I18n } from "theme.slint";
+import { Theme, MenuSurface, Popup, I18n } from "theme.slint";
+import { ListView } from "scrollview.slint";
 
 /// A row of the list over the composer: a command the picker offers, with
 /// its app's name and icon and the command's name ("config set" for a
@@ -22,7 +23,9 @@ export struct CommandOptionPill { name: string, description: string, value: stri
 component CommandFrame inherits MenuSurface {
     from-bottom: true;
     background: Theme.raised; border-color: Theme.edge; border-width: 1px; border-radius: 8px;
-    drop-shadow-blur: 24px; drop-shadow-color: #00000080; drop-shadow-offset-y: 8px;
+    drop-shadow-blur: Popup.shadow-blur(24px, root.build >= 0.999);
+    drop-shadow-color: Popup.shadow-color(#00000080, root.build >= 0.999);
+    drop-shadow-offset-y: 8px;
 }
 
 component CommandHeading inherits Text {
@@ -47,21 +50,18 @@ export component CommandList inherits CommandFrame {
     property <length> shown: min(root.choices.length, 8) * root.row-height;
     height: 6px * 2 + 24px + root.shown;
     changed choice-index => {
-        if root.choice-index * root.row-height < -list.content-y {
-            list.content-y = -root.choice-index * root.row-height;
-        } else if (root.choice-index + 1) * root.row-height > -list.content-y + list.height {
-            list.content-y = list.height - (root.choice-index + 1) * root.row-height;
+        if root.choice-index >= 0 && root.choice-index < root.choices.length {
+            list.ensure-row-visible(root.choice-index, ScrollBehavior.instant);
         }
     }
     VerticalLayout {
         padding: 6px; spacing: 0px;
         HorizontalLayout { padding-left: 6px; padding-right: 6px; CommandHeading { text: root.heading; } }
-        list := Flickable {
+        list := ListView {
             height: root.shown;
-            content-height: root.choices.length * root.row-height;
             for choice[index] in root.choices: Rectangle {
                 opacity: root.part(index / max(1, root.choices.length - 1), 1);
-                y: index * root.row-height; height: root.row-height; width: list.width;
+                height: root.row-height;
                 border-radius: 6px;
                 background: index == root.choice-index ? Theme.active : pick.has-hover ? Theme.hover : transparent;
                 accessible-role: list-item;

@@ -32,6 +32,10 @@ struct Lasting<T> {
     stream: Option<T>,
     /// As `endpoint` names it.
     on: String,
+    /// Endpoint id of the preferred device when it was reported active by the OS
+    /// but refused to open, forcing fallback to the default device. Avoids
+    /// tearing down a working fallback stream every [`LOOK`].
+    failed_preferred: Option<String>,
     /// When to look again.
     look: Instant,
 }
@@ -52,6 +56,7 @@ impl<T> Lasting<T> {
             endpoint,
             stream: None,
             on: String::new(),
+            failed_preferred: None,
             look: Instant::now() + LOOK,
         };
         let should = endpoint(device, output);
@@ -64,20 +69,23 @@ impl<T> Lasting<T> {
     fn reopen(&mut self, should: String) -> Result<()> {
         // Let go of the old one first: some devices take one stream at a time.
         self.stream = None;
-        let (stream, on) = match (self.open)(self.device.as_deref()) {
-            Ok(stream) => (stream, should),
+        let (stream, on, failed_preferred) = match (self.open)(self.device.as_deref()) {
+            Ok(stream) => (stream, should, None),
             Err(error) if self.device.is_some() => {
                 tracing::warn!(
                     error = format!("{error:#}"),
                     stream = self.name,
                     "using the default device"
                 );
-                ((self.open)(None)?, (self.endpoint)(None, self.output))
+                let default_ep = (self.endpoint)(None, self.output);
+                let failed = (should != default_ep).then_some(should);
+                ((self.open)(None)?, default_ep, failed)
             }
             Err(error) => return Err(error),
         };
         self.stream = Some(stream);
         self.on = on;
+        self.failed_preferred = failed_preferred;
         Ok(())
     }
 
@@ -87,7 +95,21 @@ impl<T> Lasting<T> {
         let now = Instant::now();
         if now >= self.look {
             let should = (self.endpoint)(self.device.as_deref(), self.output);
-            if self.stream.is_none() || should != self.on {
+            if self
+                .failed_preferred
+                .as_deref()
+                .is_some_and(|failed| failed != should)
+            {
+                self.failed_preferred = None;
+            }
+            let needs_reopen = if self.stream.is_none() {
+                true
+            } else if self.failed_preferred.as_deref() == Some(should.as_str()) {
+                (self.endpoint)(None, self.output) != self.on
+            } else {
+                should != self.on
+            };
+            if needs_reopen {
                 match self.reopen(should) {
                     Ok(()) => tracing::info!(stream = self.name, "device opened again"),
                     Err(error) => tracing::debug!(
@@ -110,6 +132,7 @@ impl<T> Lasting<T> {
             "device stopped; opening it again"
         );
         self.stream = None;
+        self.failed_preferred = None;
         self.look = Instant::now();
     }
 }
@@ -279,5 +302,47 @@ mod tests {
     fn silence_takes_as_long_as_the_samples_would() {
         assert_eq!(length(4_800, 2, 48_000), Duration::from_millis(50));
         assert_eq!(length(480, 1, 48_000), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn active_but_unopenable_preferred_device_does_not_thrash_fallback() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_cb = opens.clone();
+        let active_but_broken = |device: Option<&str>, _: bool| match device {
+            Some("broken_bt") => "broken_bt#1".into(),
+            _ => "default_spk".into(),
+        };
+        let open_cb = move |device: Option<&str>| {
+            opens_cb.fetch_add(1, Ordering::Relaxed);
+            match device {
+                Some("broken_bt") => bail!("exclusive mode"),
+                None => Ok("default_spk"),
+                Some(other) => bail!("unknown {other}"),
+            }
+        };
+        let mut lasting = Lasting::open(
+            Some("broken_bt"),
+            true,
+            "Test",
+            Box::new(open_cb),
+            active_but_broken,
+        )
+        .unwrap();
+        assert_eq!(lasting.stream().copied(), Some("default_spk"));
+        let after_initial = opens.load(Ordering::Relaxed);
+        assert_eq!(after_initial, 2, "one failed preferred + one fallback open");
+        // Subsequent periodic checks must NOT tear down and reopen the working default stream.
+        for _ in 0..5 {
+            assert_eq!(look_now(&mut lasting), Some("default_spk"));
+        }
+        assert_eq!(
+            opens.load(Ordering::Relaxed),
+            after_initial,
+            "working fallback stream must not thrash every LOOK"
+        );
     }
 }

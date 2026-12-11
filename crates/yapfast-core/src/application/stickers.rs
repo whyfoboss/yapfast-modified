@@ -129,6 +129,30 @@ impl StickerPicker {
             .collect()
     }
 
+    /// Finds one sticker by id and reports whether it is usable here, without
+    /// rebuilding the full picker map/collection layout.
+    pub fn find(&self, id: &str, nitro: bool) -> Option<(&Sticker, bool)> {
+        for pack in &self.packs {
+            if let Some(sticker) = pack.stickers.iter().find(|s| s.id == id) {
+                return Some((sticker, true));
+            }
+        }
+        let here = self.server_for.as_deref();
+        for server in &self.servers {
+            if let Some(sticker) = server.stickers.iter().find(|s| s.id == id) {
+                let usable = here == Some(server.id.as_str()) || (nitro && self.external);
+                return Some((sticker, usable));
+            }
+        }
+        if let Some(sticker) = self.favorites.iter().find(|s| s.id == id) {
+            return Some((sticker, false));
+        }
+        self.uses
+            .iter()
+            .find(|used| used.sticker.id == id)
+            .map(|used| (&used.sticker, false))
+    }
+
     /// The same collections, their stickers borrowed: what the picker's grid
     /// lays out from, so a scroll or a refresh that brings nothing new copies
     /// no sticker.
@@ -516,10 +540,7 @@ impl Application {
         let picked = self
             .state
             .stickers
-            .listed(self.discord_nitro())
-            .into_iter()
-            .flat_map(|collection| collection.stickers)
-            .find(|(sticker, _)| sticker.id == id)
+            .find(&id, self.discord_nitro())
             .filter(|(_, usable)| *usable)
             .map(|(sticker, _)| sticker.clone());
         let Some(sticker) = picked else {
@@ -534,6 +555,7 @@ impl Application {
             }),
         }
         let mut effects = self.close_stickers();
+        effects.extend(self.jump_to_present());
         effects.push(Effect::Backend(Command::Discord(
             DiscordCommand::SendSticker { room, id },
         )));
@@ -559,17 +581,10 @@ impl Application {
             return vec![];
         }
         let nitro = self.discord_nitro();
-        let Some(sticker) = self
-            .state
-            .stickers
-            .listed(nitro)
-            .into_iter()
-            .flat_map(|collection| collection.stickers)
-            .find(|(sticker, _)| sticker.id == id)
-            .map(|(sticker, _)| sticker.clone())
-        else {
+        let Some((sticker, _)) = self.state.stickers.find(&id, nitro) else {
             return vec![];
         };
+        let sticker = sticker.clone();
         self.state.stickers.favorites.push(sticker);
         vec![]
     }

@@ -5,11 +5,18 @@
  * caller supplies the file through two functions, so it can arrive while it
  * plays. Pictures show in 4:2:0, 4:2:2 or 4:4:4 at 8 or 10 bits, or in
  * 4:2:0 at 12, as far as libyuv goes. */
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 #include "dav1d/dav1d.h"
 #include "libavcodec/avcodec.h"
@@ -23,9 +30,39 @@
 
 enum { DECODER_AVCODEC, DECODER_VPX, DECODER_DAV1D };
 
+#ifdef _WIN32
+static INIT_ONCE video_log_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK init_video_log_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+  (void)once;
+  (void)param;
+  (void)ctx;
+  av_log_set_level(AV_LOG_QUIET);
+  return TRUE;
+}
+static void init_video_log(void) {
+  InitOnceExecuteOnce(&video_log_once, init_video_log_cb, NULL, NULL);
+}
+#else
+static pthread_once_t video_log_once = PTHREAD_ONCE_INIT;
+static void init_video_log_cb(void) { av_log_set_level(AV_LOG_QUIET); }
+static void init_video_log(void) { pthread_once(&video_log_once, init_video_log_cb); }
+#endif
+
+static int vpx_within_bounds(vpx_codec_iface_t *iface, const uint8_t *data, size_t size);
+
 /* The widest or tallest picture Yapfast decodes. A file can claim any size,
  * and each picture would take that much memory. */
 enum { MAX_SIDE = 8192 };
+
+static int vpx_within_bounds(vpx_codec_iface_t *iface, const uint8_t *data, size_t size) {
+  if (!iface || !data || !size || size > UINT_MAX) return 0;
+  vpx_codec_stream_info_t si = {.sz = sizeof si};
+  if (vpx_codec_peek_stream_info(iface, data, (unsigned int)size, &si) == VPX_CODEC_OK &&
+      (si.w > MAX_SIDE || si.h > MAX_SIDE)) {
+    return 0;
+  }
+  return 1;
+}
 
 /* What yapfast_video_next returns. */
 enum { END = 0, PICTURE = 1, SOUND = 2, HELD = 3, FAILED = -1, UNSUPPORTED = -2 };
@@ -248,7 +285,7 @@ enum { PICTURES_ONLY = 0, WITH_SOUND = 1, SOUND_ONLY = 2 };
 struct yapfast_video *yapfast_video_open(void *source, yapfast_read read, yapfast_seek seek_to,
                                    unsigned threads, int sound, struct yapfast_video_info *info) {
   /* FFmpeg writes to the standard error; Yapfast reports what fails itself. */
-  av_log_set_level(AV_LOG_QUIET);
+  init_video_log();
   struct yapfast_video *video = calloc(1, sizeof *video);
   if (!video) return NULL;
   video->source = source;
@@ -552,6 +589,7 @@ static void feed_alpha(struct yapfast_video *video, const AVPacket *packet) {
     if (vpx_codec_dec_init(&video->vpx_alpha, video->vpx_codec, &config, 0)) return;
     video->vpx_alpha_ready = 1;
   }
+  if (!vpx_within_bounds(video->vpx_codec, data + 8, size - 8)) return;
   video->vpx_alpha_iter = NULL;
   video->vpx_alpha_fresh =
       vpx_codec_decode(&video->vpx_alpha, data + 8, (unsigned)(size - 8), NULL, 0) == VPX_CODEC_OK;
@@ -587,6 +625,11 @@ static int feed(struct yapfast_video *video) {
       break;
     }
     case DECODER_VPX:
+      if (packet->size <= 0 ||
+          !vpx_within_bounds(video->vpx_codec, packet->data, (size_t)packet->size)) {
+        result = FAILED;
+        break;
+      }
       video->vpx_iter = NULL;
       video->vpx_pts = packet->pts;
       vpx_codec_decode(&video->vpx, packet->data, (unsigned)packet->size, NULL, 0);

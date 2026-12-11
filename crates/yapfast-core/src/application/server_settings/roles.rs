@@ -39,6 +39,8 @@ pub enum RoleTab {
 /// Roles, with its draft.
 #[derive(Clone, Debug)]
 pub struct RolesPage {
+    /// Guild snowflake id, which matches the `@everyone` role id on Discord.
+    guild_id: Option<String>,
     /// What Discord has.
     pub original: ServerRoles,
     /// Every role but @everyone, highest first, as the draft orders them.
@@ -167,22 +169,31 @@ impl RoleDraft {
         take(&mut self.hoist, &was.hoist, &now.hoist);
         take(&mut self.mentionable, &was.mentionable, &now.mentionable);
         take(&mut self.permissions, &was.permissions, &now.permissions);
-        // A picture chosen takes the emoji's place, whatever came since.
-        if !matches!(self.icon, PictureEdit::New(_)) {
+        // A picture chosen or explicitly reset takes the emoji's place, whatever came since.
+        if matches!(self.icon, PictureEdit::Keep) {
             take(&mut self.emoji, &was.unicode_emoji, &now.unicode_emoji);
         }
     }
 }
 
 impl RolesPage {
+    #[cfg(test)]
     pub(super) fn new(original: ServerRoles) -> Self {
-        let order = order(&original.roles);
+        Self::for_guild(None, original)
+    }
+
+    pub(super) fn for_guild(guild_id: Option<String>, mut original: ServerRoles) -> Self {
+        if guild_id.is_some() {
+            sort(&mut original.roles, guild_id.as_deref());
+        }
+        let order = order(&original.roles, guild_id.as_deref());
         let open = original
             .open
             .as_deref()
             .and_then(|id| original.roles.iter().find(|role| role.id == id))
             .map(|role| RoleDraft::new(role, RoleTab::Display));
         Self {
+            guild_id,
             original,
             order,
             open,
@@ -216,8 +227,13 @@ impl RolesPage {
         self.original.roles.iter().find(|role| role.id == id)
     }
 
-    /// @everyone, the last role.
+    /// @everyone, matched by `guild_id` when known, otherwise the last role.
     pub fn everyone(&self) -> Option<&RoleDetail> {
+        if let Some(guild_id) = self.guild_id.as_deref()
+            && let Some(role) = self.original.roles.iter().find(|role| role.id == guild_id)
+        {
+            return Some(role);
+        }
         self.original.roles.last()
     }
 
@@ -256,7 +272,7 @@ impl RolesPage {
     /// them: every role whose place in the order differs from its
     /// position, as Discord's client works it out, @everyone being 0.
     fn positions(&self) -> Vec<(String, i64)> {
-        if self.order == order(&self.original.roles) {
+        if self.order == order(&self.original.roles, self.guild_id.as_deref()) {
             return vec![];
         }
         let count = self.order.len() as i64 + 1;
@@ -307,7 +323,7 @@ impl RolesPage {
     }
 
     pub(super) fn undo(&mut self) {
-        self.order = order(&self.original.roles);
+        self.order = order(&self.original.roles, self.guild_id.as_deref());
         if let Some(draft) = self.open.take()
             && let Some(role) = self.role(&draft.id)
         {
@@ -344,14 +360,16 @@ impl RolesPage {
             role.members = self.original.roles[at].members;
         }
         let was = at.map(|at| self.original.roles[at].clone());
-        let ordered = self.order == order(&self.original.roles);
+        let guild_id = self.guild_id.as_deref();
+        let ordered = self.order == order(&self.original.roles, guild_id);
         match at {
             Some(at) => self.original.roles[at] = role.clone(),
             None => self.original.roles.push(role.clone()),
         }
-        sort(&mut self.original.roles);
+        let guild_id = self.guild_id.as_deref();
+        sort(&mut self.original.roles, guild_id);
         if ordered {
-            self.order = order(&self.original.roles);
+            self.order = order(&self.original.roles, guild_id);
         } else if !self.order.contains(&role.id) && !self.is_everyone(&role.id) {
             // A new role goes where Discord put it, among the draft's.
             let at = self
@@ -419,16 +437,31 @@ impl RolesPage {
 }
 
 /// Every role but @everyone, highest first.
-fn order(roles: &[RoleDetail]) -> Vec<String> {
+fn order(roles: &[RoleDetail], guild_id: Option<&str>) -> Vec<String> {
+    if let Some(guild_id) = guild_id
+        && roles.iter().any(|role| role.id == guild_id)
+    {
+        return roles
+            .iter()
+            .filter(|role| role.id != guild_id)
+            .map(|role| role.id.clone())
+            .collect();
+    }
     let mut ids: Vec<String> = roles.iter().map(|role| role.id.clone()).collect();
     ids.pop();
     ids
 }
 
-/// Highest first, @everyone, at 0, last; ties by id, as Discord's client
-/// breaks them.
-fn sort(roles: &mut [RoleDetail]) {
-    roles.sort_by(|a, b| b.position.cmp(&a.position).then_with(|| a.id.cmp(&b.id)));
+/// Highest first, @everyone last; ties by id, as Discord's client breaks them.
+fn sort(roles: &mut [RoleDetail], guild_id: Option<&str>) {
+    roles.sort_by(|a, b| {
+        let a_everyone = guild_id.is_some_and(|gid| a.id == gid);
+        let b_everyone = guild_id.is_some_and(|gid| b.id == gid);
+        a_everyone
+            .cmp(&b_everyone)
+            .then_with(|| b.position.cmp(&a.position))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 /// What a role's locks are, as Discord's client works them out for this
@@ -588,5 +621,50 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(owner.lock("3", 3), None);
+    }
+
+    #[test]
+    fn everyone_matches_guild_id_even_when_another_role_has_position_zero() {
+        let roles = ServerRoles {
+            roles: vec![
+                RoleDetail {
+                    id: "100".into(),
+                    name: "@everyone".into(),
+                    position: 0,
+                    ..Default::default()
+                },
+                RoleDetail {
+                    id: "200".into(),
+                    name: "fresh-role".into(),
+                    position: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let page = RolesPage::for_guild(Some("100".into()), roles);
+        assert_eq!(page.everyone().map(|r| r.id.as_str()), Some("100"));
+        assert_eq!(page.order, vec!["200"]);
+    }
+
+    #[test]
+    fn role_draft_follow_preserves_icon_reset_against_unicode_emoji_update() {
+        let was = RoleDetail {
+            id: "1".into(),
+            name: "Mods".into(),
+            icon: Some("hash".into()),
+            unicode_emoji: None,
+            ..Default::default()
+        };
+        let mut draft = RoleDraft::new(&was, RoleTab::Display);
+        draft.icon = PictureEdit::Reset;
+        draft.emoji = None;
+        let now = RoleDetail {
+            unicode_emoji: Some("🔥".into()),
+            ..was.clone()
+        };
+        draft.follow(&was, &now);
+        assert_eq!(draft.emoji, None);
+        assert!(matches!(draft.icon, PictureEdit::Reset));
     }
 }

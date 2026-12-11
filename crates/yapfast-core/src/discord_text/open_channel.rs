@@ -2,12 +2,15 @@
 //! the messages as the timeline last showed them.
 
 use yapfast_discord::{
-    api::{Refused, Span, Stalled},
+    api::{Refused, Span, Stalled, TooLarge, UploadSource, encode_plus_in_path},
     marked::MarkedServer,
     ready::Deletes,
 };
 
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 use crate::chat::SendOptions;
 
@@ -586,6 +589,51 @@ impl OpenChannel {
             .unwrap_or(&mut self.shown)
             .keep_newest(KEPT_MESSAGES);
         self.prune_rendered();
+        self.prune_metadata();
+    }
+
+    fn prune_metadata(&mut self) {
+        const MAX_DELETED_IDS: usize = 512;
+        if !self.sent.is_empty() {
+            let mut live: HashSet<&str> = HashSet::new();
+            for pending in &self.pending {
+                live.insert(pending.nonce.as_str());
+            }
+            for message in self
+                .shown
+                .messages
+                .values()
+                .chain(self.latest.iter().flat_map(|run| run.messages.values()))
+            {
+                if let Some(nonce) = message.nonce.as_deref() {
+                    live.insert(nonce);
+                }
+            }
+            self.sent.retain(|nonce| live.contains(nonce.as_str()));
+            if self.sent.capacity() > self.sent.len().saturating_mul(2) + 32 {
+                self.sent.shrink_to_fit();
+            }
+        }
+        if !self.history_messages.is_empty() {
+            let shown = &self.shown.messages;
+            let latest = self.latest.as_ref().map(|run| &run.messages);
+            self.history_messages.retain(|order| {
+                shown.contains_key(order) || latest.is_some_and(|map| map.contains_key(order))
+            });
+            if self.history_messages.capacity() > self.history_messages.len().saturating_mul(2) + 32
+            {
+                self.history_messages.shrink_to_fit();
+            }
+        }
+        if self.deleted.len() > MAX_DELETED_IDS {
+            let mut ids: Vec<u64> = self.deleted.iter().copied().collect();
+            ids.sort_unstable();
+            let drop_count = ids.len() - MAX_DELETED_IDS;
+            for old in &ids[..drop_count] {
+                self.deleted.remove(old);
+            }
+            self.deleted.shrink_to_fit();
+        }
     }
 
     fn prune_rendered(&mut self) {
@@ -892,12 +940,12 @@ impl OpenChannel {
             .collect();
         tokio::spawn(async move {
             let result = async {
-                let mut read = Vec::with_capacity(files.len());
+                let mut uploads = Vec::with_capacity(files.len());
                 for (path, name, spoiler) in files {
-                    let data = tokio::fs::read(&path)
+                    tokio::fs::File::open(&path)
                         .await
                         .map_err(|_| (format!("Yapfast could not read {name}."), None))?;
-                    read.push((upload_name(&name, spoiler), data));
+                    uploads.push((upload_name(&name, spoiler), UploadSource::File(path)));
                 }
                 let sending = yapfast_discord::api::Sending {
                     nonce: &nonce,
@@ -905,7 +953,10 @@ impl OpenChannel {
                     ping_reply: !options.quiet_reply,
                     silent: options.silent,
                 };
-                match discord.send(&guild, &channel, &body, sending, read).await {
+                match discord
+                    .send_files(&guild, &channel, &body, sending, uploads)
+                    .await
+                {
                     Ok(message) => Ok(message),
                     Err(error) => {
                         let (reason, code) = localize_send_error(&error);
@@ -1521,18 +1572,6 @@ impl OpenChannel {
             .and_then(|message| message.attachments.get(index))
     }
 
-    pub fn save(
-        &mut self,
-        discord: &Discord,
-        done: &UnboundedSender<Done>,
-        item: &str,
-        index: usize,
-        path: PathBuf,
-    ) {
-        let url = self.attachment(item, index).map(|a| a.url.clone());
-        save_attachment(discord, done, self.room.clone(), url, path);
-    }
-
     /// Downloads an attachment's picture for the clipboard: a GIF that plays
     /// from a video gives its still.
     pub fn copy(
@@ -1549,7 +1588,15 @@ impl OpenChannel {
                 .unwrap_or(&attachment.url)
                 .to_owned()
         });
-        copy_attachment(discord, done, self.room.clone(), url, Some(&mut self.tasks));
+        let source = sent_id(item).map(|id| (self.channel.clone(), id.to_owned(), index));
+        copy_attachment(
+            discord,
+            done,
+            self.room.clone(),
+            url,
+            source,
+            Some(&mut self.tasks),
+        );
     }
 
     /// Downloads an image attachment at viewing size, through Discord's media
@@ -1564,6 +1611,7 @@ impl OpenChannel {
         let url = self
             .attachment(&item, index)
             .and_then(|attachment| attachment.view_url.clone());
+        let source = sent_id(&item).map(|id| (self.channel.clone(), id.to_owned(), index));
         fetch_view_image(
             discord,
             done,
@@ -1571,8 +1619,226 @@ impl OpenChannel {
             item,
             index,
             url,
+            source,
             Some(&mut self.tasks),
         );
+    }
+}
+
+static SAVE_PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_save_path(path: &std::path::Path) -> PathBuf {
+    let seq = SAVE_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let suffix = format!(".yapfast-{}-{seq}.part", std::process::id());
+    let prefix = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            name.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(32)
+                .collect::<String>()
+        })
+        .filter(|prefix| !prefix.is_empty())
+        .unwrap_or_else(|| "attachment".into());
+    path.with_file_name(format!("{prefix}{suffix}"))
+}
+
+fn is_transient_rename_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+        matches!(error.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+async fn rename_with_retry(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    const BACKOFF_MS: [u64; 3] = [15, 35, 60];
+    for (attempt, &delay_ms) in BACKOFF_MS.iter().enumerate() {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(error) if is_transient_rename_error(&error) && attempt < BACKOFF_MS.len() => {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    tokio::fs::rename(from, to).await
+}
+
+fn classify_save_error(error: &anyhow::Error) -> &'static str {
+    if error.downcast_ref::<TooLarge>().is_some() {
+        return "This file is larger than Yapfast saves.";
+    }
+    if error.is::<Stalled>() {
+        return "Discord stopped sending the file. Try again.";
+    }
+    if let Some(refused) = error.downcast_ref::<Refused>() {
+        if refused.may_be_expired() {
+            return "This attachment link expired or is no longer available on Discord.";
+        }
+        if refused.rate_limited() {
+            return "Discord rate-limited the download. Try again in a moment.";
+        }
+        if refused.0.is_server_error() {
+            return "Discord's file server returned an error. Try again.";
+        }
+    }
+    let text = error.to_string();
+    if text == "could not keep the file" {
+        return "Could not write the file. Choose another folder.";
+    }
+    if text.contains("before it finished") {
+        return "The download stopped before the file finished. Try again.";
+    }
+    "Could not download the file from Discord. Try again."
+}
+
+fn redact_url_query(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
+}
+
+fn is_refreshable_download_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Refused>()
+        .is_some_and(Refused::may_be_expired)
+}
+
+enum SaveAttemptError {
+    Write(std::io::Error),
+    Download(anyhow::Error),
+}
+
+async fn download_candidate(
+    discord: &Discord,
+    url: &str,
+    tmp: &std::path::Path,
+) -> std::result::Result<(), SaveAttemptError> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(tmp)
+        .await
+        .map_err(SaveAttemptError::Write)?;
+    match discord.download_into(url, &mut file, MAX_SAVE_BYTES).await {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            drop(file);
+            let _ = tokio::fs::remove_file(tmp).await;
+            Err(SaveAttemptError::Download(error))
+        }
+    }
+}
+
+async fn download_with_recovery(
+    discord: &Discord,
+    initial_url: &str,
+    source: Option<&(String, String, usize)>,
+    tmp: &std::path::Path,
+) -> std::result::Result<(), SaveAttemptError> {
+    let mut tried = vec![initial_url.to_owned()];
+    let mut last_error = match download_candidate(discord, initial_url, tmp).await {
+        Ok(()) => return Ok(()),
+        Err(SaveAttemptError::Write(error)) => return Err(SaveAttemptError::Write(error)),
+        Err(SaveAttemptError::Download(error)) => error,
+    };
+    if !is_refreshable_download_error(&last_error) {
+        return Err(SaveAttemptError::Download(last_error));
+    }
+
+    if let Ok(Some(refreshed)) = discord.refresh_attachment_url(initial_url).await
+        && !tried.contains(&refreshed)
+    {
+        tried.push(refreshed.clone());
+        match download_candidate(discord, &refreshed, tmp).await {
+            Ok(()) => return Ok(()),
+            Err(SaveAttemptError::Write(error)) => return Err(SaveAttemptError::Write(error)),
+            Err(SaveAttemptError::Download(error)) => last_error = error,
+        }
+    }
+
+    if is_refreshable_download_error(&last_error)
+        && let Some((channel, message_id, index)) = source
+        && let Ok(Some(fresh)) = discord
+            .attachment_url(channel, message_id, *index, Some(initial_url))
+            .await
+    {
+        let fresh = fresh.to_string();
+        if !tried.contains(&fresh) {
+            tried.push(fresh.clone());
+            match download_candidate(discord, &fresh, tmp).await {
+                Ok(()) => return Ok(()),
+                Err(SaveAttemptError::Write(error)) => {
+                    return Err(SaveAttemptError::Write(error));
+                }
+                Err(SaveAttemptError::Download(error)) => last_error = error,
+            }
+        }
+    }
+
+    if is_refreshable_download_error(&last_error) {
+        let plus_variants: Vec<String> = tried
+            .iter()
+            .filter_map(|candidate| encode_plus_in_path(candidate))
+            .collect();
+        for variant in plus_variants {
+            if !tried.contains(&variant) {
+                tried.push(variant.clone());
+                match download_candidate(discord, &variant, tmp).await {
+                    Ok(()) => return Ok(()),
+                    Err(SaveAttemptError::Write(error)) => {
+                        return Err(SaveAttemptError::Write(error));
+                    }
+                    Err(SaveAttemptError::Download(error)) => last_error = error,
+                }
+            }
+            if is_refreshable_download_error(&last_error)
+                && let Ok(Some(refreshed)) = discord.refresh_attachment_url(&variant).await
+                && !tried.contains(&refreshed)
+            {
+                tried.push(refreshed.clone());
+                match download_candidate(discord, &refreshed, tmp).await {
+                    Ok(()) => return Ok(()),
+                    Err(SaveAttemptError::Write(error)) => {
+                        return Err(SaveAttemptError::Write(error));
+                    }
+                    Err(SaveAttemptError::Download(error)) => last_error = error,
+                }
+            }
+        }
+    }
+
+    Err(SaveAttemptError::Download(last_error))
+}
+
+async fn download_now_with_source(
+    discord: &Discord,
+    url: &str,
+    source: Option<&(String, String, usize)>,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    match discord.download_now(url, limit).await {
+        Ok(data) => Ok(data),
+        Err(error) if is_refreshable_download_error(&error) => {
+            if let Some((channel, message_id, index)) = source
+                && let Ok(Some(fresh)) = discord
+                    .attachment_url(channel, message_id, *index, Some(url))
+                    .await
+                && fresh.as_ref() != url
+            {
+                return discord.download_now(&fresh, limit).await;
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1581,27 +1847,64 @@ pub(super) fn save_attachment(
     done: &UnboundedSender<Done>,
     room: String,
     url: Option<Arc<str>>,
+    source: Option<(String, String, usize)>,
     path: PathBuf,
 ) {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let Some(url) = url else {
+    if url.is_none() && source.is_none() {
         let _ = done.send(Done::Saved {
             room,
             name,
             result: Err("That message has no file to save."),
         });
         return;
-    };
+    }
     let (discord, done) = (discord.clone(), done.clone());
     tokio::spawn(async move {
-        let result = match discord.download_now(&url, MAX_SAVE_BYTES).await {
-            Ok(data) => tokio::fs::write(&path, data)
-                .await
-                .map_err(|_| "Could not write the file. Choose another folder."),
-            Err(_) => Err("Could not download the file from Discord. Try again."),
+        let url = match url {
+            Some(url) => Some(url),
+            None => match source.as_ref() {
+                Some((channel, message_id, index)) => discord
+                    .attachment_url(channel, message_id, *index, None)
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            },
+        };
+        let Some(url) = url else {
+            let _ = done.send(Done::Saved {
+                room,
+                name,
+                result: Err("That message has no file to save."),
+            });
+            return;
+        };
+        let tmp = temp_save_path(&path);
+        let result = match download_with_recovery(&discord, &url, source.as_ref(), &tmp).await {
+            Ok(()) => match rename_with_retry(&tmp, &path).await {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    tracing::warn!(%error, "could not finalize saved attachment");
+                    Err("Could not write the file. Choose another folder.")
+                }
+            },
+            Err(SaveAttemptError::Write(error)) => {
+                tracing::warn!(%error, "could not create saved attachment file");
+                Err("Could not write the file. Choose another folder.")
+            }
+            Err(SaveAttemptError::Download(error)) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    target = redact_url_query(&url),
+                    "could not download attachment from Discord"
+                );
+                Err(classify_save_error(&error))
+            }
         };
         let _ = done.send(Done::Saved { room, name, result });
     });
@@ -1612,6 +1915,7 @@ pub(super) fn copy_attachment(
     done: &UnboundedSender<Done>,
     room: String,
     url: Option<String>,
+    source: Option<(String, String, usize)>,
     tasks: Option<&mut JoinSet<()>>,
 ) {
     let Some(url) = url else {
@@ -1623,10 +1927,10 @@ pub(super) fn copy_attachment(
     };
     let (discord, done) = (discord.clone(), done.clone());
     let fut = async move {
-        let picture = discord
-            .download_now(&url, MAX_PREVIEW_DOWNLOAD_BYTES)
-            .await
-            .map_err(|_| "Yapfast couldn't copy this picture. Save it instead.");
+        let picture =
+            download_now_with_source(&discord, &url, source.as_ref(), MAX_PREVIEW_DOWNLOAD_BYTES)
+                .await
+                .map_err(|_| "Yapfast couldn't copy this picture. Save it instead.");
         let _ = done.send(Done::Copied { room, picture });
     };
     if let Some(tasks) = tasks {
@@ -1636,6 +1940,7 @@ pub(super) fn copy_attachment(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn fetch_view_image(
     discord: &Discord,
     done: &UnboundedSender<Done>,
@@ -1643,6 +1948,7 @@ pub(super) fn fetch_view_image(
     item: String,
     index: usize,
     url: Option<String>,
+    source: Option<(String, String, usize)>,
     tasks: Option<&mut JoinSet<()>>,
 ) {
     let Some(url) = url else {
@@ -1656,7 +1962,14 @@ pub(super) fn fetch_view_image(
     };
     let (discord, done) = (discord.clone(), done.clone());
     let fut = async move {
-        let picture = match discord.download_now(&url, MAX_PREVIEW_DOWNLOAD_BYTES).await {
+        let picture = match download_now_with_source(
+            &discord,
+            &url,
+            source.as_ref(),
+            MAX_PREVIEW_DOWNLOAD_BYTES,
+        )
+        .await
+        {
             Ok(data) => tokio::task::spawn_blocking({
                 let url = url.clone();
                 move || {
@@ -1681,6 +1994,11 @@ pub(super) fn fetch_view_image(
                 tracing::warn!(?status, stalled, "could not download an image to view");
                 Err(if stalled {
                     "Discord stopped sending this image. Try again."
+                } else if error
+                    .downcast_ref::<Refused>()
+                    .is_some_and(Refused::may_be_expired)
+                {
+                    "This image link expired or is no longer available on Discord."
                 } else {
                     "Yapfast couldn't download this image from Discord. Try again."
                 })
@@ -2344,6 +2662,28 @@ fn change(
             };
             (Some(message.order()), evicted)
         }
+        Live::Patched(patch) if patch.channel_id == channel => {
+            let order = patch.id.parse().unwrap_or_default();
+            let Some(known) = messages.get_mut(&order) else {
+                return (None, Vec::new());
+            };
+            let mut evicted = Vec::new();
+            let mut next = known.clone();
+            next.apply_patch(patch);
+            if let Some(logger) = logger.as_deref_mut()
+                && !known.ephemeral
+                && !next.ephemeral
+                && patch.content.is_some()
+            {
+                let (recorded, ev) = logger.record_edit(channel, known, &next, now_sec);
+                if recorded {
+                    history_messages.insert(order);
+                }
+                evicted = ev;
+            }
+            *known = next;
+            (Some(order), evicted)
+        }
         Live::Vote {
             channel: id,
             message,
@@ -2451,5 +2791,109 @@ mod tests {
         assert_eq!(channel.shown.messages.len(), KEPT_MESSAGES);
         assert_eq!(channel.rendered.len(), KEPT_MESSAGES);
         assert!(!channel.rendered.contains_key(&1));
+    }
+
+    #[test]
+    fn temp_save_path_stays_short_in_same_folder_for_long_ascii_and_cyrillic_names() {
+        let dir = std::path::Path::new("downloads");
+        let long_ascii = dir.join(format!("{}.png", "a".repeat(260)));
+        let tmp_ascii = temp_save_path(&long_ascii);
+        assert_eq!(tmp_ascii.parent(), Some(dir));
+        let ascii_leaf = tmp_ascii.file_name().unwrap().to_string_lossy();
+        assert!(ascii_leaf.ends_with(".part"));
+        assert!(ascii_leaf.len() <= 80, "temp leaf too long: {ascii_leaf}");
+
+        let long_cyrillic = dir.join(format!("{}.zip", "ф".repeat(260)));
+        let tmp_cyr = temp_save_path(&long_cyrillic);
+        assert_eq!(tmp_cyr.parent(), Some(dir));
+        let cyr_leaf = tmp_cyr.file_name().unwrap().to_string_lossy();
+        assert!(cyr_leaf.ends_with(".part"));
+        assert!(cyr_leaf.len() <= 80, "temp leaf too long: {cyr_leaf}");
+
+        let pure_cyrillic = dir.join("ф".repeat(260));
+        let tmp_pure = temp_save_path(&pure_cyrillic);
+        let pure_leaf = tmp_pure.file_name().unwrap().to_string_lossy();
+        assert!(pure_leaf.starts_with("attachment.yapfast-"));
+        assert!(pure_leaf.len() <= 80, "temp leaf too long: {pure_leaf}");
+    }
+
+    #[test]
+    fn classify_save_error_distinguishes_common_failure_causes() {
+        assert_eq!(
+            classify_save_error(&anyhow::Error::new(TooLarge)),
+            "This file is larger than Yapfast saves."
+        );
+        assert_eq!(
+            classify_save_error(&anyhow::Error::new(Stalled)),
+            "Discord stopped sending the file. Try again."
+        );
+        assert_eq!(
+            classify_save_error(&anyhow::Error::new(Refused(
+                yapfast_discord::api::StatusCode::FORBIDDEN
+            ))),
+            "This attachment link expired or is no longer available on Discord."
+        );
+        assert_eq!(
+            classify_save_error(&anyhow::anyhow!(
+                "Discord stopped sending the file before it finished"
+            )),
+            "The download stopped before the file finished. Try again."
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_with_retry_finalizes_part_file_and_recognizes_transient_errors() {
+        assert!(is_transient_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "locked by AV"
+        )));
+        #[cfg(windows)]
+        assert!(is_transient_rename_error(
+            &std::io::Error::from_raw_os_error(32)
+        ));
+        assert!(!is_transient_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing"
+        )));
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("sample.part");
+        let dst = dir.path().join("sample.bin");
+        tokio::fs::write(&src, b"hello").await.unwrap();
+        rename_with_retry(&src, &dst).await.unwrap();
+        assert!(!src.exists());
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), b"hello");
+    }
+
+    #[test]
+    fn trim_and_shelve_bound_sent_deleted_and_history_metadata() {
+        let mut channel = OpenChannel::new("discord:1:2").expect("valid room");
+        for i in 1..=250u64 {
+            channel.shown.messages.insert(
+                i,
+                Message {
+                    id: i.to_string(),
+                    channel_id: "2".into(),
+                    nonce: Some(format!("nonce-{i}")),
+                    ..Default::default()
+                },
+            );
+            channel.sent.insert(format!("nonce-{i}"));
+            channel.history_messages.insert(i);
+        }
+        for i in 1..=800u64 {
+            channel.deleted.insert(i);
+        }
+        channel.trim();
+        assert_eq!(channel.shown.messages.len(), KEPT_MESSAGES);
+        assert_eq!(channel.sent.len(), KEPT_MESSAGES);
+        assert!(!channel.sent.contains("nonce-1"));
+        assert!(channel.sent.contains("nonce-250"));
+        assert_eq!(channel.history_messages.len(), KEPT_MESSAGES);
+        assert!(!channel.history_messages.contains(&1));
+        assert!(channel.history_messages.contains(&250));
+        assert_eq!(channel.deleted.len(), 512);
+        assert!(!channel.deleted.contains(&1));
+        assert!(channel.deleted.contains(&800));
     }
 }

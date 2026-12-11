@@ -42,6 +42,9 @@ struct PendingStream {
     /// When `Some`, `op 19` was sent and `op 20` will be sent as soon as
     /// `STREAM_DELETE` arrives or this instant elapses.
     send_watch_at: Option<Instant>,
+    /// Watching may reuse `tracker.stream_rtc_server(key)` when Discord skips
+    /// `STREAM_CREATE`, whereas `go_live` always allocates a fresh RTC server.
+    allow_rtc_fallback: bool,
 }
 
 impl StreamOpenings {
@@ -109,11 +112,13 @@ impl StreamOpenings {
             return Ok(());
         }
         let key = stream::key(&guild, &channel, &tracker.me);
-        self.wait(
+        self.wait_with_options(
             key.clone(),
             guild.clone(),
             reply,
             "Going live again replaced this attempt.",
+            OPEN_TIMEOUT,
+            false,
         );
         // Unpaused straight away, as Discord-video-stream
         // does: viewers of a paused stream get no video.
@@ -177,9 +182,10 @@ impl StreamOpenings {
         reply: oneshot::Sender<Result<StreamServer>>,
         replaced: &str,
     ) {
-        self.wait_with_timeout(key, guild, reply, replaced, OPEN_TIMEOUT);
+        self.wait_with_options(key, guild, reply, replaced, OPEN_TIMEOUT, true);
     }
 
+    #[cfg(test)]
     fn wait_with_timeout(
         &mut self,
         key: String,
@@ -188,12 +194,25 @@ impl StreamOpenings {
         replaced: &str,
         timeout: Duration,
     ) {
+        self.wait_with_options(key, guild, reply, replaced, timeout, true);
+    }
+
+    fn wait_with_options(
+        &mut self,
+        key: String,
+        guild: String,
+        reply: oneshot::Sender<Result<StreamServer>>,
+        replaced: &str,
+        timeout: Duration,
+        allow_rtc_fallback: bool,
+    ) {
         let waiting = PendingStream {
             guild,
             reply,
             opening: Opening::default(),
             deadline: Instant::now() + timeout,
             send_watch_at: None,
+            allow_rtc_fallback,
         };
         if let Some(previous) = self.waiting.insert(key, waiting) {
             let _ = previous.reply.send(Err(anyhow!("{replaced}")));
@@ -218,6 +237,7 @@ impl StreamOpenings {
             opening: Opening::default(),
             deadline: now + timeout,
             send_watch_at: Some(now + delete_wait),
+            allow_rtc_fallback: true,
         };
         if let Some(previous) = self.waiting.insert(key, waiting) {
             let _ = previous.reply.send(Err(anyhow!("{replaced}")));
@@ -337,7 +357,10 @@ impl StreamOpenings {
             return;
         }
         let session = tracker.voice_session(&waiting.guild);
-        let fallback_rtc = tracker.stream_rtc_server(key);
+        let fallback_rtc = waiting
+            .allow_rtc_fallback
+            .then(|| tracker.stream_rtc_server(key))
+            .flatten();
         match session.and_then(|session| {
             waiting
                 .opening
@@ -736,5 +759,57 @@ mod tests {
             openings.take_reset_delete_at(&delete_data, expired_at),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn go_live_waits_for_fresh_stream_create_instead_of_stale_rtc_fallback() {
+        let ready = json!({
+            "user": {"id": "1", "username": "me"},
+            "guilds": [{"id": "10", "properties": {"name": "Test"}, "channels": [
+                {"id": "11", "name": "Lounge", "type": 2, "position": 0},
+            ]}],
+        });
+        let mut tracker = Tracker::from_ready("1".into(), &ready, Default::default());
+        tracker.apply(
+            &Event::VoiceStateUpdate,
+            &json!({"guild_id": "10", "user_id": "1", "channel_id": "11", "session_id": "s"}),
+        );
+        let key = "guild:10:11:1";
+        tracker.apply(
+            &Event::StreamCreate,
+            &json!({"stream_key": key, "rtc_server_id": "stale-rtc"}),
+        );
+        let mut openings = StreamOpenings::new();
+        let (reply, mut answer) = oneshot::channel();
+        openings.wait_with_options(
+            key.into(),
+            "10".into(),
+            reply,
+            "replaced",
+            OPEN_TIMEOUT,
+            false,
+        );
+        // STREAM_SERVER_UPDATE arriving before STREAM_CREATE must NOT pair with stale-rtc.
+        openings.apply(
+            &tracker,
+            &Dispatch {
+                event: Event::StreamServerUpdate,
+                data: json!({"stream_key": key, "token": "new-tok", "endpoint": "new-ep"}),
+            },
+        );
+        assert!(
+            answer.try_recv().is_err(),
+            "go_live must wait for fresh STREAM_CREATE"
+        );
+        openings.apply(
+            &tracker,
+            &Dispatch {
+                event: Event::StreamCreate,
+                data: json!({"stream_key": key, "rtc_server_id": "fresh-rtc"}),
+            },
+        );
+        let server = answer.try_recv().unwrap().unwrap();
+        assert_eq!(server.rtc_server_id, "fresh-rtc");
+        assert_eq!(server.token, "new-tok");
     }
 }

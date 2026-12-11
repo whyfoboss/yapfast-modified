@@ -9,10 +9,14 @@
 //! Forward To lists its rooms as the sidebar does, those whose name holds
 //! the search.
 
-use std::{cell::OnceCell, collections::HashMap, sync::Arc};
+use std::{
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use super::{AppState, Application, Effect, PlacesUsed};
-use crate::chat::{ChatRoom, ChatServer, Command, DiscordCommand, PlaceUses};
+use crate::chat::{ChatRoom, ChatServer, Command, DiscordCommand, Friend, PlaceUses};
 use crate::discord;
 use crate::network::Network;
 
@@ -49,7 +53,14 @@ impl PlacesUsed {
         let Some((_, channel)) = discord::parse_room(room) else {
             return;
         };
-        self.pending.push((channel.to_owned(), now));
+        if !self.fresh {
+            const MAX_PENDING_VISITS: usize = FREQUENT * SAMPLES;
+            if self.pending.len() >= MAX_PENDING_VISITS {
+                self.pending
+                    .drain(..self.pending.len() - MAX_PENDING_VISITS + 1);
+            }
+            self.pending.push((channel.to_owned(), now));
+        }
         track(&mut self.uses, channel, now);
     }
 
@@ -62,8 +73,8 @@ impl PlacesUsed {
                 self.fresh = true;
                 self.changes += 1;
                 self.uses = places.into_iter().collect();
-                for (id, at) in &self.pending {
-                    track(&mut self.uses, id, *at);
+                for (id, at) in std::mem::take(&mut self.pending) {
+                    track(&mut self.uses, &id, at);
                 }
             }
             Err(error) => tracing::debug!(%error, "could not fetch the places used"),
@@ -266,9 +277,11 @@ struct Ranking<'a> {
     /// The most used places' frecency, by Discord id, and the highest.
     frequent: HashMap<&'a str, u32>,
     highest: u32,
-    /// The servers' names in lower case, by their place in
-    /// [`AppState::servers`], made the first time a search needs them.
-    server_names: OnceCell<Vec<String>>,
+    /// Lowercased server names + O(1) channel-id -> server index map, built once per search.
+    server_index: OnceCell<(Vec<String>, HashMap<&'a str, usize>)>,
+    friends_by_id: OnceCell<HashMap<&'a str, &'a Friend>>,
+    discord_friends: OnceCell<HashSet<&'a str>>,
+    dm_by_person: OnceCell<HashMap<&'a str, &'a ChatRoom>>,
 }
 
 impl<'a> Ranking<'a> {
@@ -278,8 +291,44 @@ impl<'a> Ranking<'a> {
             state,
             frequent,
             highest,
-            server_names: OnceCell::new(),
+            server_index: OnceCell::new(),
+            friends_by_id: OnceCell::new(),
+            discord_friends: OnceCell::new(),
+            dm_by_person: OnceCell::new(),
         }
+    }
+
+    fn friends_by_id(&self) -> &HashMap<&'a str, &'a Friend> {
+        self.friends_by_id.get_or_init(|| {
+            self.state
+                .friends
+                .iter()
+                .map(|friend| (friend.id.as_str(), friend))
+                .collect()
+        })
+    }
+
+    fn discord_friends(&self) -> &HashSet<&'a str> {
+        self.discord_friends.get_or_init(|| {
+            self.state
+                .discord_friends
+                .iter()
+                .map(String::as_str)
+                .collect()
+        })
+    }
+
+    fn dm_by_person(&self) -> &HashMap<&'a str, &'a ChatRoom> {
+        self.dm_by_person.get_or_init(|| {
+            self.state
+                .rooms
+                .iter()
+                .filter_map(|room| {
+                    let person = room.person.as_deref().filter(|_| room.direct)?;
+                    Some((person, room.as_ref()))
+                })
+                .collect()
+        })
     }
 
     /// What using the Discord server or channel `id` raises a score by: up
@@ -353,13 +402,8 @@ impl<'a> Ranking<'a> {
         match person {
             Some(person) => {
                 // People get more for being friends, and for a DM.
-                let friend_entry = self.state.friends.iter().find(|f| f.id == person);
-                let friend = friend_entry.is_some()
-                    || self
-                        .state
-                        .discord_friends
-                        .iter()
-                        .any(|friend| friend == person);
+                let friend_entry = self.friends_by_id().get(person).copied();
+                let friend = friend_entry.is_some() || self.discord_friends().contains(person);
                 let boost = boost + if friend { 0.2 } else { 0.0 } + 0.1;
                 let mut best = person_score(&name, query);
                 if let Some(f) = friend_entry {
@@ -373,17 +417,15 @@ impl<'a> Ranking<'a> {
             None if room.direct => {
                 // Group DMs match by group name OR any participant's name.
                 let mut best = name_score(&name, query);
+                let friends = self.friends_by_id();
+                let dms = self.dm_by_person();
                 for participant_id in &room.participants {
-                    if let Some(f) = self.state.friends.iter().find(|f| &f.id == participant_id) {
+                    if let Some(f) = friends.get(participant_id.as_str()).copied() {
                         best = best.max(person_score(&f.name.to_lowercase(), query));
                         if let Some(nick) = &f.nickname {
                             best = best.max(person_score(&nick.to_lowercase(), query));
                         }
-                    } else if let Some(dm) =
-                        self.state.rooms.iter().find(|r| {
-                            r.direct && r.person.as_deref() == Some(participant_id.as_str())
-                        })
-                    {
+                    } else if let Some(dm) = dms.get(participant_id.as_str()).copied() {
                         best = best.max(person_score(&dm.name.to_lowercase(), query));
                     }
                 }
@@ -392,19 +434,25 @@ impl<'a> Ranking<'a> {
             None => {
                 // A channel's server's name may hold words of it too.
                 let in_server = || {
-                    let servers = &self.state.servers;
-                    let Some(at) = servers
-                        .iter()
-                        .position(|server| server.channels.contains(&room.id))
-                    else {
-                        return false;
-                    };
-                    let names = self.server_names.get_or_init(|| {
-                        servers
+                    let (names, by_channel) = self.server_index.get_or_init(|| {
+                        let servers = &self.state.servers;
+                        let names = servers
                             .iter()
                             .map(|server| server.name.to_lowercase())
-                            .collect()
+                            .collect();
+                        let total_channels: usize =
+                            servers.iter().map(|server| server.channels.len()).sum();
+                        let mut by_channel = HashMap::with_capacity(total_channels);
+                        for (index, server) in servers.iter().enumerate() {
+                            for channel_id in &server.channels {
+                                by_channel.entry(channel_id.as_str()).or_insert(index);
+                            }
+                        }
+                        (names, by_channel)
                     });
+                    let Some(&at) = by_channel.get(room.id.as_str()) else {
+                        return false;
+                    };
                     let server = &names[at];
                     query
                         .split(' ')
@@ -576,6 +624,12 @@ mod tests {
         assert_eq!(places.uses["2"].total, 52);
         assert_eq!(places.uses["2"].recent.len(), SAMPLES);
         assert_eq!(places.visited, ["discord:1:2"]);
+        assert!(places.pending.is_empty(), "came(Ok) must drain pending");
+
+        // Visits after `fresh == true` must not accumulate into `pending`.
+        places.visit("discord:1:3", NOW + 100);
+        assert!(places.pending.is_empty());
+        assert_eq!(places.uses["3"].total, 1);
     }
 
     #[test]

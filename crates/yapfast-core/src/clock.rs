@@ -124,6 +124,44 @@ pub fn day(seconds: u64) -> String {
     day_in(&Local, seconds, format_for(false), language())
 }
 
+/// Full local date and time (`YYYY-MM-DD HH:MM:SS`); empty when `seconds == 0`.
+pub fn full_datetime(seconds: u64) -> String {
+    if seconds == 0 {
+        return String::new();
+    }
+    full_datetime_in(&Local, seconds)
+}
+
+/// Local calendar date (`YYYY-MM-DD`); empty when `seconds == 0`.
+pub fn iso_date(seconds: u64) -> String {
+    if seconds == 0 {
+        return String::new();
+    }
+    iso_date_in(&Local, seconds)
+}
+
+/// Formats `seconds` as `YYYY-MM-DD HH:MM:SS` in `zone`; empty when `seconds == 0`.
+pub fn full_datetime_in<Tz: TimeZone>(zone: &Tz, seconds: u64) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    if seconds == 0 {
+        return String::new();
+    }
+    at(zone, seconds).format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// Formats `seconds` as `YYYY-MM-DD` in `zone`; empty when `seconds == 0`.
+pub fn iso_date_in<Tz: TimeZone>(zone: &Tz, seconds: u64) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    if seconds == 0 {
+        return String::new();
+    }
+    at(zone, seconds).format("%Y-%m-%d").to_string()
+}
+
 fn time_in<Tz: TimeZone>(zone: &Tz, seconds: u64, twelve_hour: bool, with_seconds: bool) -> String
 where
     Tz::Offset: std::fmt::Display,
@@ -398,6 +436,15 @@ mod tests {
             "7 October 2026"
         );
         assert_eq!(day(0), "");
+        assert_eq!(full_datetime(0), "");
+        assert_eq!(iso_date(0), "");
+        assert_eq!(full_datetime_in(&utc, seconds + 5), "2026-10-06 23:30:05");
+        assert_eq!(iso_date_in(&utc, seconds + 5), "2026-10-06");
+        assert_eq!(
+            full_datetime_in(&plus_two, seconds + 5),
+            "2026-10-07 01:30:05"
+        );
+        assert_eq!(iso_date_in(&plus_two, seconds + 5), "2026-10-07");
     }
 
     #[test]

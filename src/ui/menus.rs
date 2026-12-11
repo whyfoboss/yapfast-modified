@@ -16,6 +16,18 @@ use super::*;
 /// some of the server menu's choices: this, then the server's id.
 pub(super) const HEADER: &str = "header:";
 
+/// How a text/DM channel header's More button names its menu: this, then the room's id.
+pub(super) const CHANNEL_HEADER: &str = "channel-header:";
+
+/// Localized labels for the channel auto-translate and export menu items.
+pub(super) fn chat_tool_labels(ru: bool) -> (&'static str, &'static str) {
+    if ru {
+        ("Автоперевод канала", "Экспортировать чат")
+    } else {
+        ("Auto-translate channel", "Export Chat")
+    }
+}
+
 /// How a menu target names a Discord server's "N Events" row, whose popout
 /// lists the server's scheduled events: this, then the server's id.
 pub(super) const EVENTS: &str = "events:";
@@ -75,6 +87,25 @@ fn events(adapter: &Adapter, server: &str) -> Menu {
     (rows, Vec::new())
 }
 
+/// Whether `room_id` supports channel auto-translation and local chat export.
+/// Covers listed text channels/DMs/threads, open voice text chat (when `allow_voice_chat`),
+/// and unjoined threads or forum posts currently open in `state.aside` or `state.selected`.
+fn supports_chat_tools(
+    state: &yapfast_core::application::AppState,
+    room_id: &str,
+    allow_voice_chat: bool,
+    allow_empty_selected: bool,
+) -> bool {
+    if let Some(room) = state.rooms.iter().find(|r| r.id == room_id) {
+        return !room.forum
+            && !room.locked
+            && (!room.voice || (allow_voice_chat && state.voice_chat));
+    }
+    state.aside.as_ref().is_some_and(|a| a.room == room_id)
+        || (state.selected.as_deref() == Some(room_id)
+            && (allow_empty_selected || !state.messages.is_empty()))
+}
+
 /// What a server's, conversation's or person's menu offers; nothing for one
 /// Yapfast doesn't know.
 pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
@@ -84,6 +115,37 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
     }
     if let Some(server) = id.strip_prefix(EVENTS) {
         return events(adapter, server);
+    }
+    if let Some(room_id) = id.strip_prefix(CHANNEL_HEADER) {
+        let state = &adapter.app.state;
+        let show_translate = state.translator_plugin;
+        let show_export = state.chat_export_plugin;
+        if (!show_translate && !show_export) || !supports_chat_tools(state, room_id, true, true) {
+            return Menu::default();
+        }
+        let icons = &adapter.icons;
+        let (auto_label, export_label) = chat_tool_labels(super::i18n::is_ru());
+        let mut rows = Vec::with_capacity(2);
+        if show_translate {
+            rows.push(MenuRow {
+                id: choice_id(MenuChoice::AutoTranslate).into(),
+                text: auto_label.into(),
+                icon: icons.translate.clone(),
+                checkbox: true,
+                checked: state.auto_translate_rooms.contains(room_id),
+                ..Default::default()
+            });
+        }
+        if show_export {
+            rows.push(MenuRow {
+                id: choice_id(MenuChoice::ExportChat).into(),
+                text: export_label.into(),
+                icon: icons.export.clone(),
+                separated: !rows.is_empty(),
+                ..Default::default()
+            });
+        }
+        return (rows, Vec::new());
     }
     if !person && let Some(folder) = adapter.layout.local_folders.iter().find(|f| f.id == id) {
         let icons = &adapter.icons;
@@ -154,6 +216,33 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
         choices.push(MenuChoice::CopyDisplayName);
         if plain {
             discord_order(&mut choices);
+        }
+    } else if !id_is_header && !state.preview {
+        let target_room_id = thread.map(|(room, _)| room).unwrap_or(id);
+        let can_chat_tools = supports_chat_tools(state, target_room_id, false, thread.is_some());
+        if can_chat_tools && (state.translator_plugin || state.chat_export_plugin) {
+            let pos = choices
+                .iter()
+                .position(|c| {
+                    matches!(
+                        c,
+                        MenuChoice::EditChannel
+                            | MenuChoice::DuplicateChannel
+                            | MenuChoice::CreateChannel
+                            | MenuChoice::CreateCategory
+                            | MenuChoice::DeleteChannel
+                            | MenuChoice::CloseDm
+                            | MenuChoice::LeaveGroup
+                            | MenuChoice::CopyId
+                    )
+                })
+                .unwrap_or(choices.len());
+            if state.chat_export_plugin {
+                choices.insert(pos, MenuChoice::ExportChat);
+            }
+            if state.translator_plugin {
+                choices.insert(pos, MenuChoice::AutoTranslate);
+            }
         }
     }
     let id = match (in_voice, thread) {
@@ -291,13 +380,20 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
                 | MenuChoice::EditChannel
                 | MenuChoice::DuplicateChannel => 6,
                 MenuChoice::DeleteChannel | MenuChoice::LeaveServer | MenuChoice::LeaveGroup => 7,
+                MenuChoice::AutoTranslate | MenuChoice::ExportChat => 11,
                 _ => 0,
             };
-            // Discord's person menu has an icon on Copy ID alone, and on Copy Username / Display Name.
+            // Keep icons on Copy ID / Username / Display Name and on our chat tools
+            // so Auto-translate and Export Chat stand out cleanly in channel/DM menus.
             if plain
-                && choice != MenuChoice::CopyId
-                && choice != MenuChoice::CopyUsername
-                && choice != MenuChoice::CopyDisplayName
+                && !matches!(
+                    choice,
+                    MenuChoice::CopyId
+                        | MenuChoice::CopyUsername
+                        | MenuChoice::CopyDisplayName
+                        | MenuChoice::AutoTranslate
+                        | MenuChoice::ExportChat
+                )
             {
                 icon = &blank;
             }
@@ -329,6 +425,7 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
                     | MenuChoice::SelfDeafen
                     | MenuChoice::ServerMute
                     | MenuChoice::ServerDeafen
+                    | MenuChoice::AutoTranslate
             );
             let checked = match choice {
                 MenuChoice::ShowAllChannels => {
@@ -343,6 +440,7 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
                 MenuChoice::ServerDeafen => {
                     voice_person.is_some_and(|person| person.server_deafened)
                 }
+                MenuChoice::AutoTranslate => state.auto_translate_rooms.contains(id),
                 _ => false,
             };
             MenuRow {
@@ -590,6 +688,8 @@ fn label(icons: &Icons, choice: MenuChoice, in_call: bool) -> (&'static str, &sl
             &icons.rename,
         ),
         MenuChoice::ServerSettings => (tr("Server settings", "Настройки сервера"), &icons.settings),
+        MenuChoice::AutoTranslate => (chat_tool_labels(super::i18n::is_ru()).0, &icons.translate),
+        MenuChoice::ExportChat => (chat_tool_labels(super::i18n::is_ru()).1, &icons.export),
     }
 }
 
@@ -1130,6 +1230,10 @@ pub(super) fn choose(
         Some(place) => place.to_owned(),
         None => target,
     };
+    let target = match target.strip_prefix(CHANNEL_HEADER) {
+        Some(room) => room.to_owned(),
+        None => target,
+    };
     let (target, location) = match thread_more(&target) {
         Some((room, location)) => (room.to_owned(), location),
         None => (target, "Context Menu"),
@@ -1411,6 +1515,8 @@ pub(super) fn choose(
             }
         }
         MenuChoice::ServerSettings => Some(Action::OpenServerSettings(target)),
+        MenuChoice::AutoTranslate => Some(Action::ToggleAutoTranslateRoom(target)),
+        MenuChoice::ExportChat => Some(Action::ExportChat(target)),
         // A server's notifications change above; their rows are submenus.
         MenuChoice::MuteServer
         | MenuChoice::UnmuteServer
@@ -1421,9 +1527,20 @@ pub(super) fn choose(
         return;
     };
     let pins = matches!(action, Action::Pin { .. } | Action::CloseDm(_));
+    let auto_translate = matches!(action, Action::ToggleAutoTranslateRoom(_));
     adapter.action(window, action);
     if pins {
         adapter.layout.pinned = adapter.app.state.pinned.clone();
+        adapter.layout.write(&adapter.root);
+    }
+    if auto_translate {
+        adapter.layout.auto_translate_rooms = adapter
+            .app
+            .state
+            .auto_translate_rooms
+            .iter()
+            .cloned()
+            .collect();
         adapter.layout.write(&adapter.root);
     }
 }
@@ -1458,7 +1575,7 @@ pub(super) fn server_change(
     }
 }
 
-const CHOICES: [MenuChoice; 68] = [
+const CHOICES: [MenuChoice; 70] = [
     MenuChoice::MarkRead,
     MenuChoice::JoinVoice,
     MenuChoice::OpenChat,
@@ -1527,6 +1644,8 @@ const CHOICES: [MenuChoice; 68] = [
     MenuChoice::ServerMute,
     MenuChoice::ServerDeafen,
     MenuChoice::Disconnect,
+    MenuChoice::AutoTranslate,
+    MenuChoice::ExportChat,
 ];
 
 fn choice_id(choice: MenuChoice) -> &'static str {
@@ -1599,6 +1718,8 @@ fn choice_id(choice: MenuChoice) -> &'static str {
         MenuChoice::ServerMute => "server-mute",
         MenuChoice::ServerDeafen => "server-deafen",
         MenuChoice::Disconnect => "disconnect",
+        MenuChoice::AutoTranslate => "auto-translate",
+        MenuChoice::ExportChat => "export-chat",
     }
 }
 

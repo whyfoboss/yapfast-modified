@@ -1230,6 +1230,11 @@ pub(super) fn message_row_within_with_granular_role_colors(
         timed_out: message.flags & LOADING != 0
             && message.timestamp != 0
             && yapfast_core::clock::now_ms() / 1000 >= message.timestamp + THINKING_SECS,
+        translation: SharedString::default(),
+        translation_meta: SharedString::default(),
+        translation_loading: false,
+        translation_error: false,
+        has_translation: false,
     };
     if collapsed(message, revealed) {
         // Discord shows nothing of a blocked message until asked.
@@ -1280,10 +1285,87 @@ pub(super) fn message_row_within_with_granular_role_colors(
             can_react: false,
             can_forward: false,
             can_report: false,
+            translation: SharedString::default(),
+            translation_meta: SharedString::default(),
+            translation_loading: false,
+            translation_error: false,
+            has_translation: false,
             ..row
         };
     }
     row
+}
+
+/// Applies inline message translation state to a built `MessageRow`.
+pub(super) fn apply_translation(
+    row: &mut MessageRow,
+    translation: Option<&yapfast_core::translate::MessageTranslation>,
+) {
+    apply_translation_for_lang(row, translation, super::i18n::is_ru());
+}
+
+/// Applies inline message translation state using an explicit language flag (also used in tests).
+pub(super) fn apply_translation_for_lang(
+    row: &mut MessageRow,
+    translation: Option<&yapfast_core::translate::MessageTranslation>,
+    ru: bool,
+) {
+    use yapfast_core::translate::{TranslationStatus, format_lang_pair};
+    let Some(entry) = translation.filter(|entry| entry.visible && !row.deleted) else {
+        row.translation = SharedString::default();
+        row.translation_meta = SharedString::default();
+        row.translation_loading = false;
+        row.translation_error = false;
+        row.has_translation = false;
+        return;
+    };
+    row.has_translation = true;
+    match &entry.status {
+        TranslationStatus::Loading => {
+            row.translation = if ru {
+                "Перевод…"
+            } else {
+                "Translating…"
+            }
+            .into();
+            row.translation_meta = SharedString::default();
+            row.translation_loading = true;
+            row.translation_error = false;
+        }
+        TranslationStatus::Ready {
+            text,
+            source_lang,
+            target_lang,
+        } => {
+            let pair = format_lang_pair(source_lang.as_deref(), target_lang);
+            let prefix = if ru {
+                "Переведено"
+            } else {
+                "Translated"
+            };
+            row.translation = text.as_str().into();
+            row.translation_meta = format!("{prefix} · {pair}").into();
+            row.translation_loading = false;
+            row.translation_error = false;
+        }
+        TranslationStatus::Error(err) => {
+            let detail = err.trim();
+            let fallback = if ru {
+                "Ошибка перевода."
+            } else {
+                "Translation failed."
+            };
+            row.translation = if detail.is_empty() { fallback } else { detail }.into();
+            row.translation_meta = if ru {
+                "Ошибка перевода"
+            } else {
+                "Translation error"
+            }
+            .into();
+            row.translation_loading = false;
+            row.translation_error = true;
+        }
+    }
 }
 
 /// Extracts up to 2 distinct Discord server invite codes from a message body.
