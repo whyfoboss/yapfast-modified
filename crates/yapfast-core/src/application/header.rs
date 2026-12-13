@@ -454,15 +454,19 @@ impl Application {
         if max_page == 0 || target_page == 0 || target_page > max_page {
             return vec![];
         }
-        search.jump_hint.clear();
+        search.jump_hint = SearchHint::None;
         search.error = None;
-        search.highlight_index = highlight_index;
-        if (!search.loading && search.page == target_page)
-            || (search.loading && search.requested_page == target_page)
-        {
+        if !search.loading && search.page == target_page {
+            search.pending_highlight = None;
+            search.highlight_index = highlight_index.filter(|&row| row < search.results.len());
             if highlight_index.is_some() {
                 search.page_revision = search.page_revision.wrapping_add(1);
             }
+            return vec![];
+        }
+        if search.loading && search.requested_page == target_page {
+            search.pending_highlight =
+                highlight_index.map(|row| (search.active_request, target_page, row));
             return vec![];
         }
         if let Some(mut cached) = cache_take_page(&mut search.page_cache, target_page) {
@@ -477,6 +481,8 @@ impl Application {
             search.page = target_page;
             search.requested_page = target_page;
             search.loading = false;
+            search.pending_highlight = None;
+            search.highlight_index = highlight_index.filter(|&row| row < search.results.len());
             search.preview_requested.clear();
             search.page_revision = search.page_revision.wrapping_add(1);
             self.trim_offscreen_pictures(false);
@@ -487,6 +493,8 @@ impl Application {
         search.active_request = request;
         search.requested_page = target_page;
         search.loading = true;
+        // Defer highlight until the matching response succeeds so fetch errors preserve prior selection.
+        search.pending_highlight = highlight_index.map(|row| (request, target_page, row));
         let offset = search.expected_offset();
         vec![Effect::Backend(Command::Discord(DiscordCommand::Search {
             place: search.place.clone(),
@@ -509,7 +517,7 @@ impl Application {
             .total
             .min(SEARCH_MAX_PAGES.saturating_mul(SEARCH_PAGE));
         if max_results == 0 {
-            search.jump_hint.clear();
+            search.jump_hint = SearchHint::None;
             return vec![];
         }
         let trimmed = position.trim().trim_start_matches('#').trim();
@@ -518,17 +526,17 @@ impl Application {
             .flatten();
         match parsed {
             Some(n) if n >= 1 && n <= max_results => {
-                search.jump_hint.clear();
+                search.jump_hint = SearchHint::None;
                 let target_page = (n - 1) / SEARCH_PAGE + 1;
                 let row_index = ((n - 1) % SEARCH_PAGE) as usize;
                 self.search_page_with_highlight(target_page, Some(row_index))
             }
             Some(n) if n > max_results && search.total > max_results => {
-                search.jump_hint = format!("Discord supports results 1 to {max_results}");
+                search.jump_hint = SearchHint::ResultCap { cap: max_results };
                 vec![]
             }
             _ => {
-                search.jump_hint = format!("Enter a result # from 1 to {max_results}");
+                search.jump_hint = SearchHint::ResultRange { max: max_results };
                 vec![]
             }
         }
@@ -545,7 +553,7 @@ impl Application {
         search.jump_revision = search.jump_revision.wrapping_add(1);
         let max_page = search.total_pages();
         if max_page == 0 {
-            search.jump_hint.clear();
+            search.jump_hint = SearchHint::None;
             return vec![];
         }
         let parsed = (!trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()))
@@ -553,15 +561,17 @@ impl Application {
             .flatten();
         match parsed {
             Some(page) if page >= 1 && page <= max_page => {
-                search.jump_hint.clear();
+                search.jump_hint = SearchHint::None;
                 self.search_page(page)
             }
             Some(page) if page > max_page && search.raw_total_pages() > SEARCH_MAX_PAGES => {
-                search.jump_hint = format!("Discord supports pages 1 to {SEARCH_MAX_PAGES}");
+                search.jump_hint = SearchHint::PageCap {
+                    cap: SEARCH_MAX_PAGES,
+                };
                 vec![]
             }
             _ => {
-                search.jump_hint = format!("Enter a page from 1 to {max_page} (or #result)");
+                search.jump_hint = SearchHint::PageRange { max: max_page };
                 vec![]
             }
         }
@@ -616,13 +626,24 @@ impl Application {
                 search.total = total;
                 search.page = search.requested_page;
                 search.error = None;
-                search.jump_hint.clear();
+                search.jump_hint = SearchHint::None;
+                search.highlight_index = match search.pending_highlight.take() {
+                    Some((req, page_num, row))
+                        if req == request
+                            && page_num == search.page
+                            && row < search.results.len() =>
+                    {
+                        Some(row)
+                    }
+                    _ => None,
+                };
                 search.preview_requested.clear();
                 search.page_revision = search.page_revision.wrapping_add(1);
                 self.trim_offscreen_pictures(false);
             }
             Err(error) => {
-                // Keep current page results & cache intact on rate limit or network error.
+                // Keep current page results, selection, highlight & cache intact on rate limit or network error.
+                search.pending_highlight = None;
                 search.requested_page = search.page;
                 search.error = Some(error);
             }
@@ -713,5 +734,101 @@ impl Application {
                 None => self.state.notice = Some(error),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod stage5_search_tests {
+    use super::*;
+
+    fn hit(id: u32) -> chat::SearchHit {
+        chat::SearchHit {
+            room: "discord:1:2".into(),
+            message: ChatMessage {
+                id: format!("d:{id}"),
+                item: format!("d:{id}"),
+                author: "Alice".into(),
+                body: format!("hit {id}"),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn search_jump_defers_highlight_until_matching_page_and_preserves_state_on_error() {
+        let mut app = Application::default();
+        app.state.search = Some(Search {
+            place: "discord:1:2".into(),
+            query: "hello".into(),
+            generation: 1,
+            active_request: 1,
+            total: 100,
+            results: (0..25).map(hit).collect(),
+            page: 1,
+            requested_page: 1,
+            highlight_index: Some(3),
+            ..Default::default()
+        });
+
+        // Jump to #30 (page 2, row 4): must NOT overwrite current page 1 highlight before fetch arrives!
+        let eff = app.dispatch(Action::SearchStartAt("#30".into()));
+        let req2 = match eff.as_slice() {
+            [
+                Effect::Backend(Command::Discord(DiscordCommand::Search {
+                    request,
+                    offset: 25,
+                    ..
+                })),
+            ] => *request,
+            other => panic!("expected page 2 fetch, got {}", other.len()),
+        };
+        assert_eq!(app.state.search.as_ref().unwrap().highlight_index, Some(3));
+        assert_eq!(
+            app.state.search.as_ref().unwrap().pending_highlight,
+            Some((req2, 2, 4))
+        );
+
+        // Fetch fails (e.g. 429): pending cleared, prior page 1 results + highlight 3 preserved!
+        app.apply(Event::Found {
+            request: req2,
+            offset: 25,
+            result: Err("Rate limited".into()),
+        });
+        let s = app.state.search.as_ref().unwrap();
+        assert_eq!(s.page, 1);
+        assert_eq!(s.highlight_index, Some(3));
+        assert!(s.pending_highlight.is_none());
+
+        // Retry #30 and succeed -> page 2 loaded with highlight_index = Some(4).
+        let eff = app.dispatch(Action::SearchStartAt("#30".into()));
+        let req3 = match eff.as_slice() {
+            [Effect::Backend(Command::Discord(DiscordCommand::Search { request, .. }))] => *request,
+            _ => panic!("expected retry fetch"),
+        };
+        app.apply(Event::Found {
+            request: req3,
+            offset: 25,
+            result: Ok((100, (25..50).map(hit).collect())),
+        });
+        let s = app.state.search.as_ref().unwrap();
+        assert_eq!(s.page, 2);
+        assert_eq!(s.highlight_index, Some(4));
+        assert!(s.pending_highlight.is_none());
+
+        // Jump to cached page 1 result #1 -> applies highlight immediately with zero HTTP!
+        assert!(app.dispatch(Action::SearchStartAt("#1".into())).is_empty());
+        let s = app.state.search.as_ref().unwrap();
+        assert_eq!(s.page, 1);
+        assert_eq!(s.highlight_index, Some(0));
+
+        // Out-of-range #999 produces typed ResultRange hint localized in both EN and RU.
+        assert!(
+            app.dispatch(Action::SearchStartAt("#999".into()))
+                .is_empty()
+        );
+        let s = app.state.search.as_ref().unwrap();
+        assert_eq!(s.jump_hint, SearchHint::ResultRange { max: 100 });
+        assert!(s.jump_hint.localized(false).contains("1 to 100"));
+        assert!(s.jump_hint.localized(true).contains("от 1 до 100"));
     }
 }

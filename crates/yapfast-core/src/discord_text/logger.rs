@@ -39,6 +39,16 @@ impl MessageVersion {
     }
 }
 
+/// Structured record of an entry cleared, hidden, or evicted from the logger
+/// so open, aside, and recent channels synchronize without scanning unrelated history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoggerInvalidation {
+    pub channel_id: String,
+    pub message_id: String,
+    pub was_deleted: bool,
+    pub had_history: bool,
+}
+
 /// A tracked message with its version history and deletion status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackedEntry {
@@ -70,7 +80,20 @@ impl TrackedEntry {
                 .map(MessageVersion::estimated_bytes)
                 .sum::<usize>()
     }
+
+    fn invalidation(&self) -> LoggerInvalidation {
+        LoggerInvalidation {
+            channel_id: self.channel_id.clone(),
+            message_id: self.message_id.clone(),
+            was_deleted: self.deleted,
+            had_history: !self.versions.is_empty(),
+        }
+    }
 }
+
+const ORDER_SLOT_BYTES: usize = std::mem::size_of::<String>();
+const CHANNEL_COUNT_SLOT_BYTES: usize =
+    std::mem::size_of::<String>() + std::mem::size_of::<usize>();
 
 /// In-memory engine managing edit histories and deleted messages.
 #[derive(Clone, Debug, Default)]
@@ -89,56 +112,54 @@ impl MessageLogger {
     }
 
     /// Toggles the logger. When disabled, purges all in-memory entries and
-    /// returns the IDs of any retained deleted messages so the channel can
-    /// purge them from view.
-    pub fn set_enabled(&mut self, enabled: bool) -> Vec<String> {
+    /// returns structured invalidations for all retained entries.
+    pub fn set_enabled(&mut self, enabled: bool) -> Vec<LoggerInvalidation> {
         self.enabled = enabled;
         if !enabled { self.clear() } else { Vec::new() }
     }
 
-    /// Wipes all retained logs from memory immediately and returns the IDs of
-    /// deleted messages that should now be removed from active channels.
-    pub fn clear(&mut self) -> Vec<String> {
-        let deleted: Vec<String> = self
+    /// Wipes all retained logs from memory immediately and returns structured
+    /// invalidations for both deleted and edit-only entries.
+    pub fn clear(&mut self) -> Vec<LoggerInvalidation> {
+        let invalidated: Vec<LoggerInvalidation> = self
             .entries
             .values()
-            .filter(|entry| entry.deleted)
-            .map(|entry| entry.message_id.clone())
+            .map(TrackedEntry::invalidation)
             .collect();
         self.entries.clear();
         self.order.clear();
         self.channel_counts.clear();
         self.total_bytes = 0;
-        deleted
+        invalidated
     }
 
-    /// Hides a deleted message from the logger and returns its ID if it was retained.
-    pub fn hide_deleted(&mut self, message_id: &str) -> Option<String> {
+    /// Hides a deleted message from the logger and returns its invalidation if retained.
+    pub fn hide_deleted(&mut self, message_id: &str) -> Option<LoggerInvalidation> {
         if let Some(entry) = self.entries.get(message_id)
             && entry.deleted
         {
-            let res = self.evict_message(message_id);
-            self.recalculate_total_bytes();
-            return res;
+            return self.evict_message(message_id);
         }
         None
     }
 
     /// Removes all currently retained deleted messages from the logger and
-    /// returns their IDs so they can be removed from open channels.
+    /// returns their invalidations so they can be removed from channels.
     /// Preserves entries that are only edited and not deleted.
-    pub fn hide_all_deleted(&mut self) -> Vec<String> {
+    pub fn hide_all_deleted(&mut self) -> Vec<LoggerInvalidation> {
         let deleted_ids: Vec<String> = self
             .entries
             .values()
             .filter(|entry| entry.deleted)
             .map(|entry| entry.message_id.clone())
             .collect();
+        let mut invalidated = Vec::with_capacity(deleted_ids.len());
         for id in &deleted_ids {
-            self.evict_message(id);
+            if let Some(inv) = self.evict_message(id) {
+                invalidated.push(inv);
+            }
         }
-        self.recalculate_total_bytes();
-        deleted_ids
+        invalidated
     }
 
     pub fn is_deleted(&self, message_id: &str) -> bool {
@@ -166,14 +187,14 @@ impl MessageLogger {
     }
 
     /// Records an edit from `old_message` before it is updated to `new_message`.
-    /// Returns `(recorded, evicted_deleted_ids)`.
+    /// Returns `(recorded, evicted_entries)`.
     pub fn record_edit(
         &mut self,
         channel_id: &str,
         old_message: &Message,
         new_message: &Message,
         now_sec: u64,
-    ) -> (bool, Vec<String>) {
+    ) -> (bool, Vec<LoggerInvalidation>) {
         if !self.enabled {
             return (false, Vec::new());
         }
@@ -213,34 +234,39 @@ impl MessageLogger {
             truncated,
         };
 
-        let is_new = !self.entries.contains_key(&message_id);
-        if is_new {
+        if !self.entries.contains_key(&message_id) {
             let entry = TrackedEntry::new(
                 channel_id.to_owned(),
                 message_id.clone(),
                 !old_message.edited,
             );
-            self.order.push_back(message_id.clone());
-            *self
-                .channel_counts
-                .entry(channel_id.to_owned())
-                .or_insert(0) += 1;
-            self.entries.insert(message_id.clone(), entry);
+            self.insert_new_entry(entry);
         }
 
         let entry = self.entries.get_mut(&message_id).expect("entry exists");
+        let before = entry.estimated_bytes();
         if entry.versions.len() >= MAX_PREVIOUS_VERSIONS {
             entry.versions.pop_front();
+            entry.original_known = false;
         }
         entry.versions.push_back(version);
+        let after = entry.estimated_bytes();
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
 
-        self.recalculate_total_bytes();
-        let evicted = self.enforce_limits(Some(channel_id));
+        let evicted = self.enforce_limits(Some(channel_id), MAX_LOGGER_BYTES);
+        debug_assert_eq!(self.total_bytes, self.compute_total_bytes());
         (true, evicted)
     }
 
-    /// Records a deletion for `message_id`. Returns `(marked, evicted_deleted_ids)`.
-    pub fn record_delete(&mut self, channel_id: &str, message_id: &str) -> (bool, Vec<String>) {
+    /// Records a deletion for `message_id`. Returns `(marked, evicted_entries)`.
+    pub fn record_delete(
+        &mut self,
+        channel_id: &str,
+        message_id: &str,
+    ) -> (bool, Vec<LoggerInvalidation>) {
         if !self.enabled {
             return (false, Vec::new());
         }
@@ -251,41 +277,58 @@ impl MessageLogger {
         } else {
             let mut entry = TrackedEntry::new(channel_id.to_owned(), message_id.to_owned(), true);
             entry.deleted = true;
-            self.order.push_back(message_id.to_owned());
-            *self
-                .channel_counts
-                .entry(channel_id.to_owned())
-                .or_insert(0) += 1;
-            self.entries.insert(message_id.to_owned(), entry);
+            self.insert_new_entry(entry);
 
-            self.recalculate_total_bytes();
-            let evicted = self.enforce_limits(Some(channel_id));
+            let evicted = self.enforce_limits(Some(channel_id), MAX_LOGGER_BYTES);
+            debug_assert_eq!(self.total_bytes, self.compute_total_bytes());
             (true, evicted)
         }
     }
 
-    fn recalculate_total_bytes(&mut self) {
+    fn insert_new_entry(&mut self, entry: TrackedEntry) {
+        let entry_bytes = entry.estimated_bytes();
+        let message_id = entry.message_id.clone();
+        let channel_id = entry.channel_id.clone();
+        self.order.push_back(message_id.clone());
+        let is_new_channel = !self.channel_counts.contains_key(&channel_id);
+        *self.channel_counts.entry(channel_id).or_insert(0) += 1;
+        self.entries.insert(message_id, entry);
         self.total_bytes = self
-            .entries
+            .total_bytes
+            .saturating_add(entry_bytes)
+            .saturating_add(ORDER_SLOT_BYTES)
+            .saturating_add(if is_new_channel {
+                CHANNEL_COUNT_SLOT_BYTES
+            } else {
+                0
+            });
+    }
+
+    /// Exact recomputed byte total for invariants and tests.
+    pub fn compute_total_bytes(&self) -> usize {
+        self.entries
             .values()
             .map(TrackedEntry::estimated_bytes)
             .sum::<usize>()
-            + (self.order.len() * std::mem::size_of::<String>())
-            + (self.channel_counts.len()
-                * (std::mem::size_of::<String>() + std::mem::size_of::<usize>()));
+            + (self.order.len() * ORDER_SLOT_BYTES)
+            + (self.channel_counts.len() * CHANNEL_COUNT_SLOT_BYTES)
     }
 
     /// Deterministically evicts the oldest message entries until all limits are met.
-    /// Returns any evicted message IDs that were marked deleted.
-    fn enforce_limits(&mut self, target_channel: Option<&str>) -> Vec<String> {
-        let mut evicted_deleted = Vec::new();
+    /// Returns structured invalidations for every evicted entry.
+    fn enforce_limits(
+        &mut self,
+        target_channel: Option<&str>,
+        max_bytes: usize,
+    ) -> Vec<LoggerInvalidation> {
+        let mut evicted = Vec::new();
 
         // 1. Per-channel limit check
         if let Some(channel) = target_channel {
             while self.channel_counts.get(channel).copied().unwrap_or(0) > MAX_CHANNEL_MESSAGES {
                 if let Some(id) = self.find_oldest_in_channel(channel) {
-                    if let Some(deleted_id) = self.evict_message(&id) {
-                        evicted_deleted.push(deleted_id);
+                    if let Some(inv) = self.evict_message(&id) {
+                        evicted.push(inv);
                     }
                 } else {
                     break;
@@ -294,18 +337,19 @@ impl MessageLogger {
         }
 
         // 2. Global message count and byte limit check
-        while self.entries.len() > MAX_GLOBAL_MESSAGES || self.total_bytes > MAX_LOGGER_BYTES {
+        while self.entries.len() > MAX_GLOBAL_MESSAGES || self.total_bytes > max_bytes {
             if let Some(id) = self.order.pop_front() {
-                if let Some(deleted_id) = self.evict_entry(&id) {
-                    evicted_deleted.push(deleted_id);
+                self.total_bytes = self.total_bytes.saturating_sub(ORDER_SLOT_BYTES);
+                if let Some(inv) = self.evict_entry(&id) {
+                    evicted.push(inv);
                 }
             } else {
                 break;
             }
         }
 
-        self.recalculate_total_bytes();
-        evicted_deleted
+        debug_assert_eq!(self.total_bytes, self.compute_total_bytes());
+        evicted
     }
 
     fn find_oldest_in_channel(&self, channel_id: &str) -> Option<String> {
@@ -319,22 +363,27 @@ impl MessageLogger {
             .cloned()
     }
 
-    fn evict_message(&mut self, message_id: &str) -> Option<String> {
+    fn evict_message(&mut self, message_id: &str) -> Option<LoggerInvalidation> {
+        let before_order = self.order.len();
         self.order.retain(|id| id != message_id);
+        let removed_order = before_order.saturating_sub(self.order.len());
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(removed_order * ORDER_SLOT_BYTES);
         self.evict_entry(message_id)
     }
 
-    fn evict_entry(&mut self, message_id: &str) -> Option<String> {
+    fn evict_entry(&mut self, message_id: &str) -> Option<LoggerInvalidation> {
         if let Some(entry) = self.entries.remove(message_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.estimated_bytes());
             if let Some(count) = self.channel_counts.get_mut(&entry.channel_id) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     self.channel_counts.remove(&entry.channel_id);
+                    self.total_bytes = self.total_bytes.saturating_sub(CHANNEL_COUNT_SLOT_BYTES);
                 }
             }
-            if entry.deleted {
-                return Some(entry.message_id);
-            }
+            return Some(entry.invalidation());
         }
         None
     }
@@ -372,9 +421,12 @@ mod tests {
         let entry = logger.get("1").expect("tracked");
         // Only 5 previous versions retained
         assert_eq!(entry.versions.len(), MAX_PREVIOUS_VERSIONS);
+        // Original version was rolled out after >5 edits.
+        assert!(!entry.original_known);
         // The oldest surviving previous version should be v3 (v1 and v2 were rolled out)
         assert_eq!(entry.versions[0].content, "v3 edit");
         assert_eq!(entry.versions[4].content, "v7 edit");
+        assert_eq!(logger.total_bytes, logger.compute_total_bytes());
     }
 
     #[test]
@@ -494,9 +546,83 @@ mod tests {
 
         let cleared = logger.clear();
         assert_eq!(cleared.len(), 2);
-        assert!(cleared.contains(&"1".to_string()));
-        assert!(cleared.contains(&"2".to_string()));
+        assert!(
+            cleared
+                .iter()
+                .any(|i| i.message_id == "1" && i.was_deleted && i.had_history)
+        );
+        assert!(
+            cleared
+                .iter()
+                .any(|i| i.message_id == "2" && i.was_deleted && !i.had_history)
+        );
         assert_eq!(logger.entries.len(), 0);
         assert_eq!(logger.total_bytes, 0);
+    }
+
+    #[test]
+    fn one_entry_byte_overflow_evicts_only_needed_entries_and_keeps_accounting_exact() {
+        let mut logger = MessageLogger::new();
+        logger.set_enabled(true);
+
+        // Insert 5 edited entries with 1 KiB content each.
+        let body = "x".repeat(1024);
+        for i in 1..=5 {
+            let m1 = make_msg(&i.to_string(), &body);
+            let m2 = make_msg(&i.to_string(), "next");
+            logger.record_edit("chan1", &m1, &m2, 1000 + i);
+        }
+        assert_eq!(logger.entries.len(), 5);
+        assert_eq!(logger.total_bytes, logger.compute_total_bytes());
+
+        // Tight budget just below 5 entries must evict ONLY 1 entry (not clear the logger!).
+        let budget = logger.total_bytes - 1;
+        let evicted = logger.enforce_limits(None, budget);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].message_id, "1");
+        assert_eq!(logger.entries.len(), 4);
+        assert!(logger.total_bytes <= budget);
+        assert_eq!(logger.total_bytes, logger.compute_total_bytes());
+        assert!(logger.get("1").is_none());
+        assert!(logger.get("2").is_some());
+
+        // Repeated insert/hide/disable/re-enable keeps byte accounting exact.
+        logger.record_delete("chan1", "2");
+        assert!(logger.hide_deleted("2").is_some());
+        assert_eq!(logger.total_bytes, logger.compute_total_bytes());
+        let cleared_on_disable = logger.set_enabled(false);
+        assert_eq!(cleared_on_disable.len(), 3);
+        assert_eq!(logger.total_bytes, 0);
+        logger.set_enabled(true);
+        assert_eq!(logger.total_bytes, 0);
+    }
+
+    #[test]
+    fn clear_log_returns_edit_only_invalidations_and_preserves_original_known_until_rollover() {
+        let mut logger = MessageLogger::new();
+        logger.set_enabled(true);
+
+        let mut cur = make_msg("10", "orig");
+        for i in 1..=5 {
+            let next = make_msg("10", &format!("edit {i}"));
+            logger.record_edit("chan1", &cur, &next, 1000 + i);
+            assert!(
+                logger.get("10").unwrap().original_known,
+                "original remains known up through 5 edits"
+            );
+            cur = next;
+        }
+        // 6th edit evicts the original version -> original_known becomes false.
+        let sixth = make_msg("10", "edit 6");
+        logger.record_edit("chan1", &cur, &sixth, 1006);
+        assert!(!logger.get("10").unwrap().original_known);
+
+        // Clearing edit-only logger returns structured invalidation with had_history=true, was_deleted=false.
+        let cleared = logger.clear();
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared[0].channel_id, "chan1");
+        assert_eq!(cleared[0].message_id, "10");
+        assert!(!cleared[0].was_deleted);
+        assert!(cleared[0].had_history);
     }
 }

@@ -1570,6 +1570,7 @@ pub(super) struct Captured {
 struct Latest {
     frame: Option<Captured>,
     error: Option<anyhow::Error>,
+    pending: bool,
 }
 
 pub(super) struct Producer {
@@ -1603,12 +1604,16 @@ impl Producer {
                                 started.elapsed().as_micros()
                             );
                         }
-                        if let Some(surface) = captured {
-                            into.lock().unwrap_or_else(|error| error.into_inner()).frame =
-                                Some(Captured {
+                        let is_pending = matches!(desktop.backend, Acquisition::Pending);
+                        {
+                            let mut guard = into.lock().unwrap_or_else(|error| error.into_inner());
+                            guard.pending = is_pending;
+                            if let Some(surface) = captured {
+                                guard.frame = Some(Captured {
                                     gpu: desktop.encode_gpu.clone(),
                                     surface,
                                 });
+                            }
                         }
                     }
                     Ok(())
@@ -1633,6 +1638,13 @@ impl Producer {
             return Err(error);
         }
         Ok(latest.frame.take())
+    }
+
+    pub(super) fn is_pending(&self) -> bool {
+        self.latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
     }
 }
 
@@ -1890,6 +1902,121 @@ fn unpack_nv12(bytes: &[u8], pitch: usize, picture: &mut I420Buffer) {
     }
 }
 
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+const CAPTURE_PENDING_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CAPTURE_RECOVERIES: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureProbe {
+    /// Source is valid and healthy (a lack of new frames means a legitimately static desktop).
+    HealthyStatic,
+    /// Target window is currently minimized; keep session alive without fake reconnects.
+    WindowMinimized,
+    /// Target window was closed or destroyed.
+    WindowDestroyed,
+    /// Capture GPU device was removed / reset (TDR); needs bounded session recreation.
+    DeviceLost,
+    /// Acquisition backend remained `Pending` without recovering past timeout.
+    PendingStalled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureHealthAction {
+    Continue,
+    HoldSuspended,
+    RecoverSession,
+    FailClosed,
+}
+
+struct CaptureHealth {
+    last_acquired: Instant,
+    pending_since: Option<Instant>,
+    recoveries: u32,
+}
+
+impl CaptureHealth {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_acquired: now,
+            pending_since: None,
+            recoveries: 0,
+        }
+    }
+
+    fn note_frame(&mut self, now: Instant) {
+        self.last_acquired = now;
+        self.pending_since = None;
+        self.recoveries = 0;
+    }
+
+    fn evaluate(&mut self, probe: CaptureProbe, now: Instant) -> CaptureHealthAction {
+        match probe {
+            CaptureProbe::HealthyStatic => {
+                self.pending_since = None;
+                CaptureHealthAction::Continue
+            }
+            CaptureProbe::WindowMinimized => {
+                self.pending_since = None;
+                CaptureHealthAction::HoldSuspended
+            }
+            CaptureProbe::WindowDestroyed => CaptureHealthAction::FailClosed,
+            CaptureProbe::DeviceLost => {
+                if self.recoveries < MAX_CAPTURE_RECOVERIES {
+                    self.recoveries += 1;
+                    self.pending_since = None;
+                    CaptureHealthAction::RecoverSession
+                } else {
+                    CaptureHealthAction::FailClosed
+                }
+            }
+            CaptureProbe::PendingStalled => {
+                let since = *self.pending_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= CAPTURE_PENDING_TIMEOUT {
+                    if self.recoveries < MAX_CAPTURE_RECOVERIES {
+                        self.recoveries += 1;
+                        self.pending_since = Some(now);
+                        CaptureHealthAction::RecoverSession
+                    } else {
+                        CaptureHealthAction::FailClosed
+                    }
+                } else {
+                    CaptureHealthAction::Continue
+                }
+            }
+        }
+    }
+}
+
+fn probe_capture_source(
+    source: &Source,
+    current: Option<&Captured>,
+    pending: bool,
+) -> CaptureProbe {
+    if let Source::Window(id) = *source {
+        let hwnd = HWND(id as usize as *mut _);
+        // SAFETY: `IsWindow` and `IsIconic` validate any HWND without dereferencing it.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return CaptureProbe::WindowDestroyed;
+            }
+            if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
+                return CaptureProbe::WindowMinimized;
+            }
+        }
+    }
+    if let Some(frame) = current {
+        // SAFETY: `frame.gpu.device` is a live `ID3D11Device` kept alive by `Arc<Gpu>`.
+        let removed = unsafe { frame.gpu.device.GetDeviceRemovedReason() };
+        if removed.is_err() {
+            return CaptureProbe::DeviceLost;
+        }
+    }
+    if pending {
+        return CaptureProbe::PendingStalled;
+    }
+    CaptureProbe::HealthyStatic
+}
+
 pub(super) fn share(
     source: &mut Source,
     sink: &mut super::Sink,
@@ -1898,7 +2025,6 @@ pub(super) fn share(
     report: &mut dyn FnMut(super::Report),
 ) -> Result<bool> {
     use super::{Input, Report, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH, fit};
-    const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
     let mut capture = Producer::start(source.clone(), sink.fps)?;
     let mut switching = None;
     let mut current = None;
@@ -1908,6 +2034,8 @@ pub(super) fn share(
     let mut preview_error = false;
     let mut thumbnail_error = false;
     let started = Instant::now();
+    let mut health = CaptureHealth::new(started);
+    let mut session_started = started;
     let mut index = 0;
     let mut reported_size = None;
 
@@ -1951,6 +2079,7 @@ pub(super) fn share(
         }
         let new_picture = fresh.is_some();
         if let Some(fresh) = fresh {
+            health.note_frame(Instant::now());
             let changed = current.as_ref().is_none_or(|previous: &Captured| {
                 !Arc::ptr_eq(&fresh.gpu, &previous.gpu)
                     || fresh.surface.size != previous.surface.size
@@ -1963,10 +2092,40 @@ pub(super) fn share(
                 thumbnail_error = false;
             }
             current = Some(fresh);
+        } else {
+            let probe = probe_capture_source(source, current.as_ref(), capture.is_pending());
+            match health.evaluate(probe, Instant::now()) {
+                CaptureHealthAction::Continue => {}
+                CaptureHealthAction::HoldSuspended => {
+                    session_started = Instant::now();
+                    continue;
+                }
+                CaptureHealthAction::RecoverSession => {
+                    tracing::warn!(
+                        ?probe,
+                        acquisition_age_ms = health.last_acquired.elapsed().as_millis() as u64,
+                        recoveries = health.recoveries,
+                        "capture acquisition unhealthy; recreating capture session"
+                    );
+                    processor = None;
+                    local_preview = None;
+                    thumbnail = None;
+                    current = None;
+                    capture = Producer::start(source.clone(), sink.fps)?;
+                    session_started = Instant::now();
+                    continue;
+                }
+                CaptureHealthAction::FailClosed => {
+                    if probe == CaptureProbe::WindowDestroyed {
+                        return Err(SourceClosed.into());
+                    }
+                    bail!("Windows GPU capture session could not recover ({probe:?})");
+                }
+            }
         }
         let Some(frame) = &current else {
             ensure!(
-                started.elapsed() < FIRST_FRAME_TIMEOUT,
+                session_started.elapsed() < FIRST_FRAME_TIMEOUT,
                 "the GPU captured no desktop frame"
             );
             continue;
@@ -2318,5 +2477,51 @@ mod tests {
         assert_eq!(encoder_vendor_priority(0x10de), Some(0));
         assert_eq!(encoder_vendor_priority(0x1002), Some(1));
         assert_eq!(encoder_vendor_priority(0x8086), None);
+    }
+
+    #[test]
+    fn capture_health_distinguishes_static_desktop_minimized_destroyed_and_device_loss() {
+        let t0 = Instant::now();
+        let mut health = CaptureHealth::new(t0);
+
+        // Legitimately static desktop for a full minute must NEVER trigger reconnects.
+        assert_eq!(
+            health.evaluate(CaptureProbe::HealthyStatic, t0 + Duration::from_secs(60)),
+            CaptureHealthAction::Continue
+        );
+        // Minimized window holds suspended without fake reconnect churn.
+        assert_eq!(
+            health.evaluate(CaptureProbe::WindowMinimized, t0 + Duration::from_secs(65)),
+            CaptureHealthAction::HoldSuspended
+        );
+        // Destroyed window terminates immediately.
+        assert_eq!(
+            health.evaluate(CaptureProbe::WindowDestroyed, t0 + Duration::from_secs(66)),
+            CaptureHealthAction::FailClosed
+        );
+        // Device loss triggers bounded recovery up to MAX_CAPTURE_RECOVERIES, then fails cleanly.
+        for _ in 0..MAX_CAPTURE_RECOVERIES {
+            assert_eq!(
+                health.evaluate(CaptureProbe::DeviceLost, t0 + Duration::from_secs(70)),
+                CaptureHealthAction::RecoverSession
+            );
+        }
+        assert_eq!(
+            health.evaluate(CaptureProbe::DeviceLost, t0 + Duration::from_secs(71)),
+            CaptureHealthAction::FailClosed
+        );
+        // A fresh captured frame resets recovery budget cleanly.
+        health.note_frame(t0 + Duration::from_secs(72));
+        assert_eq!(
+            health.evaluate(CaptureProbe::PendingStalled, t0 + Duration::from_secs(73)),
+            CaptureHealthAction::Continue
+        );
+        assert_eq!(
+            health.evaluate(
+                CaptureProbe::PendingStalled,
+                t0 + Duration::from_secs(73) + CAPTURE_PENDING_TIMEOUT
+            ),
+            CaptureHealthAction::RecoverSession
+        );
     }
 }

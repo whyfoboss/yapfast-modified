@@ -913,6 +913,7 @@ impl Adapter {
     }
 
     pub(super) fn refresh(&mut self, window: &YapfastWindow) {
+        self.sync_privacy_session(window);
         self.reconcile_compression_target(window);
         self.sync_picture_store(window);
         self.show_viewer(window);
@@ -931,6 +932,7 @@ impl Adapter {
             window.set_filter(SharedString::default());
         }
         if changes.reset {
+            self.stop_resource_monitor(Some(window));
             window.set_password(SharedString::default());
             window.set_recovery(SharedString::default());
             window.set_settings_open(false);
@@ -1184,6 +1186,18 @@ impl Adapter {
         // Idle holds the clock as an unfocused window does, whatever the Animate
         // setting says; a minimised window has lost focus, and `playing` is
         // already false for it.
+        if !self.layout.anim_emoji_enabled()
+            || super::REDUCED_MOTION.get()
+            || super::SURFACE_PAUSED.get()
+            || window.global::<Motion>().get_surface_paused()
+        {
+            self.animations.purge_decoded();
+            i_slint_core::yapfast_emoji::set_playing(false);
+            window
+                .global::<super::EmojiAnimations>()
+                .set_revision(i_slint_core::yapfast_emoji::revision() as i32);
+            return;
+        }
         let playing = window.global::<Motion>().get_playing()
             && !self.is_inactive()
             && !super::SURFACE_PAUSED.get();
@@ -2352,6 +2366,15 @@ impl Adapter {
             tracing::debug!(target: "yapfast_startup", visible = connecting, "desktop Discord connection notice");
         }
         window.set_notice(notice.into());
+        let notice_action = if state.notice.is_none() {
+            self.local_notice_action
+                .as_ref()
+                .map(|(label, _)| label.as_str())
+                .unwrap_or_default()
+        } else {
+            ""
+        };
+        window.set_notice_action(notice_action.into());
         let restriction = state
             .account_restriction
             .as_ref()
@@ -2411,9 +2434,9 @@ impl Adapter {
             })
             .collect();
         update_model(&self.models.inbox, rows);
+        self.sync_account_bookmarks();
         let bookmarks: Vec<BookmarkRow> = self
-            .layout
-            .bookmarks
+            .active_bookmarks()
             .iter()
             .map(|b| BookmarkRow {
                 id: b.id.as_str().into(),
@@ -5710,6 +5733,8 @@ impl Adapter {
             let rc = self.layout.role_colors();
             let message_colors = rc.message_zones();
             let layout = &self.layout;
+            let account_bookmarks = &self.account_bookmarks;
+            let has_account_bookmarks = self.account_bookmarks_key.is_some();
             let in_server = name_style::in_server(state.selected.as_deref());
             show_timeline(
                 &self.models.messages,
@@ -5741,7 +5766,8 @@ impl Adapter {
                         message,
                         marks.revealed,
                     );
-                    row.bookmarked = layout.bookmarks.iter().any(|b| b.id == message.item);
+                    row.bookmarked = has_account_bookmarks
+                        && account_bookmarks.iter().any(|b| b.id == message.item);
                     let invite_codes = messages::extract_invite_codes(&message.body);
                     if !invite_codes.is_empty() {
                         row.server_invites = messages::server_invite_cards(state, &invite_codes);
@@ -5841,6 +5867,15 @@ impl Adapter {
     /// own, and what the corner shows while the call is off screen.
     pub(super) fn show_stage(&mut self, window: &YapfastWindow) {
         let voice = &self.app.state.voice;
+        if self.pending_stream_limit_target.as_ref().is_some_and(|r| {
+            !window.get_stream_limit_open()
+                || !r.current(voice)
+                || r.account_generation != self.app.discord_generation()
+                || !self.app.state.can_join_voice(&r.room)
+        }) {
+            window.set_stream_limit_open(false);
+            self.pending_stream_limit_target = None;
+        }
         let watching_users: Vec<String> = voice.watching.iter().map(|w| w.user.clone()).collect();
         let primary_watching = watching_users.first().map(|s| s.as_str());
 
@@ -5873,6 +5908,13 @@ impl Adapter {
         self.watched = primary_watching.map(str::to_owned);
         self.watched_streams = watching_users.clone();
 
+        let is_dm_call = voice
+            .room
+            .as_deref()
+            .and_then(|id| self.app.state.rooms.iter().find(|r| r.id == id))
+            .is_some_and(|r| r.direct && r.capabilities.dm_calls);
+        window.set_dm_call_mode(is_dm_call);
+        window.set_any_camera(is_dm_call && voice.participants.iter().any(|p| p.video.is_some()));
         let stage = Stage {
             participants: if voice.active() {
                 &voice.participants
@@ -5881,6 +5923,7 @@ impl Adapter {
             },
             sharing: voice.sharing.is_some(),
             watching: &voice.watching,
+            include_unwatched_streams: is_dm_call,
         };
         let focused = self.call_focus.as_ref().and_then(|focus| stage.slot(focus));
         if focused.is_none()
@@ -5890,6 +5933,9 @@ impl Adapter {
             self.call_focus = None;
         }
         let slot = |slot: Option<usize>| slot.map_or(-1, |slot| slot as i32);
+        if is_dm_call && focused.is_some() {
+            window.set_voice_grid_mode(false);
+        }
         window.set_call_focus(slot(focused));
         let focused_user = match &self.call_focus {
             Some(crate::ui::tiles::Focus::Stream(u)) => Some(u.as_str()),
@@ -5930,9 +5976,52 @@ impl Adapter {
                 .collect(),
         );
         window.set_has_active_streams(!voice.watching.is_empty() || voice.sharing.is_some());
-        let active_focus_user = focused_user.or(primary_watching);
-        if window.get_watch_user().as_str() != active_focus_user.unwrap_or_default() {
-            let frame = active_focus_user
+        let target = match self.call_focus.as_ref() {
+            Some(Focus::OwnScreen) if stage.sharing => "__local__",
+            Some(Focus::Stream(user)) if voice.watching.iter().any(|w| w.user == *user) => user,
+            None if watched_stream_count == 1 && stage.sharing => "__local__",
+            None if watched_stream_count == 1 => primary_watching.unwrap_or_default(),
+            _ => "",
+        };
+        window.set_stage_stream(target.into());
+        // A Watch replacement clears the old picture immediately. Keep the
+        // requested owner until the next voice snapshot; do not reselect the
+        // previous stream while the backend still lists it as the primary.
+        let requested = window.get_watch_user();
+        let pip_user = focused_user
+            .filter(|user| {
+                *user == requested.as_str() || voice.watching.iter().any(|w| w.user == *user)
+            })
+            .or(primary_watching);
+        let panel_user = if is_dm_call && window.get_grid_shown() {
+            (!target.is_empty() && target != "__local__").then_some(target)
+        } else {
+            pip_user
+        };
+        let streamer_name = if let Some(user) = panel_user {
+            voice
+                .participants
+                .iter()
+                .find(|p| p.id == user)
+                .map(|p| display_part(&p.user).to_owned())
+                .or_else(|| {
+                    voice
+                        .watching
+                        .iter()
+                        .find(|w| w.user == user)
+                        .map(|w| w.name.clone())
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if window.get_dm_streamer_name().as_str() != streamer_name.as_str() {
+            window.set_dm_streamer_name(streamer_name.into());
+        }
+        // The group grid has no single panel command target. Its corner still
+        // has an owner, even before Slint reports the new surface geometry.
+        if window.get_watch_user().as_str() != pip_user.unwrap_or_default() {
+            let frame = pip_user
                 .and_then(|user| {
                     voice
                         .participants
@@ -5943,8 +6032,45 @@ impl Adapter {
                 .unwrap_or_default();
             window.set_watch_frame(frame);
         }
-        window.set_watch_user(active_focus_user.unwrap_or_default().into());
-        let pip = stage.pip(self.call_focus.as_ref(), primary_watching);
+        window.set_watch_user(pip_user.unwrap_or_default().into());
+        let focused_watching = pip_user.and_then(|u| voice.watching.iter().find(|w| w.user == u));
+        match focused_watching {
+            Some(watching) => {
+                window.set_watch_title(
+                    if super::i18n::is_ru() {
+                        format!("Экран {}", watching.name)
+                    } else {
+                        format!("{}'s screen", watching.name)
+                    }
+                    .into(),
+                );
+                let reconnecting = voice.reconnecting_watches.contains(&watching.user);
+                window.set_watch_status(
+                    if super::i18n::is_ru() {
+                        if reconnecting {
+                            format!("Переподключение к стриму {}...", watching.name)
+                        } else if watching.frames.is_none() {
+                            format!("Подключение к стриму {}...", watching.name)
+                        } else {
+                            format!("Ожидание видеопотока {}...", watching.name)
+                        }
+                    } else if reconnecting {
+                        format!("Reconnecting to {}'s stream...", watching.name)
+                    } else if watching.frames.is_none() {
+                        format!("Connecting to {}'s stream...", watching.name)
+                    } else {
+                        format!("Waiting for {}'s picture...", watching.name)
+                    }
+                    .into(),
+                );
+            }
+            None => window.set_watch_frame(slint::Image::default()),
+        }
+        // Only an actual subscription can supply a PiP or its stop action.
+        let pip = stage.pip(
+            self.call_focus.as_ref(),
+            focused_watching.map(|w| w.user.as_str()),
+        );
         window.set_pip_kind(match pip {
             Pip::None => 0,
             Pip::Watched => 1,
@@ -5955,7 +6081,7 @@ impl Adapter {
             Pip::Camera(person) => person as i32,
             _ => -1,
         });
-        window.set_pip_slot(slot(stage.pip_slot(pip, primary_watching)));
+        window.set_pip_slot(slot(stage.pip_slot(pip, pip_user)));
         // A feed may arrive after its placeholder, without changing Slint visibility.
         // Only wake the stream loop when stage video/stream state changed (not on pure speaking ticks).
         let has_video = voice.sharing.is_some()
@@ -5967,16 +6093,22 @@ impl Adapter {
         let stage_sig = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            voice.sharing.is_some().hash(&mut hasher);
+            voice
+                .sharing
+                .as_ref()
+                .map(|s| Arc::as_ptr(&s.frames))
+                .hash(&mut hasher);
             voice.watching.len().hash(&mut hasher);
             for w in &voice.watching {
                 w.user.hash(&mut hasher);
-                w.frames.is_some().hash(&mut hasher);
+                w.frames.as_ref().map(Arc::as_ptr).hash(&mut hasher);
             }
             for person in &voice.participants {
                 person.id.hash(&mut hasher);
                 person.video.is_some().hash(&mut hasher);
             }
+            window.get_call_focus().hash(&mut hasher);
+            window.get_voice_grid_mode().hash(&mut hasher);
             window.get_grid_shown().hash(&mut hasher);
             window.get_pip_shown().hash(&mut hasher);
             window.get_pip_kind().hash(&mut hasher);
@@ -5987,7 +6119,8 @@ impl Adapter {
         };
         if stage_sig != self.stage_video_sig {
             self.stage_video_sig = stage_sig;
-            if has_video && let Some(wake) = &self.stream_wake {
+            self.stream_refresh_needed.set(has_video);
+            if let Some(wake) = &self.stream_wake {
                 wake();
             }
         }
@@ -5995,7 +6128,82 @@ impl Adapter {
 
     /// The call: the voice dock, sharing and watching a screen, a DM's call,
     /// ringing, and the devices.
+    pub(super) fn sync_inspector(&self, window: &YapfastWindow) {
+        let id = window.get_inspector_id();
+        if id.is_empty() {
+            if !window.get_inspector_text().is_empty() {
+                window.set_inspector_text(Default::default());
+            }
+            return;
+        }
+        let voice = &self.app.state.voice;
+        if self.layout.show_stream_stats
+            && voice.watching.iter().any(|w| w.user == id.as_str())
+            && let Some(stats) = voice.watch_stats.get(id.as_str())
+        {
+            let detail = stats.format_details(super::i18n::is_ru());
+            if window.get_inspector_text() != detail.as_str() {
+                window.set_inspector_text(detail.into());
+            }
+        } else {
+            window.set_inspector_id(Default::default());
+            window.set_inspector_text(Default::default());
+        }
+    }
+
+    #[cfg(all(windows, not(test)))]
+    fn watch_invite_devices(&mut self, window: &YapfastWindow, needed: bool) {
+        if !needed {
+            if let Some(task) = self.invite_devices.take() {
+                task.abort();
+            }
+            self.invite_camera = false;
+        } else if self.invite_devices.is_none() {
+            let (tx, mut rx) = tokio::sync::watch::channel(false);
+            // The worker stops when rx drops. No capture, prompts or repeated UI probes.
+            drop(
+                self.runtime
+                    .handle()
+                    .spawn(yapfast_core::camera::watch_available(tx)),
+            );
+            let window = window.as_weak();
+            let weak = self.weak.clone();
+            self.invite_devices = slint::spawn_local(async move {
+                while rx.changed().await.is_ok() {
+                    let (Some(window), Some(adapter)) = (window.upgrade(), weak.upgrade()) else {
+                        break;
+                    };
+                    let mut adapter = adapter.borrow_mut();
+                    adapter.invite_camera = *rx.borrow_and_update();
+                    window.set_can_film(adapter.invite_camera && window.get_can_join());
+                }
+            })
+            .ok();
+        }
+    }
+
     pub(super) fn show_voice(&mut self, window: &YapfastWindow) {
+        let member_list = self
+            .app
+            .state
+            .call_member_list()
+            .unwrap_or(!self.layout.members_hidden);
+        if window.get_member_list() != member_list {
+            window.set_member_list(member_list);
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            let state = &self.app.state;
+            let needed = state.selected_room().is_some_and(|room| {
+                room.direct
+                    && room.capabilities.dm_calls
+                    && !(state.voice.active() && state.voice.room.as_ref() == Some(&room.id))
+                    && (room.incoming || !room.people.is_empty())
+                    && state.can_join_voice(&room.id)
+            });
+            self.watch_invite_devices(window, needed);
+        }
+        self.sync_inspector(window);
         self.sync_high_res_timer();
         self.popout.sync_call(window, &self.app.state.voice);
         self.sync_streamer_mode(window);
@@ -6006,9 +6214,17 @@ impl Adapter {
             && clip.id != self.clip_notice_id
         {
             self.clip_notice_id = clip.id;
-            let text = format_clip_notice(&clip, super::i18n::is_ru());
-            self.popout.show_clip_notice(&text, clip.ok);
-            self.show_local_notice(window, text, 6);
+            let ru = super::i18n::is_ru();
+            let text = format_clip_notice(&clip, ru);
+            let open_path = clip.ok.then_some(clip.path).flatten();
+            self.popout
+                .show_clip_notice(&text, clip.ok, open_path.clone());
+            if let Some(path) = open_path {
+                let label = if ru { "Открыть" } else { "Open" };
+                self.show_local_notice_with_action(window, text, label.into(), path, 10);
+            } else {
+                self.show_local_notice(window, text, 6);
+            }
         }
         let rc = self.layout.role_colors();
         let call_role_colors = rc.voice_call();
@@ -6110,45 +6326,6 @@ impl Adapter {
             window.set_share_frame(slint::Image::default());
         }
         window.set_watching(!voice.watching.is_empty());
-        let focused_user = match &self.call_focus {
-            Some(crate::ui::tiles::Focus::Stream(u)) => Some(u.as_str()),
-            _ => None,
-        };
-        let focused_watching = focused_user
-            .and_then(|u| voice.watching.iter().find(|w| w.user == u))
-            .or_else(|| voice.watching.first());
-        match focused_watching {
-            Some(watching) => {
-                window.set_watch_title(
-                    if super::i18n::is_ru() {
-                        format!("Экран {}", watching.name)
-                    } else {
-                        format!("{}'s screen", watching.name)
-                    }
-                    .into(),
-                );
-                let reconnecting = voice.reconnecting_watches.contains(&watching.user);
-                window.set_watch_status(
-                    if super::i18n::is_ru() {
-                        if reconnecting {
-                            format!("Переподключение к стриму {}...", watching.name)
-                        } else if watching.frames.is_none() {
-                            format!("Подключение к стриму {}...", watching.name)
-                        } else {
-                            format!("Ожидание видеопотока {}...", watching.name)
-                        }
-                    } else if reconnecting {
-                        format!("Reconnecting to {}'s stream...", watching.name)
-                    } else if watching.frames.is_none() {
-                        format!("Connecting to {}'s stream...", watching.name)
-                    } else {
-                        format!("Waiting for {}'s picture...", watching.name)
-                    }
-                    .into(),
-                );
-            }
-            None => window.set_watch_frame(slint::Image::default()),
-        }
         window.set_voice_channel(
             voice
                 .room
@@ -6300,10 +6477,22 @@ impl Adapter {
                 },
                 has_color: call_role_colors && person.color.is_some(),
                 picture: cached_picture(&mut self.pictures, state, person.avatar.as_deref()),
+                live: person.streaming,
                 connected: true,
+                tile_color: role_color(person.color),
+                has_tile_color: person.color.is_some(),
                 ..Default::default()
             })
             .collect();
+        let live = call_people
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.live)
+            .map(|(i, _)| i as i32)
+            .collect::<Vec<_>>();
+        if !window.get_invite_live().iter().eq(live.iter().copied()) {
+            window.set_invite_live(ModelRc::new(VecModel::from(live)));
+        }
         update_model(&self.models.call_people, call_people);
         show_incoming(window, state, &mut self.pictures);
         window.set_voice_description(
@@ -6408,10 +6597,29 @@ impl Adapter {
         } else {
             0
         };
+        for old in self.camera_feeds.iter().flatten() {
+            if !voice
+                .participants
+                .iter()
+                .take(count)
+                .any(|person| person.video.as_ref() == Some(old))
+            {
+                old.set_frame_wake(None);
+                old.show_large(false);
+                old.show_at(None);
+                old.release();
+            }
+        }
+        self.camera_feeds.resize(count, None);
         let mut refresh_moved_streams = false;
         for (index, person) in voice.participants.iter().take(count).enumerate() {
             let moved = self.frame_ids.get(index) != Some(&person.id);
-            if (person.video.is_none() || moved)
+            let replaced = self.camera_feeds[index] != person.video;
+            if replaced {
+                self.camera_feeds[index] = person.video.clone();
+                refresh_moved_streams = true;
+            }
+            if (replaced || person.video.is_none() || moved)
                 && index < frames.row_count()
                 && frames
                     .row_data(index)
@@ -6475,7 +6683,7 @@ impl Adapter {
             for w in &voice.watching {
                 w.user.hash(&mut hasher);
                 w.name.hash(&mut hasher);
-                w.frames.is_some().hash(&mut hasher);
+                w.frames.as_ref().map(Arc::as_ptr).hash(&mut hasher);
                 voice
                     .reconnecting_watches
                     .contains(&w.user)
@@ -6502,7 +6710,7 @@ impl Adapter {
                         voice
                             .watch_stats
                             .get(&person.id)
-                            .map(voice::WatchStats::format_label)
+                            .map(|s| (s.width, s.height, s.fps, s.kbps, s.phase, &s.codec))
                             .hash(&mut hasher);
                     }
                 }
@@ -6530,7 +6738,9 @@ impl Adapter {
                         super::i18n::tr("Listening", "Слушает")
                     }
                     .into();
+                    let ringing = state.is_ringing_participant(person);
                     if row.speaking != speaking
+                        || row.ringing != ringing
                         || row.connected != person.connected
                         || row.muted != person.muted
                         || row.deafened != person.deafened
@@ -6539,6 +6749,7 @@ impl Adapter {
                         || row.status != status
                     {
                         row.speaking = speaking;
+                        row.ringing = ringing;
                         row.connected = person.connected;
                         row.muted = person.muted;
                         row.deafened = person.deafened;
@@ -6641,6 +6852,7 @@ impl Adapter {
                                 has_color: role_colors && person.color.is_some(),
                                 speaking: person.speaking && !person.muted && person.connected,
                                 connected: person.connected,
+                                ringing: state.is_ringing_participant(person),
                                 status: if let Some(problem) = &person.problem {
                                     problem.as_str()
                                 } else if !person.connected {
@@ -6782,7 +6994,13 @@ impl Adapter {
         self.show_soundboard_settings(window);
         let state = &self.app.state;
         let voice = &state.voice;
-        window.set_can_film(voice.can_film);
+        // Invitation discovery is independent of the connected voice snapshot.
+        let invite = window.get_call_shown() && !window.get_voice_here();
+        window.set_can_film(if invite && cfg!(windows) {
+            window.get_can_join() && self.invite_camera
+        } else {
+            voice.can_film || (invite && cfg!(target_os = "linux"))
+        });
         window.set_camera_on(voice.camera_phase != voice::CameraPhase::Off);
         window.set_camera_starting(voice.camera_phase == voice::CameraPhase::Starting);
         let has_call_video = voice
@@ -8422,9 +8640,11 @@ impl Adapter {
             };
             if self.search_found_members_sig != dropdown_sig {
                 self.search_found_members_sig = dropdown_sig;
-                let suggestions = super::search::compute_search_suggestions(
+                let query = window.get_search_text();
+                let suggestions = super::search::compute_search_suggestions_at(
                     &self.app.state,
-                    &window.get_search_text(),
+                    &query,
+                    super::search::caret_chars(&query, window.get_search_caret_byte()),
                     &mut self.pictures,
                     self.layout.role_colors().search_pins_peek(),
                 );
@@ -8600,18 +8820,7 @@ impl Adapter {
             self.restyle,
         );
         let jump_hint = search.map_or_else(String::new, |search| {
-            if search.jump_hint.is_empty() || !super::i18n::is_ru() {
-                search.jump_hint.clone()
-            } else if let Some(rest) = search.jump_hint.strip_prefix("Enter a page from 1 to ") {
-                format!("Введите страницу от 1 до {rest}")
-            } else if let Some(rest) = search
-                .jump_hint
-                .strip_prefix("Discord supports pages 1 to ")
-            {
-                format!("Discord поддерживает страницы от 1 до {rest}")
-            } else {
-                search.jump_hint.clone()
-            }
+            search.jump_hint.localized(super::i18n::is_ru())
         });
         window.set_search_jump_hint(jump_hint.into());
         window.set_search_jump_revision(search.map_or(0, |search| search.jump_revision));
@@ -9409,6 +9618,29 @@ fn format_clip_path(path: &std::path::Path) -> String {
     parts[start..].join(sep)
 }
 
+fn localize_clip_error(err: &str, ru: bool) -> &str {
+    if !ru {
+        return err;
+    }
+    match err {
+        "Waiting for a video keyframe — try again in a second." => {
+            "Ожидание ключевого кадра — попробуйте через секунду."
+        }
+        "Not enough video buffered yet — wait a moment and try again." => {
+            "Недостаточно буферизованного видео — подождите немного и попробуйте снова."
+        }
+        "Already saving a clip — wait a moment." => "Клип уже сохраняется — подождите секунду.",
+        "Replay spool is busy — try again in a second." => {
+            "Буфер клипов занят — попробуйте через секунду."
+        }
+        "Enable the Stream Clips plugin in Settings → Plugins first." => {
+            "Сначала включите плагин Stream Clips в Настройки → Плагины."
+        }
+        "unknown error" => "неизвестная ошибка",
+        _ => err,
+    }
+}
+
 pub(super) fn format_clip_notice(clip: &yapfast_core::voice::ClipNotice, ru: bool) -> String {
     if clip.ok {
         let secs = (clip.duration_ms + 500) / 1000;
@@ -9423,7 +9655,7 @@ pub(super) fn format_clip_notice(clip: &yapfast_core::voice::ClipNotice, ru: boo
             format!("Saved {secs}s clip: {location}")
         }
     } else {
-        let err = clip.error.as_deref().unwrap_or("unknown error");
+        let err = localize_clip_error(clip.error.as_deref().unwrap_or("unknown error"), ru);
         if ru {
             format!("Не удалось сохранить клип: {err}")
         } else {

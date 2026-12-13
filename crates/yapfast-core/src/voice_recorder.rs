@@ -22,6 +22,8 @@ pub struct VoiceRecorder {
     stop: Arc<AtomicBool>,
     recorded_ms: Arc<AtomicU64>,
     live_bars: Arc<Mutex<Vec<f32>>>,
+    terminal_error: Arc<Mutex<Option<String>>>,
+    max_reached: Arc<AtomicBool>,
     handle: Option<JoinHandle<Result<Vec<i16>>>>,
 }
 
@@ -35,29 +37,54 @@ impl VoiceRecorder {
             1,
             Duration::from_millis(10),
         )?;
+        Self::start_with_reader_and_limit(MAX_SAMPLES, move |chunk| input.read(chunk))
+    }
+
+    /// Starts a recorder backed by an arbitrary PCM chunk reader (used in tests
+    /// to avoid opening real OS microphone hardware).
+    #[doc(hidden)]
+    pub fn start_with_reader<F>(max_samples: usize, read_chunk: F) -> Result<Self>
+    where
+        F: FnMut(&mut [i16]) -> Result<()> + Send + 'static,
+    {
+        Self::start_with_reader_and_limit(max_samples, read_chunk)
+    }
+
+    fn start_with_reader_and_limit<F>(max_samples: usize, mut read_chunk: F) -> Result<Self>
+    where
+        F: FnMut(&mut [i16]) -> Result<()> + Send + 'static,
+    {
         let stop = Arc::new(AtomicBool::new(false));
         let recorded_ms = Arc::new(AtomicU64::new(0));
         let live_bars = Arc::new(Mutex::new(vec![0.08f32; LIVE_BARS]));
+        let terminal_error = Arc::new(Mutex::new(None));
+        let max_reached = Arc::new(AtomicBool::new(false));
 
         let stop_flag = stop.clone();
         let ms_counter = recorded_ms.clone();
         let bars_shared = live_bars.clone();
+        let err_shared = terminal_error.clone();
+        let max_flag = max_reached.clone();
 
         let handle = thread::Builder::new()
             .name("yapfast-voice-rec".into())
             .spawn(move || {
-                let mut pcm = Vec::with_capacity(SAMPLE_RATE as usize * 10);
+                let mut pcm = Vec::with_capacity((SAMPLE_RATE as usize * 10).min(max_samples));
                 let mut chunk = [0i16; CHUNK_SAMPLES];
                 let mut bar_acc = 0.0f64;
                 let mut bar_chunks = 0u32;
 
-                while !stop_flag.load(Ordering::Relaxed) {
-                    if let Err(error) = input.read(&mut chunk) {
+                while !stop_flag.load(Ordering::Acquire) {
+                    if let Err(error) = read_chunk(&mut chunk) {
                         tracing::warn!(%error, "voice message microphone read stopped");
-                        break;
+                        if let Ok(mut slot) = err_shared.lock() {
+                            *slot = Some(error.to_string());
+                        }
+                        return Err(error);
                     }
-                    let remaining = MAX_SAMPLES.saturating_sub(pcm.len());
+                    let remaining = max_samples.saturating_sub(pcm.len());
                     if remaining == 0 {
+                        max_flag.store(true, Ordering::Release);
                         break;
                     }
                     let take = remaining.min(chunk.len());
@@ -86,6 +113,10 @@ impl VoiceRecorder {
                         bar_acc = 0.0;
                         bar_chunks = 0;
                     }
+                    if pcm.len() >= max_samples {
+                        max_flag.store(true, Ordering::Release);
+                        break;
+                    }
                 }
                 Ok(pcm)
             })?;
@@ -94,6 +125,8 @@ impl VoiceRecorder {
             stop,
             recorded_ms,
             live_bars,
+            terminal_error,
+            max_reached,
             handle: Some(handle),
         })
     }
@@ -109,9 +142,26 @@ impl VoiceRecorder {
         (ms, bars)
     }
 
+    /// Returns the terminal microphone error if capture failed asynchronously.
+    pub fn terminal_error(&self) -> Option<String> {
+        self.terminal_error
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Whether capture stopped because the maximum voice-message duration was reached.
+    pub fn max_duration_reached(&self) -> bool {
+        self.max_reached.load(Ordering::Acquire)
+    }
+
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
     /// Stops recording and discards captured audio.
     pub fn cancel(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -119,7 +169,7 @@ impl VoiceRecorder {
 
     /// Stops recording and encodes captured PCM to OggOpus + base64 waveform.
     pub fn finish(mut self) -> Result<EncodedVoiceMessage> {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         let Some(handle) = self.handle.take() else {
             bail!("voice recording already ended");
         };
@@ -135,6 +185,69 @@ impl VoiceRecorder {
 
 impl Drop for VoiceRecorder {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn voice_recorder_handles_mic_failure_max_duration_and_repeated_cancel() {
+        // Microphone error surfaces through `terminal_error()` and `finish()`.
+        let rec_err = VoiceRecorder::start_with_reader(MAX_SAMPLES, |_chunk| {
+            bail!("simulated microphone unplugged")
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while rec_err.terminal_error().is_none() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rec_err.terminal_error().is_some());
+        assert!(rec_err.finish().is_err());
+
+        // Reaching maximum duration stops capture cleanly and allows encoding.
+        let cap = SAMPLE_RATE as usize / 2; // 0.5 s synthetic cap
+        let rec_max = VoiceRecorder::start_with_reader(cap, |chunk| {
+            for (i, sample) in chunk.iter_mut().enumerate() {
+                *sample = if i % 2 == 0 { 1200 } else { -1200 };
+            }
+            Ok(())
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !rec_max.max_duration_reached() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rec_max.max_duration_reached());
+        let (elapsed_ms, bars) = rec_max.live_snapshot();
+        assert_eq!(elapsed_ms, 500);
+        assert_eq!(bars.len(), LIVE_BARS);
+        let encoded = rec_max.finish().expect("max duration clip should encode");
+        assert!(!encoded.ogg.is_empty());
+
+        // Repeated start/cancel cycles release capture threads cleanly.
+        let live_threads = Arc::new(AtomicUsize::new(0));
+        for _ in 0..8 {
+            struct DropCount(Arc<AtomicUsize>);
+            impl Drop for DropCount {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            live_threads.fetch_add(1, Ordering::AcqRel);
+            let guard = DropCount(live_threads.clone());
+            let rec = VoiceRecorder::start_with_reader(MAX_SAMPLES, move |chunk| {
+                let _keep = &guard;
+                chunk.fill(0);
+                thread::sleep(Duration::from_millis(2));
+                Ok(())
+            })
+            .unwrap();
+            rec.cancel();
+        }
+        assert_eq!(live_threads.load(Ordering::Acquire), 0);
     }
 }

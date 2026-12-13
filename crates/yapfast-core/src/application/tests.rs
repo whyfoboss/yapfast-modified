@@ -5919,6 +5919,7 @@ fn shares_the_game_as_the_account_settings_say() {
         show_game,
         playing: playing.map(|name| {
             Arc::new(Playing {
+                rpc_timing: None,
                 name: name.into(),
                 started_ms: Some(5),
                 activity: None,
@@ -5931,6 +5932,7 @@ fn shares_the_game_as_the_account_settings_say() {
     assert_eq!(
         app.state.discord_playing,
         Some(chat::Playing {
+            rpc_timing: None,
             name: "Game".into(),
             started_ms: Some(5),
             activity: None,
@@ -7986,11 +7988,19 @@ fn a_dm_search_loads_its_results_a_page_at_a_time() {
     let search = app.state.search.as_ref().unwrap();
     assert!(search.page_window().len() <= 7);
 
-    // Invalid page inputs set a validation hint and leave current page untouched.
+    // Invalid page inputs set a typed validation hint and leave current page untouched.
     for input in ["", "abc", "0", "-1", "67"] {
         assert!(app.dispatch(Action::SearchStartAt(input.into())).is_empty());
         let search = app.state.search.as_ref().unwrap();
-        assert_eq!(search.jump_hint, "Enter a page from 1 to 66");
+        assert_eq!(search.jump_hint, SearchHint::PageRange { max: 66 });
+        assert_eq!(
+            search.jump_hint.localized(false),
+            "Enter a page from 1 to 66 (or #result)"
+        );
+        assert_eq!(
+            search.jump_hint.localized(true),
+            "Введите страницу от 1 до 66 (или #номер)"
+        );
         assert_eq!(search.results.len(), 25);
     }
 
@@ -16386,6 +16396,7 @@ fn block_d3_voice_user_limit_and_watch_stats_and_solo_dm_call() {
         height: 1080,
         fps: 60,
         kbps: 4200,
+        ..Default::default()
     };
     assert_eq!(
         stats_mbps.format_label(),
@@ -16397,6 +16408,7 @@ fn block_d3_voice_user_limit_and_watch_stats_and_solo_dm_call() {
         height: 720,
         fps: 30,
         kbps: 850,
+        ..Default::default()
     };
     assert_eq!(
         stats_kbps.format_label(),
@@ -16991,5 +17003,125 @@ fn discord_accounts_after_unlink_does_not_corrupt_discord_user() {
     assert!(
         app.state.discord_user.is_none(),
         "unlinked state must not adopt another saved account as active discord_user"
+    );
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn send_voice_message_validates_account_generation_network_room_and_permissions() {
+    use yapfast_discord::{
+        marked::MarkedServer,
+        ready::{Channel, Server},
+        service::{Snapshot, Status},
+        token::SavedAccount,
+    };
+
+    let mut app = connected();
+    app.state.discord_linked = true;
+    app.state.discord_user = Some("100".into());
+    app.apply(discord_event(Snapshot {
+        status: Status::Online,
+        user_id: Some("100".into()),
+        servers: vec![MarkedServer::from(Server {
+            id: "10".into(),
+            name: "Test".into(),
+            text_channels: vec![
+                Channel {
+                    id: "21".into(),
+                    name: "general".into(),
+                    ..Default::default()
+                },
+                Channel {
+                    id: "22".into(),
+                    name: "readonly".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })],
+        ..Default::default()
+    }));
+    if let Some(ro) = app.state.rooms.iter_mut().find(|r| r.id == "discord:10:22") {
+        Arc::make_mut(ro).read_only = true;
+    }
+    let gen_a = app.discord_generation();
+    let payload =
+        |room: &str, acct: Option<&str>, generation: Option<u64>| Action::SendVoiceMessage {
+            room: room.into(),
+            expected_account: acct.map(str::to_owned),
+            expected_generation: generation,
+            ogg: vec![1, 2, 3],
+            duration_secs: 1.5,
+            waveform: "AAAA".into(),
+        };
+
+    // Valid Discord channel with matching account and generation sends.
+    let ok_effects = app.dispatch(payload("discord:10:21", Some("100"), Some(gen_a)));
+    assert!(ok_effects.iter().any(|e| matches!(
+        e,
+        Effect::Backend(Command::Discord(DiscordCommand::SendVoiceMessage { room, .. }))
+            if room == "discord:10:21"
+    )));
+
+    // Wrong network (Matrix room) rejected.
+    assert!(
+        app.dispatch(payload("!matrix:example.org", Some("100"), Some(gen_a)))
+            .is_empty()
+    );
+
+    // Lost write permission (read-only channel) rejected with notice.
+    app.state.notice = None;
+    assert!(
+        app.dispatch(payload("discord:10:22", Some("100"), Some(gen_a)))
+            .is_empty()
+    );
+    assert!(app.state.notice.is_some());
+
+    // Original room disappeared rejected with notice.
+    app.state.notice = None;
+    assert!(
+        app.dispatch(payload("discord:10:999", Some("100"), Some(gen_a)))
+            .is_empty()
+    );
+    assert!(app.state.notice.is_some());
+
+    // Switching accounts during encoding advances generation and rejects stale send.
+    let bob = SavedAccount {
+        id: "200".into(),
+        name: "Bob".into(),
+        username: "bob".into(),
+        avatar: None,
+    };
+    app.apply(Event::DiscordSwitched {
+        generation: gen_a + 1,
+        active: Some("200".into()),
+        accounts: vec![bob],
+    });
+    app.apply(discord_event(Snapshot {
+        status: Status::Online,
+        user_id: Some("200".into()),
+        servers: vec![MarkedServer::from(Server {
+            id: "10".into(),
+            name: "Test".into(),
+            text_channels: vec![Channel {
+                id: "21".into(),
+                name: "general".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })],
+        ..Default::default()
+    }));
+    assert!(
+        app.dispatch(payload("discord:10:21", Some("100"), Some(gen_a)))
+            .is_empty(),
+        "stale encoding from account A must never deliver through account B"
+    );
+
+    // Logout / unlink rejects send cleanly.
+    app.apply(Event::DiscordUnlinked);
+    assert!(
+        app.dispatch(payload("discord:10:21", Some("200"), Some(gen_a + 1)))
+            .is_empty()
     );
 }

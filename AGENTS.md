@@ -18,7 +18,7 @@ goal, not an afterthought.
 - Rust UI: `src/ui.rs`, `src/ui/`.
 - Core state/actions: `crates/yapfast-core/src/application.rs`.
 - Discord service: `crates/yapfast-discord/src/`.
-- Matrix: `crates/yapfast-matrix/` (UNVERIFIED on this host).
+- Matrix: `crates/yapfast-core/src/matrix*.rs` (optional feature, UNVERIFIED on this host).
 - Tests and fake service: `testing/fake_discord.ts`,
   `crates/yapfast-discord/tests/`, `scripts/test-fake-discord`.
 - Fork notes: `docs/fork/CODEMAP.md`, `docs/fork/ROADMAP.md`.

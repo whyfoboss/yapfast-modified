@@ -2,7 +2,8 @@ import { createCipheriv } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-const FIXTURES = join(dirname(import.meta.path), "fixtures");
+const transport = typeof Bun !== "undefined" ? Bun : await import("./dual_node.ts");
+const FIXTURES = join(dirname(import.meta.path ?? import.meta.filename), "fixtures");
 const PLAYOUT_DELAY = Buffer.from([0xbe, 0xde, 0x00, 0x01, 0x52, 0x00, 0x00, 0x00]);
 const OPUS_SILENCE = Buffer.from([0xf8, 0xff, 0xfe]);
 
@@ -65,6 +66,11 @@ function sealRtp(packet: Buffer, key: Buffer, counter: number, clear = 16): Buff
   ]);
 }
 
+const STATIC_STREAM = "guild:100:200:1400000000000000022";
+const UPGRADE_STREAM = "guild:100:200:1400000000000000033";
+// The Rust test generates two independently decodable moving tracks with x264.
+const synthetic = process.argv[2] ? [720,1080].map(height => [0,1].map(index =>
+  annexB(readFileSync(join(process.argv[2]!, `${height}-${index}.h264`)))[0]!)) : null;
 const BOB_STREAM = "guild:100:200:1400000000000000099";
 const CAROL_STREAM = "guild:100:200:1400000000000000088";
 const DAVE_STREAM = "guild:100:200:1400000000000000077";
@@ -72,12 +78,26 @@ const STALLED_HEVC_STREAM = "guild:100:200:1400000000000000066";
 const STALLED_H264_STREAM = "guild:100:200:1400000000000000055";
 const LOSSY_H264_STREAM = "guild:100:200:1400000000000000044";
 
+// Use absolute deadlines: a Windows 15.6 ms timer tick otherwise turns 20 ms
+// setInterval into 31 ms Opus and the fixture itself drops a third of the audio.
+function periodic(send: () => void, period: number) {
+  let deadline = performance.now() + period;
+  const tick = () => {
+    send();
+    const now = performance.now();
+    deadline = Math.max(deadline + period, now + 1);
+    timer = setTimeout(tick, deadline - now);
+  };
+  let timer = setTimeout(tick, period);
+  return () => clearTimeout(timer);
+}
+
 const peers = new Map<number, { address: string; port: number }>();
 const sessions = new Map<number, any>();
 let nextViewerSsrc = 1000;
 let h264FaultInjected = false;
 
-const udp = await Bun.udpSocket({
+const udp = await transport.udpSocket({
   hostname: "127.0.0.1",
   port: 0,
   socket: {
@@ -105,7 +125,7 @@ const udp = await Bun.udpSocket({
   },
 });
 
-const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
+const server = await transport.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
   hostname: "127.0.0.1",
   port: 0,
   fetch(req, srv) {
@@ -143,7 +163,11 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
         let baseSsrc = 6000;
         let userId = "1400000000000000088";
 
-        if (streamKey === BOB_STREAM || streamKey === STALLED_HEVC_STREAM) {
+        if ((streamKey === UPGRADE_STREAM || streamKey === STATIC_STREAM) && synthetic) {
+          baseSsrc = 8000;
+          userId = streamKey.split(":").at(-1)!;
+          clip = synthetic[0]!;
+        } else if (streamKey === BOB_STREAM || streamKey === STALLED_HEVC_STREAM) {
           baseSsrc = 5000;
           userId = streamKey.split(":").at(-1)!;
           chosenCodec = decodesH265 ? "H265" : "H264";
@@ -235,7 +259,7 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
         if (!sess.videoTimer) {
           let frameStep = 0;
           let clipCursor = 0;
-          let seq = 1000;
+          const sequences = new Map<number, number>();
           let soundSeq = streamKeySeed(sess.streamKey, sess.chosenCodec);
           let counter = 1;
           const startedAt = Date.now();
@@ -248,7 +272,8 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
             ssrc: number,
             drop = false,
           ) => {
-            const thisSeq = seq++ & 0xffff;
+            const thisSeq = sequences.get(ssrc) ?? 1000;
+            sequences.set(ssrc, (thisSeq + 1) & 0xffff);
             if (drop) return;
             const header = Buffer.alloc(12);
             header[0] = 0x90;
@@ -268,7 +293,7 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
             }
           };
 
-          sess.audioTimer = setInterval(() => {
+          sess.audioTimer = periodic(() => {
             const peer = peers.get(sess.viewerSsrc);
             if (!peer) return;
             const ah = Buffer.alloc(12);
@@ -287,7 +312,7 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
             } catch {}
           }, 20);
 
-          sess.videoTimer = setInterval(() => {
+          sess.videoTimer = periodic(() => {
             const elapsed = Date.now() - startedAt;
             let ssrc = sess.baseSsrc + 1;
             let dropPacket = false;
@@ -322,7 +347,8 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
               }
               // Fault 3 (3400ms): SFU switches RTP forwarding from 5001 to simulcast layer 5011 (SF-02)
               if (elapsed >= 3400) {
-                ssrc = sess.baseSsrc + 11 + Math.floor((elapsed - 3400) / 1500);
+                // 5012 is RTX for 5011, never a valid new primary.
+                ssrc = sess.baseSsrc + 11 + 2 * Math.floor((elapsed - 3400) / 1500);
                 if (!sess.switchedSimulcast) {
                   sess.switchedSimulcast = true;
                   clipCursor = 0;
@@ -335,6 +361,28 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
               clipCursor = 0;
             }
 
+            if (sess.streamKey === UPGRADE_STREAM && synthetic) {
+              if (frameStep === 6) {
+                reply(12, {
+                  user_id: sess.streamKey.split(":").at(-1), audio_ssrc: 8000, video_ssrc: 8001,
+                  streams: [
+                    { type: "video", ssrc: 8001, active: true, quality: 50 },
+                    { type: "video", ssrc: 8011, active: true, quality: 100 },
+                  ],
+                });
+              }
+              if (frameStep === 10) {
+                // A keyframe missing its first FU-A fragment cannot replace the live layer.
+                sendMedia(Buffer.from([0x7c, 0x45, 0]), true, frameStep * 3600, 101, 8011);
+              }
+              // Keep the old picture changing, including while the decoder queue is full.
+              clipCursor = frameStep;
+            }
+            if (sess.streamKey === STATIC_STREAM && synthetic) {
+              // A to B while the surface is hidden; no video packets after B.
+              if (frameStep > 80) return;
+              clipCursor = frameStep < 75 ? 0 : 1;
+            }
             const sourceFrame = sess.clip[clipCursor % sess.clip.length]!;
             clipCursor++;
             const ts = frameStep * 3600;
@@ -356,50 +404,56 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
             };
 
             const pt = sess.chosenCodec === "H265" ? 103 : 101;
-            sourceFrame.units.forEach((unit: Buffer, idx: number) => {
-              const last = idx === sourceFrame.units.length - 1;
-              if (unit.length <= 1100) {
-                sendMedia(unit, last, ts, pt, ssrc, maybeDrop());
-                return;
-              }
-              if (sess.chosenCodec === "H265") {
-                const nalType = (unit[0]! >> 1) & 0x3f;
-                for (let at = 2; at < unit.length; at += 1100) {
-                  const start = at === 2 ? 0x80 : 0;
-                  const end = at + 1100 >= unit.length ? 0x40 : 0;
-                  const hdr = Buffer.from([
-                    (unit[0]! & 0x81) | (49 << 1),
-                    unit[1]!,
-                    start | end | nalType,
-                  ]);
-                  sendMedia(
-                    Buffer.concat([hdr, unit.subarray(at, at + 1100)]),
-                    last && end !== 0,
-                    ts,
-                    pt,
-                    ssrc,
-                    maybeDrop(),
-                  );
+            const sendPicture = (units: Buffer[], ssrc: number) => {
+              units.forEach((unit: Buffer, idx: number) => {
+                const last = idx === units.length - 1;
+                if (unit.length <= 1100) {
+                  sendMedia(unit, last, ts, pt, ssrc, maybeDrop());
+                  return;
                 }
-              } else {
-                for (let at = 1; at < unit.length; at += 1100) {
-                  const start = at === 1 ? 0x80 : 0;
-                  const end = at + 1100 >= unit.length ? 0x40 : 0;
-                  const hdr = Buffer.from([
-                    (unit[0]! & 0xe0) | 28,
-                    start | end | (unit[0]! & 0x1f),
-                  ]);
-                  sendMedia(
-                    Buffer.concat([hdr, unit.subarray(at, at + 1100)]),
-                    last && end !== 0,
-                    ts,
-                    pt,
-                    ssrc,
-                    maybeDrop(),
-                  );
+                if (sess.chosenCodec === "H265") {
+                  const nalType = (unit[0]! >> 1) & 0x3f;
+                  for (let at = 2; at < unit.length; at += 1100) {
+                    const start = at === 2 ? 0x80 : 0;
+                    const end = at + 1100 >= unit.length ? 0x40 : 0;
+                    const hdr = Buffer.from([
+                      (unit[0]! & 0x81) | (49 << 1),
+                      unit[1]!,
+                      start | end | nalType,
+                    ]);
+                    sendMedia(
+                      Buffer.concat([hdr, unit.subarray(at, at + 1100)]),
+                      last && end !== 0,
+                      ts,
+                      pt,
+                      ssrc,
+                      maybeDrop(),
+                    );
+                  }
+                } else {
+                  for (let at = 1; at < unit.length; at += 1100) {
+                    const start = at === 1 ? 0x80 : 0;
+                    const end = at + 1100 >= unit.length ? 0x40 : 0;
+                    const hdr = Buffer.from([
+                      (unit[0]! & 0xe0) | 28,
+                      start | end | (unit[0]! & 0x1f),
+                    ]);
+                    sendMedia(
+                      Buffer.concat([hdr, unit.subarray(at, at + 1100)]),
+                      last && end !== 0,
+                      ts,
+                      pt,
+                      ssrc,
+                      maybeDrop(),
+                    );
+                  }
                 }
-              }
-            });
+              });
+            };
+            sendPicture(sourceFrame.units, ssrc);
+            if (sess.streamKey === UPGRADE_STREAM && frameStep >= 60 && synthetic) {
+              sendPicture(synthetic[1]![frameStep % 2]!.units, 8011);
+            }
           }, 40); // 25 fps
         }
       } else if (msg.op === 3) {
@@ -407,8 +461,12 @@ const server = Bun.serve<{ ssrc?: number; streamKey?: string; sess?: any }>({
       }
     },
     close(ws) {
-      if (ws.data.sess?.videoTimer) clearInterval(ws.data.sess.videoTimer);
-      if (ws.data.sess?.audioTimer) clearInterval(ws.data.sess.audioTimer);
+      if (ws.data.ssrc !== undefined) {
+        sessions.delete(ws.data.ssrc);
+        peers.delete(ws.data.ssrc);
+      }
+      ws.data.sess?.videoTimer?.();
+      ws.data.sess?.audioTimer?.();
     },
   },
 });

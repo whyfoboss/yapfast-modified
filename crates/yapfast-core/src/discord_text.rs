@@ -83,6 +83,7 @@ pub enum Done {
     History {
         room: String,
         load: Load,
+        epoch: u64,
         /// [`OpenChannel::generation`] when it was asked for.
         generation: u64,
         result: Result<Page, String>,

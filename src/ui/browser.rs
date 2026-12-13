@@ -18,6 +18,98 @@ pub(super) fn open(page: &str) {
     }
 }
 
+/// Reveals a local saved file in the OS file manager (selecting the file on
+/// Windows/macOS, or opening its parent folder if the file is unavailable or
+/// on platforms without a standard file-selection launcher).
+pub(super) fn reveal_in_file_manager(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        if path.exists()
+            && let Some(arg) = windows_explorer_select_arg(path)
+        {
+            if let Err(error) = Command::new("explorer.exe")
+                .raw_arg(&arg)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                tracing::warn!(%error, "could not reveal file in Explorer");
+            }
+            return;
+        }
+        if let Some(dir) = path.parent().filter(|p| p.is_dir())
+            && let Some(clean_dir) = normalize_windows_path(dir)
+            && let Err(error) = Command::new("explorer.exe")
+                .arg(&clean_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        {
+            tracing::warn!(%error, "could not open folder in Explorer");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new("open");
+        if path.exists() {
+            cmd.arg("-R").arg(path);
+        } else if let Some(dir) = path.parent().filter(|p| p.is_dir()) {
+            cmd.arg(dir);
+        } else {
+            return;
+        }
+        if let Err(error) = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            tracing::warn!(%error, "could not reveal file in Finder");
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if path.is_dir() {
+            Some(path)
+        } else {
+            path.parent().filter(|p| p.is_dir())
+        };
+        if let Some(dir) = target.and_then(|p| p.to_str()) {
+            if let Err(error) = xdg_open(dir) {
+                tracing::warn!(%error, "could not open folder in file manager");
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_path(path: &std::path::Path) -> Option<String> {
+    let raw = path.to_str()?;
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let normalized = stripped.replace('/', "\\");
+    if normalized.is_empty()
+        || normalized.contains('"')
+        || normalized.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+#[cfg(any(windows, test))]
+fn windows_explorer_select_arg(path: &std::path::Path) -> Option<String> {
+    let normalized = normalize_windows_path(path)?;
+    Some(format!("/select,\"{normalized}\""))
+}
+
 fn can_open(page: &str) -> bool {
     yapfast_core::links::openable(page)
 }
@@ -64,5 +156,26 @@ mod tests {
         assert!(!can_open("https://discord.com@evil.example/"));
         assert!(!can_open("https://example.com/\u{202e}gnp.exe"));
         assert!(!can_open("https://example.com/\n"));
+    }
+
+    #[test]
+    fn windows_explorer_select_arg_handles_spaces_slashes_and_verbatim_prefix() {
+        use std::path::Path;
+        assert_eq!(
+            super::windows_explorer_select_arg(Path::new(
+                r"C:\Users\whyfo\Videos\Yapfast Clips\clip-20261213.mp4"
+            ))
+            .as_deref(),
+            Some(r#"/select,"C:\Users\whyfo\Videos\Yapfast Clips\clip-20261213.mp4""#)
+        );
+        assert_eq!(
+            super::windows_explorer_select_arg(Path::new(
+                r"\\?\C:/Users/whyfo/Videos/Yapfast Clips/clip.mp4"
+            ))
+            .as_deref(),
+            Some(r#"/select,"C:\Users\whyfo\Videos\Yapfast Clips\clip.mp4""#)
+        );
+        assert!(super::windows_explorer_select_arg(Path::new("C:\\bad\"quote\\a.mp4")).is_none());
+        assert!(super::windows_explorer_select_arg(Path::new("C:\\bad\nline\\a.mp4")).is_none());
     }
 }

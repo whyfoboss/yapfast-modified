@@ -162,7 +162,7 @@ type RpcCache = HashMap<(Option<&'static str>, String), CachedClient>;
 
 fn load_disk_rpc_cache() -> RpcCache {
     let mut map = RpcCache::new();
-    if crate::client::test_server().is_some() {
+    if cfg!(test) || crate::client::test_server().is_some() {
         return map;
     }
     let Some(path) = crate::cache::rpc_assets_file() else {
@@ -210,7 +210,7 @@ fn load_disk_rpc_cache() -> RpcCache {
 
 fn schedule_disk_rpc_save() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    if crate::client::test_server().is_some() {
+    if cfg!(test) || crate::client::test_server().is_some() {
         return;
     }
     static PENDING: AtomicBool = AtomicBool::new(false);
@@ -838,6 +838,9 @@ fn normalize_activity(
 }
 
 pub(crate) trait RpcResolver: Send + Sync + 'static {
+    fn observations(&self) -> Option<&crate::own_activity::RpcObservations> {
+        None
+    }
     fn rpc_application<'a>(
         &'a self,
         id: &'a str,
@@ -860,6 +863,9 @@ pub(crate) trait RpcResolver: Send + Sync + 'static {
 }
 
 impl RpcResolver for Api {
+    fn observations(&self) -> Option<&crate::own_activity::RpcObservations> {
+        Some(&self.rpc_observations)
+    }
     fn rpc_application<'a>(
         &'a self,
         id: &'a str,
@@ -1057,7 +1063,18 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
     let mut assets = cached.named.take();
     let mut images = cached.effective_external();
     type ExternalFuture = Pin<
-        Box<dyn Future<Output = (Value, Option<Assets>, Vec<String>, Option<Duration>)> + Send>,
+        Box<
+            dyn Future<
+                    Output = (
+                        Value,
+                        Option<Assets>,
+                        Vec<String>,
+                        Option<Duration>,
+                        Instant,
+                        Instant,
+                    ),
+                > + Send,
+        >,
     >;
     type NamedFuture = Pin<Box<dyn Future<Output = (Value, Option<Assets>)> + Send>>;
     let mut external_task: Option<ExternalFuture> = None;
@@ -1068,6 +1085,13 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
     let mut active_input = None::<Value>;
     let mut last_soundcloud_input = None::<Value>;
     let mut previous_cover = None;
+    let mut timing = None::<crate::own_activity::RpcTiming>;
+    let observed = |value: Arc<Value>, stamp: Option<crate::own_activity::RpcTiming>| {
+        if let (Some(stamp), Some(log)) = (stamp, api.observations()) {
+            log.record(&value, stamp);
+        }
+        value
+    };
 
     loop {
         let (opcode, payload) = {
@@ -1077,8 +1101,12 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                 tokio::select! {
                     biased;
                     result = &mut frame => break result?,
-                    (resolved_for, external, retry_addresses, retry_after) = async { external_task.as_mut().unwrap().await }, if external_task.is_some() => {
+                    (resolved_for, external, retry_addresses, retry_after, began, ended) = async { external_task.as_mut().unwrap().await }, if external_task.is_some() => {
                         external_task = None;
+                        if let Some(stamp)=timing.as_mut()
+                            && began>=stamp.received && active_input.as_ref().is_some_and(|v|same_track_target(v,&resolved_for)) {
+                            stamp.external=Some((began,ended));
+                        }
                         let target = artwork_input.clone().unwrap_or(resolved_for);
                         if external.is_some() {
                             images = load_cached_client(&client).effective_external();
@@ -1130,7 +1158,7 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                                 marked["_artwork_pending"] = json!(true);
                             }
                             // Emit even when `external` failed so Gateway clears `_artwork_pending` immediately.
-                            updates.send((id, Some(Arc::new(marked)), true)).await?;
+                            updates.send((id, Some(observed(Arc::new(marked),timing)), true)).await?;
                         } else if paused_current
                             && let Some(paused_in) = last_soundcloud_input.as_ref()
                             && let Ok(value) = normalize_activity(paused_in, &client, &name, assets.as_ref(), &images, true)
@@ -1171,7 +1199,7 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                                 } else if external_task.is_none() && named_task.is_none() {
                                     artwork_input = None;
                                 }
-                                updates.send((id, Some(Arc::new(value)), true)).await?;
+                                updates.send((id, Some(observed(Arc::new(value),timing)), true)).await?;
                             } else if paused_current
                                 && let Some(paused_in) = last_soundcloud_input.as_ref()
                                 && let Ok(value) = normalize_activity(paused_in, &client, &name, assets.as_ref(), &images, true)
@@ -1212,7 +1240,7 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                             if external_task.is_some() {
                                 marked["_artwork_pending"] = json!(true);
                             }
-                            updates.send((id, Some(Arc::new(marked)), true)).await?;
+                            updates.send((id, Some(observed(Arc::new(marked),timing)), true)).await?;
                         }
                     }
                     (probed_for, fallback_external) = async { probe_task.as_mut().unwrap().await }, if probe_task.is_some() => {
@@ -1229,7 +1257,7 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                                 && let Some(current) = active_input.as_ref()
                                 && let Ok(value) = normalize_activity(current, &client, &name, assets.as_ref(), &images, true)
                             {
-                                updates.send((id, Some(Arc::new(value)), true)).await?;
+                                updates.send((id, Some(observed(Arc::new(value),timing)), true)).await?;
                             } else if paused_current
                                 && let Some(paused_in) = last_soundcloud_input.as_ref()
                                 && let Ok(value) = normalize_activity(paused_in, &client, &name, assets.as_ref(), &images, true)
@@ -1291,6 +1319,18 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                 let is_clear = value.is_none();
                 let eligible = value.as_deref().is_some_and(crate::own_activity::eligible);
                 let input = &packet["args"]["activity"];
+                if !eligible || !crate::activity::music_integration(&name) {
+                    timing = None;
+                } else if timing.is_none()
+                    || active_input
+                        .as_ref()
+                        .is_none_or(|old| !same_track_target(old, input))
+                {
+                    timing = Some(crate::own_activity::RpcTiming {
+                        received,
+                        external: None,
+                    });
+                }
                 active_input = eligible.then(|| input.clone());
                 if eligible
                     && name.eq_ignore_ascii_case("SoundCloud")
@@ -1405,6 +1445,7 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                                 "primary",
                             )
                             .await;
+                            let ext_finished = Instant::now();
                             // Probe SoundCloud `-t500x500.` inline within a short budget only when
                             // `/external-assets` itself was fast, so slower lookups don't exceed
                             // `ARTWORK_COALESCE` and split into two `OP 3` updates.
@@ -1453,7 +1494,14 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                                     );
                                 }
                             }
-                            (input_for_ext, resolved, addresses, retry_after)
+                            (
+                                input_for_ext,
+                                resolved,
+                                addresses,
+                                retry_after,
+                                ext_started,
+                                ext_finished,
+                            )
                         }));
                     }
                     if fetch_named {
@@ -1495,7 +1543,9 @@ async fn connection_with<S: AsyncReadExt + AsyncWriteExt + Unpin, R: RpcResolver
                     }
                 });
                 // Bound queued updates even when games publish very frequently.
-                updates.send((id, published, false)).await?;
+                updates
+                    .send((id, published.map(|value| observed(value, timing)), false))
+                    .await?;
                 let published_at_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -1773,12 +1823,16 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct MockRpcApi {
+            observations: crate::own_activity::RpcObservations,
             app_calls: AtomicUsize,
             asset_calls: AtomicUsize,
             external_calls: AtomicUsize,
         }
 
         impl RpcResolver for MockRpcApi {
+            fn observations(&self) -> Option<&crate::own_activity::RpcObservations> {
+                Some(&self.observations)
+            }
             fn rpc_application<'a>(
                 &'a self,
                 _id: &'a str,
@@ -1826,6 +1880,7 @@ mod tests {
 
         let client_id = "990770350251458592";
         let resolver = Arc::new(MockRpcApi {
+            observations: Default::default(),
             app_calls: AtomicUsize::new(0),
             asset_calls: AtomicUsize::new(0),
             external_calls: AtomicUsize::new(0),
@@ -1897,6 +1952,9 @@ mod tests {
 
         let (_, initial, _) = updates_rx.recv().await.unwrap();
         let initial = initial.unwrap();
+        let first = resolver.observations.selected(&initial, &initial).unwrap();
+        assert!(first.received >= t0 && first.external.is_none());
+        assert!(!ack_bytes.windows(6).any(|s| s == b"timing"));
         assert_eq!(initial["details"], "Fast Track");
         assert_eq!(initial["_artwork_pending"], true);
         assert!(initial.get("assets").is_none());
@@ -1904,6 +1962,23 @@ mod tests {
         let (_, resolved, _) = updates_rx.recv().await.unwrap();
         let fast_cover_ms = t0.elapsed().as_millis();
         let resolved = resolved.unwrap();
+        let ready = resolver
+            .observations
+            .selected(&resolved, &resolved)
+            .unwrap();
+        assert_eq!(ready.received, first.received);
+        let (began, ended) = ready.external.unwrap();
+        assert!(began >= first.received && ended >= began + Duration::from_millis(20));
+        assert!(
+            resolver
+                .observations
+                .selected(&Arc::new((*resolved).clone()), &resolved)
+                .is_none()
+        );
+        let mut next = (*resolved).clone();
+        next["state"] = json!("Other artist");
+        assert!(resolver.observations.selected(&resolved, &next).is_none());
+        eprintln!("[proto] observed resolver={:?}", ended - began);
         assert!(resolved.get("_artwork_pending").is_none());
         assert_eq!(
             resolved["assets"]["large_image"],

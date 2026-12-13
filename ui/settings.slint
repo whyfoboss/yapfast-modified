@@ -1204,6 +1204,8 @@ export component VoiceSettings inherits VerticalLayout {
     callback select-camera(int);
     callback refresh-devices;
     callback preferences-changed;
+    callback voice-overlay-preview-changed(int, int);
+    callback voice-overlay-committed(int, int);
     callback toggle-voice-overlay-positioning(bool);
     /// Starts or stops recording the push-to-talk keybind.
     callback record-talk-key(bool);
@@ -1558,8 +1560,8 @@ export component VoiceSettings inherits VerticalLayout {
                     step: 5;
                     full-mark: false;
                     shown: self.value + "%";
-                    changed => { root.preferences-changed(); }
-                    committed => { root.preferences-changed(); }
+                    changed => { root.voice-overlay-preview-changed(root.voice-overlay-opacity, root.voice-overlay-scale); }
+                    committed => { root.voice-overlay-committed(root.voice-overlay-opacity, root.voice-overlay-scale); }
                 }
                 VolumeSlider {
                     label: I18n.t("Scale", "Масштаб");
@@ -1569,8 +1571,8 @@ export component VoiceSettings inherits VerticalLayout {
                     step: 5;
                     full-mark: true;
                     shown: self.value + "%";
-                    changed => { root.preferences-changed(); }
-                    committed => { root.preferences-changed(); }
+                    changed => { root.voice-overlay-preview-changed(root.voice-overlay-opacity, root.voice-overlay-scale); }
+                    committed => { root.voice-overlay-committed(root.voice-overlay-opacity, root.voice-overlay-scale); }
                 }
                 HorizontalLayout {
                     spacing: 10px;
@@ -2157,6 +2159,8 @@ export component AppearanceSettings inherits VerticalLayout {
     in property <float> picker-s;
     in property <float> picker-v;
     in property <float> picker-a: 1.0;
+    in property <string> contrast-summary;
+    in property <bool> contrast-warning;
     callback choose-ui-theme(string);
     callback choose-theme(string);
     callback new-theme();
@@ -2771,6 +2775,20 @@ export component AppearanceSettings inherits VerticalLayout {
                 select => { root.select-theme-colour(index); }
             }
         }
+        if root.contrast-summary != "": Rectangle {
+            border-radius: 6px;
+            background: root.contrast-warning ? Theme.danger.with-alpha(0.14) : Theme.live.with-alpha(0.12);
+            border-width: 1px;
+            border-color: root.contrast-warning ? Theme.danger.with-alpha(0.45) : Theme.live.with-alpha(0.35);
+            HorizontalLayout {
+                padding: 8px; padding-left: 10px; padding-right: 10px; spacing: 8px;
+                Text {
+                    text: root.contrast-summary;
+                    color: root.contrast-warning ? Theme.danger-text : Theme.text;
+                    font-size: 12px; font-weight: 600; wrap: word-wrap; horizontal-stretch: 1;
+                }
+            }
+        }
         SettingsSwitch {
             text: I18n.t("Advanced settings", "Расширенные настройки");
             checked <=> form.advanced;
@@ -3293,6 +3311,9 @@ export component AdvancedSettings inherits VerticalLayout {
     in-out property <string> network-proxy;
     in property <string> network-proxy-error;
     in property <bool> network-proxy-restart-needed;
+    in-out property <bool> resource-monitor-open: false;
+    in property <string> resource-monitor-text;
+    callback resource-monitor-toggled(bool);
     callback preferences-changed;
     callback network-prime-changed;
     callback network-proxy-changed;
@@ -3503,6 +3524,36 @@ export component AdvancedSettings inherits VerticalLayout {
         }
     }
 
+    // Compact native Resource Monitor (samples ~1 Hz ONLY while open & visible).
+    SettingsAnchor {
+        key: "advanced.resource-monitor";
+        VerticalLayout {
+            spacing: 8px;
+            SettingsSwitch {
+                text: I18n.t("Resource Monitor (RAM & media diagnostics)", "Монитор ресурсов (ОЗУ и диагностика медиа)");
+                description: I18n.t(
+                    "Shows process memory, active Go Live workers, estimated cache sizes, decoders, cameras and high-resolution timer attribution. Samples once per second only while open.",
+                    "Показывает память процессов, активных воркеров Go Live, оценку кэшей, декодеры, камеры и причину 1-мс таймера. Обновляется раз в секунду только пока открыто."
+                );
+                checked <=> root.resource-monitor-open;
+                toggled(on) => { root.resource-monitor-toggled(on); }
+            }
+            if root.resource-monitor-open: Rectangle {
+                border-radius: ThemeStyle.card-radius;
+                background: Theme.sunken;
+                border-width: 1px;
+                border-color: Theme.line;
+                VerticalLayout {
+                    padding: 12px; spacing: 6px;
+                    Text {
+                        text: root.resource-monitor-text != "" ? root.resource-monitor-text : I18n.t("Collecting snapshot…", "Сбор данных…");
+                        color: Theme.text; font-size: 12px; wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
     Label {
         text: I18n.t("Icons from Solar by 480 Design (CC BY 4.0), many of them adapted, and from Lucide (ISC).", "Иконки: Solar от 480 Design (CC BY 4.0, с доработками) и Lucide (ISC).");
         font-size: 12px; color: Theme.faint;
@@ -3603,6 +3654,16 @@ export component GameActivitySettings inherits VerticalLayout {
     in property <bool> has-preview-activity;
     in property <string> preview-status: I18n.t("ACTIVE (LOCAL)", "АКТИВНО (ЛОКАЛЬНО)");
     in property <int> active-scenario: 0;
+    in property <[string]> music-player-options: ["Auto", "SoundCloud", "Spotify", "Apple Music", "YouTube Music", "Yandex Music"];
+    in-out property <int> preferred-music-player-index: 0;
+    in-out property <bool> keep-music-while-paused: true;
+    in property <string> music-source-badge;
+    in property <string> music-missing-hint;
+    in property <string> music-transition-diag;
+    in-out property <bool> music-diag-open: false;
+    callback preferred-music-player-chosen(int);
+    callback keep-music-while-paused-toggled(bool);
+    callback refresh-music-diagnostics;
 
     in property <bool> custom-activity-plugin;
     in-out property <bool> custom-activity-enabled;
@@ -3668,7 +3729,14 @@ export component GameActivitySettings inherits VerticalLayout {
                         background: root.preview-status == I18n.t("Active on Discord", "Активно в Discord") ? #43b581 : #f0b232;
                     }
                 }
-                Text { text: root.preview-status; color: Theme.muted; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; }
+                Text { text: root.preview-status; color: Theme.muted; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; horizontal-stretch: 1; vertical-alignment: center; }
+                if root.music-source-badge != "": Rectangle {
+                    height: 20px; border-radius: 4px; background: Theme.sunken; border-width: 1px; border-color: Theme.line;
+                    HorizontalLayout {
+                        padding-left: 6px; padding-right: 6px;
+                        Text { text: root.music-source-badge; color: Theme.secondary; font-size: 10px; font-weight: 700; vertical-alignment: center; }
+                    }
+                }
             }
             ActivityCard {
                 activity: root.preview-activity;
@@ -3684,6 +3752,57 @@ export component GameActivitySettings inherits VerticalLayout {
         HorizontalLayout {
             padding: 12px; spacing: 8px;
             Text { text: I18n.t("No game or media activity currently active.", "Сейчас нет активной игры или медиа."); color: Theme.muted; font-size: 13px; vertical-alignment: center; }
+        }
+    }
+
+    // Music RPC & Windows SMTC controls + expandable last-transition diagnostics (Stage 3.5).
+    VerticalLayout {
+        spacing: 10px;
+        SettingsHeading { text: I18n.t("MUSIC RPC & MEDIA CONTROLS", "MUSIC RPC И МЕДИА-СЕССИИ"); }
+        Picker {
+            model: root.music-player-options;
+            chosen: root.preferred-music-player-index;
+            accessible-label: I18n.t("Preferred music player", "Предпочтительный музыкальный плеер");
+            selected => {
+                root.preferred-music-player-index = self.current-index;
+                root.preferred-music-player-chosen(self.current-index);
+            }
+        }
+        SettingsSwitch {
+            text: I18n.t("Keep showing music while paused", "Показывать музыку на паузе");
+            description: I18n.t(
+                "Keep the current track visible in Music RPC when playback is paused. Turn off to clear activity on pause.",
+                "Сохранять текущий трек в Music RPC во время паузы. Выключите, чтобы скрывать активность при паузе."
+            );
+            checked <=> root.keep-music-while-paused;
+            toggled(on) => { root.keep-music-while-paused-toggled(on); }
+        }
+        if root.music-missing-hint != "": Label {
+            text: root.music-missing-hint;
+            font-size: 12px;
+        }
+        HorizontalLayout {
+            alignment: start; spacing: 8px;
+            ActionButton {
+                small: true; ghost: true;
+                text: root.music-diag-open
+                    ? I18n.t("Hide transition diagnostics", "Скрыть диагностику переходов")
+                    : I18n.t("Last track transition diagnostics", "Диагностика последнего перехода трека");
+                clicked => {
+                    root.music-diag-open = !root.music-diag-open;
+                    if root.music-diag-open { root.refresh-music-diagnostics(); }
+                }
+            }
+        }
+        if root.music-diag-open: Rectangle {
+            border-radius: 6px; background: Theme.sunken; border-width: 1px; border-color: Theme.line;
+            HorizontalLayout {
+                padding: 10px;
+                Text {
+                    text: root.music-transition-diag != "" ? root.music-transition-diag : I18n.t("No track transition recorded yet.", "Переходы треков ещё не зафиксированы.");
+                    color: Theme.secondary; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1;
+                }
+            }
         }
     }
 
@@ -4192,6 +4311,15 @@ export component PluginsSettings inherits VerticalLayout {
     callback translate-language-chosen(int);
     in property <bool> chat-export-plugin;
     callback chat-export-plugin-toggled(bool);
+    in-out property <bool> export-include-logger: false;
+    callback export-include-logger-toggled(bool);
+    in-out property <bool> anim-avatars: true;
+    in-out property <bool> anim-gifs: true;
+    in-out property <bool> anim-emoji: true;
+    in-out property <bool> anim-profile-effects: true;
+    callback animation-categories-changed;
+    in property <bool> translator-consented: false;
+    callback reset-translator-consent;
     in property <bool> gpu-running: true;
     callback open-advanced;
     callback preferences-changed;
@@ -4763,9 +4891,40 @@ export component PluginsSettings inherits VerticalLayout {
         SettingsSwitch {
             search-key: "plugins.high-fps";
             text: I18n.t("High-FPS / Ultra-Smooth Animations", "Высокий FPS / плавные анимации");
-            description: I18n.t("Run animated profile effects, GIFs, emoji and motion timers at 60–100 FPS (off by default to save CPU and GPU).", "Таймеры эффектов профиля, GIF и эмодзи на 60–100 FPS (по умолчанию выключено для экономии CPU/GPU).");
+            description: I18n.t("Smoother UI interpolation on 120–180 Hz displays without forcing GIFs or avatars to decode at monitor refresh rate.", "Более плавная интерполяция интерфейса на экранах 120–180 Гц без принудительного декодирования GIF и аватаров на частоте монитора.");
             checked <=> AnimConfig.high-fps;
             toggled => { root.preferences-changed(); }
+        }
+        SettingsHeading { text: I18n.t("INDEPENDENT ANIMATION CATEGORIES", "НЕЗАВИСИМЫЕ КАТЕГОРИИ АНИМАЦИЙ"); }
+        SettingsSwitch {
+            text: I18n.t("Interface & menu animations", "Анимации интерфейса и меню");
+            description: I18n.t("Smooth popovers, dialogs, hover transitions and call overlays.", "Плавные меню, диалоги, наведения и элементы звонка.");
+            checked <=> AnimConfig.anim-ui-menus;
+            toggled => { root.animation-categories-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Animated avatars", "Анимированные аватары");
+            description: I18n.t("Off stops animated avatar frame decoding and keeps static first frames.", "При выключении останавливает декодирование кадров аватаров и показывает статичный кадр.");
+            checked <=> root.anim-avatars;
+            toggled => { root.animation-categories-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Animated GIFs in messages", "Анимированные GIF в сообщениях");
+            description: I18n.t("Off stops GIF frame decoding in chat timelines while keeping previews.", "При выключении останавливает декодирование GIF в чате, оставляя первый кадр.");
+            checked <=> root.anim-gifs;
+            toggled => { root.animation-categories-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Animated emoji", "Анимированные эмодзи");
+            description: I18n.t("Off stops animated emoji timers and decoding.", "При выключении останавливает таймеры и декодирование анимированных эмодзи.");
+            checked <=> root.anim-emoji;
+            toggled => { root.animation-categories-changed(); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Profile effects & decorations", "Эффекты профиля и декорации");
+            description: I18n.t("Off disables animated profile banners, avatar decorations and nameplates.", "При выключении отключает анимацию рамок аватара, эффектов профиля и неймплейтов.");
+            checked <=> root.anim-profile-effects;
+            toggled => { root.animation-categories-changed(); }
         }
         if !root.gpu-running: Rectangle {
             border-radius: ThemeStyle.button-radius;
@@ -5171,9 +5330,17 @@ export component PluginsSettings inherits VerticalLayout {
             }
             Label {
                 text: I18n.t(
-                    "Target language for 1-click Translate in the message context menu and optional channel auto-translate.",
-                    "Целевой язык для перевода в один клик из контекстного меню сообщения и автоперевода каналов."
+                    "External provider: Google Translate. Text of messages you translate (or channels where you enable auto-translate) is sent to Google Translate over HTTPS.",
+                    "Внешний сервис: Google Translate. Текст сообщений, которые вы переводите (или каналов с включённым автопереводом), отправляется в Google Translate по HTTPS."
                 );
+            }
+            if root.translator-consented: HorizontalLayout {
+                alignment: start;
+                ActionButton {
+                    small: true; ghost: true;
+                    text: I18n.t("Reset auto-translate confirmation", "Сбросить подтверждение автоперевода");
+                    clicked => { root.reset-translator-consent(); }
+                }
             }
         }
     }
@@ -5182,10 +5349,25 @@ export component PluginsSettings inherits VerticalLayout {
     SettingsSwitch {
         search-key: "plugins.chat-export";
         text: "Chat Export";
-        description: I18n.t("Adds Export Chat (HTML / Markdown) to channel headers, threads, and channel/DM context menus with full dates and complete history.", "Добавляет экспорт чата (HTML / Markdown) в шапку каналов, веток и контекстное меню каналов/ЛС с полными датами и всей историей.");
+        description: I18n.t(
+            "Adds Export Chat (HTML / Markdown) to channel/DM context menus (fetches up to 10,000 newest Discord messages per export; streams directly to disk).",
+            "Добавляет экспорт чата (HTML / Markdown) в контекстное меню каналов и ЛС (загружает до 10 000 последних сообщений Discord за экспорт; потоковая запись на диск)."
+        );
         checked: root.chat-export-plugin;
         controlled: true;
         toggled(on) => { root.chat-export-plugin-toggled(on); }
+    }
+    if root.chat-export-plugin: VerticalLayout {
+        padding-left: 16px; padding-bottom: 4px; spacing: 6px;
+        SettingsSwitch {
+            text: I18n.t("Include Message Logger deleted messages & edit history", "Включать удалённые сообщения и историю правок из Message Logger");
+            description: I18n.t(
+                "Off by default for privacy. When enabled alongside Message Logger, locally retained deleted messages and edit versions are included in exported files.",
+                "Выключено по умолчанию ради приватности. При включении вместе с Message Logger локально сохранённые удалённые сообщения и правки попадут в экспорт."
+            );
+            checked <=> root.export-include-logger;
+            toggled(on) => { root.export-include-logger-toggled(on); }
+        }
     }
 }
 

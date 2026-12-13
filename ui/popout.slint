@@ -26,11 +26,14 @@ export component StreamPopoutWindow inherits Window {
     in property <bool> can-save-clip: false;
     in property <string> clip-notice;
     in property <bool> clip-notice-error: false;
+    in property <bool> clip-notice-can-open: false;
     in-out property <bool> pinned-top: false;
     callback toggle-pinned(bool);
     callback stop-watching;
     callback save-clip;
+    callback open-clip;
     callback closed;
+    callback frame-ready;
 
     changed can-save-clip => {
         if !root.can-save-clip {
@@ -187,10 +190,11 @@ export component StreamPopoutWindow inherits Window {
             border-color: root.clip-notice-error ? #ed4245aa : #ffffff2e;
             clip-toast-row := HorizontalLayout {
                 padding-left: 12px;
-                padding-right: 12px;
+                padding-right: root.clip-notice-can-open ? 6px : 12px;
                 spacing: 8px;
                 alignment: center;
                 Middle {
+                    horizontal-stretch: 0;
                     Image {
                         width: 14px;
                         height: 14px;
@@ -206,6 +210,30 @@ export component StreamPopoutWindow inherits Window {
                     font-weight: 600;
                     overflow: elide;
                     vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if root.clip-notice-can-open: Middle {
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        height: 24px;
+                        min-width: open-clip-label.preferred-width + 18px;
+                        border-radius: 12px;
+                        background: open-clip-ta.has-hover ? #ffffff36 : #ffffff20;
+                        open-clip-label := Text {
+                            text: I18n.t("Open", "Открыть");
+                            color: #ffffff;
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        open-clip-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: I18n.t("Open", "Открыть");
+                            clicked => { root.open-clip(); }
+                        }
+                    }
                 }
             }
         }

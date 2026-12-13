@@ -130,7 +130,7 @@ impl MusicPlayback {
         let split_match =
             split_artist_track(&track_title).is_some_and(|(parsed_artist, parsed_track)| {
                 matches_candidate(parsed_track)
-                    && ((self.soundcloud_source && is_soundcloud)
+                    && ((is_soundcloud && is_paused_state(rpc.state.as_deref()))
                         || rpc
                             .state
                             .as_deref()
@@ -138,9 +138,6 @@ impl MusicPlayback {
             });
         if !matches_candidate(&track_title) && !split_match {
             return false;
-        }
-        if self.soundcloud_source && is_soundcloud {
-            return true;
         }
         if split_match {
             return true;
@@ -297,9 +294,55 @@ pub(crate) fn same_effective_presence(previous: &Value, next: &Value) -> bool {
         })
 }
 
+/// Process-local timing for one accepted music RPC update. Never part of a wire payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RpcTiming {
+    pub received: std::time::Instant,
+    /// Actual wait for the primary external-assets resolver (including a shared lookup).
+    pub external: Option<(std::time::Instant, std::time::Instant)>,
+}
+
+/// RPC, priority selection and the account session pass the same Arc. Keep only
+/// weak keys: neither song metadata nor images survive the original update.
+#[derive(Default)]
+pub(crate) struct RpcObservations(std::sync::Mutex<Vec<(std::sync::Weak<Value>, RpcTiming)>>);
+
+impl RpcObservations {
+    #[cfg(any(target_os = "linux", windows, test))]
+    pub(crate) fn record(&self, input: &Arc<Value>, timing: RpcTiming) {
+        let mut recent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        recent.retain(|(weak, _)| weak.strong_count() != 0);
+        // A client may post many revisions before the selector runs. Missing
+        // telemetry is preferable to holding an unbounded list of old updates.
+        if recent.len() >= 2 * crate::rpc::proto::MAX_CLIENTS {
+            recent.remove(0);
+        }
+        recent.push((Arc::downgrade(input), timing));
+    }
+
+    pub(crate) fn selected(&self, input: &Arc<Value>, shown: &Value) -> Option<RpcTiming> {
+        // A local SMTC replacement can retain the application's name and id
+        // while displaying a different song. Never credit it with the old receipt.
+        if !["type", "application_id", "name", "details", "state"]
+            .iter()
+            .all(|&key| input[key] == shown[key])
+        {
+            return None;
+        }
+        let key = Arc::downgrade(input);
+        let recent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        recent
+            .iter()
+            .rev()
+            .find(|(weak, _)| weak.ptr_eq(&key))
+            .map(|(_, stamp)| *stamp)
+    }
+}
+
 /// The game the account shows it plays.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Playing {
+    pub rpc_timing: Option<RpcTiming>,
     pub name: String,
     /// When it started, in Unix milliseconds, when the game says.
     pub started_ms: Option<u64>,
@@ -319,6 +362,7 @@ impl Playing {
         }
         let name = activity["name"].as_str()?.trim();
         (!name.is_empty()).then(|| Self {
+            rpc_timing: None,
             name: name.to_owned(),
             started_ms: activity
                 .pointer("/timestamps/start")
@@ -1038,6 +1082,8 @@ mod tests {
 
         let mut foreign_same_title = smtc.clone();
         foreign_same_title.artist = "Another artist".into();
+        assert!(!foreign_same_title.matches(&parsed));
+        foreign_same_title.soundcloud_source = true;
         assert!(!foreign_same_title.matches(&parsed));
 
         // Trace observed pause sequence, including SMTC pause arriving AFTER the 250ms window:

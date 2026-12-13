@@ -459,6 +459,10 @@ impl Animations {
         self.visible_delay = self.cache.register_visible(&self.picker);
     }
 
+    pub(super) fn cache_bytes(&self) -> usize {
+        self.cache.bytes()
+    }
+
     /// Queued work and late results belong only to messages or to the
     /// picker's current rows, not every row it has ever passed.
     fn prune_waiting(&mut self) {

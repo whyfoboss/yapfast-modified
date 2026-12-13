@@ -21,6 +21,60 @@ use anyhow::{Result, anyhow, bail};
 
 use crate::{picture::I420, voice::Device};
 
+/// Passive invite discovery. Unlike listing capture formats this never opens a
+/// device or asks for consent. Coalesce hot-plug notifications on a worker and
+/// stop as soon as the invitation's receiver goes away.
+#[cfg(windows)]
+pub async fn watch_available(
+    available: tokio::sync::watch::Sender<bool>,
+) -> windows::core::Result<()> {
+    use windows::{Devices::Enumeration::*, Foundation::TypedEventHandler};
+    let class = DeviceClass::VideoCapture;
+    let access = DeviceAccessInformation::CreateFromDeviceClass(class)?;
+    let watcher = DeviceInformation::CreateWatcherDeviceClass(class)?;
+    let (notify, mut changes) = tokio::sync::watch::channel(());
+    macro_rules! notify {
+        () => {{
+            let notify = notify.clone();
+            TypedEventHandler::new(move |_, _| {
+                let _ = notify.send(());
+                Ok(())
+            })
+        }};
+    }
+    watcher.Added(&notify!())?;
+    watcher.Removed(&notify!())?;
+    watcher.Updated(&notify!())?;
+    let token = access.AccessChanged(&notify!())?;
+    watcher.Start()?;
+    loop {
+        let detected = async {
+            if matches!(
+                access.CurrentStatus()?,
+                DeviceAccessStatus::DeniedBySystem | DeviceAccessStatus::DeniedByUser
+            ) {
+                return Ok(false);
+            }
+            let devices = DeviceInformation::FindAllAsyncDeviceClass(class)?.await?;
+            Ok::<_, windows::core::Error>((0..devices.Size()?).any(|i| {
+                devices
+                    .GetAt(i)
+                    .and_then(|d| d.IsEnabled())
+                    .unwrap_or(false)
+            }))
+        }
+        .await
+        .unwrap_or(false);
+        available.send_if_modified(|current| std::mem::replace(current, detected) != detected);
+        tokio::select! {
+            _ = available.closed() => break,
+            _ = changes.changed() => (),
+        }
+    }
+    let _ = access.RemoveAccessChanged(token);
+    watcher.Stop()
+}
+
 /// The largest picture captured, and how often: 720p at 30 a second, as
 /// Discord's client films without Nitro and LiveKit's default camera does.
 /// Tiles in a call show less than this; the encoder sends this much.

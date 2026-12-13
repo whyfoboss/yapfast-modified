@@ -130,39 +130,87 @@ impl<'a> I420<'a> {
         }
     }
 
-    /// The planes `raw` points at, or none for an empty picture.
-    ///
-    /// # Safety
-    /// `raw`'s planes must hold its height in rows of luma and half as many
-    /// of each chroma plane, at its strides, for `'a`.
-    #[cfg(any(target_os = "linux", windows))]
-    pub(crate) unsafe fn from_raw(raw: &RawPicture) -> Option<Self> {
-        if raw.width <= 0
-            || raw.height <= 0
-            || raw.y_stride <= 0
-            || raw.u_stride <= 0
-            || raw.v_stride <= 0
-        {
-            return None;
+    /// Validates a foreign [`RawPicture`] header before creating Rust slices over
+    /// its planes: checks non-null plane pointers, positive bounded dimensions,
+    /// chroma dimensions, stride >= row width, and checked byte lengths within
+    /// `isize::MAX`.
+    pub(crate) fn validate_raw_planes(
+        raw: &RawPicture,
+    ) -> anyhow::Result<(u32, u32, usize, usize, usize)> {
+        const MAX_PLANE_DIM: u32 = 16_384;
+        if raw.width <= 0 || raw.height <= 0 {
+            anyhow::bail!(
+                "invalid I420 picture dimensions {}x{}",
+                raw.width,
+                raw.height
+            );
         }
         let (width, height) = (raw.width as u32, raw.height as u32);
-        let chroma = height.div_ceil(2) as usize;
-        // SAFETY: as the caller promised.
-        let plane = |data: *const c_uchar, stride: c_int, rows: usize| unsafe {
-            std::slice::from_raw_parts(data, stride as usize * rows)
-        };
-        Some(Self {
-            width,
-            height,
-            y: plane(raw.y, raw.y_stride, height as usize),
-            u: plane(raw.u, raw.u_stride, chroma),
-            v: plane(raw.v, raw.v_stride, chroma),
-            strides: [
-                raw.y_stride as u32,
-                raw.u_stride as u32,
-                raw.v_stride as u32,
-            ],
-        })
+        if width > MAX_PLANE_DIM || height > MAX_PLANE_DIM {
+            anyhow::bail!("I420 picture dimensions {width}x{height} exceed limit");
+        }
+        if raw.y.is_null() || raw.u.is_null() || raw.v.is_null() {
+            anyhow::bail!("I420 picture contains null plane pointer");
+        }
+        let chroma_w = width.div_ceil(2);
+        let chroma_h = height.div_ceil(2) as usize;
+        if raw.y_stride <= 0 || raw.u_stride <= 0 || raw.v_stride <= 0 {
+            anyhow::bail!(
+                "I420 picture has non-positive stride ({}, {}, {})",
+                raw.y_stride,
+                raw.u_stride,
+                raw.v_stride
+            );
+        }
+        let (ys, us, vs) = (
+            raw.y_stride as usize,
+            raw.u_stride as usize,
+            raw.v_stride as usize,
+        );
+        if ys < width as usize || us < chroma_w as usize || vs < chroma_w as usize {
+            anyhow::bail!(
+                "I420 plane stride smaller than row width ({width}x{height}, strides {ys}/{us}/{vs})"
+            );
+        }
+        let checked_len =
+            |stride: usize, rows: usize, cols: usize, name: &str| -> anyhow::Result<usize> {
+                let len = stride
+                    .checked_mul(rows - 1)
+                    .and_then(|n| n.checked_add(cols))
+                    .filter(|&n| n > 0 && n <= isize::MAX as usize)
+                    .ok_or_else(|| anyhow::anyhow!("I420 {name} plane byte length overflow"))?;
+                Ok(len)
+            };
+        let y_len = checked_len(ys, height as usize, width as usize, "Y")?;
+        let u_len = checked_len(us, chroma_h, chroma_w as usize, "U")?;
+        let v_len = checked_len(vs, chroma_h, chroma_w as usize, "V")?;
+        Ok((width, height, y_len, u_len, v_len))
+    }
+
+    /// The planes `raw` points at, or none for an empty or malformed picture.
+    ///
+    /// # Safety
+    /// `raw`'s planes must point to valid readable allocations covering at least
+    /// the last active sample on the last row (not trailing padding), in a single
+    /// allocation per plane and immutable throughout `'a`.
+    pub(crate) unsafe fn from_raw(raw: &RawPicture) -> Option<Self> {
+        let (width, height, y_len, u_len, v_len) = Self::validate_raw_planes(raw).ok()?;
+        // SAFETY: validated non-null, stride >= row width, checked lengths <= isize::MAX,
+        // and caller upholds allocation extent and lifetime `'a`.
+        unsafe {
+            Some(Self {
+                width,
+                height,
+                y: std::slice::from_raw_parts(raw.y, y_len),
+                u: std::slice::from_raw_parts(raw.u, u_len),
+                v: std::slice::from_raw_parts(raw.v, v_len),
+                strides: [
+                    raw.y_stride as u32,
+                    raw.u_stride as u32,
+                    raw.v_stride as u32,
+                ],
+            })
+        }
     }
 
     pub(crate) fn raw(&self) -> RawPicture {
@@ -237,11 +285,15 @@ fn validate_plane_slices(
         if stride < widths[index] {
             return Err("I420 plane stride is smaller than plane width");
         }
+        if rows[index] == 0 || widths[index] == 0 || stride > c_int::MAX as usize {
+            return Err("invalid I420 dimensions");
+        }
         let needed = stride
-            .checked_mul(rows[index])
+            .checked_mul(rows[index] - 1)
+            .and_then(|n| n.checked_add(widths[index]))
             .ok_or("I420 plane dimensions overflowed usize")?;
         if plane.len() < needed {
-            return Err("I420 plane slice is shorter than stride * rows");
+            return Err("I420 plane slice is shorter than its final row");
         }
     }
     Ok(())
@@ -422,6 +474,29 @@ impl Feed {
         }
     }
 
+    /// Like hiding, but keep at most the last displayed frame for a short
+    /// surface transition. The presenter must release it after its grace period.
+    pub fn suspend(&self) -> bool {
+        if self.0.shown_at.swap(0, Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let retained = {
+            let mut buffers = self.lock();
+            let shown = buffers.shown.take();
+            let made = usize::from(shown.is_some());
+            *buffers = Buffers {
+                shown,
+                made,
+                ..Default::default()
+            };
+            made != 0
+        };
+        if let Some(shown) = &self.0.shown {
+            shown.notify_one();
+        }
+        retained
+    }
+
     /// The UI shows the feed large, as the tile in focus, or not.
     pub fn show_large(&self, large: bool) {
         if self.0.large.swap(large, Ordering::Relaxed) != large
@@ -485,6 +560,24 @@ impl Feed {
 
     /// Makes the next frame, `width` by `height` RGBA pixels, with `fill`.
     pub fn write(&self, width: u32, height: u32, fill: impl FnOnce(&mut [u8])) {
+        self.write_current(width, height, None, false, fill)
+    }
+
+    fn write_current(
+        &self,
+        width: u32,
+        height: u32,
+        live: Option<&std::sync::atomic::AtomicBool>,
+        require_visible: bool,
+        fill: impl FnOnce(&mut [u8]),
+    ) {
+        let retired = || {
+            (require_visible && self.shown_at().is_none())
+                || live.is_some_and(|v| !v.load(std::sync::atomic::Ordering::Acquire))
+        };
+        if retired() {
+            return;
+        }
         let reuse = {
             let mut buffers = self.lock();
             // A frame the UI hasn't taken was never on screen, so it's free.
@@ -513,6 +606,10 @@ impl Feed {
             .clone();
         let should_wake = {
             let mut buffers = self.lock();
+            if retired() {
+                buffers.made = buffers.made.saturating_sub(1);
+                return;
+            }
             // Released while this one was written: it counts again.
             buffers.made = buffers.made.max(1);
             if let Some(older) = buffers.fresh.replace(buffer) {
@@ -533,21 +630,32 @@ impl Feed {
     /// Writes each picture it's given into this feed, at the size it shows.
     /// Off screen, pictures go nowhere.
     pub fn sink(&self) -> impl FnMut(&I420<'_>) + Send + 'static {
-        self.sink_with(false)
+        self.sink_with(false, None)
+    }
+
+    pub(crate) fn camera_sink(
+        &self,
+        live: Arc<std::sync::atomic::AtomicBool>,
+    ) -> impl FnMut(&I420<'_>) + Send + 'static {
+        self.sink_with(false, Some(live))
     }
 
     /// As [`Self::sink`], mirrored, as people see themselves: a camera
     /// filming its own person shows them as a mirror would.
     pub fn mirrored_sink(&self) -> impl FnMut(&I420<'_>) + Send + 'static {
-        self.sink_with(true)
+        self.sink_with(true, None)
     }
 
-    fn sink_with(&self, mirror: bool) -> impl FnMut(&I420<'_>) + Send + 'static {
+    fn sink_with(
+        &self,
+        mirror: bool,
+        live: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> impl FnMut(&I420<'_>) + Send + 'static {
         let feed = self.clone();
         let mut scratch = vec![];
         move |picture| {
             if let Some((width, height)) = feed.size_for(picture.width, picture.height) {
-                feed.write(width, height, |rgba| {
+                feed.write_current(width, height, live.as_deref(), true, |rgba| {
                     picture.to_rgba(&mut scratch, rgba, width, height);
                     if mirror {
                         for row in rgba.chunks_exact_mut(width as usize * 4) {
@@ -820,5 +928,126 @@ mod tests {
         feed.clear_wake();
         feed.write(2, 2, |rgba| rgba.fill(64));
         assert_eq!(wakes.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn raw_plane_validation_rejects_null_negative_short_and_overflow_planes() {
+        let y = [16u8; 64];
+        let uv = [128u8; 16];
+        let valid = RawPicture {
+            width: 8,
+            height: 8,
+            y: y.as_ptr(),
+            u: uv.as_ptr(),
+            v: uv.as_ptr(),
+            y_stride: 8,
+            u_stride: 4,
+            v_stride: 4,
+        };
+        assert_eq!(
+            I420::validate_raw_planes(&valid).unwrap(),
+            (8, 8, 64, 16, 16)
+        );
+        // Odd dimensions compute ceil(w/2) x ceil(h/2) chroma.
+        let valid_odd = RawPicture {
+            width: 7,
+            height: 7,
+            y_stride: 8,
+            u_stride: 4,
+            v_stride: 4,
+            ..valid
+        };
+        assert_eq!(
+            I420::validate_raw_planes(&valid_odd).unwrap(),
+            (7, 7, 55, 16, 16)
+        );
+        assert!(validate_plane_slices([&y[..54], &uv, &uv], [8, 4, 4], 7, 7).is_err());
+        assert!(validate_plane_slices([&y[..55], &uv, &uv], [8, 4, 4], 7, 7).is_ok());
+        // Reject null pointers.
+        assert!(
+            I420::validate_raw_planes(&RawPicture {
+                y: std::ptr::null(),
+                ..valid
+            })
+            .is_err()
+        );
+        assert!(
+            I420::validate_raw_planes(&RawPicture {
+                u: std::ptr::null(),
+                ..valid
+            })
+            .is_err()
+        );
+        assert!(
+            I420::validate_raw_planes(&RawPicture {
+                v: std::ptr::null(),
+                ..valid
+            })
+            .is_err()
+        );
+        // Reject zero/negative/oversized dimensions.
+        assert!(I420::validate_raw_planes(&RawPicture { width: 0, ..valid }).is_err());
+        assert!(
+            I420::validate_raw_planes(&RawPicture {
+                height: -4,
+                ..valid
+            })
+            .is_err()
+        );
+        assert!(
+            I420::validate_raw_planes(&RawPicture {
+                width: 20_000,
+                ..valid
+            })
+            .is_err()
+        );
+        // Reject negative or too-narrow strides (including odd chroma ceil).
+        assert!(
+            I420::validate_raw_planes(&RawPicture {
+                y_stride: -8,
+                ..valid
+            })
+            .is_err()
+        );
+        assert!(
+            I420::validate_raw_planes(&RawPicture {
+                y_stride: 7,
+                ..valid
+            })
+            .is_err()
+        );
+        assert!(
+            I420::validate_raw_planes(&RawPicture {
+                u_stride: 3,
+                ..valid_odd
+            })
+            .is_err()
+        );
+        assert!(
+            I420::validate_raw_planes(&RawPicture {
+                v_stride: 3,
+                ..valid
+            })
+            .is_err()
+        );
+        // SAFETY: invalid descriptors return `None` before forming slices.
+        assert!(
+            unsafe {
+                I420::from_raw(&RawPicture {
+                    y: std::ptr::null(),
+                    ..valid
+                })
+            }
+            .is_none()
+        );
+        assert!(
+            unsafe {
+                I420::from_raw(&RawPicture {
+                    y_stride: 4,
+                    ..valid
+                })
+            }
+            .is_none()
+        );
     }
 }

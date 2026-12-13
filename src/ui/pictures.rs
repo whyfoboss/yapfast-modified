@@ -143,20 +143,98 @@ pub(super) fn animated_url(url: &str) -> String {
 
 /// Whether decorations and nameplates may play; see [`animated_url`].
 pub(super) fn set_moving_collectibles(moving: bool) {
-    MOVING_COLLECTIBLES.set(moving);
+    if MOVING_COLLECTIBLES.replace(moving) != moving {
+        refresh_gate(Kind::Collectible);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Avatar,
+    Gif,
+    Collectible,
+}
+impl Kind {
+    fn allowed(self) -> bool {
+        match self {
+            Self::Avatar => MOVING_AVATARS.get(),
+            Self::Gif => MOVING_GIFS.get(),
+            Self::Collectible => MOVING_COLLECTIBLES.get(),
+        }
+    }
+}
+
+// Invalidate models already held by Slint too: a zero-length animation stops
+// the element's clock and makes it display its still without a row rebuild.
+fn refresh_gate(kind: Kind) {
+    let affected = FRAMES.with_borrow(|cache| {
+        cache
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .filter(|f| f.kind == kind)
+            .collect::<Vec<_>>()
+    });
+    for frames in affected {
+        if !kind.allowed() {
+            *frames.decoding.borrow_mut() = Decoding::default();
+        }
+        frames.notify.reset();
+    }
+    if active_decoder_count() == 0 {
+        FRAME_SWEEP.with(slint::Timer::stop);
+    }
+}
+
+pub(super) fn set_animation_gates(avatars: bool, gifs: bool) {
+    if MOVING_AVATARS.replace(avatars) != avatars {
+        refresh_gate(Kind::Avatar);
+    }
+    if MOVING_GIFS.replace(gifs) != gifs {
+        refresh_gate(Kind::Gif);
+    }
+}
+
+pub(super) fn active_decoder_count() -> usize {
+    FRAMES.with_borrow(|cache| {
+        cache
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .filter(|frames| {
+                frames
+                    .decoding
+                    .try_borrow()
+                    .is_ok_and(|d| !d.cursors.is_empty())
+            })
+            .count()
+    })
 }
 
 thread_local! {
     static MOVING_COLLECTIBLES: Cell<bool> = const { Cell::new(true) };
+    static MOVING_AVATARS: Cell<bool> = const { Cell::new(true) };
+    static MOVING_GIFS: Cell<bool> = const { Cell::new(true) };
+}
+
+#[cfg(test)]
+pub(super) fn animation_gates() -> (bool, bool) {
+    (MOVING_AVATARS.get(), MOVING_GIFS.get())
 }
 
 /// The frames and delays of the animation at `url`, once it has arrived and
 /// the frames decode as they show; empty for a still picture or one on its
-/// way.
+/// way (or when animated avatars are disabled).
 pub(super) fn avatar_animation(url: &str) -> (ModelRc<slint::Image>, ModelRc<i32>) {
+    let kind = if url.contains("/collectibles-shop/")
+        || url.contains("/avatar-decoration-presets/")
+        || url.contains("/profile-effects/")
+    {
+        Kind::Collectible
+    } else {
+        Kind::Avatar
+    };
     let source =
         AVATAR_SOURCES.with_borrow(|sources| sources.get(url).and_then(std::sync::Weak::upgrade));
-    source.map_or_else(Default::default, |source| animation(&source))
+    source.map_or_else(Default::default, |source| animation_inner(&source, kind))
 }
 
 /// How many times the animation at `url` plays before holding its last
@@ -382,8 +460,12 @@ pub(super) fn purge_previews() {
 }
 
 /// An animation's frames for Slint and how long each shows, in milliseconds;
-/// both empty for a still picture. The frames decode as they show.
+/// both empty for a still picture or when animated GIFs/media are disabled.
 pub(super) fn animation(picture: &Arc<Picture>) -> (ModelRc<slint::Image>, ModelRc<i32>) {
+    animation_inner(picture, Kind::Gif)
+}
+
+fn animation_inner(picture: &Arc<Picture>, kind: Kind) -> (ModelRc<slint::Image>, ModelRc<i32>) {
     let Some(animation) = &picture.animation else {
         return (ModelRc::default(), ModelRc::default());
     };
@@ -399,9 +481,11 @@ pub(super) fn animation(picture: &Arc<Picture>) -> (ModelRc<slint::Image>, Model
         let shared = cache
             .iter()
             .filter_map(std::rc::Weak::upgrade)
-            .find(|frames| Arc::ptr_eq(&frames.picture, picture));
+            .find(|frames| frames.kind == kind && Arc::ptr_eq(&frames.picture, picture));
         let frames = shared.unwrap_or_else(|| {
             let frames = Rc::new(Frames {
+                kind,
+                notify: Default::default(),
                 picture: picture.clone(),
                 decoding: RefCell::default(),
             });
@@ -438,6 +522,8 @@ const CATCH_UP: usize = 4;
 /// for them. Each place it shows at its own frame has its own decoder, so
 /// two of them don't send each other back to the start.
 struct Frames {
+    kind: Kind,
+    notify: slint::ModelNotify,
     picture: Arc<Picture>,
     decoding: RefCell<Decoding>,
 }
@@ -544,6 +630,9 @@ impl Model for Frames {
     type Data = slint::Image;
 
     fn row_count(&self) -> usize {
+        if !self.kind.allowed() {
+            return 0;
+        }
         self.picture
             .animation
             .as_ref()
@@ -553,6 +642,9 @@ impl Model for Frames {
     fn row_data(&self, row: usize) -> Option<slint::Image> {
         if row >= self.row_count() {
             return None;
+        }
+        if super::SURFACE_PAUSED.get() {
+            return Some(picture(&self.picture));
         }
         let now = Duration::from(i_slint_core::animations::current_tick());
         let image = {
@@ -573,7 +665,7 @@ impl Model for Frames {
     }
 
     fn model_tracker(&self) -> &dyn slint::ModelTracker {
-        &()
+        &self.notify
     }
 }
 
@@ -1170,6 +1262,33 @@ mod tests {
         let (frames, delays) = avatar_animation(animated);
         assert_eq!((frames.row_count(), delays.row_count()), (10, 10));
         AVATAR_SOURCES.with_borrow_mut(HashMap::clear);
+    }
+
+    #[test]
+    fn category_changes_stop_existing_models_without_stopping_other_consumers() {
+        i_slint_backend_testing::init_no_event_loop();
+        sweep_now(true);
+        set_animation_gates(true, true);
+        let file = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testing/fixtures/gif-h264.mp4"),
+        )
+        .unwrap();
+        let source = Arc::new(yapfast_core::chat::decode_picture(&file, 32, 32).unwrap());
+        let gif = animation(&source).0;
+        let avatar = animation_inner(&source, Kind::Avatar).0;
+        assert!(gif.row_data(1).is_some() && avatar.row_data(1).is_some());
+        assert_eq!(active_decoder_count(), 2);
+        set_animation_gates(false, true);
+        assert_eq!(avatar.row_count(), 0);
+        assert!(avatar.row_data(2).is_none());
+        assert!(gif.row_data(2).is_some());
+        assert_eq!(active_decoder_count(), 1);
+        set_animation_gates(false, false);
+        assert_eq!(active_decoder_count(), 0);
+        assert!(!FRAME_SWEEP.with(slint::Timer::running));
+        set_animation_gates(true, true);
+        assert!(avatar.row_data(2).is_some());
+        sweep_now(true);
     }
 
     #[test]

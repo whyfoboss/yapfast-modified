@@ -218,6 +218,48 @@ pub fn contrast_ratio(fg: Color, bg: Color) -> f64 {
     (bright + 0.05) / (dark + 0.05)
 }
 
+/// Evaluates key foreground/background contrast pairs of a palette for the Theme Editor
+/// contrast indicator (non-blocking warnings, localized RU/EN).
+pub fn contrast_summary(palette: &theme::Theme, ru: bool) -> (String, bool) {
+    let checks: [(&str, &str, Color, Color, f64); 6] = [
+        ("Text", "Текст", palette.text, palette.chat, 4.5),
+        ("Muted", "Приглуш.", palette.muted, palette.chat, 3.0),
+        ("Active", "Выбор", palette.text, palette.active, 3.0),
+        ("Accent", "Акцент", palette.on_accent, palette.accent, 4.5),
+        ("Danger", "Опасн.", palette.on_danger, palette.danger, 4.5),
+        ("Raised", "Кнопки", palette.text, palette.raised, 4.5),
+    ];
+    let mut worst = f64::INFINITY;
+    let mut warnings = Vec::new();
+    for (en, ru_name, fg, bg, min_ratio) in checks {
+        let ratio = contrast_ratio(fg, bg);
+        if ratio < worst {
+            worst = ratio;
+        }
+        if ratio < min_ratio {
+            let label = if ru { ru_name } else { en };
+            warnings.push(format!("{label} {ratio:.1}:1"));
+        }
+    }
+    if warnings.is_empty() {
+        let text_ratio = contrast_ratio(palette.text, palette.chat);
+        let msg = if ru {
+            format!("Контраст в норме (текст {text_ratio:.1}:1, мин. {worst:.1}:1)")
+        } else {
+            format!("Contrast OK (text {text_ratio:.1}:1, min {worst:.1}:1)")
+        };
+        (msg, false)
+    } else {
+        let joined = warnings.join(" · ");
+        let msg = if ru {
+            format!("Низкий контраст: {joined}")
+        } else {
+            format!("Low contrast: {joined}")
+        };
+        (msg, true)
+    }
+}
+
 /// Serializes a saved [`theme::Custom`] theme into a portable v1 JSON string.
 pub fn export_custom(custom: &theme::Custom) -> String {
     let colours = theme::Theme::NAMES

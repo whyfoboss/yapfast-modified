@@ -695,7 +695,13 @@ impl Session<'_> {
                 }
                 () = activity_changed(&mut self.late_soundcloud_artwork) => {
                     let late = self.late_soundcloud_artwork.borrow_and_update().clone();
+                    let matches_current_music = self.shared.music_playback.as_ref().is_none_or(|music| {
+                        late.as_deref()
+                            .and_then(crate::activity::activity)
+                            .is_some_and(|rpc| music.matches(&rpc))
+                    });
                     if let (Some(late), Some(prev)) = (late, self.last_soundcloud.as_ref())
+                        && matches_current_music
                         && late["application_id"] == prev["application_id"]
                         && late["details"] == prev["details"]
                         && late["state"] == prev["state"]
@@ -1381,7 +1387,7 @@ impl Session<'_> {
         let shown_activity = presence["activities"]
             .as_array()
             .and_then(|list| list.iter().find(|item| item["type"] != 4));
-        self.show_playing(shown_activity, used_custom);
+        self.show_playing(shown_activity, used_custom, activity.as_ref());
         let mut clean = presence.clone();
         let artwork_pending = crate::gateway::take_artwork_pending(&mut clean);
         let effective_changed =
@@ -1408,15 +1414,26 @@ impl Session<'_> {
 
     /// Runs or stops what finds the game as the settings say, and shows the
     /// game played.
-    fn show_playing(&mut self, activity: Option<&Value>, used_custom: bool) {
+    fn show_playing(
+        &mut self,
+        activity: Option<&Value>,
+        used_custom: bool,
+        input: Option<&Arc<Value>>,
+    ) {
         let shown = self.tracker.show_game;
         self.shared.show_game.send_if_modified(|old| {
             let changed = *old != shown;
             *old = shown;
             changed
         });
-        let playing =
+        let mut playing =
             activity.and_then(|item| crate::own_activity::Playing::of_own(item, used_custom));
+        if !used_custom
+            && let (Some(raw), Some(shown), Some(row)) = (input, activity, playing.as_mut())
+            && crate::activity::music_integration(&row.name)
+        {
+            row.rpc_timing = self.shared.api.rpc_observations.selected(raw, shown);
+        }
         if self.tracker.playing.as_deref() != playing.as_ref() {
             self.tracker.playing = playing.map(Arc::new);
             self.publisher.changed();

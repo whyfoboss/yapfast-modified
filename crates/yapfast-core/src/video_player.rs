@@ -512,7 +512,9 @@ fn show(
             && audio_clock != Some(now / 200)
         {
             audio_clock = Some(now / 200);
-            writer.write_timed(2, 2, now, |pixels| pixels.fill(0));
+            if let Err(error) = writer.write_timed(2, 2, now, |pixels| pixels.fill(0)) {
+                tracing::warn!(%error, "could not publish audio-only video timestamp frame");
+            }
         }
         let waiting = state.pictures.is_empty()
             && !state.ended
@@ -534,9 +536,13 @@ fn show(
             if !late && writer.fits(picture.width, picture.height) {
                 state.show_next = false;
                 state.shown = Some(picture.time);
-                writer.write_timed(picture.width, picture.height, picture.time, |pixels| {
-                    pixels.copy_from_slice(&picture.rgba);
-                });
+                if let Err(error) =
+                    writer.write_timed(picture.width, picture.height, picture.time, |pixels| {
+                        pixels.copy_from_slice(&picture.rgba);
+                    })
+                {
+                    tracing::warn!(%error, "could not publish decoded video player frame");
+                }
             }
             recycle_rgba(&mut state.free_rgba, picture.rgba);
         }

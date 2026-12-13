@@ -103,10 +103,12 @@ export component HeaderSearch inherits Rectangle {
     in-out property <bool> dropdown-open: false;
     in-out property <int> selected-suggestion: -1;
     in property <int> suggestion-count: 0;
+    in-out property <int> caret-byte: -1;
     in property <int> suggestion-caret: -1;
     in property <int> suggestion-edit;
     changed suggestion-edit => {
         if root.suggestion-caret >= 0 {
+            root.caret-byte = root.suggestion-caret;
             input.focus();
             input.set-selection-offsets(root.suggestion-caret, root.suggestion-caret);
         }
@@ -131,6 +133,7 @@ export component HeaderSearch inherits Rectangle {
         root.focus-changed(root.has-focus);
         if root.has-focus {
             root.dropdown-open = true;
+            root.caret-byte = input.cursor-position-byte-offset;
             root.edited(root.text);
         }
     }
@@ -173,6 +176,7 @@ export component HeaderSearch inherits Rectangle {
             }
             edited => {
                 root.dropdown-open = true;
+                root.caret-byte = self.cursor-position-byte-offset;
                 root.edited(self.text);
             }
             key-pressed(event) => {
@@ -185,7 +189,7 @@ export component HeaderSearch inherits Rectangle {
                         root.selected-suggestion = mod(root.selected-suggestion - 1 + root.suggestion-count, root.suggestion-count);
                         return accept;
                     }
-                    if event.text == Key.Tab {
+                    if event.text == Key.Tab || event.text == Key.Return {
                         if root.selected-suggestion >= 0 && root.selected-suggestion < root.suggestion-count {
                             root.choose-suggestion(root.selected-suggestion);
                             return accept;
@@ -210,6 +214,10 @@ export component HeaderSearch inherits Rectangle {
                 return reject;
             }
             cursor-position-changed(position) => {
+                if self.has-focus && root.caret-byte != self.cursor-position-byte-offset {
+                    root.caret-byte = self.cursor-position-byte-offset;
+                    if root.dropdown-open { root.edited(self.text); }
+                }
                 if position.x + self.scroll < 0px {
                     self.scroll = -position.x;
                 } else if position.x + self.scroll > parent.width - self.text-cursor-width {
@@ -920,7 +928,19 @@ export component SearchPanel inherits Rectangle {
     in-out property <length> jump-y;
     in-out property <length> jump-width;
     in-out property <length> jump-height;
+    // Seek before the target delegate exists. Refine only while this revision
+    // is pending; a wheel/drag always wins over late height notifications.
+    property <int> seek-index: -1;
+    property <int> seeks-left;
+    function seek-result() {
+        if root.seek-index < 0 || root.seek-index >= root.results.length || root.seeks-left <= 0 { return; }
+        let extent = max(0px, results-list.content-height - results-list.height);
+        if extent <= 0px { return; }
+        root.seeks-left -= 1;
+        results-list.content-y = -clamp((root.seek-index + 0.5) * results-list.content-height / max(1, root.results.length) - results-list.height / 2, 0px, extent);
+    }
     changed search-generation => {
+        root.seek-index = -1;
         root.position = "";
         root.top-index = 0;
         root.bottom-index = 0;
@@ -930,7 +950,10 @@ export component SearchPanel inherits Rectangle {
         root.position = "";
         root.top-index = 0;
         root.bottom-index = 0;
-        results-list.content-y = 0px;
+        root.seeks-left = 3;
+        root.seek-index = root.highlight-index;
+        if root.seek-index < 0 { results-list.content-y = 0px; }
+        else { root.seek-result(); }
     }
     changed top-index => { root.viewport-changed(root.top-index, root.bottom-index); }
     changed bottom-index => { root.viewport-changed(root.top-index, root.bottom-index); }
@@ -1038,7 +1061,9 @@ export component SearchPanel inherits Rectangle {
             vertical-stretch: 1; clip: true;
             results-list := ListView {
                 width: parent.width; height: parent.height;
+                changed content-height => { root.seek-result(); }
                 scrolled => {
+                    root.seek-index = -1;
                     root.viewport-changed(root.top-index, root.bottom-index);
                 }
                 for found[index] in root.results: result-row := Rectangle {
@@ -1053,10 +1078,19 @@ export component SearchPanel inherits Rectangle {
                             if root.bottom-index != index { root.bottom-index = index; }
                         }
                     }
-                    init => { self.report-view(); }
-                    changed height => { self.report-view(); }
+                    function scroll-if-highlighted() {
+                        if root.seek-index == index && self.height > 0px && results-list.height > 0px && results-list.content-height > 0px {
+                            root.seek-index = -1;
+                            let max-scroll = max(0px, results-list.content-height - results-list.height);
+                            results-list.content-y = -clamp(self.y - 12px, 0px, max-scroll);
+                        }
+                    }
+                    init => { self.report-view(); self.scroll-if-highlighted(); }
+                    changed height => { self.report-view(); self.scroll-if-highlighted(); }
                     changed view-y => { self.report-view(); }
-                    changed row-index => { self.report-view(); }
+                    changed row-index => { self.report-view(); self.scroll-if-highlighted(); }
+                    property <bool> is-target-row: root.seek-index == index;
+                    changed is-target-row => { self.scroll-if-highlighted(); }
                     row-col := VerticalLayout {
                         padding-left: 12px; padding-right: 12px; padding-top: 4px; padding-bottom: 4px; spacing: 6px;
                         // The channel a run of results is in, as Discord heads them.

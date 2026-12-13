@@ -109,6 +109,21 @@ static unsigned char *ensure_h264_conv(struct yapfast_decoder *decoder, size_t n
   return decoder->conv;
 }
 
+// Validate cropped planes against their actual owning allocation, not
+// linesize * height (the last row need not have any trailing padding).
+static int covers(const AVFrame *frame, int plane, int rows, int cols) {
+  AVBufferRef *buf = av_frame_get_plane_buffer(frame, plane);
+  if (!buf || frame->linesize[plane] < cols) return 0;
+  uintptr_t offset = (uintptr_t)frame->data[plane] - (uintptr_t)buf->data;
+  if (offset > buf->size || (size_t)cols > buf->size - offset) return 0;
+  return (size_t)(rows - 1) <= (buf->size - offset - (size_t)cols) / (size_t)frame->linesize[plane];
+}
+
+AVFrame *yapfast_decoder_direct_frame(struct yapfast_decoder *decoder) {
+  AVFrame *f = decoder->frame;
+  return f && (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) ? f : NULL;
+}
+
 static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_picture *picture) {
   AVFrame *frame = decoder->frame;
   if (frame->decode_error_flags &
@@ -130,7 +145,7 @@ static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_pic
   int ch = (h + 1) / 2;
   if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
     if (!frame->data[0] || !frame->data[1] || !frame->data[2] ||
-        frame->linesize[0] < w || frame->linesize[1] < cw || frame->linesize[2] < cw) {
+        !covers(frame, 0, h, w) || !covers(frame, 1, ch, cw) || !covers(frame, 2, ch, cw)) {
       av_frame_unref(decoder->frame);
       return -2;
     }
@@ -146,7 +161,7 @@ static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_pic
   }
   if (frame->format == AV_PIX_FMT_NV12) {
     if (!frame->data[0] || !frame->data[1] ||
-        frame->linesize[0] < w || frame->linesize[1] < cw * 2) {
+        !covers(frame, 0, h, w) || !covers(frame, 1, ch, cw * 2)) {
       av_frame_unref(decoder->frame);
       return -2;
     }
@@ -176,7 +191,7 @@ static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_pic
   }
   if (frame->format == AV_PIX_FMT_YUV420P10LE) {
     if (!frame->data[0] || !frame->data[1] || !frame->data[2] ||
-        frame->linesize[0] < w * 2 || frame->linesize[1] < cw * 2 || frame->linesize[2] < cw * 2) {
+        !covers(frame, 0, h, w * 2) || !covers(frame, 1, ch, cw * 2) || !covers(frame, 2, ch, cw * 2)) {
       av_frame_unref(decoder->frame);
       return -2;
     }

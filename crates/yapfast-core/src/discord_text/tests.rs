@@ -888,6 +888,7 @@ fn latest_page_does_not_change_the_window_during_a_jump() {
             };
             finished(
                 Done::History {
+                    epoch: channels.open.as_ref().unwrap().page_epoch,
                     room: room.into(),
                     load,
                     generation,
@@ -936,6 +937,7 @@ fn pages_for_what_showed_before_are_dropped() {
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
     finished(
         Done::History {
+            epoch: channels.open.as_ref().unwrap().page_epoch,
             room: "discord:10:11".into(),
             load: Load::Earlier,
             generation: 0,
@@ -2168,8 +2170,10 @@ fn message_logger_edit_history_and_clear_log() {
 
     // Clearing logger wipes deleted messages
     let purged = logger.clear();
-    assert_eq!(purged, vec!["5"]);
-    open.apply_evicted(&purged);
+    assert_eq!(purged.len(), 1);
+    assert_eq!(purged[0].message_id, "5");
+    assert!(purged[0].was_deleted);
+    open.apply_invalidations(&purged);
     assert!(!open.shown.messages.contains_key(&5));
 }
 
@@ -2202,9 +2206,9 @@ fn own_message_edit_and_delete_with_logger() {
 
     // Hide this deleted message
     let hidden = logger.hide_deleted("2");
-    assert_eq!(hidden, Some("2".to_string()));
+    assert_eq!(hidden.as_ref().map(|i| i.message_id.as_str()), Some("2"));
     assert!(!logger.is_deleted("2"));
-    open.apply_evicted(&["2".to_string()]);
+    open.apply_invalidations(&hidden.into_iter().collect::<Vec<_>>());
     assert!(!open.shown.messages.contains_key(&2));
 }
 
@@ -2227,15 +2231,83 @@ fn hide_all_deleted_messages() {
 
     let all_hidden = logger.hide_all_deleted();
     assert_eq!(all_hidden.len(), 2);
-    assert!(all_hidden.contains(&"2".to_string()));
-    assert!(all_hidden.contains(&"4".to_string()));
+    assert!(all_hidden.iter().any(|i| i.message_id == "2"));
+    assert!(all_hidden.iter().any(|i| i.message_id == "4"));
 
-    open.apply_evicted(&all_hidden);
+    open.apply_invalidations(&all_hidden);
     assert!(!open.shown.messages.contains_key(&2));
     assert!(!open.shown.messages.contains_key(&4));
     assert!(open.shown.messages.contains_key(&1));
     assert!(open.shown.messages.contains_key(&3));
     assert!(open.shown.messages.contains_key(&5));
+}
+
+#[test]
+fn logger_excludes_deleted_from_disk_syncs_edit_only_clear_and_cross_channel_eviction() {
+    let mut chan_a = OpenChannel::new("discord:10:11").unwrap();
+    chan_a.loaded(Load::Latest, shown(page(1..=5)));
+    let mut chan_b = OpenChannel::new("discord:10:12").unwrap();
+    let mut page_b = page(1..=3);
+    for m in &mut page_b {
+        m.channel_id = "12".into();
+    }
+    chan_b.loaded(Load::Latest, shown(page_b));
+
+    let mut logger = MessageLogger::new();
+    logger.set_enabled(true);
+
+    // 1. Deleted message retained by logger must NOT appear in `take_changes()`.
+    chan_a.deleted("2", Some(&mut logger));
+    assert!(chan_a.shown.messages[&2].deleted);
+    let (_, saved) = chan_a.take_changes().expect("dirty after delete");
+    assert!(
+        saved.iter().all(|m| m.id != "2" && !m.deleted),
+        "deleted message must never be persisted in ordinary channel disk cache"
+    );
+
+    // 2. Edit-only Clear Log clears `history_messages` badges without deleting messages.
+    let edited = Message {
+        id: "3".into(),
+        channel_id: "11".into(),
+        content: "edited body".into(),
+        edited: true,
+        ..message("3", None)
+    };
+    chan_a.edited(edited, Some(&mut logger));
+    assert!(chan_a.history_messages.contains(&3));
+    let _ = logger.hide_all_deleted(); // leave edit-only entry in logger
+    let cleared = logger.clear();
+    assert_eq!(cleared.len(), 1);
+    assert!(!cleared[0].was_deleted && cleared[0].had_history);
+    assert!(chan_a.apply_invalidations(&cleared));
+    assert!(!chan_a.history_messages.contains(&3));
+    assert!(chan_a.shown.messages.contains_key(&3));
+
+    // 3. Cross-channel eviction removes evicted entries from chan_a when chan_b fills the logger.
+    let mut chan_a2 = OpenChannel::new("discord:10:11").unwrap();
+    chan_a2.loaded(Load::Latest, shown(page(1..=5)));
+    chan_a2.deleted("1", Some(&mut logger));
+    assert!(chan_a2.shown.messages[&1].deleted);
+    let mut cross_evicted = Vec::new();
+    for i in 1..=(super::logger::MAX_GLOBAL_MESSAGES + 2) {
+        let ch = format!("other_{}", i % 10);
+        let id = format!("{}", 10_000 + i);
+        let (_, ev) = logger.record_delete(&ch, &id);
+        cross_evicted.extend(ev);
+    }
+    assert!(
+        cross_evicted
+            .iter()
+            .any(|inv| inv.channel_id == "11" && inv.message_id == "1" && inv.was_deleted)
+    );
+    assert!(chan_a2.apply_invalidations(&cross_evicted));
+    assert!(
+        !chan_a2.shown.messages.contains_key(&1),
+        "cross-channel eviction must remove evicted deleted message from chan_a"
+    );
+    // Bulk deletion & switching channels after eviction stays consistent.
+    chan_b.sync_logger_history(&logger);
+    assert!(chan_b.history_messages.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2365,4 +2437,32 @@ fn shown_timeout_respects_moderator_hierarchy_and_rendering_equality() {
     };
     assert!(base.alike(&Rendering::default()));
     assert!(!base.alike(&moderated));
+}
+
+#[test]
+fn stale_page_cannot_replace_a_logged_delete_or_clear() {
+    for load in [Load::Latest, Load::Earlier, Load::Later] {
+        for enabled in [true, false] {
+            let mut channel = OpenChannel::new("discord:10:11").unwrap();
+            channel.loaded(Load::Latest, shown(page(1..=5)));
+            let mut logger = MessageLogger::new();
+            logger.set_enabled(enabled);
+            let delete = Live::Deleted {
+                channel: "11".into(),
+                id: "2".into(),
+            };
+            channel.live_with_logger(&delete, Some(&mut logger));
+            channel.loaded(load, shown(page(1..=5)));
+            assert_eq!(
+                channel.message(2).map(|m| m.deleted),
+                enabled.then_some(true)
+            );
+            let (_, saved) = channel.take_changes().unwrap();
+            assert!(saved.iter().any(|m| m.id == "3"));
+            assert!(!saved.iter().any(|m| m.id == "2"));
+            channel.apply_invalidations(&logger.clear());
+            channel.loaded(load, shown(page(1..=5)));
+            assert!(channel.message(2).is_none());
+        }
+    }
 }

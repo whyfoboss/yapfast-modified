@@ -31,6 +31,10 @@ fn snowflake_sort_key(msg: &ExportMessage) -> (u64, u64) {
 impl Application {
     pub(super) fn set_chat_export_plugin(&mut self, enabled: bool) -> Vec<Effect> {
         self.state.chat_export_plugin = enabled;
+        if !enabled {
+            self.export_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         if !enabled && self.pending_export.take().is_some() {
             self.state.notice = None;
             return vec![Effect::Backend(Command::Discord(
@@ -38,6 +42,27 @@ impl Application {
             ))];
         }
         vec![]
+    }
+
+    pub fn export_permit(&self) -> impl Fn() -> bool + Send + 'static {
+        use std::sync::atomic::Ordering;
+        let epoch = self.export_epoch.clone();
+        let valid = epoch.load(Ordering::Acquire);
+        move || epoch.load(Ordering::Acquire) == valid
+    }
+
+    pub(super) fn cancel_private_export(&mut self) {
+        self.export_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if self.pending_export.take().is_some() {
+            self.state.notice = Some(
+                crate::clock::tr(
+                    "Export cancelled because your data or settings changed.",
+                    "Экспорт отменён: данные или настройки изменились.",
+                )
+                .into(),
+            );
+        }
     }
 
     pub(super) fn export_chat(&mut self, room_id: String) -> Vec<Effect> {
@@ -55,7 +80,7 @@ impl Application {
             return vec![];
         }
 
-        let loaded_messages: Vec<Arc<ChatMessage>> =
+        let mut loaded_messages: Vec<Arc<ChatMessage>> =
             if self.state.selected.as_deref() == Some(room_id.as_str()) {
                 self.state.messages.as_ref().clone()
             } else if let Some(aside) = self.state.aside.as_ref().filter(|a| a.room == room_id) {
@@ -86,6 +111,8 @@ impl Application {
 
         // Live Discord rooms fetch complete paginated history in the background
         // (even for unopened sidebar channels/DMs!) and merge with Message Logger.
+        let include_logger = self.state.message_logger && self.state.export_include_logger;
+        loaded_messages.retain(|m| m.flags & 64 == 0);
         let is_live_discord = !self.state.preview
             && self.state.discord_user.is_some()
             && discord::parse_room(&room_id).is_some();
@@ -99,7 +126,7 @@ impl Application {
                 room_name,
                 server_name,
                 exported_at,
-                message_logger_enabled: self.state.message_logger,
+                message_logger_enabled: include_logger,
                 local_messages: loaded_messages,
             });
             self.state.notice =
@@ -108,7 +135,7 @@ impl Application {
                 DiscordCommand::ExportHistory {
                     room: room_id,
                     request,
-                    include_logger: self.state.message_logger,
+                    include_logger,
                 },
             ))];
         }
@@ -124,13 +151,31 @@ impl Application {
             return vec![];
         }
 
+        let filtered_local: Vec<Arc<ChatMessage>> = if include_logger {
+            loaded_messages
+        } else {
+            loaded_messages
+                .into_iter()
+                .filter(|msg| !msg.deleted)
+                .collect()
+        };
+        if filtered_local.is_empty() {
+            self.state.notice = Some(
+                crate::clock::tr(
+                    "No messages found to export in this channel.",
+                    "В этом канале нет сообщений для экспорта.",
+                )
+                .into(),
+            );
+            return vec![];
+        }
         let data = build_export_data(
             room_id,
             room_name,
             server_name,
             exported_at,
-            self.state.message_logger,
-            &loaded_messages,
+            include_logger,
+            &filtered_local,
             None,
         );
         vec![Effect::ExportChat(data)]
@@ -166,20 +211,35 @@ impl Application {
             return vec![];
         };
 
-        // Merge any locally loaded messages (e.g., deleted entries kept in UI state)
-        // missing from the HTTP fetch, deduplicating by message item ID.
+        // Enforce explicit logger opt-in across all returned & fallback messages so
+        // deleted messages or edit history never leak when the checkbox is off.
+        if !pending.message_logger_enabled {
+            messages.retain(|msg| !msg.deleted);
+            for msg in &mut messages {
+                msg.edit_history.clear();
+            }
+        }
+        // Merge any locally loaded messages missing from the HTTP fetch, deduplicating by ID.
+        let fallback = error.is_some() || !messages.iter().any(|msg| !msg.deleted);
+        let mut unique = HashSet::new();
+        messages.retain(|msg| unique.insert(msg.item.clone()));
+        messages.sort_by_key(snowflake_sort_key);
         if !pending.local_messages.is_empty() {
             let mut seen: HashSet<String> = messages.iter().map(|m| m.item.clone()).collect();
             let mut added = false;
             for msg in &pending.local_messages {
-                if !msg.deleted && !messages.is_empty() && error.is_none() {
+                if !msg.deleted && !fallback {
                     continue;
                 }
                 if msg.deleted && !pending.message_logger_enabled {
                     continue;
                 }
                 if seen.insert(msg.item.clone()) {
-                    messages.push(export_message_from_chat(msg, None));
+                    let mut converted = export_message_from_chat(msg, None);
+                    if !pending.message_logger_enabled {
+                        converted.edit_history.clear();
+                    }
+                    messages.push(converted);
                     added = true;
                 }
             }
@@ -300,6 +360,8 @@ mod tests {
         app.state.chat_export_plugin = true;
         app.state.discord_user = Some("42".into());
         app.state.message_logger = true;
+        // Default OFF: even when Message Logger is enabled, export does NOT include
+        // deleted messages or edit history unless explicitly opted in.
         app.state
             .rooms
             .push(Arc::new(crate::application::preview::preview_room(
@@ -319,6 +381,79 @@ mod tests {
             ..Default::default()
         })]);
 
+        let default_effects = app.dispatch(Action::ExportChat("discord:1:2".into()));
+        assert_eq!(default_effects.len(), 1);
+        let req_off = match &default_effects[0] {
+            Effect::Backend(Command::Discord(DiscordCommand::ExportHistory {
+                include_logger,
+                request,
+                ..
+            })) => {
+                assert!(!*include_logger, "logger export must default to OFF");
+                *request
+            }
+            _ => panic!("expected DiscordCommand::ExportHistory"),
+        };
+        // Even if remote + local fallback contain deleted/edit_history, opt-out strips both.
+        let out_off = app.apply(Event::ExportHistoryReady {
+            room: "discord:1:2".into(),
+            request: req_off,
+            messages: vec![ExportMessage {
+                item: "d:10".into(),
+                author: "Alice".into(),
+                bot: false,
+                timestamp: 1_700_000_000,
+                time_display: crate::clock::full_datetime(1_700_000_000),
+                body: "Edited text".into(),
+                edited: true,
+                deleted: false,
+                forwarded: false,
+                reply: None,
+                attachments: vec![],
+                embeds: vec![],
+                poll: None,
+                card_texts: vec![],
+                edit_history: vec![HistoricalVersion {
+                    content: "Original text".into(),
+                    timestamp: 1_699_999_900,
+                    edited_at: None,
+                    is_observed_time: false,
+                    truncated: false,
+                    label: VersionLabel::Original,
+                }],
+            }],
+            truncated: false,
+            error: Some("partial timeout".into()),
+        });
+        match &out_off[0] {
+            Effect::ExportChat(data) => {
+                assert!(!data.message_logger_enabled);
+                assert_eq!(
+                    data.messages.len(),
+                    1,
+                    "deleted local fallback must not leak"
+                );
+                assert!(data.messages[0].edit_history.is_empty());
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("private.html");
+                crate::export::write_atomic_if(
+                    &path,
+                    data,
+                    crate::export::ExportFormat::Html,
+                    app.export_permit(),
+                )
+                .unwrap();
+                let text = std::fs::read_to_string(path).unwrap();
+                assert!(text.contains("Edited text"));
+                assert!(
+                    !text.contains("Original text") && !text.contains("Locally retained deleted")
+                );
+            }
+            _ => panic!("expected Effect::ExportChat"),
+        }
+
+        // Now opt-in explicitly -> includes both deleted messages and edit history!
+        app.dispatch(Action::SetExportIncludeLogger(true));
         let effects = app.dispatch(Action::ExportChat("discord:1:2".into()));
         assert_eq!(effects.len(), 1);
         let request = match &effects[0] {
@@ -381,8 +516,83 @@ mod tests {
                 assert_eq!(data.messages[0].edit_history[0].content, "Original text");
                 assert_eq!(data.messages[1].item, "d:15");
                 assert!(data.messages[1].deleted);
+                use crate::export::{ExportFormat, write_atomic_if};
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("history.html");
+                write_atomic_if(&path, data, ExportFormat::Html, app.export_permit()).unwrap();
+                let html = std::fs::read_to_string(&path).unwrap();
+                assert!(
+                    html.contains("Original text") && html.contains("Locally retained deleted")
+                );
+                for revoke in [
+                    Action::SetExportIncludeLogger(false),
+                    Action::ClearMessageLog,
+                    Action::SetMessageLogger(false),
+                ] {
+                    app.dispatch(Action::SetExportIncludeLogger(true));
+                    let permit = app.export_permit();
+                    assert!(permit());
+                    std::fs::write(&path, "untouched").unwrap();
+                    app.dispatch(revoke);
+                    assert!(write_atomic_if(&path, data, ExportFormat::Html, permit).is_err());
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), "untouched");
+                    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+                }
+                let mut short = [0u8; 16];
+                assert!(
+                    crate::export::write_to_writer(
+                        data,
+                        ExportFormat::Markdown,
+                        &mut short.as_mut_slice()
+                    )
+                    .is_err()
+                );
             }
             _ => panic!("expected Effect::ExportChat"),
         }
+    }
+
+    #[test]
+    fn empty_http_success_keeps_the_entire_local_fallback() {
+        let mut app = Application::default();
+        app.state.chat_export_plugin = true;
+        app.state.discord_user = Some("42".into());
+        let room = String::from("discord:1:2");
+        app.state.selected = Some(room.clone());
+        app.state.messages = Arc::new(
+            (1..=50)
+                .map(|i| {
+                    Arc::new(ChatMessage {
+                        item: format!("d:{i}"),
+                        body: format!("line{i}"),
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+        );
+        app.dispatch(Action::ExportChat(room.clone()));
+        let effects = app.apply(Event::ExportHistoryReady {
+            room,
+            request: app.export_request,
+            messages: vec![],
+            truncated: false,
+            error: None,
+        });
+        let [Effect::ExportChat(data)] = &effects[..] else {
+            panic!("missing export")
+        };
+        assert_eq!(data.messages.len(), 50);
+        assert_eq!(data.messages.last().unwrap().item, "d:50");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("all.md");
+        crate::export::write_atomic_if(
+            &path,
+            data,
+            crate::export::ExportFormat::Markdown,
+            app.export_permit(),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("line").count(), 50);
     }
 }

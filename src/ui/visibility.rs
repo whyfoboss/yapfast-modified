@@ -592,6 +592,7 @@ impl Adapter {
             Transition::EnterLowMemory => self.enter_low_memory(window),
             Transition::Restore => self.leave_low_memory(window),
         }
+        self.sync_monitor(window, hidden.is_some());
         #[cfg(windows)]
         self.sync_visibility_poll(window, focused);
     }
@@ -644,7 +645,10 @@ impl Adapter {
         if window.get_stream_surface_hidden() != hidden {
             window.set_stream_surface_hidden(hidden);
         }
-        if hidden && let Some(sharing) = self.app.state.voice.sharing.as_ref() {
+        if hidden
+            && self.popout.active_target() != Some("__local__")
+            && let Some(sharing) = self.app.state.voice.sharing.as_ref()
+        {
             sharing.frames.set_preview_visible(false);
         }
     }
@@ -713,6 +717,7 @@ impl Adapter {
         self.emoji_due.stop();
         self.picker_due.stop();
         self.idle_trim_due.stop();
+        self.sync_monitor(window, true);
         #[cfg(windows)]
         self.media_heap_due.stop();
 
@@ -730,6 +735,8 @@ impl Adapter {
         crate::twemoji::forget();
 
         self.clear_presented_frames(window);
+        self.release_invisible_video_demand();
+        self.stop_camera_test(Some(window), self.camera_test_wanted);
         window.window().purge_caches();
 
         #[cfg(windows)]
@@ -779,6 +786,7 @@ impl Adapter {
             self.visibility.purge_settle.stop();
             self.visibility.memory_release = None;
         }
+        self.sync_monitor(window, false);
         self.call_timer.resume(window);
         super::games::sync_media_player(self, window);
         super::pictures::refresh_avatar_sources(&self.app.state);
@@ -799,6 +807,17 @@ impl Adapter {
             }
             self.show_stage(window);
         }
+        self.video_placement_epoch
+            .set(self.video_placement_epoch.get().wrapping_add(1));
+        self.stream_refresh_needed.set(true);
+        if self.camera_test_wanted
+            && self.camera_test.is_none()
+            && self.camera_test_opening.is_none()
+            && window.get_settings_open()
+        {
+            super::callbacks::start_camera_test(self, window);
+        }
+        self.sync_high_res_timer();
         let weak_window = window.as_weak();
         slint::Timer::single_shot(Duration::ZERO, move || {
             if !super::SURFACE_PAUSED.get()

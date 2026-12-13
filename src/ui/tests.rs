@@ -167,7 +167,7 @@ fn search_pagination_bar_renders_compact_window_and_caps_model_at_25() {
     assert!(has_label("Next page"));
     assert!(has_label("Page 40"));
     assert!(has_label("Page 66"));
-    assert!(has_label("Go to page"));
+    assert!(has_label("Go to page or result"));
 }
 
 fn message_row_plain(message: &ChatMessage) -> MessageRow {
@@ -5512,89 +5512,11 @@ fn clicking_the_voice_panels_channel_line_opens_the_call() {
 
 #[test]
 fn stream_pip_click_from_voice_chat_returns_to_call_stage() {
-    i_slint_backend_testing::init_no_event_loop();
-    let directory = tempfile::tempdir().unwrap();
-    let window = classic_window();
-    let adapter = Adapter::new(
-        Arc::new(BackgroundRuntime::new().unwrap()),
-        directory.path().into(),
-        &window,
-    )
-    .unwrap();
-    bind_callbacks(&window, &adapter);
-    window.invoke_explore_preview();
-    let server = adapter.borrow().app.state.servers[0].id.clone();
-    window.invoke_navigate_server(server.into());
-    let lounge = {
-        let state = &adapter.borrow().app.state;
-        state
-            .rooms
-            .iter()
-            .find(|room| room.voice && state.in_scope(room))
-            .expect("preview server has a voice channel")
-            .id
-            .clone()
-    };
-    window.invoke_select_room(lounge.clone().into());
-    window.invoke_open_conversation(lounge.clone().into());
-    assert!(window.get_voice_active() && window.get_voice_here());
-    {
-        let mut borrowed = adapter.borrow_mut();
-        let room = borrowed
-            .app
-            .state
-            .rooms
-            .iter_mut()
-            .find(|room| room.id == lounge)
-            .unwrap();
-        let room_mut = Arc::make_mut(room);
-        room_mut.network = Network::Discord;
-        room_mut.capabilities = Network::Discord.capabilities();
-        borrowed
-            .app
-            .state
-            .voice
-            .participants
-            .push(yapfast_core::voice::Participant {
-                id: "streamer".into(),
-                user: "Streamer".into(),
-                local: false,
-                streaming: true,
-                video: None,
-                connected: true,
-                muted: false,
-                deafened: false,
-                speaking: false,
-                problem: None,
-                avatar: None,
-                color: None,
-                person: "streamer".into(),
-                server_muted: false,
-                server_deafened: false,
-            });
-        borrowed.app.state.voice.watching = vec![yapfast_core::voice::Watching {
-            user: "streamer".into(),
-            name: "Streamer".into(),
-            opening: false,
-            frames: None,
-            viewers: vec![],
-        }];
-        borrowed.refresh(&window);
-    }
-
-    // Switching to the voice channel's text chat hides the stage and shows the PiP.
-    window.invoke_show_voice_chat(true);
-    assert!(window.get_voice_chat());
-    assert!(!window.get_grid_shown());
-    assert!(window.get_pip_shown());
-
-    // StreamPip.open-call triggers focus_tile(pip_slot) then open_conversation(voice_channel).
-    window.invoke_focus_tile(window.get_pip_slot());
-    window.invoke_open_conversation(lounge.into());
-    assert!(!window.get_voice_chat());
-    assert!(window.get_grid_shown());
-    assert!(!window.get_pip_shown());
+    stream_return::check();
 }
+
+#[path = "stream_return_tests.rs"]
+mod stream_return;
 
 #[test]
 fn opening_at_the_new_divider_puts_it_at_the_top_and_the_bar_jumps_back() {
@@ -6906,7 +6828,7 @@ fn a_server_search_names_the_server_and_heads_results_with_their_channels() {
 /// Her settings for the server hide muted channels and suppress role
 /// mentions; #general mentions her.
 #[cfg(feature = "discord")]
-fn discord_server_window() -> (YapfastWindow, Rc<RefCell<Adapter>>, tempfile::TempDir) {
+pub(super) fn discord_server_window() -> (YapfastWindow, Rc<RefCell<Adapter>>, tempfile::TempDir) {
     discord_server_window_granting(0)
 }
 
@@ -6928,13 +6850,24 @@ fn discord_server_window_changed(
         &mut yapfast_core::yapfast_discord::marked::ServerMarks,
     ),
 ) -> (YapfastWindow, Rc<RefCell<Adapter>>, tempfile::TempDir) {
+    i_slint_backend_testing::init_no_event_loop();
+    discord_server_on_active_backend(extra, change)
+}
+
+#[cfg(feature = "discord")]
+fn discord_server_on_active_backend(
+    extra: u64,
+    change: impl FnOnce(
+        &mut yapfast_core::yapfast_discord::ready::Server,
+        &mut yapfast_core::yapfast_discord::marked::ServerMarks,
+    ),
+) -> (YapfastWindow, Rc<RefCell<Adapter>>, tempfile::TempDir) {
     use yapfast_core::yapfast_discord::{
         marked::{MarkedServer, ServerMarks},
         notifications::Notifications,
         ready::{self, permission},
         service::{Snapshot, Status},
     };
-    i_slint_backend_testing::init_no_event_loop();
     let directory = tempfile::tempdir().unwrap();
     let window = classic_window();
     let adapter = Adapter::new(
@@ -16635,12 +16568,14 @@ fn task7_stream_tick_delivers_independent_frames() {
         (writer, Arc::new(frames))
     };
 
-    writer1.write(2, 2, |buf| {
-        buf[..16].copy_from_slice(&[
-            255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
-        ])
-    });
-    writer2.write(3, 2, |buf| buf[..24].fill(42));
+    writer1
+        .write(2, 2, |buf| {
+            buf[..16].copy_from_slice(&[
+                255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+            ])
+        })
+        .unwrap();
+    writer2.write(3, 2, |buf| buf[..24].fill(42)).unwrap();
 
     {
         let mut ad = adapter.borrow_mut();
@@ -16702,8 +16637,10 @@ fn task7_stream_tick_delivers_independent_frames() {
         ad.show_voice(&window);
     }
 
-    // Fire stream tick while call stage is visible to grab and render frames into stream_frames
-    window.set_stage_full(true);
+    // Both streams have consumers in the server view (focus + visible strip).
+    window.set_voice_room(true);
+    window.set_voice_here(true);
+    assert!(window.get_grid_shown());
     window.invoke_stream_tick();
 
     let stream_frames = adapter.borrow().models.stream_frames.clone();
@@ -16725,12 +16662,21 @@ fn task7_stream_tick_delivers_independent_frames() {
     assert_eq!(window.get_watch_user(), "alice");
     assert_eq!(window.get_watch_frame().size().width, 2);
     window.invoke_focus_tile(1);
-    writer2.write(2, 2, |buf| buf[..16].fill(84));
+    writer2.write(2, 2, |buf| buf[..16].fill(84)).unwrap();
     window.invoke_stream_tick();
     assert_eq!(window.get_watch_frame().size().width, 2);
 
-    // Hiding the stage and PiP skips decoding and releases displayed frames.
+    // Fullscreen focus has no strip. Restore Alice without a new write.
+    window.set_stage_full(true);
+    assert!(window.get_stage_full_active());
+    window.invoke_stream_tick();
+    assert_eq!(stream_frames.row_data(0).unwrap().size().width, 0);
+    assert_eq!(stream_frames.row_data(1).unwrap().size().width, 2);
     window.set_stage_full(false);
+    window.invoke_stream_tick();
+    assert_eq!(stream_frames.row_data(0).unwrap().size().width, 2);
+    // Hiding the stage and PiP skips decoding and releases displayed frames.
+    window.set_voice_here(false);
     window.invoke_stream_tick();
     assert_eq!(window.get_watch_frame().size().width, 0);
 }
@@ -16750,22 +16696,29 @@ fn replaced_frames_after_low_memory_wake_delivers_latest_frame() {
     bind_callbacks(&window, &adapter);
     super::SURFACE_PAUSED.set(false);
 
+    window.invoke_explore_preview();
     let camera = yapfast_core::picture::Feed::new();
     camera.write(2, 2, |buf| buf.fill(127));
     let frames1 = Arc::new(yapfast_core::frames::Frames::create(4, 2).unwrap());
     let mut writer1 = yapfast_core::frames::Writer::open(&frames1.path().unwrap()).unwrap();
-    writer1.write(2, 2, |buf| buf[..16].fill(111));
+    writer1.write(2, 2, |buf| buf[..16].fill(111)).unwrap();
 
     let frames2 = Arc::new(yapfast_core::frames::Frames::create(4, 2).unwrap());
     let mut writer2 = yapfast_core::frames::Writer::open(&frames2.path().unwrap()).unwrap();
-    writer2.write(4, 2, |buf| buf[..32].fill(222));
+    writer2.write(4, 2, |buf| buf[..32].fill(222)).unwrap();
     // Simulate a frame whose FRESH flag was already cleared before wake.
     let _ = frames2.take_stream(|w, h, _, _| (w, h));
 
     {
         let mut ad = adapter.borrow_mut();
         ad.app.state.voice.phase = yapfast_core::voice::Phase::Connected;
-        ad.app.state.voice.room = Some("lounge".into());
+        let mut lounge = (*ad.app.state.rooms[0]).clone();
+        lounge.id = "test-lounge".into();
+        lounge.direct = false;
+        lounge.voice = true;
+        ad.app.state.selected = Some(lounge.id.clone());
+        ad.app.state.voice.room = Some(lounge.id.clone());
+        ad.app.state.rooms.push(Arc::new(lounge));
         ad.app.state.voice.participants = vec![yapfast_core::voice::Participant {
             id: "alice".into(),
             user: "Alice".into(),
@@ -16790,15 +16743,22 @@ fn replaced_frames_after_low_memory_wake_delivers_latest_frame() {
             frames: Some(frames1),
             viewers: vec![],
         }];
-        ad.show_stage(&window);
-        ad.show_voice(&window);
+        ad.refresh(&window);
     }
 
-    window.set_stage_full(true);
+    assert!(window.get_voice_room() && window.get_voice_here());
+    assert!(window.get_grid_shown());
     window.invoke_stream_tick();
     assert_eq!(window.get_watch_frame().size().width, 2);
 
     let camera_frames = adapter.borrow().models.participant_frames.clone();
+    assert_eq!(camera_frames.row_data(0).unwrap().size().width, 2);
+
+    window.set_stage_full(true);
+    window.invoke_stream_tick();
+    assert_eq!(camera_frames.row_data(0).unwrap().size().width, 0);
+    window.set_stage_full(false);
+    window.invoke_stream_tick();
     assert_eq!(camera_frames.row_data(0).unwrap().size().width, 2);
 
     // Occlusion must debounce before it evicts the displayed frames.
@@ -16825,10 +16785,34 @@ fn replaced_frames_after_low_memory_wake_delivers_latest_frame() {
     }
     assert!(!super::SURFACE_PAUSED.get());
     window.invoke_stream_tick();
+    assert!(
+        window.get_voice_here() && window.get_grid_shown() && !window.get_stream_surface_hidden()
+    );
     assert_eq!(window.get_watch_frame().size().width, 4);
     assert_eq!(camera_frames.row_data(0).unwrap().size().width, 2);
     let stream_frames = adapter.borrow().models.stream_frames.clone();
     assert_eq!(stream_frames.row_data(0).unwrap().size().width, 4);
+    window.set_stage_full(true);
+    window.invoke_stream_tick();
+    let feed = adapter.borrow().app.state.voice.participants[0]
+        .video
+        .clone()
+        .unwrap();
+    assert!(window.get_stage_full_active());
+    assert!(feed.shown_at().is_none() && adapter.borrow().camera_reclaim.running());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(2100));
+    assert!(
+        feed.shown_at().is_none(),
+        "still showing {:?}, full={}, tiles={:?}",
+        feed.shown_at(),
+        window.get_stage_full_active(),
+        adapter.borrow().tiles
+    );
+    assert!(
+        feed.show_latest(|_| ()).is_none(),
+        "still holds frame; running={}",
+        adapter.borrow().camera_reclaim.running()
+    );
     super::SURFACE_PAUSED.set(false);
 }
 
@@ -19549,22 +19533,33 @@ fn rich_presence_preview_waits_for_the_sent_card() {
         }));
     games::refresh_game_activity(&mut adapter, &window);
     let row = window.get_game_activity_preview();
-    // Strictly mirrors what Discord has confirmed (`Previous`), never fabricating local SMTC (`Next`) or bitmap artwork.
-    assert_eq!(row.name, "Previous");
+    // Newer local SMTC track ("Next") + local SMTC bitmap artwork show immediately while
+    // Discord publication is still pending, never showing stale "Previous" or fake "Active on Discord".
+    assert_eq!(row.name, "Next");
     assert_eq!(row.heading, "Listening to SoundCloud");
-    assert_eq!(row.artwork.size().width, 0);
+    assert_eq!(row.artwork.size().width, 1);
     assert_eq!(
         window.get_game_activity_preview_status(),
-        "Active on Discord"
+        "Updating on Discord…"
     );
 
+    // When OP 3 is written (unconfirmed yet) for matching paused "Next":
     let new = card(
         "Next",
         serde_json::json!({"large_image":"mp:external/hash/https/example.com/next.png"}),
         true,
     );
+    if let Some(track) = adapter.activity_manager.active_media.as_mut() {
+        track.is_playing = false;
+    }
     adapter.app.state.discord_presence_preview.sent = Some(new);
     adapter.app.state.discord_presence_preview.pending = false;
+    adapter.app.state.discord_presence_preview.server_confirmed = false;
+    adapter
+        .app
+        .state
+        .discord_presence_preview
+        .confirmed_matches_latest = false;
     games::refresh_game_activity(&mut adapter, &window);
     let row = window.get_game_activity_preview();
     assert_eq!(row.name, "Next");
@@ -19573,12 +19568,31 @@ fn rich_presence_preview_waits_for_the_sent_card() {
     assert_eq!(row.details, "Paused");
     assert!(row.paused);
     assert_eq!((row.start, row.end), (0, 0));
+    assert_eq!(window.get_game_activity_preview_status(), "Sent to Discord");
+
+    // Once matching SESSIONS_REPLACE confirms it, status becomes "Active on Discord".
+    adapter.app.state.discord_presence_preview.server_confirmed = true;
+    adapter
+        .app
+        .state
+        .discord_presence_preview
+        .confirmed_matches_latest = true;
+    games::refresh_game_activity(&mut adapter, &window);
     assert_eq!(
         window.get_game_activity_preview_status(),
         "Active on Discord"
     );
 
+    // Disconnected from Discord: local preview stays visible with honest unavailability status.
     adapter.app.state.discord_online = false;
+    games::refresh_game_activity(&mut adapter, &window);
+    assert!(window.get_has_game_activity_preview());
+    assert_eq!(
+        window.get_game_activity_preview_status(),
+        "Discord publication unavailable"
+    );
+    // Once local media stops too, preview clears completely.
+    adapter.activity_manager.set_media_track(None);
     games::refresh_game_activity(&mut adapter, &window);
     assert!(!window.get_has_game_activity_preview());
     assert_eq!(window.get_game_activity_preview_status(), "");
@@ -19624,10 +19638,12 @@ fn linked_presence_cards_mirror_outgoing_discord_state_across_all_surfaces() {
         user_id: Some("account-1".into()),
         show_game: true,
         presence_preview: PresencePreview {
+            timing: Default::default(),
             sent: None,
             sent_presence: None,
             pending: true,
             server_confirmed: true,
+            confirmed_matches_latest: false,
             rate_limited: false,
         },
         ..Default::default()
@@ -19686,35 +19702,55 @@ fn linked_presence_cards_mirror_outgoing_discord_state_across_all_surfaces() {
     ad.refresh_own_activity(&window);
     ad.show_profile(&window);
 
-    // Local MediaPlayer dock still updates immediately from SMTC (with local thumbnail),
-    // while ALL Discord activity surfaces stay empty until Discord confirms an activity!
+    // Local MediaPlayer dock AND own activity preview update immediately from SMTC
+    // (including local thumbnail) without waiting for Discord external-assets or SESSIONS_REPLACE,
+    // while honestly marking status as pending ("Updating on Discord…").
     let media = window.global::<yapfast_ui::MediaPlayer>();
     assert!(media.get_has_track());
     assert_eq!(media.get_title(), "New Track");
     assert_eq!(media.get_cover().size().width, 1);
-    assert!(!window.get_has_game_activity_preview());
-    assert_eq!(window.get_game_activity_preview_status(), "");
-    assert_eq!(window.get_account_profile().activities.row_count(), 0);
-    assert_eq!(window.get_profile().activities.row_count(), 0);
-    assert_eq!(window.get_profile_editor_activity().row_count(), 0);
+    assert!(window.get_has_game_activity_preview());
+    assert_eq!(window.get_game_activity_preview().name, "New Track");
+    assert_eq!(window.get_game_activity_preview().artwork.size().width, 1);
+    assert_eq!(
+        window.get_game_activity_preview_status(),
+        "Updating on Discord…"
+    );
+    assert_eq!(window.get_account_profile().activities.row_count(), 1);
+    assert_eq!(
+        window
+            .get_account_profile()
+            .activities
+            .row_data(0)
+            .unwrap()
+            .name,
+        "New Track"
+    );
+    assert_eq!(window.get_profile().activities.row_count(), 1);
+    assert_eq!(window.get_profile_editor_activity().row_count(), 1);
     assert_eq!(window.get_account_activity_icon(), 0);
 
-    // While pending/rate-limited with `Previous Track` confirmed on Discord (and NO external cover):
-    // ALL surfaces keep showing strictly `Previous Track` with empty `row.artwork` (NO SMTC fake cover, NO Syncing text).
+    // While pending/rate-limited with `Previous Track` still on Discord:
+    // Local preview and own activity surfaces show newer `New Track` with its own local SMTC art
+    // (never `Previous Track` or misleading "Active on Discord"), with honest rate-limit status.
     let previous = card("Previous Track", serde_json::json!({}), false);
     ad.app.state.discord_presence_preview.sent = Some(previous);
     ad.app.state.discord_presence_preview.pending = true;
     ad.app.state.discord_presence_preview.rate_limited = true;
+    ad.app
+        .state
+        .discord_presence_preview
+        .confirmed_matches_latest = false;
     ad.show_account(&window);
     ad.refresh_own_activity(&window);
     ad.show_profile(&window);
 
     let preview_row = window.get_game_activity_preview();
-    assert_eq!(preview_row.name, "Previous Track");
-    assert_eq!(preview_row.artwork.size().width, 0);
+    assert_eq!(preview_row.name, "New Track");
+    assert_eq!(preview_row.artwork.size().width, 1);
     assert_eq!(
         window.get_game_activity_preview_status(),
-        "Active on Discord"
+        "Waiting for Discord rate limit"
     );
     assert_eq!(window.get_account_status(), "SoundCloud");
     assert_eq!(window.get_account_activity_icon(), 2);
@@ -19723,9 +19759,9 @@ fn linked_presence_cards_mirror_outgoing_discord_state_across_all_surfaces() {
         window.get_profile().activities.row_data(0).unwrap(),
         window.get_profile_editor_activity().row_data(0).unwrap(),
     ] {
-        assert_eq!(row.name, "Previous Track");
+        assert_eq!(row.name, "New Track");
         assert_eq!(row.heading, "Listening to SoundCloud");
-        assert_eq!(row.artwork.size().width, 0);
+        assert_eq!(row.artwork.size().width, 1);
         assert!(!row.heading.contains("UPDATE PENDING"));
     }
 
@@ -19735,9 +19771,18 @@ fn linked_presence_cards_mirror_outgoing_discord_state_across_all_surfaces() {
         serde_json::json!({"large_image": "mp:external/sig/https/i1.sndcdn.com/new.jpg"}),
         true,
     );
+    if let Some(track) = ad.activity_manager.active_media.as_mut() {
+        track.is_playing = false;
+        track.position_ms = 48_000;
+    }
     ad.app.state.discord_presence_preview.sent = Some(confirmed.clone());
     ad.app.state.discord_presence_preview.pending = false;
     ad.app.state.discord_presence_preview.rate_limited = false;
+    ad.app.state.discord_presence_preview.server_confirmed = true;
+    ad.app
+        .state
+        .discord_presence_preview
+        .confirmed_matches_latest = true;
     ad.show_account(&window);
     ad.refresh_own_activity(&window);
     ad.show_profile(&window);
@@ -19770,8 +19815,8 @@ fn linked_presence_cards_mirror_outgoing_discord_state_across_all_surfaces() {
         assert_eq!((row.start, row.end), (0, 0));
     }
 
-    // Even when Discord confirms a coverless track matching local SMTC, `row.artwork` stays 0x0 (never SMTC thumbnail).
-    let coverless = card("New Track", serde_json::json!({}), false);
+    // When Discord confirms a coverless track matching local SMTC, local SMTC artwork fills in immediately!
+    let coverless = card("New Track", serde_json::json!({}), true);
     ad.app.state.discord_presence_preview.sent = Some(coverless);
     ad.refresh_own_activity(&window);
     assert_eq!(
@@ -19783,7 +19828,7 @@ fn linked_presence_cards_mirror_outgoing_discord_state_across_all_surfaces() {
             .artwork
             .size()
             .width,
-        0
+        1
     );
 
     // Sharing disabled, offline reconnect, account switch, and logout clear stale presence:
@@ -19800,10 +19845,12 @@ fn linked_presence_cards_mirror_outgoing_discord_state_across_all_surfaces() {
         user_id: Some("account-1".into()),
         show_game: true,
         presence_preview: PresencePreview {
+            timing: Default::default(),
             sent: Some(confirmed.clone()),
             sent_presence: None,
             pending: false,
             server_confirmed: true,
+            confirmed_matches_latest: true,
             rate_limited: false,
         },
         ..Default::default()
@@ -20011,6 +20058,7 @@ fn task9_discord_rpc_playing_syncs_to_detected_apps_and_priority_fallback() {
         ad.app.state.discord_user = Some("user_rpc".into());
         ad.app.state.discord_show_game = true;
         ad.app.state.discord_playing = Some(yapfast_core::chat::Playing {
+            rpc_timing: None,
             name: "SoundCloud".into(),
             started_ms: Some(50_000),
             activity: None,
@@ -20047,6 +20095,7 @@ fn task9_discord_rpc_playing_syncs_to_detected_apps_and_priority_fallback() {
     {
         let mut ad = adapter.borrow_mut();
         ad.app.state.discord_playing = Some(yapfast_core::chat::Playing {
+            rpc_timing: None,
             name: "Visual Studio Code".into(),
             started_ms: Some(60_000),
             activity: None,
@@ -20072,6 +20121,97 @@ fn task9_discord_rpc_playing_syncs_to_detected_apps_and_priority_fallback() {
     for i in 0..apps.row_count() {
         assert!(!apps.row_data(i).unwrap().running);
     }
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn music_rpc_receipt_reaches_open_diagnostics_and_expires_on_track_change() {
+    use yapfast_core::activity::MediaTrack;
+    use yapfast_discord::{
+        own_activity::{Playing, RpcTiming},
+        service::{Snapshot, Status},
+    };
+    let (window, ad, _dir) = discord_server_window();
+    let mut ad = ad.borrow_mut();
+    let start = std::time::Instant::now() - Duration::from_secs(1);
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut track = MediaTrack {
+        title: "Fixture".into(),
+        artist: "Artist".into(),
+        source: Some("SoundCloud".into()),
+        is_playing: true,
+        ..Default::default()
+    };
+    track.observation.requested = Some(start);
+    window.set_ui_theme_id("spotify-discord".into());
+    track.observation.metadata = Some(at(12));
+    track.observation.thumbnail_request = Some(at(20));
+    track.observation.thumbnail_ready = Some(at(37));
+    track.thumbnail = Some(Arc::new(yapfast_core::chat::Picture {
+        width: 1,
+        height: 1,
+        rgba: yapfast_core::chat::Pixels::new(1, 1, vec![160, 60, 90, 255]),
+        animation: None,
+    }));
+    let present = |ad: &mut Adapter, stamp: RpcTiming| {
+        let raw = yapfast_discord::activity::activities(
+            &serde_json::json!([{"type":2,"name":"SoundCloud","details":"Fixture","state":"Artist","application_id":"42"}]),
+        );
+        ad.app.apply(Event::Discord(Arc::new(Snapshot {
+            status: Status::Online,
+            user_id: Some("1".into()),
+            show_game: true,
+            playing: Some(Arc::new(Playing {
+                name: "SoundCloud".into(),
+                started_ms: None,
+                activity: Some(Arc::new(raw[0].clone())),
+                rpc_timing: Some(stamp),
+            })),
+            ..Default::default()
+        })));
+        games::refresh_game_activity(ad, &window);
+    };
+    games::apply_media_update(&mut ad, &window, Some(track.clone()));
+    let mut stamp = RpcTiming {
+        received: at(31),
+        external: None,
+    };
+    present(&mut ad, stamp);
+    assert_eq!(
+        ad.activity_manager.last_transition.rpc_metadata_ms,
+        Some(31)
+    );
+    assert!(window.get_music_transition_diag().is_empty());
+    let dock = window.global::<yapfast_ui::MediaPlayer>();
+    assert_eq!(dock.get_title(), "Fixture");
+    assert_eq!(dock.get_cover().size().width, 1);
+    assert!(ad.activity_manager.last_transition.ui_title_ms.is_some());
+    assert!(ad.activity_manager.last_transition.ui_artwork_ms.is_some());
+    window.set_settings_open(true);
+    window.set_settings_section(8);
+    window.set_music_diag_open(true);
+    stamp.external = Some((at(34), at(435)));
+    present(&mut ad, stamp);
+    let text = window.get_music_transition_diag();
+    eprintln!("RPC-DIAG {text}");
+    assert!(text.contains("RPC=31 ") && text.contains("34 ") && text.contains("435 "));
+    assert!(!text.contains("Artist") && !text.contains("Fixture"));
+    track.artist = "Other".into();
+    track.thumbnail = None;
+    track.observation = Default::default();
+    track.observation.requested = Some(at(470));
+    games::apply_media_update(&mut ad, &window, Some(track));
+    present(&mut ad, stamp);
+    assert!(window.get_music_transition_diag().contains("RPC=—"));
+    assert_eq!(dock.get_cover().size().width, 0);
+    assert_eq!(ad.activity_manager.last_transition.ui_artwork_ms, None);
+    assert_eq!(
+        ad.activity_manager.last_transition.external_finished_ms,
+        None
+    );
+    stamp.received = at(510);
+    present(&mut ad, stamp);
+    assert_eq!(ad.activity_manager.last_transition.rpc_metadata_ms, None);
 }
 
 #[cfg(feature = "discord")]
@@ -20108,6 +20248,7 @@ fn smtc_transitions_replace_stale_rpc_in_activity_cards() {
         }),
     });
     ad.app.state.discord_playing = Some(yapfast_core::chat::Playing {
+        rpc_timing: None,
         name: "SoundCloud".into(),
         started_ms: rpc[0].start,
         activity: Some(Arc::new(rpc[0].clone())),
@@ -20167,6 +20308,7 @@ fn smtc_transitions_replace_stale_rpc_in_activity_cards() {
         "state": "Channel", "timestamps": {"start": now - 3000, "end": now + 10_000}
     }]));
     ad.app.state.discord_playing = Some(yapfast_core::chat::Playing {
+        rpc_timing: None,
         name: watching[0].name.to_string(),
         started_ms: watching[0].start,
         activity: Some(Arc::new(watching[0].clone())),
@@ -20188,6 +20330,7 @@ fn smtc_transitions_replace_stale_rpc_in_activity_cards() {
     games::apply_media_update(&mut ad, &window, session.to_media_track());
     assert!(!window.get_has_game_activity_preview());
     ad.app.state.discord_playing = Some(yapfast_core::chat::Playing {
+        rpc_timing: None,
         name: "Fixture game".into(),
         started_ms: Some(now),
         activity: None,
@@ -20241,6 +20384,7 @@ fn wallpaper_rule_filters_cached_activity_and_late_rpc_after_reload() {
             ..Default::default()
         }));
         ad.app.state.discord_playing = Some(yapfast_core::chat::Playing {
+            rpc_timing: None,
             name: "Wallpaper Engine".into(),
             started_ms: Some(start),
             activity: Some(Arc::new(wallpaper.clone())),
@@ -20791,10 +20935,12 @@ fn soundcloud_plus_title_pause_at_008_keeps_preview_and_clears_on_stop() {
             user_id: Some("account-1".into()),
             show_game: true,
             presence_preview: PresencePreview {
+                timing: Default::default(),
                 sent,
                 sent_presence: None,
                 pending: false,
                 server_confirmed: true,
+                confirmed_matches_latest: true,
                 rate_limited: false,
             },
             ..Default::default()
@@ -21174,7 +21320,10 @@ fn virtualized_search_55_results_incremental_show_more_and_viewport_previews() {
     // Invalid page inputs produce validation hint and keep current page intact.
     for bad in ["0", "67", "abc"] {
         window.invoke_search_start_at(bad.into());
-        assert_eq!(window.get_search_jump_hint(), "Enter a page from 1 to 66");
+        assert_eq!(
+            window.get_search_jump_hint(),
+            "Enter a page from 1 to 66 (or #result)"
+        );
         assert_eq!(window.get_search_page(), 1);
     }
 
@@ -21464,6 +21613,7 @@ fn search_jump_field_blur_keeps_go_card_and_chat_working() {
                 room: "discord:10:11".into(),
                 message: ChatMessage {
                     item: format!("d:{i}"),
+                    author: format!("Search-{i}"),
                     body: format!("note {i}"),
                     ..Default::default()
                 },
@@ -21478,6 +21628,26 @@ fn search_jump_field_blur_keeps_go_card_and_chat_working() {
     }
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
 
+    for index in [25, 1, 22, 22] {
+        window.invoke_search_start_at(format!("#{index}").into());
+        for _ in 0..3 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(17));
+            settle(&window);
+        }
+        let row = window.get_search_results().row_data(index - 1).unwrap();
+        assert_eq!(row.item, format!("d:{index}"));
+        let card = find_accessible_item(
+            &window,
+            &format!("Search-{index}, {}, jump to the message", row.when),
+        )
+        .expect("target must have materialized");
+        let top = card.map_to_window(card.geometry().origin).y;
+        let bottom = top + card.geometry().height();
+        let field = find_accessible_item(&window, "Go to page or result").unwrap();
+        let field = field.map_to_window(field.geometry().origin).y;
+        eprintln!("SEARCH #{} top={top} bottom={bottom} field={field}", index);
+        assert!(card.is_visible() && top >= 0. && bottom <= field && bottom > top);
+    }
     // Focus the actual "Go to page" TextInput by clicking its center
     let inner = i_slint_core::window::WindowInner::from_pub(window.window());
     let component = inner.component();
@@ -21487,7 +21657,7 @@ fn search_jump_field_blur_keeps_go_card_and_chat_working() {
                 && item
                     .accessible_string_property(AccessibleStringProperty::Label)
                     .as_deref()
-                    == Some("Go to page")
+                    == Some("Go to page or result")
             {
                 ControlFlow::Break(item.clone())
             } else {
@@ -21551,7 +21721,15 @@ fn group_dm_participant_suggestions_strict_scope_dedup_and_user_id_bindings() {
     use yapfast_core::chat::{ChatMember, Friend, Role, SearchUserFilter};
     use yapfast_core::yapfast_discord::{message::Names, service::SharedNames};
 
-    let (window, adapter, _directory) = discord_server_window();
+    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("skia".into()),
+        },
+    )))
+    .unwrap();
+    let (window, adapter, _directory) = discord_server_on_active_backend(0, |_, _| {});
     {
         let mut ad = adapter.borrow_mut();
         let mut names = Names::default();
@@ -21587,6 +21765,7 @@ fn group_dm_participant_suggestions_strict_scope_dedup_and_user_id_bindings() {
             activities: Default::default(),
         }];
 
+        ad.app.state.account = Some("@fixture".into());
         let mut gdm = (*ad.app.state.rooms[0]).clone();
         gdm.id = "discord:dm:999".into();
         gdm.name = "Alex Sync".into();
@@ -21664,6 +21843,121 @@ fn group_dm_participant_suggestions_strict_scope_dedup_and_user_id_bindings() {
         SearchUserFilter::From
     );
 
+    let mixed = "🚀 от:al привет from:bob has:image";
+    window.set_search_text(mixed.into());
+    window.set_search_caret_byte("🚀 от:a".len() as i32);
+    window.invoke_search_input_edited(mixed.into());
+    let suggestions = adapter.borrow().models.search_filter_suggestions.clone();
+    let index = (0..suggestions.row_count())
+        .find(|i| suggestions.row_data(*i).unwrap().user_id == "902")
+        .unwrap();
+    window.invoke_choose_search_suggestion(index as i32);
+    assert_eq!(
+        window.get_search_text(),
+        "🚀 from:@alex.new привет from:bob has:image"
+    );
+    assert_eq!(
+        window.get_search_suggestion_caret() as usize,
+        "🚀 from:@alex.new".len()
+    );
+    assert_eq!(adapter.borrow().search_bindings[0].user_id, "902");
+
+    // Move the real header caret without editing. Do not prime the caret property or invoke the dropdown callback.
+    {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        window.show().unwrap();
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(1320., 800.));
+        let query = "🚀 от:al привет from:bob has:image";
+        window.set_search_text(query.into());
+        assert!(window.invoke_focus_search());
+        settle(&window);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+        settle(&window);
+        use i_slint_core::{item_tree::ItemRc, items::TextInput, window::WindowInner};
+        use std::ops::ControlFlow;
+        let input = ItemRc::new_root(WindowInner::from_pub(window.window()).component())
+            .visit_descendants(|item| {
+                if item.is_visible()
+                    && let Some(input) = item.clone().downcast::<TextInput>()
+                    && TextInput::FIELD_OFFSETS
+                        .text()
+                        .apply_pin(input.as_pin_ref())
+                        .get()
+                        == query
+                {
+                    return ControlFlow::Break(item.clone());
+                }
+                ControlFlow::Continue(())
+            })
+            .expect("visible header input containing the query");
+        let field = input.clone().downcast::<TextInput>().unwrap();
+        let offset = || {
+            i_slint_core::items::TextInput::FIELD_OFFSETS
+                .cursor_position_byte_offset()
+                .apply_pin(field.as_pin_ref())
+                .get()
+        };
+        let point = input.map_to_window(input.geometry().origin);
+        let pos =
+            slint::LogicalPosition::new(point.x + 3., point.y + input.geometry().height() / 2.);
+        let send = |e| window.window().dispatch_event(e);
+        let key = |k: Key| {
+            send(WindowEvent::KeyPressed { text: k.into() });
+            send(WindowEvent::KeyReleased { text: k.into() });
+            settle(&window);
+        };
+        key(Key::Home);
+        assert_eq!(offset(), 0);
+        key(Key::End);
+        assert_eq!(offset() as usize, query.len());
+        assert!(window.get_search_dropdown_open() && suggestions.row_count() > 0);
+        send(WindowEvent::PointerMoved { position: pos });
+        send(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        send(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        settle(&window);
+        assert!(window.get_header_search_focused() && window.get_search_dropdown_open());
+        assert!((offset() as usize) < query.len());
+        key(Key::Home);
+        assert_eq!(offset(), 0);
+        for _ in "🚀 от:a".chars() {
+            key(Key::RightArrow);
+        }
+        assert_eq!(window.get_search_text(), query);
+        assert_eq!(offset() as usize, "🚀 от:a".len());
+        assert_eq!(window.get_search_caret_byte() as usize, "🚀 от:a".len());
+        assert!(window.get_search_dropdown_open());
+        let hit = (0..suggestions.row_count())
+            .find(|i| suggestions.row_data(*i).unwrap().user_id == "902")
+            .unwrap();
+        for _ in 0..hit {
+            key(Key::DownArrow);
+        }
+        key(Key::Return);
+        assert_eq!(
+            window.get_search_text(),
+            "🚀 from:@alex.new привет from:bob has:image"
+        );
+        assert_eq!(
+            window.get_search_caret_byte() as usize,
+            "🚀 from:@alex.new".len()
+        );
+        assert_eq!(adapter.borrow().search_bindings[0].user_id, "902");
+        key(Key::RightArrow);
+        assert_eq!(
+            window.get_search_caret_byte() as usize,
+            "🚀 from:@alex.new ".len()
+        );
+        window.hide().unwrap();
+    }
+    window.set_search_caret_byte(-1);
     // Removing the filter token unbinds it
     window.set_search_text("deploy".into());
     window.invoke_search_input_edited("deploy".into());
@@ -22897,6 +23191,143 @@ fn all_custom_ui_themes_keep_round_avatars() {
 }
 
 #[test]
+fn media_seek_uses_first_frame_and_handles_late_confirmation_and_failure() {
+    use i_slint_core::{item_tree::ItemRc, window::WindowInner};
+    use std::ops::ControlFlow;
+    use yapfast_core::activity::{
+        MediaTrack,
+        windows_smtc::{SmtcCommand, SmtcController},
+    };
+    init_mock_skia();
+    let window = classic_window();
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        dir.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.invoke_explore_preview();
+    window.invoke_choose_ui_theme("spotify-discord".into());
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280., 760.));
+    let media = window.global::<yapfast_ui::MediaPlayer>();
+    let paint = |text: &str| {
+        let frame = window.window().take_snapshot().unwrap();
+        let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+        assert!(
+            root.visit_descendants(|item| {
+                if item.is_visible() && item_text_is(item, text) {
+                    let p = item.map_to_window(item.geometry().center());
+                    if (0. ..frame.width() as f32).contains(&p.x)
+                        && (0. ..frame.height() as f32).contains(&p.y)
+                    {
+                        return ControlFlow::Break(());
+                    }
+                }
+                ControlFlow::Continue(())
+            })
+            .is_some(),
+            "missing elapsed text {text} on the visible player"
+        );
+    };
+    let (tx, rx) = SmtcController::channel();
+    adapter.borrow_mut().media_controller = Some(tx);
+    let apply = |track| games::apply_media_update(&mut adapter.borrow_mut(), &window, Some(track));
+    let advance = |ms| {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+        settle(&window);
+    };
+    let frame = |ms: i32, text: &str| {
+        assert_eq!(media.get_elapsed_text().as_str(), text);
+        assert!((media.get_position_ms() - ms).abs() < 300);
+        assert!((media.get_progress() - ms as f32 / 240_000.).abs() < 0.002);
+        assert_eq!(media.get_duration_text(), "4:00");
+    };
+    for playing in [true, false] {
+        let mut track = MediaTrack {
+            title: format!("Synthetic {playing}"),
+            artist: "Fixture".into(),
+            source: Some("Spotify".into()),
+            duration_ms: 240_000,
+            position_ms: 20_000,
+            is_playing: playing,
+            ..Default::default()
+        };
+        apply(track.clone());
+        frame(20_000, "0:20");
+        paint("0:20");
+        let start = std::time::Instant::now();
+        media.invoke_seek(130. / 240.);
+        frame(130_000, "2:10");
+        let local = start.elapsed();
+        paint("2:10");
+        let local_frame = start.elapsed();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SmtcCommand::Seek {
+                position_ms: 130_000,
+                ..
+            })
+        ));
+        media.invoke_seek(35. / 240.);
+        frame(35_000, "0:35");
+        // Even an echo within the match tolerance cannot cancel a queued seek.
+        track.position_ms = 35_500;
+        apply(track.clone());
+        paint("0:35");
+        assert!(rx.try_recv().is_err());
+        advance(120);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SmtcCommand::Seek {
+                position_ms: 35_000,
+                ..
+            })
+        ));
+        track.position_ms = 130_000;
+        apply(track.clone());
+        advance(1_480);
+        frame(35_000, "0:35");
+        track.position_ms = 35_000;
+        apply(track.clone());
+        assert!(adapter.borrow().pending_media_seek.is_none());
+        media.invoke_seek(0.5);
+        let Ok(SmtcCommand::Seek { id, .. }) = rx.try_recv() else {
+            panic!("missing seek")
+        };
+        track.observation.seek_result = Some((id, false));
+        apply(track.clone());
+        frame(35_000, "0:35");
+        track.position_ms = 130_000;
+        let start = std::time::Instant::now();
+        apply(track.clone());
+        frame(130_000, "2:10");
+        let sample = start.elapsed();
+        paint("2:10");
+        eprintln!(
+            "playing={playing}: seek => {local:?} / Skia {local_frame:?}; usable sample => {sample:?} / Skia {:?}; mock confirmation 1600ms",
+            start.elapsed()
+        );
+        media.invoke_seek(0.75);
+        track.title.push_str(" next");
+        track.position_ms = 20_000;
+        apply(track);
+        advance(5_500);
+        frame(20_000, "0:20");
+        assert!(rx.try_recv().is_err());
+        media.invoke_seek(0.5);
+        assert!(matches!(rx.try_recv(), Ok(SmtcCommand::Seek { .. })));
+        advance(5_100);
+        frame(20_000, "0:20");
+        assert!(adapter.borrow().pending_media_seek.is_none());
+    }
+}
+
+#[test]
 fn spotify_discord_player_header_profile_and_idle_timer() {
     use yapfast_core::activity::MediaTrack;
     use yapfast_core::activity::windows_smtc::{SmtcCommand, SmtcController};
@@ -22940,13 +23371,16 @@ fn spotify_discord_player_header_profile_and_idle_timer() {
     let members_right = window.get_header_members_right();
     let profile_left = window.get_spotify_profile_left();
     assert!(find_accessible_item(&window, "Settings").is_some());
+    // Both device controls now live in the Spotify header pill, not below the player.
     for label in [
-        "Join calls unmuted (Right-click for devices)",
         "Join calls muted (Right-click for devices)",
-        "Join calls undeafened (Right-click for devices)",
         "Join calls deafened (Right-click for devices)",
     ] {
-        assert!(find_accessible_item(&window, label).is_none(), "{label}");
+        let button = find_accessible_item(&window, label).unwrap();
+        assert!(
+            button.map_to_window(button.geometry().center()).x >= profile_left,
+            "{label}"
+        );
     }
     let settings = find_accessible_item(&window, "Settings").unwrap();
     assert!(
@@ -23006,7 +23440,13 @@ fn spotify_discord_player_header_profile_and_idle_timer() {
     assert_eq!(receiver.try_recv(), Ok(SmtcCommand::Previous));
     assert_eq!(receiver.try_recv(), Ok(SmtcCommand::TogglePlayPause));
     assert_eq!(receiver.try_recv(), Ok(SmtcCommand::Next));
-    assert_eq!(receiver.try_recv(), Ok(SmtcCommand::SeekMs(100_000)));
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(SmtcCommand::Seek {
+            position_ms: 100_000,
+            ..
+        })
+    ));
     assert!((media.get_position_ms() - 100_000).abs() <= 500);
 
     {
@@ -23041,12 +23481,23 @@ fn spotify_discord_player_header_profile_and_idle_timer() {
     assert!(!media.get_playing());
     assert!(!window.get_media_player_timer_running());
 
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(150));
     media.invoke_seek(0.75);
-    assert_eq!(receiver.try_recv(), Ok(SmtcCommand::SeekMs(150_000)));
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(SmtcCommand::Seek {
+            position_ms: 150_000,
+            ..
+        })
+    ));
     assert_eq!(media.get_position_ms(), 150_000);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1_600));
     settle(&window);
-    assert_eq!(media.get_position_ms(), 100_000);
+    assert_eq!(
+        media.get_position_ms(),
+        150_000,
+        "late SMTC confirmation must not rewind a paused clock"
+    );
     let mut ad = adapter.borrow_mut();
     let mut browser = ad.activity_manager.active_media.clone().unwrap();
     browser.source = Some("Firefox".into());
@@ -23152,12 +23603,48 @@ fn system24_and_midnight_media_player_controls_and_collapse() {
             position: at(0.75),
             button,
         });
-        let SmtcCommand::SeekMs(position) =
-            receiver.try_recv().expect("drag should seek the session")
+        let SmtcCommand::Seek {
+            position_ms: position,
+            ..
+        } = receiver.try_recv().expect("drag should seek the session")
         else {
             panic!("expected seek command");
         };
         assert!(position.abs_diff(150_000) < 2_000);
+        assert!(media.get_position_ms().abs_diff(position as i32) < 300);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(160));
+        dispatch(WindowEvent::PointerPressed {
+            position: at(0.75),
+            button,
+        });
+        dispatch(WindowEvent::PointerMoved { position: at(0.25) });
+        let mut replacement = adapter
+            .borrow()
+            .activity_manager
+            .active_media
+            .clone()
+            .unwrap();
+        replacement.observation.generation += 1;
+        replacement.position_ms = 20_000;
+        replacement.position_updated_ms = None;
+        games::apply_media_update(&mut adapter.borrow_mut(), &window, Some(replacement));
+        dispatch(WindowEvent::PointerReleased {
+            position: at(0.25),
+            button,
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+        settle(&window);
+        assert!(
+            receiver.try_recv().is_err(),
+            "drag belongs to another session"
+        );
+        assert_eq!(media.get_elapsed_text(), "0:20");
+        seek.accessible_action(&AccessibilityAction::Increment);
+        assert_eq!(media.get_elapsed_text(), "0:25");
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SmtcCommand::Seek { generation: 1, .. })
+        ));
 
         find_accessible_item(&window, "Next track")
             .unwrap()
@@ -25849,6 +26336,7 @@ fn block_d3_watch_stats_400_volume_and_solo_dm_call_timer() {
                 height: 1080,
                 fps: 60,
                 kbps: 4200,
+                ..Default::default()
             },
         );
         ad.show_voice(&window);
@@ -29043,12 +29531,12 @@ fn own_screen_preview_stays_native_resolution_when_watching_another_stream() {
         strides: [w, w / 2, w / 2],
     };
     let mut scratch = Vec::new();
-    share_writer.write_video(pic, w, h, &mut scratch);
+    share_writer.write_video(pic, w, h, &mut scratch).unwrap();
 
     let watch_frames = Arc::new(yapfast_core::frames::Frames::create_i420(w, h).unwrap());
     let mut watch_writer =
         yapfast_core::frames::Writer::open(&watch_frames.path().unwrap()).unwrap();
-    watch_writer.write_video(pic, w, h, &mut scratch);
+    watch_writer.write_video(pic, w, h, &mut scratch).unwrap();
 
     {
         let mut ad = adapter.borrow_mut();
@@ -29108,7 +29596,9 @@ fn own_screen_preview_stays_native_resolution_when_watching_another_stream() {
     }
 
     assert_eq!(window.get_single_watched_slot(), 0);
-    window.set_stage_full(true);
+    window.set_voice_room(true);
+    window.set_voice_here(true);
+    assert!(window.get_grid_shown());
     window.invoke_stream_tick();
 
     // First-watch auto-focuses Alice (slot 1), so Alice gets full 1920x1080 and
@@ -29120,6 +29610,11 @@ fn own_screen_preview_stays_native_resolution_when_watching_another_stream() {
         (strip_share_size.width, strip_share_size.height),
         (640, 360)
     );
+
+    window.set_stage_full(true);
+    window.invoke_stream_tick();
+    assert_eq!(window.get_share_frame().size().width, 0);
+    assert_eq!(window.get_watch_frame().size().width, 1920);
 
     // When call_focus is cleared while still watching Alice, Slint shows Your screen
     // large (single_watched_slot == 0); Rust must deliver full native 1920x1080.
@@ -29857,16 +30352,20 @@ fn message_translation_rows_menus_and_layout_persistence_work_in_en_and_ru() {
     assert!(!window.get_translator_plugin());
     assert!(!window.get_chat_export_plugin());
     window.invoke_explore_preview();
-    let room_id = adapter
-        .borrow()
-        .app
-        .state
-        .rooms
-        .iter()
-        .find(|r| !r.voice && !r.forum && !r.locked)
-        .expect("preview must contain a text room")
-        .id
-        .clone();
+    // Give preview data a synthetic Discord identity before granting consent.
+    let room_id = "discord:10:11".to_owned();
+    {
+        let mut ad = adapter.borrow_mut();
+        let state = &mut ad.app.state;
+        let room = state
+            .rooms
+            .iter_mut()
+            .find(|r| !r.voice && !r.forum && !r.locked)
+            .unwrap();
+        Arc::make_mut(room).id.clone_from(&room_id);
+        state.discord_user = Some("synthetic-owner".into());
+        ad.sync_privacy_session(&window);
+    }
     window.invoke_prepare_menu(format!("channel-header:{room_id}").into(), false);
     assert_eq!(
         window.get_menu_rows().row_count(),
@@ -29907,6 +30406,9 @@ fn message_translation_rows_menus_and_layout_persistence_work_in_en_and_ru() {
         false,
         "auto-translate".into(),
     );
+    assert!(window.get_translate_consent_open());
+    assert!(adapter.borrow().app.state.auto_translate_rooms.is_empty());
+    window.invoke_confirm_translator_consent();
     assert!(
         adapter
             .borrow()
@@ -29932,6 +30434,16 @@ fn message_translation_rows_menus_and_layout_persistence_work_in_en_and_ru() {
     assert!(adapter2.borrow().app.state.chat_export_plugin);
     assert_eq!(adapter2.borrow().app.state.translate_target_lang, "ru");
     assert_eq!(window2.get_translate_language_index(), 2);
+    {
+        let mut a = adapter2.borrow_mut();
+        assert!(a.app.state.auto_translate_rooms.is_empty());
+        a.app.state.discord_user = Some("unrelated".into());
+        a.sync_privacy_session(&window2);
+        assert!(!window2.get_translator_consented());
+        assert!(a.app.state.auto_translate_rooms.is_empty());
+        a.app.state.discord_user = Some("synthetic-owner".into());
+        a.sync_privacy_session(&window2);
+    }
     assert!(
         adapter2
             .borrow()
@@ -29952,9 +30464,125 @@ fn message_translation_rows_menus_and_layout_persistence_work_in_en_and_ru() {
         "Translate action must live only inside MessageMenu, never as a persistent per-message button"
     );
     assert!(messages_slint.contains("root.translator-enabled &&"));
-    assert!(yapfast_slint.contains("(root.translator-plugin || root.chat-export-plugin)"));
+    assert!(!yapfast_slint.contains("root.export-chat("));
     assert!(yapfast_slint.contains("always-on-top: false;"));
-    assert!(thread_slint.contains("if root.chat-export-enabled:"));
+    assert!(!thread_slint.contains("export-chat"));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn translation_provider_stops_after_consent_revocation() {
+    use std::time::{Duration, Instant};
+    use yapfast_core::translate::{MAX_AUTO_TRANSLATE_BURST, MAX_IN_FLIGHT};
+    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: false,
+            threading: true,
+            renderer_name: Some("skia".into()),
+        },
+    )))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        dir.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    window.invoke_explore_preview();
+    let room = "discord:10:11".to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut a = adapter.borrow_mut();
+        a.test_translator = Some(tx);
+        let s = &mut a.app.state;
+        s.discord_user = Some("1".into());
+        Arc::make_mut(
+            s.rooms
+                .iter_mut()
+                .find(|r| !r.voice && !r.forum && !r.locked)
+                .unwrap(),
+        )
+        .id
+        .clone_from(&room);
+        s.selected = Some(room.clone());
+        s.messages = Arc::new(
+            (0..80)
+                .map(|i| {
+                    Arc::new(yapfast_core::chat::ChatMessage {
+                        item: format!("d:{i}"),
+                        id: format!("d:{i}"),
+                        body: format!("synthetic {i}"),
+                        author: "Test".into(),
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+        );
+        a.sync_privacy_session(&window);
+    }
+    window.invoke_translator_plugin_toggled(true);
+    let toggle = || {
+        menus::choose(
+            &mut adapter.borrow_mut(),
+            &window,
+            room.clone(),
+            false,
+            "auto-translate",
+        )
+    };
+    toggle();
+    assert!(window.get_translate_consent_open());
+    window.invoke_cancel_translator_consent();
+    assert!(rx.try_recv().is_err());
+    toggle();
+    window.invoke_confirm_translator_consent();
+    let take = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let mut batch: Vec<_> = (0..MAX_IN_FLIGHT).map(|_| take()).collect();
+    batch.sort_by_key(|(line, _)| line.clone());
+    assert_eq!(
+        batch[0].0,
+        format!("synthetic {}", 80 - MAX_AUTO_TRANSLATE_BURST)
+    );
+    assert!(rx.try_recv().is_err());
+    window.invoke_reset_translator_consent();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !batch.iter().all(|(_, tx)| tx.is_closed()) && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    for (_, tx) in batch {
+        assert!(tx.send("late".into()).is_err());
+    }
+    let settle = || {
+        slint::Timer::single_shot(Duration::from_millis(80), || {
+            slint::quit_event_loop().unwrap()
+        });
+        slint::run_event_loop().unwrap();
+    };
+    settle();
+    assert!(adapter.borrow().app.state.translations.is_empty());
+    assert!(rx.try_recv().is_err());
+    toggle();
+    {
+        let mut a = adapter.borrow_mut();
+        a.app.state.discord_user = Some("2".into());
+    }
+    window.invoke_confirm_translator_consent();
+    assert!(adapter.borrow().app.state.auto_translate_rooms.is_empty());
+    assert!(rx.try_recv().is_err());
+    toggle();
+    assert!(window.get_translate_consent_open());
+    window.invoke_confirm_translator_consent();
+    let resumed: Vec<_> = (0..MAX_IN_FLIGHT).map(|_| take()).collect();
+    window.invoke_reset_translator_consent();
+    drop(resumed);
+    settle();
+    assert!(rx.try_recv().is_err());
+    eprintln!(
+        "TRANSLATE denied=0 approved={MAX_IN_FLIGHT} after_reset=0 stale_confirm=0 fresh_approval={MAX_IN_FLIGHT}"
+    );
 }
 
 #[test]
@@ -30044,6 +30672,74 @@ fn translate_and_export_async_delivery_never_double_borrows_adapter() {
 
 #[test]
 #[cfg(feature = "discord")]
+fn stage4_header_omits_transfer_button_without_a_gap() {
+    let (window, adapter, _dir) = discord_server_window();
+    adapter.borrow_mut().app.state.account = Some("me".into());
+    adapter
+        .borrow_mut()
+        .app
+        .dispatch(Action::Navigate(Navigation::Server("discord:10".into())));
+    adapter
+        .borrow_mut()
+        .action(&window, Action::SelectRoom("discord:10:11".into()));
+    window.show().unwrap();
+    assert!(window.get_members_available() && window.get_member_list());
+    assert!(window.get_workspace() && window.get_room_selected());
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1300., 810.));
+    for ru in [false, true] {
+        window.global::<I18n>().set_ru(ru);
+        for translate in [false, true] {
+            let mut prev = None;
+            for export in [false, true] {
+                window.set_translator_plugin(translate);
+                window.set_chat_export_plugin(export);
+                settle(&window);
+                let pos = |name: &str| {
+                    find_accessible_item(&window, name)
+                        .filter(|i| i.is_visible())
+                        .map(|item| {
+                            let g = item.geometry();
+                            let p = item.map_to_window(g.origin);
+                            (p.x, p.y, g.width())
+                        })
+                };
+                assert!(
+                    pos(if ru {
+                        "Экспортировать чат"
+                    } else {
+                        "Export Chat"
+                    })
+                    .is_none()
+                );
+                let anchor = pos(if ru {
+                    "Скрыть список участников"
+                } else {
+                    "Hide member list"
+                })
+                .unwrap_or_else(|| {
+                    panic!("header toggle: ru={ru} translate={translate} export={export}")
+                });
+                assert!(anchor.0 > 0. && anchor.2 > 0.);
+                if let Some(prev) = prev {
+                    assert_eq!(anchor, prev, "changing export must not move header buttons");
+                }
+                prev = Some(anchor);
+                let tools = pos(match (ru, export) {
+                    (true, true) => "Инструменты чата (Автоперевод, Экспорт)",
+                    (false, true) => "Chat tools (Auto-translate, Export)",
+                    (true, false) => "Автоперевод канала",
+                    (false, false) => "Auto-translate channel",
+                });
+                assert_eq!(tools.is_some(), translate);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "discord")]
 fn channel_and_dm_menus_offer_export_chat_and_skip_voice_or_categories() {
     use yapfast_core::yapfast_discord::service::{Conversation, Snapshot, Status};
     let (window, adapter, _directory) = discord_server_window();
@@ -30103,7 +30799,7 @@ fn channel_and_dm_menus_offer_export_chat_and_skip_voice_or_categories() {
     let cat_menu = ids(&window);
     assert!(!cat_menu.contains(&"export-chat".to_string()));
 
-    // Exporting via context menu OR direct header callback surfaces a safe notice on empty rooms.
+    // Export still works from the context menu and the application callback.
     window.invoke_choose_menu("discord:10:11".into(), false, "export-chat".into());
     assert!(
         adapter.borrow().app.state.notice.is_some(),
@@ -30113,7 +30809,7 @@ fn channel_and_dm_menus_offer_export_chat_and_skip_voice_or_categories() {
     window.invoke_export_chat("discord:10:11".into());
     assert!(
         adapter.borrow().app.state.notice.is_some(),
-        "Direct header Export Chat button must dispatch Action::ExportChat"
+        "The existing export callback must still dispatch Action::ExportChat"
     );
 
     // Unjoined/left thread open in aside (absent from state.rooms) still offers chat tools.
@@ -30828,6 +31524,21 @@ fn instant_replay_clip_notice_and_ui_wiring_work() {
         refresh::format_clip_notice(&failed_clip, true),
         "Не удалось сохранить клип: no keyframe"
     );
+    let keyframe_wait_clip = ClipNotice {
+        id: 45,
+        ok: false,
+        path: None,
+        duration_ms: 0,
+        error: Some("Waiting for a video keyframe — try again in a second.".into()),
+    };
+    assert_eq!(
+        refresh::format_clip_notice(&keyframe_wait_clip, false),
+        "Could not save clip: Waiting for a video keyframe — try again in a second."
+    );
+    assert_eq!(
+        refresh::format_clip_notice(&keyframe_wait_clip, true),
+        "Не удалось сохранить клип: Ожидание ключевого кадра — попробуйте через секунду."
+    );
 
     // 2. Saved clip notice surfaces via show_voice, survives show_account, mirrors to open own-share popout, and clears on dismiss.
     let share_frames = Arc::new(yapfast_core::frames::Frames::create_i420(16, 16).unwrap());
@@ -30854,13 +31565,35 @@ fn instant_replay_clip_notice_and_ui_wiring_work() {
             "unexpected clip notice: {:?}",
             window.get_notice()
         );
-        // Unrelated account refresh must not wipe the transient clip notice.
+        assert!(
+            matches!(window.get_notice_action().as_str(), "Open" | "Открыть"),
+            "saved clip notice must expose Open action, got {:?}",
+            window.get_notice_action()
+        );
+        // Unrelated account refresh must not wipe the transient clip notice or Open action.
         ad.show_account(&window);
         assert!(
             window
                 .get_notice()
                 .as_str()
                 .contains(r"whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4")
+        );
+        assert!(matches!(
+            window.get_notice_action().as_str(),
+            "Open" | "Открыть"
+        ));
+    }
+    window.invoke_dismiss_notice();
+    assert_eq!(window.get_notice().as_str(), "");
+    assert_eq!(window.get_notice_action().as_str(), "");
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.clip_notice = Some(failed_clip);
+        ad.show_voice(&window);
+        assert_eq!(
+            window.get_notice_action().as_str(),
+            "",
+            "failed clip notice must not show an Open action"
         );
     }
     window.invoke_dismiss_notice();
@@ -30910,9 +31643,9 @@ fn instant_replay_clip_notice_and_ui_wiring_work() {
     let call_controls_start = voice_slint
         .find("export component CallControls")
         .expect("CallControls component");
-    let call_controls_end = voice_slint[call_controls_start..]
-        .find("export component IncomingCall")
-        .map(|off| call_controls_start + off)
+    let call_controls_end = voice_slint[call_controls_start + 1..]
+        .find("\nexport component ")
+        .map(|off| call_controls_start + 1 + off)
         .unwrap_or(voice_slint.len());
     let call_controls_block = &voice_slint[call_controls_start..call_controls_end];
     assert!(
@@ -30941,6 +31674,11 @@ fn instant_replay_clip_notice_and_ui_wiring_work() {
             .contains("if root.can-save-clip && (root.frame.width > 0 || root.is-sharing):")
     );
     assert!(popout_slint.contains("in property <string> clip-notice;"));
+    assert!(popout_slint.contains("in property <bool> clip-notice-can-open: false;"));
+    assert!(popout_slint.contains("callback open-clip;"));
+    assert!(yapfast_slint.contains("in property <string> notice-action;"));
+    assert!(yapfast_slint.contains("callback open-notice-action;"));
+    assert!(controls_slint.contains("in property <string> action-label;"));
     assert!(yapfast_slint.contains("root.viewer-open || root.stage-full-active"));
     let caret_start = controls_slint
         .find("export component SmoothCaret")
@@ -31288,4 +32026,2278 @@ fn voice_overlay_hides_on_alt_tab_without_teardown_and_allows_edit_mode() {
     }
 
     window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn voice_recording_cancels_on_room_switch_detach_logout_and_never_redirects() {
+    use yapfast_core::voice_recorder::VoiceRecorder;
+
+    let (window, adapter, _directory) = discord_server_window_changed(0, |server, _| {
+        let mut second = server.text_channels[0].clone();
+        second.id = "12".into();
+        second.name = "random".into();
+        server.text_channels.push(second);
+    });
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.discord_linked = true;
+        ad.app.state.discord_online = true;
+        ad.app.state.discord_user = Some("100".into());
+        ad.app.state.account = Some("@alice".into());
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
+        ad.action(&window, Action::SelectRoom("discord:10:11".into()));
+        assert_eq!(ad.app.state.selected.as_deref(), Some("discord:10:11"));
+        ad.app.state.room_ready = true;
+        ad.refresh(&window);
+    }
+
+    let start_mock = |ad: &mut Adapter, win: &YapfastWindow, room: &str| {
+        let rec = VoiceRecorder::start_with_reader(48_000 * 10, |chunk| {
+            chunk.fill(0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            Ok(())
+        })
+        .unwrap();
+        ad.voice_recording_seq = ad.voice_recording_seq.wrapping_add(1).max(1);
+        ad.voice_recorder = Some(super::ActiveVoiceRecording {
+            recorder: rec,
+            room: room.to_owned(),
+            account: ad.app.state.discord_user.clone(),
+            discord_generation: ad.app.discord_generation(),
+            session_id: ad.voice_recording_seq,
+        });
+        win.set_voice_recording(true);
+    };
+
+    // 1. Start in A, switch to B -> automatically cancels, Send does nothing.
+    {
+        let mut ad = adapter.borrow_mut();
+        start_mock(&mut ad, &window, "discord:10:11");
+        assert!(ad.voice_recorder.is_some());
+        ad.action(&window, Action::SelectRoom("discord:10:12".into()));
+        assert!(ad.voice_recorder.is_none());
+        assert!(!window.get_voice_recording());
+    }
+    window.invoke_send_voice_record();
+    assert!(adapter.borrow().voice_recorder.is_none());
+
+    // 2. Start in A, cancel, start in B -> clean transition with B as origin.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.action(&window, Action::SelectRoom("discord:10:11".into()));
+        ad.app.state.room_ready = true;
+        start_mock(&mut ad, &window, "discord:10:11");
+    }
+    window.invoke_cancel_voice_record();
+    assert!(adapter.borrow().voice_recorder.is_none());
+    assert!(!window.get_voice_recording());
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.action(&window, Action::SelectRoom("discord:10:12".into()));
+        ad.app.state.room_ready = true;
+        start_mock(&mut ad, &window, "discord:10:12");
+        assert_eq!(
+            ad.voice_recorder.as_ref().map(|r| r.room.as_str()),
+            Some("discord:10:12")
+        );
+    }
+
+    // 3. Detach window cancels active recording and stops timer.
+    adapter.borrow_mut().detach(&window);
+    assert!(adapter.borrow().voice_recorder.is_none());
+    assert!(!window.get_voice_recording());
+    assert!(!adapter.borrow().voice_record_timer.running());
+
+    // 4. Logout / unlink cancels active recording immediately.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.window = window.as_weak();
+        ad.app.state.room_ready = true;
+        start_mock(&mut ad, &window, "discord:10:12");
+        assert!(ad.voice_recorder.is_some());
+        let _ = ad.apply(yapfast_core::chat::Event::DiscordUnlinked);
+        assert!(ad.voice_recorder.is_none());
+        assert!(!window.get_voice_recording());
+    }
+
+    // 5. Repeated start/cancel cycles release recorder and timer cleanly.
+    for _ in 0..5 {
+        {
+            let mut ad = adapter.borrow_mut();
+            ad.app.state.discord_linked = true;
+            ad.app.state.room_ready = true;
+            start_mock(&mut ad, &window, "discord:10:12");
+        }
+        window.invoke_cancel_voice_record();
+        assert!(adapter.borrow().voice_recorder.is_none());
+        assert!(!adapter.borrow().voice_record_timer.running());
+    }
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn invisible_cameras_and_hidden_streams_release_demand_on_detach_and_low_memory_preserving_popout()
+{
+    use yapfast_core::{frames::Frames, picture::Feed, voice};
+
+    let (window, adapter, _directory) = discord_server_window();
+    let feed_a = Feed::new();
+    let feed_b = Feed::new();
+    let watch_frames = Arc::new(Frames::create_i420(320, 180).unwrap());
+
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = voice::Phase::Connected;
+        ad.app.state.voice.room = Some("discord:10:14".into());
+        ad.app.state.voice.participants = vec![
+            voice::Participant {
+                id: "1".into(),
+                user: "Alice".into(),
+                person: "1".into(),
+                local: false,
+                muted: false,
+                deafened: false,
+                server_muted: false,
+                server_deafened: false,
+                speaking: false,
+                connected: true,
+                problem: None,
+                streaming: true,
+                video: Some(feed_a.clone()),
+                avatar: None,
+                color: None,
+            },
+            voice::Participant {
+                id: "2".into(),
+                user: "Bob".into(),
+                person: "2".into(),
+                local: false,
+                muted: false,
+                deafened: false,
+                server_muted: false,
+                server_deafened: false,
+                speaking: false,
+                connected: true,
+                problem: None,
+                streaming: false,
+                video: Some(feed_b.clone()),
+                avatar: None,
+                color: None,
+            },
+        ];
+        ad.app.state.voice.watching = vec![voice::Watching {
+            user: "1".into(),
+            name: "Alice".into(),
+            opening: false,
+            frames: Some(watch_frames.clone()),
+            viewers: vec![],
+        }];
+        feed_a.show_at(Some((640, 360)));
+        feed_a.show_large(true);
+        feed_b.show_at(Some((320, 180)));
+        watch_frames.set_watch_visible(true);
+        ad.refresh(&window);
+    }
+
+    // 1. Open independent Popout for Alice's stream, then release_invisible_video_demand
+    // (simulating main window minimize / low-memory while Popout stays open).
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.popout
+            .open(&window, adapter.clone(), "1".into(), "Alice".into());
+        ad.release_invisible_video_demand();
+        assert!(
+            watch_frames.watch_visible(),
+            "independent Popout consumer must keep Alice's watched stream visible"
+        );
+        assert_eq!(
+            feed_b.shown_at(),
+            None,
+            "Bob's invisible camera must clear shown_at immediately"
+        );
+        assert!(!feed_b.shown_large());
+    }
+
+    // Popout owns the stream, not the camera of the same participant.
+    assert_eq!(feed_a.shown_at(), None);
+    let mut producer = yapfast_core::frames::Writer::open(&watch_frames.path().unwrap()).unwrap();
+    watch_frames.unlink();
+    let epoch_before = adapter.borrow().video_placement_epoch.get();
+    adapter.borrow_mut().detach(&window);
+    assert_eq!(feed_a.shown_at(), None);
+    assert!(!feed_a.shown_large());
+    assert_eq!(feed_b.shown_at(), None);
+    assert!(watch_frames.watch_visible());
+    let old = window.as_weak();
+    drop(window);
+    assert!(old.upgrade().is_none());
+    for width in [128, 256] {
+        producer
+            .write(width, 90, |pixels| pixels.fill(128))
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while adapter.borrow().popout.poll_width() != width {
+            assert!(std::time::Instant::now() < until, "detached frame missing");
+            std::thread::yield_now();
+        }
+    }
+    let window = YapfastWindow::new().unwrap();
+    adapter.borrow_mut().attach(&window);
+    assert!(window.get_popout_active());
+    adapter.borrow_mut().popout.close(&window);
+    adapter.borrow().release_invisible_video_demand();
+    assert!(!watch_frames.watch_visible());
+    assert!(adapter.borrow().video_placement_epoch.get() > epoch_before);
+    // Voice call itself stays connected across detach.
+    assert!(adapter.borrow().app.state.voice.active());
+
+    // 3. High-res timer releases cleanly when idle and stops camera preview without
+    // disrupting an active outgoing call camera.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = voice::Phase::Disconnected;
+        ad.app.state.voice.room = None;
+        ad.sync_high_res_timer();
+        assert!(ad.high_res_timer.is_none());
+        assert_eq!(ad.high_res_timer_reason, "");
+
+        // Camera test stop cancels generation cleanly and keeps high-res timer off.
+        ad.camera_test_wanted = true;
+        ad.stop_camera_test(Some(&window), false);
+        assert!(!ad.camera_test_wanted);
+        assert!(ad.camera_test.is_none());
+        assert!(ad.high_res_timer.is_none());
+    }
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn music_rpc_separates_local_playback_rate_limit_game_priority_and_paused_toggle() {
+    use yapfast_core::activity::{AppIdentity, MediaTrack, MusicSourceKind};
+    use yapfast_core::chat::{Picture, Pixels};
+
+    let (window, adapter, _dir) = discord_server_window();
+    let mut ad = adapter.borrow_mut();
+    ad.app.state.discord_linked = true;
+    ad.app.state.discord_online = true;
+    ad.app.state.discord_user = Some("account".into());
+    ad.app.state.discord_show_game = true;
+
+    // 1. Local track plays while Discord has not received OP 3 yet -> "Now playing" with immediate art.
+    let track_playing = MediaTrack {
+        title: "Track One".into(),
+        artist: "Artist A".into(),
+        album: "Album 1".into(),
+        source: Some("SoundCloud".into()),
+        duration_ms: 180_000,
+        position_ms: 10_000,
+        is_playing: true,
+        thumbnail: Some(Arc::new(Picture {
+            width: 1,
+            height: 1,
+            rgba: Pixels::new(1, 1, vec![10, 20, 30, 255]),
+            animation: None,
+        })),
+        ..Default::default()
+    };
+    ad.activity_manager
+        .set_media_track(Some(track_playing.clone()));
+    games::refresh_game_activity(&mut ad, &window);
+    assert!(window.get_has_game_activity_preview());
+    assert_eq!(window.get_game_activity_preview().name, "Track One");
+    assert_eq!(window.get_game_activity_preview().artwork.size().width, 1);
+    assert_eq!(window.get_game_activity_preview_status(), "Now playing");
+    assert_eq!(
+        ad.activity_manager.music_source_kind(false),
+        MusicSourceKind::Smtc
+    );
+
+    // 2. Keep-music-while-paused=false hides paused music cleanly without losing the local track.
+    ad.activity_manager.set_keep_music_while_paused(false);
+    let mut track_paused = track_playing.clone();
+    track_paused.is_playing = false;
+    ad.activity_manager.set_media_track(Some(track_paused));
+    games::refresh_game_activity(&mut ad, &window);
+    assert!(!window.get_has_game_activity_preview());
+    assert_eq!(window.get_game_activity_preview_status(), "");
+
+    // Re-enabling keep-music-while-paused restores preview immediately.
+    ad.activity_manager.set_keep_music_while_paused(true);
+    games::refresh_game_activity(&mut ad, &window);
+    assert!(window.get_has_game_activity_preview());
+    assert_eq!(window.get_game_activity_preview().name, "Track One");
+
+    // 3. Higher-priority running game is NEVER replaced by unrelated music.
+    ad.activity_manager.update_detected_processes(
+        vec![AppIdentity {
+            id: "dota2.exe".into(),
+            display_name: "Dota 2".into(),
+            icon_url: None,
+            running: true,
+            enabled: true,
+            priority: 10,
+            started_ms: Some(1_000),
+            details: None,
+            state: None,
+            party: None,
+            large_image: None,
+            large_text: None,
+            small_image: None,
+            small_text: None,
+        }],
+        2_000,
+    );
+    games::refresh_game_activity(&mut ad, &window);
+    assert_eq!(window.get_game_activity_preview().name, "Dota 2");
+
+    // 4. Privacy: disabling sharing clears own_activity_rows and shows disabled local preview label.
+    ad.app.state.discord_show_game = false;
+    ad.activity_manager.set_global_sharing(false);
+    games::refresh_game_activity(&mut ad, &window);
+    let own = games::own_activity_rows(&ad.app.state, &ad.activity_manager, &Default::default());
+    assert_eq!(own.row_count(), 0);
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn stage4_dm_call_resize_and_pointer_hitboxes_stay_accurate() {
+    exercise_dm_resize(0.0);
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn stage4_dm_call_resize_from_saved_height() {
+    exercise_dm_resize(248.0);
+}
+
+#[cfg(feature = "discord")]
+fn exercise_dm_resize(saved_height: f32) {
+    use i_slint_core::item_tree::ItemRc;
+    use i_slint_core::items::TouchArea as SlintTouchArea;
+    use i_slint_core::window::WindowInner;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::ops::ControlFlow;
+    use yapfast_core::chat::{ChatRoom, VoicePerson};
+    use yapfast_core::network::Network;
+    use yapfast_core::voice::{Participant, Phase};
+
+    let (window, adapter, _dir) = discord_server_window();
+    let dm_id = "discord:@me:dm-hitbox".to_owned();
+    {
+        let mut ad = adapter.borrow_mut();
+        let template = (*ad.app.state.rooms[0]).clone();
+        ad.app.state.rooms.push(Arc::new(ChatRoom {
+            id: dm_id.clone(),
+            network: Network::Discord,
+            capabilities: Network::Discord.capabilities(),
+            name: "Alice".into(),
+            direct: true,
+            voice: false,
+            people: vec![VoicePerson {
+                id: "peer".into(),
+                name: "Alice".into(),
+                streaming: true,
+                ..Default::default()
+            }],
+            ..template
+        }));
+        ad.app.state.account = Some("me".into());
+        ad.app.state.navigation = yapfast_core::application::Navigation::DirectMessages;
+        ad.app.state.selected = Some(dm_id.clone());
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.room = Some(dm_id.clone());
+        ad.app.state.voice.participants = vec![
+            Participant {
+                id: "me".into(),
+                user: "Me".into(),
+                person: "me".into(),
+                local: true,
+                streaming: false,
+                video: None,
+                connected: true,
+                muted: false,
+                deafened: false,
+                speaking: false,
+                problem: None,
+                avatar: None,
+                color: None,
+                server_muted: false,
+                server_deafened: false,
+            },
+            Participant {
+                id: "peer".into(),
+                user: "Alice".into(),
+                person: "peer".into(),
+                local: false,
+                streaming: true,
+                video: None,
+                connected: true,
+                muted: false,
+                deafened: false,
+                speaking: true,
+                problem: None,
+                avatar: None,
+                color: Some(0x5865f2),
+                server_muted: false,
+                server_deafened: false,
+            },
+        ];
+        ad.refresh(&window);
+    }
+
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    settle(&window);
+
+    assert!(window.get_workspace());
+    assert!(window.get_dm_call_mode());
+    assert!(window.get_call_shown());
+    assert!(window.get_voice_here());
+    window.set_dm_call_height(saved_height);
+    settle(&window);
+    // Dedicated available stream tile exists for unwatched remote streamer without subscribing.
+    assert_eq!(window.get_stream_tiles().row_count(), 1);
+    assert_eq!(window.get_watched_stream_count(), 0);
+
+    // Spy on watch-stream & add-stream & leave-voice callbacks to count exact pointer activations.
+    let watched = Rc::new(RefCell::new(Vec::<String>::new()));
+    let added = Rc::new(RefCell::new(Vec::<String>::new()));
+    let left_count = Rc::new(Cell::new(0usize));
+    {
+        let w = watched.clone();
+        window.on_watch_stream(move |id| w.borrow_mut().push(id.to_string()));
+    }
+    {
+        let a = added.clone();
+        window.on_add_stream(move |id| a.borrow_mut().push(id.to_string()));
+    }
+    {
+        let l = left_count.clone();
+        window.on_leave_voice(move || l.set(l.get() + 1));
+    }
+
+    let item_rect = |item: &ItemRc| -> (f32, f32, f32, f32) {
+        let g = item.geometry();
+        let top_left = item.map_to_window(item.geometry().origin);
+        (top_left.x, top_left.y, g.width(), g.height())
+    };
+    let find_text_rect = |text: &str| -> (f32, f32, f32, f32) {
+        let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+        let item = root
+            .visit_descendants(|child| {
+                if child.is_visible() && item_text_is(child, text) {
+                    let g = child.geometry();
+                    if g.width() > 0.0 && g.height() > 0.0 {
+                        return ControlFlow::Break(child.clone());
+                    }
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap_or_else(|| panic!("expected visible text item {text:?}"));
+        item_rect(&item)
+    };
+    let grip = || {
+        let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+        let item = root
+            .visit_descendants(|child| {
+                if child.is_visible()
+                    && let Some(ta) = child.clone().downcast::<SlintTouchArea>()
+                {
+                    let cursor = SlintTouchArea::FIELD_OFFSETS
+                        .mouse_cursor()
+                        .apply_pin(ta.as_pin_ref())
+                        .get();
+                    let cursor_str = format!("{cursor:?}").to_ascii_lowercase();
+                    let g = child.geometry();
+                    if cursor_str.contains("resize")
+                        && g.width() >= 200.0
+                        && (g.height() - 12.0).abs() < 1.5
+                    {
+                        return ControlFlow::Break(child.clone());
+                    }
+                }
+                ControlFlow::Continue(())
+            })
+            .expect("expected visible full-width ns-resize handle");
+        item
+    };
+    let find_ns_resize_rect = || item_rect(&grip());
+    let backend = WindowInner::from_pub(window.window()).window_adapter();
+    let testing = backend
+        .internal(i_slint_core::InternalToken)
+        .and_then(|wa| {
+            (wa as &dyn std::any::Any)
+                .downcast_ref::<i_slint_backend_testing::testing_backend::TestingWindow>()
+        })
+        .unwrap();
+    let check_cursor = |expected: bool| {
+        use i_slint_core::{cursor::MouseCursorInner, items::BuiltInMouseCursor};
+        let actual = testing.mouse_cursor();
+        assert_eq!(
+            actual == MouseCursorInner::BuiltIn(BuiltInMouseCursor::NsResize),
+            expected,
+            "{actual:?}"
+        );
+    };
+    let click_at = |x: f32, y: f32| {
+        let pos = slint::LogicalPosition::new(x, y);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        window.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+        settle(&window);
+    };
+
+    // 1. Initial size: click Watch Stream center & Eye+ (30x30 button directly left of Watch) -> each fires once.
+    let (old_wx, old_wy, old_ww, old_wh) = find_text_rect("Watch stream");
+    assert!(old_ww >= 40.0 && old_wh >= 10.0);
+    click_at(old_wx + old_ww / 2.0, old_wy + old_wh / 2.0);
+    assert_eq!(watched.borrow().as_slice(), &["peer"]);
+    assert!(added.borrow().is_empty());
+
+    // Eye+ (30px wide) sits to the left of watch-btn (10px text padding + 6px gap + 15px center = ~31px left of text x).
+    let old_eye_x = old_wx - 31.0;
+    let old_eye_y = old_wy + old_wh / 2.0;
+    click_at(old_eye_x, old_eye_y);
+    assert_eq!(added.borrow().as_slice(), &["peer"]);
+    assert_eq!(watched.borrow().len(), 1);
+
+    // 2. Drag resize handle DOWN to maximum expanded size via real pointer events.
+    let (gx, gy, gw, gh) = find_ns_resize_rect();
+    assert!(gw >= 400.0 && gh >= 8.0);
+    for portion in [0.05, 0.25, 0.50, 0.75, 0.95] {
+        let x = gx + gw * portion;
+        for dy in [-6.0, gh + 6.0] {
+            for (y, hovered) in [(gy + dy, false), (gy + gh / 2., true)] {
+                window.window().dispatch_event(WindowEvent::PointerMoved {
+                    position: slint::LogicalPosition::new(x, y),
+                });
+                check_cursor(hovered);
+                let handle = grip().downcast::<SlintTouchArea>().unwrap();
+                assert_eq!(
+                    SlintTouchArea::FIELD_OFFSETS
+                        .has_hover()
+                        .apply_pin(handle.as_pin_ref())
+                        .get(),
+                    hovered,
+                    "{x},{y}"
+                );
+            }
+        }
+    }
+    // The divider itself, approached from the message side (not just its top edge).
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(gx + gw / 2., gy + gh / 2. + 5.),
+    });
+    check_cursor(true);
+    for fraction in [0.015, 0.5, 0.985] {
+        for dy in [-9., -4., 0., 4., 9., 4.] {
+            window.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(gx + gw * fraction, gy + gh * 0.5 + dy),
+            });
+            check_cursor(dy.abs() < 6.);
+        }
+    }
+    let drag_start = slint::LogicalPosition::new(gx + gw / 2.0, gy + gh / 2.0);
+    let drag_end = slint::LogicalPosition::new(drag_start.x, drag_start.y + 420.0);
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: drag_start,
+    });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: drag_start,
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: drag_end });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: drag_end,
+            button: PointerEventButton::Left,
+        });
+    settle(&window);
+
+    // Resizing must NEVER accidentally trigger stream watch/add or leave.
+    assert_eq!(watched.borrow().len(), 1);
+    assert_eq!(added.borrow().len(), 1);
+    assert_eq!(left_count.get(), 0);
+
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: drag_start,
+    });
+    check_cursor(false);
+    let (_, gy_expanded, _, gh_expanded) = find_ns_resize_rect();
+    assert!(
+        gy_expanded > gy + 100.0,
+        "expected deep DM expansion (before_y={gy}, expanded_y={gy_expanded})"
+    );
+    assert!(window.get_dm_call_height() > 350.0);
+    let history = window.get_jump_view_extent();
+    eprintln!(
+        "LAYOUT expanded grip={gy_expanded} height={} history={history} footer={}",
+        window.get_dm_call_height(),
+        window.get_footer_right_top()
+    );
+    assert!(history >= 76.0, "history viewport: {history}");
+    // Composer stays visible below the expanded DM call with non-overlapping coordinates.
+    assert!(
+        window.get_footer_right_top() >= gy_expanded + gh_expanded - 1.0,
+        "expanded DM call must not overlap composer (grip_bottom={}, composer_top={})",
+        gy_expanded + gh_expanded,
+        window.get_footer_right_top()
+    );
+
+    // 3. After expansion, Watch Stream & Eye+ moved down; clicking OLD pre-resize Eye+ coordinate
+    //    must NOT trigger add_stream, while NEW center, edge & Eye+ work cleanly!
+    let (new_wx, new_wy, new_ww, new_wh) = find_text_rect("Watch stream");
+    assert!(
+        (new_wy - old_wy).abs() > 20.0,
+        "Watch button must move with expanded tile (old_y={old_wy}, new_y={new_wy})"
+    );
+    let before_add = added.borrow().len();
+    click_at(old_eye_x, old_eye_y);
+    assert_eq!(
+        added.borrow().len(),
+        before_add,
+        "obsolete pre-resize Eye+ hitbox must be inactive"
+    );
+
+    let w_before = watched.borrow().len();
+    click_at(new_wx + new_ww / 2.0, new_wy + new_wh / 2.0);
+    assert_eq!(watched.borrow().len(), w_before + 1);
+    click_at(new_wx + new_ww - 2.0, new_wy + new_wh / 2.0);
+    assert_eq!(watched.borrow().len(), w_before + 2);
+
+    let a_before = added.borrow().len();
+    click_at(new_wx - 31.0, new_wy + new_wh / 2.0);
+    assert_eq!(added.borrow().len(), a_before + 1);
+
+    // 4. Hover stage -> floating DmCallControls Leave button becomes active and clickable once.
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(gx + 60.0, gy_expanded - 80.0),
+    });
+    settle(&window);
+    let leave_item = find_accessible_item(&window, "Leave voice")
+        .expect("floating Leave voice control must be present");
+    let (lx, ly, lw, lh) = item_rect(&leave_item);
+    assert!(lw > 0.0 && lh > 0.0);
+    click_at(lx + lw / 2.0, ly + lh / 2.0);
+    assert_eq!(left_count.get(), 1);
+
+    // 5. Shrink back down via resize handle, then double-click to reset to 0px.
+    let (gx2, gy2, gw2, gh2) = find_ns_resize_rect();
+    let g2_start = slint::LogicalPosition::new(gx2 + gw2 / 2.0, gy2 + gh2 / 2.0);
+    let g2_end = slint::LogicalPosition::new(g2_start.x, g2_start.y - 220.0);
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: g2_start });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: g2_start,
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: g2_end });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: g2_end,
+            button: PointerEventButton::Left,
+        });
+    settle(&window);
+    let (_, gy_shrunk, _, _) = find_ns_resize_rect();
+    assert!(gy_shrunk < gy_expanded);
+
+    let (gx3, gy3, gw3, gh3) = find_ns_resize_rect();
+    click_at(gx3 + gw3 / 2.0, gy3 + gh3 / 2.0);
+    click_at(gx3 + gw3 / 2.0, gy3 + gh3 / 2.0);
+    assert_eq!(window.get_dm_call_height(), 0.0);
+
+    // Track a real row, not the moving viewport or the ListView offset.
+    window.set_dm_call_height(240.0);
+    window.set_room_ready(true);
+    window.set_history_start(true);
+    let messages = (0..130)
+        .map(|i| {
+            message_row_plain(&ChatMessage {
+                author: format!("Author-{i}"),
+                id: format!("msg-{i}"),
+                item: format!("row-{i}"),
+                body: if i % 3 == 0 {
+                    "One line with a second line\nfor variable height".to_owned()
+                } else {
+                    format!("Text {i}")
+                },
+                formatted: true,
+                ..Default::default()
+            })
+        })
+        .collect::<Vec<_>>();
+    window.set_messages(ModelRc::new(VecModel::from(messages)));
+    settle(&window);
+    window.invoke_scroll_to_latest();
+    settle(&window);
+    let (gx, gy, gw, gh) = find_ns_resize_rect();
+    let pointer = slint::LogicalPosition::new(gx + gw * 0.45, gy + 126.);
+    for _ in 0..6 {
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: pointer,
+                delta_x: 0.,
+                delta_y: 365.,
+            });
+        settle(&window);
+    }
+    assert!(!window.invoke_timeline_at_end());
+    let index = usize::try_from(window.get_top_index()).unwrap() + 3;
+    let target = window.get_messages().row_data(index).unwrap();
+    assert_eq!(target.item, format!("row-{index}"));
+    let label = format!("Message from {}: {}", target.author, target.body);
+    let anchor = || {
+        let item = find_accessible_item(&window, &label).unwrap_or_else(|| {
+            panic!(
+                "missing {index}, range {}..{}",
+                window.get_top_index(),
+                window.get_bottom_index()
+            )
+        });
+        let (_, y, _, h) = item_rect(&item);
+        assert!(
+            h > 0. && y > find_ns_resize_rect().1 && y < window.get_footer_right_top(),
+            "{index}: {y} h={h}"
+        );
+        y
+    };
+    let before = anchor();
+    assert!(before > gy + 80. && before < window.get_footer_right_top());
+    let mut max_drift = 0.0f32;
+    for step in 0..40 {
+        let (_, top, _, _) = find_ns_resize_rect();
+        let start = slint::LogicalPosition::new(gx + gw * 0.28, top + gh / 2.);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: start });
+        window.window().dispatch_event(WindowEvent::PointerPressed {
+            position: start,
+            button: PointerEventButton::Left,
+        });
+        let mut pos = start;
+        for delta in [12., 27., 47., 66.] {
+            pos.y = start.y + if step % 2 == 0 { delta } else { -delta };
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerMoved { position: pos });
+            settle(&window);
+            let after = anchor();
+            max_drift = max_drift.max((after - before).abs());
+            if step == 0 && delta > 65. {
+                eprintln!(
+                    "LAYOUT msg-{index} before={before} after={after} divider={top}->{}",
+                    find_ns_resize_rect().1
+                );
+            }
+            assert!(
+                max_drift <= 2.,
+                "msg-{index} before={before}, now={after}, step={step}"
+            );
+        }
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+        settle(&window);
+        assert!((anchor() - before).abs() <= 2.);
+        assert!((find_ns_resize_rect().1 - top).abs() >= 64.);
+    }
+    eprintln!("LAYOUT msg-{index} cycles=20 max_drift={max_drift}");
+    window.set_dm_call_height(0.);
+    settle(&window);
+    let check_maximum = |kind: &str| {
+        window.set_dm_call_height(4000.);
+        for (w, h) in [(1920., 1032.), (900., 620.), (1120., 760.)] {
+            window.window().set_size(slint::LogicalSize::new(w, h));
+            settle(&window);
+            let (_, y, _, bar) = find_ns_resize_rect();
+            let room = window.get_jump_view_extent();
+            eprintln!(
+                "LAYOUT {kind} max {w}x{h} bottom={} history={room} composer={}",
+                y + bar,
+                window.get_footer_right_top()
+            );
+            assert!(room >= 90. && y + bar <= window.get_footer_right_top() + 1.);
+        }
+        window.set_dm_call_height(0.);
+        settle(&window);
+    };
+    check_maximum("active");
+    // Scale factor stability (1.5x, 2.0x, 1.0x).
+    for scale in [1.5f32, 2.0f32, 1.0f32] {
+        window
+            .window()
+            .dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
+        settle(&window);
+        let (_, _, w, h) = find_text_rect("Watch stream");
+        assert!(w > 0.0 && h > 0.0);
+        let (x, y, w, h) = find_ns_resize_rect();
+        for dy in [-8., -4., 4., 8.] {
+            window.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(x + w / 2., y + h / 2. + dy),
+            });
+            check_cursor(dy.abs() < 6.);
+        }
+    }
+
+    // 6. Test CallInvite (non-joined DM call with active stream) + Watch Stream + resize drag!
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Disconnected;
+        ad.app.state.voice.room = None;
+        ad.app.state.voice.participants.clear();
+        ad.invite_camera = true;
+        ad.refresh(&window);
+    }
+    settle(&window);
+    assert!(window.get_call_shown());
+    assert!(!window.get_voice_here());
+    let invite_watch_calls = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    {
+        let iw = invite_watch_calls.clone();
+        window.on_watch_call_stream(move |room, user| {
+            iw.borrow_mut().push((room.to_string(), user.to_string()))
+        });
+    }
+    let video_join = Rc::new(RefCell::new(Vec::new()));
+    let joined = video_join.clone();
+    window.on_join_with_camera(move |room| joined.borrow_mut().push(room.to_string()));
+    let camera = item_rect(
+        &find_accessible_item(&window, "Join with video")
+            .expect("camera invitation before joining"),
+    );
+    let audio = item_rect(&find_accessible_item(&window, "Join call").unwrap());
+    eprintln!("LAYOUT invite camera={camera:?} audio={audio:?}");
+    assert!(
+        camera.2 >= 44.
+            && camera.3 >= 44.
+            && camera.0 + camera.2 < audio.0
+            && (camera.1 - audio.1).abs() < 1.0
+    );
+    assert!(window.get_can_join());
+    click_at(camera.0 + camera.2 / 2., camera.1 + camera.3 / 2.);
+    assert_eq!(*video_join.borrow(), vec![dm_id.clone()]);
+    window.set_call_incoming(true);
+    settle(&window);
+    let reject = item_rect(&find_accessible_item(&window, "Decline call").unwrap());
+    let video = item_rect(&find_accessible_item(&window, "Join with video").unwrap());
+    let accept = item_rect(&find_accessible_item(&window, "Join call").unwrap());
+    eprintln!("LAYOUT incoming decline={reject:?} video={video:?} accept={accept:?}");
+    assert!(reject.0 + reject.2 < video.0 && video.0 + video.2 < accept.0);
+    window.set_can_join(false);
+    settle(&window);
+    click_at(video.0 + video.2 / 2., video.1 + video.3 / 2.);
+    assert_eq!(video_join.borrow().len(), 1);
+    window.set_can_join(true);
+    window.set_call_incoming(false);
+    settle(&window);
+    let (iwx, iwy, iww, iwh) = find_text_rect("Watch stream");
+    click_at(iwx + iww / 2.0, iwy + iwh / 2.0);
+    assert_eq!(
+        invite_watch_calls.borrow().as_slice(),
+        &[(dm_id.clone(), "peer".to_owned())]
+    );
+
+    let (igx, igy, igw, igh) = find_ns_resize_rect();
+    let ig_start = slint::LogicalPosition::new(igx + igw / 2.0, igy + igh / 2.0);
+    let ig_end = slint::LogicalPosition::new(ig_start.x, ig_start.y + 180.0);
+    for portion in [0.02, 0.50, 0.98] {
+        for dy in [9., 4., -4., -9.] {
+            window.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(igx + igw * portion, ig_start.y + dy),
+            });
+            check_cursor(dy.abs() < 6.);
+        }
+    }
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: ig_start });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: ig_start,
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: ig_end });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: ig_end,
+            button: PointerEventButton::Left,
+        });
+    settle(&window);
+    assert!(window.get_dm_call_height() > 260.0);
+    check_maximum("invite");
+    window.set_incoming_name("Synthetic".into());
+    window.set_incoming_room("elsewhere".into());
+    window.set_incoming_detail("Incoming voice call".into());
+    window.set_incoming_open(true);
+    for (w, h) in [(1120., 760.), (800., 540.), (1920., 1032.)] {
+        window.window().set_size(slint::LogicalSize::new(w, h));
+        settle(&window);
+        let card = find_accessible_item(&window, "Incoming call from Synthetic").unwrap();
+        let (x, y, cw, ch) = item_rect(&card);
+        let dx = x + (cw - w) / 2.;
+        let dy = y + (ch - h) / 2.;
+        eprintln!("LAYOUT incoming {w}x{h} dx={dx} dy={dy} w={cw} h={ch}");
+        assert!(dx.abs() <= 1. && dy.abs() <= 1. && cw > 0. && ch > 0. && x >= 0. && y >= 0.);
+    }
+    window.set_incoming_open(false);
+
+    window.hide().unwrap();
+}
+
+fn init_mock_skia() {
+    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("skia".into()),
+        },
+    )))
+    .unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn stage4_share_motion_local_labels_and_pending_waves() {
+    use i_slint_core::{item_tree::ItemRc, window::WindowInner};
+    use slint::platform::WindowEvent;
+    use std::ops::ControlFlow;
+    use yapfast_core::{
+        chat::{ChatRoom, VoicePerson},
+        network::Network,
+        voice::{Participant, Phase, SharePhase, Sharing},
+    };
+    init_mock_skia();
+    let (window, adapter, _dir) = discord_server_on_active_backend(0, |_, _| {});
+    let id = "discord:@me:synthetic".to_owned();
+    {
+        let mut ad = adapter.borrow_mut();
+        let state = &mut ad.app.state;
+        let template = (*state.rooms[0]).clone();
+        state.rooms.push(Arc::new(ChatRoom {
+            id: id.clone(),
+            network: Network::Discord,
+            capabilities: Network::Discord.capabilities(),
+            name: "Group".into(),
+            members: 3,
+            direct: true,
+            voice: false,
+            ringing: vec![VoicePerson {
+                id: "peer".into(),
+                ..Default::default()
+            }],
+            ..template
+        }));
+        state.account = Some("me".into());
+        state.navigation = yapfast_core::application::Navigation::DirectMessages;
+        state.selected = Some(id.clone());
+        state.voice.room = Some(id);
+        state.voice.phase = Phase::Connected;
+        state.voice.participants = ["me", "peer"]
+            .map(|name| Participant {
+                id: name.into(),
+                user: name.into(),
+                person: name.into(),
+                local: name == "me",
+                connected: name == "me",
+                streaming: false,
+                video: None,
+                muted: false,
+                deafened: false,
+                speaking: false,
+                problem: None,
+                avatar: None,
+                color: Some(0x5865f2),
+                server_muted: false,
+                server_deafened: false,
+            })
+            .into();
+        ad.refresh(&window);
+    }
+    window.show().unwrap();
+    let advance = |ms| {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+        settle(&window);
+    };
+    let hover = |x, y| {
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x, y),
+        });
+        settle(&window);
+    };
+    let rect = |label| {
+        let item =
+            find_accessible_item(&window, label).unwrap_or_else(|| panic!("missing {label}"));
+        let g = item.geometry();
+        let p = item.map_to_window(g.origin);
+        (p.x, p.y, g.width(), g.height())
+    };
+    let texts = |name: &str| {
+        let mut positions = Vec::new();
+        let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+        let _ = root.visit_descendants::<()>(|child| {
+            if child.is_visible() && item_text_is(child, name) {
+                let g = child.geometry();
+                let pos = child.map_to_window(g.origin);
+                // The left voice dock has its own, legitimate name and live indicator.
+                if pos.x >= rect("Изменить раскладку").0 - 12. {
+                    positions.push((pos.x, pos.y, g.width(), g.height()));
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        positions
+    };
+    let image = || window.window().take_snapshot().unwrap();
+    let motion = window.global::<Motion>();
+    let looks = window.global::<Looks>();
+    let menus = window.global::<AnimConfig>();
+    let enable = || {
+        motion.set_playing(true);
+        motion.set_surface_paused(false);
+        looks.set_better_animations(true);
+        menus.set_anim_ui_menus(true);
+    };
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280., 820.));
+    window.set_dm_call_height(380.);
+    enable();
+    advance(450);
+    assert!(window.get_participants().row_data(1).unwrap().ringing);
+    let region = |(x, y, w, h): (f32, f32, f32, f32)| {
+        let frame = image();
+        let mut data = Vec::new();
+        for row in y as usize..(y + h) as usize {
+            let offset = 4 * (row * frame.width() as usize + x as usize);
+            data.extend_from_slice(&frame.as_bytes()[offset..offset + 4 * w as usize]);
+        }
+        data
+    };
+    let waves = |bounds| {
+        let a = region(bounds);
+        advance(410);
+        let b = region(bounds);
+        let changed = a.iter().zip(&b).filter(|(l, r)| l != r).count();
+        assert!(
+            changed > 50,
+            "expected expanding wave at {bounds:?}, only {changed} channels changed"
+        );
+        motion.set_playing(false);
+        settle(&window);
+        let c = region(bounds);
+        advance(380);
+        assert!(c == region(bounds), "reduced motion");
+        enable();
+    };
+    let (px, py, pw, ph) = rect("peer");
+    waves((px - 6., py - 6., pw + 12., ph + 12.));
+    hover(15., 40.);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.sharing = Some(Sharing {
+            phase: SharePhase::Live,
+            frames: Arc::new(yapfast_core::frames::Frames::create_i420(16, 16).unwrap()),
+            viewers: vec![],
+        });
+        ad.refresh(&window);
+    }
+    enable();
+    window.global::<I18n>().set_ru(true);
+    advance(450);
+    let label = "Изменить раскладку";
+    assert_eq!(window.get_stage_stream(), "__local__");
+    assert_eq!(window.get_dm_streamer_name(), "");
+    for width in [1280., 840.] {
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(width, 820.));
+        advance(400);
+        let (left, bottom, _, _) = rect(label);
+        let (x, y) = ((left + width) / 2., bottom - 170.);
+        assert!(!find_accessible_item(&window, label).is_some_and(|i| i.is_visible()));
+        hover(x, y);
+        let _first = image();
+        let (_, start, _, _) = rect(label);
+        advance(55);
+        let _mid = image();
+        let (_, mid, _, _) = rect(label);
+        advance(180);
+        let _end = image();
+        let (lx, rest, lw, lh) = rect(label);
+        eprintln!("{width} overlay y: {start} / {mid} / {rest}");
+        assert!(start > mid && mid > rest && (start - rest - 11.).abs() < 1.);
+        let names = texts("Ваш экран");
+        let badges = texts("В ЭФИРЕ");
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert_eq!(badges.len(), 1, "{badges:?}");
+        let (nx, ny, nw, nh) = names[0];
+        assert!(
+            nw > 30. && ny + nh < rest && badges[0].0 >= nx + nw - 1.,
+            "{names:?} {badges:?} layout y={rest}"
+        );
+        hover(lx + lw / 2., rest + lh / 2.);
+        advance(230);
+        assert_eq!(rect(label).1, rest);
+        hover(15., 40.);
+        advance(40);
+        assert!(rect(label).1 > rest);
+        looks.set_better_animations(false);
+        settle(&window);
+        assert!(!find_accessible_item(&window, label).is_some_and(|i| i.is_visible()));
+        hover(x, y);
+        assert_eq!(rect(label).1, rest);
+        hover(15., 40.);
+        enable();
+        advance(350);
+    }
+    window.invoke_set_layout_mode(false);
+    advance(500);
+    assert!(window.get_voice_grid_mode());
+    let peer = window.get_participants().row_data(1).unwrap();
+    let tile = if peer.status.is_empty() {
+        "peer".to_string()
+    } else {
+        format!("peer, {}", peer.status)
+    };
+    let bounds = rect(&tile);
+    assert!(
+        bounds.0 > 0. && bounds.2 > 0.,
+        "grid tile: {bounds:?} {tile}"
+    );
+    waves(bounds);
+    hover(bounds.0 + 10., bounds.1 + 10.);
+    advance(300);
+    assert_eq!(texts("Ваш экран").len(), 1);
+    assert_eq!(texts("В ЭФИРЕ").len(), 1);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.participants[1].connected = true;
+        ad.show_voice(&window);
+    }
+    assert!(!window.get_participants().row_data(1).unwrap().ringing);
+    window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn dm_call_resize_down_at_bottom_has_zero_single_frame_jitter() {
+    use i_slint_core::item_tree::ItemRc;
+    use i_slint_core::items::TouchArea as SlintTouchArea;
+    use i_slint_core::window::WindowInner;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::ops::ControlFlow;
+    use yapfast_core::chat::ChatRoom;
+    use yapfast_core::network::Network;
+    use yapfast_core::voice::{Participant, Phase};
+
+    let (window, adapter, _dir) = discord_server_window();
+    let dm_id = "discord:@me:dm-jitter".to_owned();
+    {
+        let mut ad = adapter.borrow_mut();
+        let template = (*ad.app.state.rooms[0]).clone();
+        ad.app.state.rooms.push(Arc::new(ChatRoom {
+            id: dm_id.clone(),
+            network: Network::Discord,
+            capabilities: Network::Discord.capabilities(),
+            name: "Alice".into(),
+            direct: true,
+            voice: false,
+            ..template
+        }));
+        ad.app.state.account = Some("me".into());
+        ad.app.state.navigation = yapfast_core::application::Navigation::DirectMessages;
+        ad.app.state.selected = Some(dm_id.clone());
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.room = Some(dm_id.clone());
+        ad.app.state.voice.participants = vec![Participant {
+            id: "me".into(),
+            user: "Me".into(),
+            person: "me".into(),
+            local: true,
+            streaming: false,
+            video: None,
+            connected: true,
+            muted: false,
+            deafened: false,
+            speaking: false,
+            problem: None,
+            avatar: None,
+            color: None,
+            server_muted: false,
+            server_deafened: false,
+        }];
+        ad.refresh(&window);
+    }
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120.0, 760.0));
+    settle(&window);
+    window.set_dm_call_height(240.0);
+    settle(&window);
+    window.set_room_ready(true);
+    window.set_history_start(true);
+    let messages = (0..130)
+        .map(|i| {
+            message_row_plain(&ChatMessage {
+                author: format!("Author-{i}"),
+                id: format!("msg-{i}"),
+                item: format!("row-{i}"),
+                body: if i % 3 == 0 {
+                    "One line with a second line\nfor variable height".to_owned()
+                } else {
+                    format!("Text {i}")
+                },
+                formatted: true,
+                ..Default::default()
+            })
+        })
+        .collect::<Vec<_>>();
+    window.set_messages(ModelRc::new(VecModel::from(messages)));
+    WindowInner::from_pub(window.window()).draw_contents(|_, _| {});
+    settle(&window);
+    // Simulate opening a DM with an unread bar on the last message (just like a live call notice).
+    messages::show_message(&window, 129, "row-129", false);
+    for _ in 0..10 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+        WindowInner::from_pub(window.window()).draw_contents(|_, _| {});
+        settle(&window);
+    }
+    assert!(window.get_jump_placed());
+    assert!(!window.get_jump_settling());
+    assert!(!window.get_following_latest());
+
+    let item_rect = |item: &ItemRc| -> (f32, f32, f32, f32) {
+        let g = item.geometry();
+        let top_left = item.map_to_window(item.geometry().origin);
+        (top_left.x, top_left.y, g.width(), g.height())
+    };
+    let find_ns_resize_rect = || -> (f32, f32, f32, f32) {
+        let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+        let item = root
+            .visit_descendants(|child| {
+                if child.is_visible()
+                    && let Some(ta) = child.clone().downcast::<SlintTouchArea>()
+                {
+                    let cursor = SlintTouchArea::FIELD_OFFSETS
+                        .mouse_cursor()
+                        .apply_pin(ta.as_pin_ref())
+                        .get();
+                    let cursor_str = format!("{cursor:?}").to_ascii_lowercase();
+                    let g = child.geometry();
+                    if cursor_str.contains("resize")
+                        && g.width() >= 200.0
+                        && (g.height() - 12.0).abs() < 1.5
+                    {
+                        return ControlFlow::Break(child.clone());
+                    }
+                }
+                ControlFlow::Continue(())
+            })
+            .expect("expected visible full-width ns-resize handle");
+        item_rect(&item)
+    };
+    let bottom_idx = usize::try_from(window.get_bottom_index()).unwrap_or_else(|_| {
+        panic!(
+            "bottom_index={} top_index={}",
+            window.get_bottom_index(),
+            window.get_top_index()
+        )
+    });
+    let target = window.get_messages().row_data(bottom_idx).unwrap();
+    let last_label = format!("Message from {}: {}", target.author, target.body);
+    let last_row_y = || {
+        let item = find_accessible_item(&window, &last_label).unwrap_or_else(|| {
+            panic!(
+                "missing row {bottom_idx} ({last_label:?}), range {}..{}",
+                window.get_top_index(),
+                window.get_bottom_index()
+            )
+        });
+        item_rect(&item).1
+    };
+
+    let before_y = last_row_y();
+    let (gx, gy, gw, gh) = find_ns_resize_rect();
+    let start = slint::LogicalPosition::new(gx + gw * 0.5, gy + gh * 0.5);
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button: PointerEventButton::Left,
+    });
+
+    let mut max_single_frame_drift = 0.0f32;
+    for delta in [
+        3.0f32, 10.0, 20.0, 35.0, 50.0, 75.0, 100.0, 130.0, 80.0, 30.0, 0.0,
+    ] {
+        let pos = slint::LogicalPosition::new(start.x, start.y + delta);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        // Simulate a single frame draw without multi-round settle().
+        let mut drawn_y = 0.0f32;
+        WindowInner::from_pub(window.window()).draw_contents(|_, _| {
+            drawn_y = last_row_y();
+        });
+        let drift = (drawn_y - before_y).abs();
+        max_single_frame_drift = max_single_frame_drift.max(drift);
+    }
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: start,
+            button: PointerEventButton::Left,
+        });
+    window.hide().unwrap();
+    assert!(
+        max_single_frame_drift <= 1.0,
+        "single-frame drift while dragging divider down/up: {max_single_frame_drift}"
+    );
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn stage4_dm_call_geometry_matrix_and_layouts() {
+    use yapfast_core::chat::ChatRoom;
+    use yapfast_core::network::Network;
+    use yapfast_core::voice::{Participant, Phase};
+
+    let (window, adapter, _dir) = discord_server_window();
+    let dm_id = "discord:@me:dm-matrix".to_owned();
+    let make_p = |id: &str, name: &str, local: bool, streaming: bool| Participant {
+        id: id.into(),
+        user: name.into(),
+        person: id.into(),
+        local,
+        streaming,
+        video: None,
+        connected: true,
+        muted: false,
+        deafened: false,
+        speaking: !local,
+        problem: None,
+        avatar: None,
+        color: Some(0x5865f2),
+        server_muted: false,
+        server_deafened: false,
+    };
+    {
+        let mut ad = adapter.borrow_mut();
+        let template = (*ad.app.state.rooms[0]).clone();
+        ad.app.state.rooms.push(Arc::new(ChatRoom {
+            id: dm_id.clone(),
+            network: Network::Discord,
+            capabilities: Network::Discord.capabilities(),
+            name: "Group".into(),
+            direct: true,
+            members: 4,
+            voice: false,
+            ..template
+        }));
+        ad.app.state.account = Some("me".into());
+        ad.app.state.navigation = yapfast_core::application::Navigation::DirectMessages;
+        ad.app.state.selected = Some(dm_id.clone());
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.room = Some(dm_id.clone());
+        // 3 tiles: 1 available stream + 2 participants -> 2+1 centered final row!
+        ad.app.state.voice.participants = vec![
+            make_p("me", "Me", true, false),
+            make_p("alice", "Alice", false, true),
+        ];
+        ad.refresh(&window);
+    }
+
+    window.show().unwrap();
+    let tile_rect = |label: &str| -> (f32, f32, f32, f32) {
+        let item = find_accessible_item(&window, label)
+            .unwrap_or_else(|| panic!("expected accessible tile {label:?}"));
+        let g = item.geometry();
+        let p = item.map_to_window(item.geometry().origin);
+        (p.x, p.y, g.width(), g.height())
+    };
+    for (w, h) in [(1280.0f32, 820.0), (680.0, 520.0), (1440.0, 900.0)] {
+        window.window().set_size(slint::LogicalSize::new(w, h));
+        settle(&window);
+        let tiles = [
+            tile_rect("Watch Alice's stream"),
+            tile_rect("Me, Listening"),
+            tile_rect("Alice, Speaking"),
+        ];
+        for (x, y, tw, th) in tiles {
+            assert!(
+                tw > 0.0 && th > 0.0,
+                "nonpositive tile at {w}x{h}: ({x},{y},{tw},{th})"
+            );
+        }
+        // Verify centered incomplete final row (2 on row 0, 1 centered on row 1).
+        let mut sorted = tiles;
+        sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert!(
+            (sorted[0].1 - sorted[1].1).abs() < 2.0,
+            "first two tiles must share row 0 at {w}x{h}"
+        );
+        assert!(
+            sorted[2].1 > sorted[0].1 + 20.0,
+            "third tile must sit on row 1 at {w}x{h}"
+        );
+        let top_left = sorted[0].0.min(sorted[1].0);
+        let top_right = (sorted[0].0 + sorted[0].2).max(sorted[1].0 + sorted[1].2);
+        let top_center = (top_left + top_right) / 2.0;
+        let bot_center = sorted[2].0 + sorted[2].2 / 2.0;
+        assert!(
+            (top_center - bot_center).abs() < 3.0,
+            "incomplete final row must be horizontally centered at {w}x{h} (top_center={top_center}, bot_center={bot_center})"
+        );
+    }
+
+    // An ordinary release must settle before any virtual time passes. Press
+    // twice with different coordinates so this is not the OS double-click.
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let click = |x, y| {
+        let position = slint::LogicalPosition::new(x, y);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        window.window().dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position,
+                button: PointerEventButton::Left,
+            });
+    };
+    let (x, y, w, h) = tile_rect("Alice, Speaking");
+    click(x + w * 0.4, y + h * 0.45);
+    assert_eq!(window.get_call_focus(), 2);
+    let (x, y, w, h) = tile_rect("Alice, Speaking");
+    click(x + w * 0.3, y + h * 0.35);
+    assert_eq!(window.get_call_focus(), -1);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
+    settle(&window);
+    assert_eq!(window.get_call_focus(), -1);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.participants[1].streaming = false;
+        ad.refresh(&window);
+    }
+    let mut baseline = None;
+    for height in [210., 340., 540., 210.] {
+        window.set_dm_call_height(height);
+        settle(&window);
+        let (x, y, w, h) = tile_rect("Alice");
+        assert!(w > 0.0 && h > 0.0);
+        let center = y + h / 2.;
+        let (first_height, first_center) = *baseline.get_or_insert((height, center));
+        eprintln!("LAYOUT voice height={height} center={center} diameter={w}");
+        assert!((center - first_center - (height - first_height) / 2.).abs() <= 2.);
+        if height == 540. {
+            click(x + w / 2., center);
+            assert_eq!(window.get_call_focus(), 1);
+            window.invoke_focus_tile(-1);
+        }
+    }
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.participants[1].streaming = true;
+        ad.refresh(&window);
+    }
+    settle(&window);
+    // Focus a tile then remove that participant -> clean focus fallback to None (-1).
+    window.invoke_focus_tile(2);
+    assert_eq!(window.get_call_focus(), 2);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.participants.retain(|p| p.id == "me");
+        ad.refresh(&window);
+    }
+    settle(&window);
+    assert_eq!(window.get_call_focus(), -1);
+
+    assert!(!window.get_member_list());
+    assert!(!adapter.borrow().layout.members_hidden);
+    let toggle = || {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        assert!(window.get_members_available() && window.get_room_direct());
+        let text = match (window.get_member_list(), window.global::<I18n>().get_ru()) {
+            (true, true) => "Скрыть список участников",
+            (false, true) => "Показать список участников",
+            (true, false) => "Hide member list",
+            (false, false) => "Show member list",
+        };
+        let item = find_accessible_item(&window, text).expect("member toggle");
+        let center = item.map_to_window(item.geometry().center());
+        let position = slint::LogicalPosition::new(center.x, center.y);
+        let button = PointerEventButton::Left;
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(360));
+        settle(&window);
+    };
+    toggle();
+    settle(&window);
+    assert!(window.get_member_list());
+    adapter.borrow_mut().refresh(&window);
+    assert!(window.get_member_list());
+    toggle();
+    assert!(!adapter.borrow().layout.members_hidden);
+    assert!(!window.get_member_list());
+    // RU and EN switches do not break DM call mode.
+    for lang in [0, 1] {
+        window.set_language(lang);
+        window.invoke_preferences_changed();
+        settle(&window);
+        assert!(window.get_dm_call_mode());
+    }
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice = Default::default();
+        ad.refresh(&window);
+        assert!(window.get_member_list());
+        ad.layout.members_hidden = true;
+        Arc::make_mut(ad.app.state.rooms.last_mut().unwrap()).incoming = true;
+        ad.refresh(&window);
+    }
+    assert!(window.get_call_incoming());
+    assert!(!window.get_member_list());
+    toggle();
+    assert!(window.get_member_list());
+    assert!(adapter.borrow().layout.members_hidden);
+    {
+        let mut ad = adapter.borrow_mut();
+        Arc::make_mut(ad.app.state.rooms.last_mut().unwrap()).incoming = false;
+        ad.refresh(&window);
+    }
+    assert!(!window.get_member_list());
+    window.hide().unwrap();
+}
+
+#[test]
+fn stage4_invite_pixels_and_incoming_pointer_targets() {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    init_mock_skia();
+    let window = classic_window();
+    window.set_workspace(true);
+    window.set_room_selected(true);
+    window.set_room_name("Synthetic".into());
+    window.set_call_room("invite".into());
+    window.set_call_shown(true);
+    window.set_can_film(true);
+    window.set_can_join(true);
+    window.set_dm_call_mode(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    settle(&window);
+    let rect = |name: &str| {
+        let item = find_accessible_item(&window, name).unwrap_or_else(|| panic!("missing {name}"));
+        let g = item.geometry();
+        let at = item.map_to_window(g.origin);
+        (at.x, at.y, g.width(), g.height())
+    };
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let seen = actions.clone();
+    window.on_answer_call(move |id, accepted| seen.borrow_mut().push((id.to_string(), accepted)));
+    let press = |name: &str| {
+        let (x, y, w, h) = rect(name);
+        let position = slint::LogicalPosition::new(x + w * 0.5, y + h * 0.5);
+        let button = PointerEventButton::Left;
+        for e in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed { position, button },
+            WindowEvent::PointerReleased { position, button },
+        ] {
+            window.window().dispatch_event(e);
+        }
+    };
+    let frame = window.window().take_snapshot().unwrap();
+    let mut fills = Vec::new();
+    for label in ["Join with video", "Join call"] {
+        let (left, top, w, h) = rect(label);
+        let mut edges = (w, h, 0f32, 0f32);
+        let mut ink = 0;
+        let mut green = 0;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let start = 4 * ((top as usize + y) * frame.width() as usize + left as usize + x);
+                let rgb = &frame.as_bytes()[start..start + 3];
+                if x == 9 && y == 14 {
+                    fills.push([rgb[0], rgb[1], rgb[2]]);
+                }
+                if rgb[1] > rgb[0] && rgb[1] > rgb[2] {
+                    green += 1;
+                }
+                if rgb.iter().all(|&v| v >= 225) {
+                    edges.0 = edges.0.min(x as f32);
+                    edges.1 = edges.1.min(y as f32);
+                    edges.2 = edges.2.max(x as f32 + 1.);
+                    edges.3 = edges.3.max(y as f32 + 1.);
+                    ink += 1;
+                }
+            }
+        }
+        eprintln!(
+            "SKIA {label} {left},{top} {w}x{h} edges={edges:?} white={ink} green={green} fill={:?}",
+            fills.last()
+        );
+        assert!(ink > 55 && green as f32 > w * h * 0.7);
+        assert!((edges.0 + edges.2 - w).abs() <= 4. && (edges.1 + edges.3 - h).abs() <= 4.);
+    }
+    assert_eq!(fills[0], fills[1]);
+    if let Some(directory) = std::env::var_os("YAPFAST_INVITE_FIXTURE") {
+        let (x, y, _, _) = rect("Join with video");
+        let image =
+            image::RgbaImage::from_raw(frame.width(), frame.height(), frame.as_bytes().to_vec())
+                .unwrap();
+        image::imageops::crop_imm(&image, x as u32 - 12, y as u32 - 10, 148, 68)
+            .to_image()
+            .save(std::path::Path::new(&directory).join("invite-pair.png"))
+            .unwrap();
+    }
+    let video = Rc::new(std::cell::Cell::new(0));
+    let n = video.clone();
+    window.on_join_with_camera(move |_| n.set(n.get() + 1));
+    let enabled = rect("Join with video");
+    window.set_can_film(false);
+    settle(&window);
+    let (x, y, w, h) = rect("Camera unavailable");
+    assert_eq!(enabled, (x, y, w, h));
+    let disabled = window.window().take_snapshot().unwrap();
+    let offset = 4 * ((y as usize + 14) * disabled.width() as usize + x as usize + 9);
+    let dark = &disabled.as_bytes()[offset..offset + 3];
+    assert!(
+        dark[1] > dark[0] && dark[1] > dark[2] && dark[1] < fills[0][1],
+        "{dark:?}"
+    );
+    let tip = window.global::<Tip>();
+    let hover = |name: &str| {
+        let (x, y, w, h) = rect(name);
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x + w / 2., y + h / 2.),
+        });
+        settle(&window);
+        assert_eq!(tip.get_text().as_str(), name);
+        assert!((tip.get_y() - y).abs() < 1.0);
+    };
+    hover("Camera unavailable");
+    let disabled = find_accessible_item(&window, "Camera unavailable").unwrap();
+    disabled.accessible_action(&i_slint_core::accessibility::AccessibilityAction::Default);
+    press("Camera unavailable");
+    assert_eq!(video.get(), 0);
+    assert!(actions.borrow().is_empty());
+    window.set_call_incoming(true);
+    window.global::<I18n>().set_ru(true);
+    settle(&window);
+    hover("Отклонить звонок");
+    hover("Камера недоступна");
+    hover("Присоединиться к звонку");
+    window.set_can_film(true);
+    settle(&window);
+    hover("Присоединиться с видео");
+    press("Присоединиться с видео");
+    assert_eq!(video.get(), 1);
+    window.global::<I18n>().set_ru(false);
+    window.set_can_film(false);
+    settle(&window);
+    press("Join call");
+    window.set_call_shown(false);
+    window.set_incoming_room("incoming".into());
+    window.set_incoming_name("Synthetic".into());
+    for label in ["Accept", "Decline"] {
+        window.set_incoming_open(true);
+        settle(&window);
+        press(label);
+        window.set_incoming_open(false);
+        settle(&window);
+        assert!(find_accessible_item(&window, label).is_none());
+    }
+    assert_eq!(
+        *actions.borrow(),
+        vec![
+            ("invite".to_owned(), true),
+            ("incoming".to_owned(), true),
+            ("incoming".to_owned(), false)
+        ]
+    );
+    window.hide().unwrap();
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn stage5_overlay_pointer_drags_preview_before_one_commit() {
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    let (window, adapter, dir) = discord_server_window();
+    window.global::<ClientStyle>().set_enabled(true);
+    window.global::<I18n>().set_ru(false);
+    window.set_settings_open(true);
+    window.set_settings_section(1);
+    window.set_voice_overlay_enabled(true);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 880.));
+    settle(&window);
+    let advance = |ms| {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+        settle(&window);
+    };
+    advance(300);
+    window
+        .global::<SettingsJump>()
+        .set_active_key("voice.overlay".into());
+    window.invoke_jump_setting(1, "voice.overlay".into());
+    settle(&window);
+    find_accessible_item(&window, "Opacity").expect("slider mounted");
+    let jump = window.global::<SettingsJump>();
+    jump.set_locate_tick(jump.get_locate_tick() + 1);
+    settle(&window);
+    advance(40);
+    advance(300);
+    assert!(jump.get_target_y() > 0.0);
+    let file = dir.path().join("layout.json");
+    adapter.borrow_mut().flush_layout();
+    adapter.borrow_mut().restyle = false;
+    for (label, min, span) in [("Opacity", 25, 75), ("Scale", 70, 80)] {
+        let slider = find_accessible_item(&window, label).unwrap();
+        let geom = slider.geometry();
+        let top = slider.map_to_window(geom.origin);
+        let at = |n: f32| {
+            slint::LogicalPosition::new(
+                top.x + geom.size.width * n / 100.,
+                top.y + geom.size.height - 9.,
+            )
+        };
+        eprintln!("SLIDER {label} {:?} to {:?}", at(10.), at(80.));
+        assert!((40.0..875.).contains(&at(10.).y));
+        let before = std::fs::read(&file).ok();
+        let value = || {
+            if label == "Opacity" {
+                window.get_voice_overlay_opacity()
+            } else {
+                window.get_voice_overlay_scale()
+            }
+        };
+        let button = PointerEventButton::Left;
+        let send = |event| window.window().dispatch_event(event);
+        send(WindowEvent::PointerMoved { position: at(10.) });
+        send(WindowEvent::PointerPressed {
+            position: at(10.),
+            button,
+        });
+        let mut distinct = 0;
+        let mut prev = value();
+        for step in 1..=140 {
+            send(WindowEvent::PointerMoved {
+                position: at(10. + step as f32 / 2.),
+            });
+            advance(10);
+            let ad = adapter.borrow();
+            assert!(!ad.restyle && !ad.layout_dirty && !ad.layout_due.running());
+            let preview = if label == "Opacity" {
+                ad.layout.voice_overlay_opacity.map(i32::from)
+            } else {
+                ad.layout.voice_overlay_scale.map(i32::from)
+            };
+            assert_eq!(preview, Some(value()));
+            distinct += i32::from(prev != value());
+            prev = value();
+        }
+        assert!(distinct > 40);
+        assert_eq!(std::fs::read(&file).ok(), before);
+        send(WindowEvent::PointerReleased {
+            position: at(80.),
+            button,
+        });
+        assert!(adapter.borrow().layout_dirty);
+        assert_eq!(value(), min + span * 8 / 10);
+        for _ in 0..2 {
+            send(WindowEvent::KeyPressed {
+                text: Key::RightArrow.into(),
+            });
+            send(WindowEvent::KeyReleased {
+                text: Key::RightArrow.into(),
+            });
+        }
+        assert_eq!(value(), min + span * 8 / 10 + 10);
+        advance(990);
+        assert_eq!(std::fs::read(&file).ok(), before);
+        advance(20);
+        assert!(!adapter.borrow().layout_dirty);
+        assert_ne!(std::fs::read(&file).ok(), before);
+        eprintln!("SLIDER {label} changes={distinct} final={}", value());
+    }
+    window.set_settings_open(false);
+    window.hide().unwrap();
+    drop(window);
+    drop(adapter);
+    let reload = Layout::read(dir.path());
+    assert_eq!(reload.voice_overlay_opacity, Some(95));
+    assert_eq!(reload.voice_overlay_scale, Some(144));
+}
+
+#[test]
+fn stage5_overlay_slider_drag_does_not_write_disk_or_restyle() {
+    let (window, adapter, dir) = discord_server_window();
+    let layout_path = dir.path().join("layout.json");
+    let before_bytes = std::fs::read(&layout_path).ok();
+    adapter.borrow_mut().restyle = false;
+
+    // 20 rapid slider drag updates must update live preview with ZERO disk writes and ZERO restyle.
+    for step in 0..20 {
+        window.invoke_voice_overlay_preview_changed(40 + step * 2, 85 + step * 2);
+        assert!(!adapter.borrow().restyle);
+    }
+    assert_eq!(adapter.borrow().layout.voice_overlay_opacity, Some(78));
+    assert_eq!(adapter.borrow().layout.voice_overlay_scale, Some(123));
+    assert_eq!(
+        std::fs::read(&layout_path).ok(),
+        before_bytes,
+        "dragging overlay slider must not write layout.json per frame"
+    );
+
+    // Commit schedules coalesced write; flushing persists final values cleanly.
+    window.invoke_voice_overlay_committed(82, 130);
+    adapter.borrow_mut().flush_layout();
+    let saved = Layout::read(dir.path());
+    assert_eq!(saved.voice_overlay_opacity, Some(82));
+    assert_eq!(saved.voice_overlay_scale, Some(130));
+}
+
+#[test]
+fn stage5_theme_contrast_indicator_warns_non_blocking_ru_and_en() {
+    let (window, _adapter, _dir) = discord_server_window();
+    window.set_language(0);
+    window.invoke_preferences_changed();
+    window.invoke_new_theme();
+    assert!(!window.get_theme_contrast_summary().is_empty());
+    assert!(window.get_theme_can_save());
+
+    // Set `text` colour identical to `chat` background -> must warn but remain non-blocking.
+    let chat_idx = theme::Theme::NAMES
+        .iter()
+        .position(|n| *n == "chat")
+        .unwrap() as i32;
+    let text_idx = theme::Theme::NAMES
+        .iter()
+        .position(|n| *n == "text")
+        .unwrap() as i32;
+    window.invoke_theme_colour_edited(chat_idx, "#222222".into());
+    window.invoke_theme_colour_edited(text_idx, "#262626".into());
+    assert!(window.get_theme_contrast_warning());
+    assert!(window.get_theme_contrast_summary().contains("Low contrast"));
+    assert!(window.get_theme_can_save());
+
+    // Russian localization updates warning copy cleanly.
+    window.set_language(1);
+    window.invoke_preferences_changed();
+    window.invoke_theme_colour_edited(text_idx, "#272727".into());
+    assert!(window.get_theme_contrast_warning());
+    assert!(
+        window
+            .get_theme_contrast_summary()
+            .contains("Низкий контраст")
+    );
+    assert!(window.get_theme_can_save());
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn stage5_stream_limit_dialog_replaces_selected_preserving_other_three() {
+    use yapfast_core::voice::{Participant, Phase, Watching};
+
+    let (window, adapter, _dir) =
+        discord_server_window_granting(yapfast_core::yapfast_discord::ready::permission::CONNECT);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.room = ad
+            .app
+            .state
+            .rooms
+            .iter()
+            .find(|r| r.voice)
+            .map(|r| r.id.clone());
+        ad.app.state.voice.participants = (1..=5)
+            .map(|i| Participant {
+                id: format!("u{i}"),
+                user: format!("User {i}"),
+                person: format!("u{i}"),
+                local: false,
+                streaming: true,
+                video: None,
+                connected: true,
+                muted: false,
+                deafened: false,
+                speaking: false,
+                problem: None,
+                avatar: None,
+                color: None,
+                server_muted: false,
+                server_deafened: false,
+            })
+            .collect();
+        ad.app.state.voice.watching = (1..=4)
+            .map(|i| Watching {
+                user: format!("u{i}"),
+                name: format!("User {i}"),
+                opening: false,
+                frames: None,
+                viewers: vec![],
+            })
+            .collect();
+        ad.show_stage(&window);
+    }
+
+    // Clicking an already-watched stream focuses it instead of opening the 4/4 limit dialog.
+    window.invoke_add_stream("u3".into());
+    assert!(!window.get_stream_limit_open());
+    assert_eq!(
+        adapter.borrow().call_focus,
+        Some(super::tiles::Focus::Stream("u3".into()))
+    );
+
+    // Adding a 5th stream opens the 4/4 replacement dialog listing all 4 active streams.
+    window.invoke_add_stream("u5".into());
+    assert!(window.get_stream_limit_open());
+    assert_eq!(window.get_stream_limit_target_name(), "User 5");
+    assert_eq!(window.get_stream_limit_rows().row_count(), 4);
+
+    // Cancel keeps all 4 active streams untouched.
+    window.set_stream_limit_open(false);
+    assert_eq!(adapter.borrow().app.state.voice.watching.len(), 4);
+
+    window.invoke_replace_watched_stream("u2".into());
+    assert_eq!(
+        adapter.borrow().call_focus,
+        Some(super::tiles::Focus::Stream("u3".into()))
+    );
+    window.invoke_add_stream("u5".into());
+    adapter.borrow_mut().app.state.voice.stream_revision += 1;
+    window.invoke_replace_watched_stream("u2".into());
+    assert_eq!(
+        adapter.borrow().call_focus,
+        Some(super::tiles::Focus::Stream("u3".into()))
+    );
+    // Re-open and replace u2 -> preserves u1, u3, u4 and adds u5!
+    window.invoke_add_stream("u5".into());
+    assert!(window.get_stream_limit_open());
+    window.invoke_replace_watched_stream("u2".into());
+    assert!(!window.get_stream_limit_open());
+    assert_eq!(
+        adapter.borrow().call_focus,
+        Some(super::tiles::Focus::Stream("u5".into()))
+    );
+}
+
+#[test]
+fn stage5_independent_animation_category_toggles_gate_and_persist() {
+    let (window, adapter, dir) = discord_server_window();
+    window.global::<AnimConfig>().set_anim_ui_menus(false);
+    window.set_anim_avatars(false);
+    window.set_anim_gifs(true);
+    window.set_anim_emoji(false);
+    window.set_anim_profile_effects(false);
+    window.invoke_animation_categories_changed();
+
+    assert!(!window.global::<AnimConfig>().get_anim_ui_menus());
+    assert!(!window.global::<Looks>().get_profile_effects());
+    assert_eq!(super::pictures::animation_gates(), (false, true));
+
+    adapter.borrow_mut().flush_layout();
+    let saved = Layout::read(dir.path());
+    assert!(!saved.anim_ui_menus_enabled());
+    assert!(!saved.anim_avatars_enabled());
+    assert!(saved.anim_gifs_enabled());
+    assert!(!saved.anim_emoji_enabled());
+    assert!(!saved.anim_profile_effects_enabled());
+
+    // Restore default gates so subsequent tests aren't affected.
+    super::pictures::set_animation_gates(true, true);
+}
+
+#[test]
+fn stage5_translator_consent_gate_export_opt_in_and_locale_detection() {
+    // 1. First-run Windows locale detection matrix.
+    assert_eq!(
+        resolve_initial_language(None, Some("ru")),
+        clock::Language::Russian
+    );
+    assert_eq!(
+        resolve_initial_language(None, Some("en")),
+        clock::Language::English
+    );
+    assert_eq!(
+        resolve_initial_language(Some("ru"), Some("en")),
+        clock::Language::Russian
+    );
+    assert_eq!(
+        resolve_initial_language(Some("en"), Some("ru")),
+        clock::Language::English
+    );
+    assert_eq!(
+        resolve_initial_language(None, Some("de")),
+        clock::Language::English
+    );
+    assert_eq!(
+        resolve_initial_language(None, None),
+        clock::Language::English
+    );
+
+    // 2. Translator consent gate + Export logger default-OFF opt-in.
+    let (window, adapter, dir) = discord_server_window();
+    assert!(!window.get_export_include_logger());
+    assert!(!adapter.borrow().app.state.export_include_logger);
+
+    window.invoke_export_include_logger_toggled(true);
+    assert!(window.get_export_include_logger());
+    assert!(adapter.borrow().app.state.export_include_logger);
+    assert!(Layout::read(dir.path()).export_include_logger);
+
+    // Auto-translate requires explicit consent on first enable (with translator plugin enabled).
+    window.invoke_translator_plugin_toggled(true);
+    let room = adapter.borrow().app.state.rooms[0].id.clone();
+    assert!(!window.get_translator_consented());
+    assert!(!window.get_translate_consent_open());
+    {
+        let mut ad = adapter.borrow_mut();
+        menus::choose(&mut ad, &window, room.clone(), false, "auto-translate");
+        assert!(window.get_translate_consent_open());
+    }
+    window.invoke_cancel_translator_consent();
+    assert!(!window.get_translate_consent_open());
+    assert!(!window.get_translator_consented());
+    assert!(
+        !adapter
+            .borrow()
+            .app
+            .state
+            .auto_translate_rooms
+            .contains(&room)
+    );
+
+    {
+        let mut ad = adapter.borrow_mut();
+        menus::choose(&mut ad, &window, room.clone(), false, "auto-translate");
+        assert!(window.get_translate_consent_open());
+    }
+    window.invoke_confirm_translator_consent();
+    assert!(!window.get_translate_consent_open());
+    assert!(window.get_translator_consented());
+    assert!(
+        adapter
+            .borrow()
+            .app
+            .state
+            .auto_translate_rooms
+            .contains(&room)
+    );
+    let owner = adapter.borrow().app.state.discord_user.clone().unwrap();
+    assert!(Layout::read(dir.path()).translation_grants[&owner].contains(&room));
+
+    window.invoke_reset_translator_consent();
+    assert!(!window.get_translator_consented());
+    assert!(
+        !Layout::read(dir.path())
+            .translation_grants
+            .contains_key(&owner)
+    );
+    assert!(adapter.borrow().app.state.auto_translate_rooms.is_empty());
+}
+
+#[test]
+fn stage5_corrupt_changed_and_unassigned_bookmarks_never_get_overwritten() {
+    let (window, adapter, dir) = discord_server_window();
+    let mut ad = adapter.borrow_mut();
+    let root = dir.path();
+    let key = "discord-200";
+    let items: Vec<_> = (0..205)
+        .map(|i| SavedBookmark {
+            id: format!("m{i}"),
+            room: "shared".into(),
+            room_name: String::new(),
+            author: String::new(),
+            body: String::new(),
+            time: String::new(),
+        })
+        .collect();
+    write_account_bookmarks_atomic(root, key, &items[..199]).unwrap();
+    let layout = root.join("layout.json");
+    let old = serde_json::to_vec(&serde_json::json!({"bookmarks":&items[198..]})).unwrap();
+    std::fs::write(&layout, &old).unwrap();
+    ad.layout = Layout::read(root);
+    for id in ["201", "200", "201", "200"] {
+        ad.app.state.discord_user = Some(id.into());
+        ad.sync_account_bookmarks();
+        if id == "201" {
+            assert!(ad.active_bookmarks().is_empty());
+        } else {
+            assert_eq!(ad.active_bookmarks(), &items[..199]);
+        }
+    }
+    let recovery = root.join("bookmarks/unassigned.json");
+    let recovered = std::fs::read(&recovery).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Vec<SavedBookmark>>(&recovered).unwrap(),
+        items[198..]
+    );
+    let distinct = serde_json::to_vec(&serde_json::json!({"bookmarks":&items[199..]})).unwrap();
+    std::fs::write(&layout, &distinct).unwrap();
+    ad.layout = Layout::read(root);
+    ad.layout.write(root);
+    assert_eq!(std::fs::read(&layout).unwrap(), distinct);
+    assert_eq!(std::fs::read(&recovery).unwrap(), recovered);
+    // Never overwrite a concurrently replaced file, even with a valid in-memory snapshot.
+    let target = bookmark_file_path(root, key);
+    std::fs::write(&target, b"{invalid").unwrap();
+    ad.commit_bookmarks(&window, items[..200].to_vec());
+    assert_eq!(std::fs::read(&target).unwrap(), b"{invalid");
+    ad.app.state.discord_user = None;
+    ad.sync_account_bookmarks();
+    ad.app.state.discord_user = Some("200".into());
+    ad.sync_account_bookmarks();
+    assert!(ad.bookmarks_unreadable && ad.active_bookmarks().is_empty());
+    ad.commit_bookmarks(&window, Vec::new());
+    assert_eq!(std::fs::read(&target).unwrap(), b"{invalid");
+    assert_ne!(
+        bookmark_file_path(root, "a:b"),
+        bookmark_file_path(root, "a/b")
+    );
+}
+
+#[test]
+fn stage5_account_bookmarks_isolation_and_resource_monitor_lifecycle() {
+    let (window, adapter, dir) = discord_server_window();
+    let room_a = adapter.borrow().app.state.rooms[0].id.clone();
+
+    // Visibility in the shared room is not proof of ownership.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.discord_user = Some("acct-1".into());
+        let legacy = vec![
+            SavedBookmark {
+                id: "m1".into(),
+                room: room_a.clone(),
+                room_name: "general".into(),
+                author: "Alice".into(),
+                body: "hello".into(),
+                time: "12:00".into(),
+            },
+            SavedBookmark {
+                id: "m2".into(),
+                room: "discord:other:999".into(),
+                room_name: "secret".into(),
+                author: "Bob".into(),
+                body: "foreign".into(),
+                time: "12:01".into(),
+            },
+        ];
+        let layout_path = dir.path().join("layout.json");
+        let original = serde_json::to_vec(&serde_json::json!({"bookmarks":legacy})).unwrap();
+        for _ in 0..2 {
+            std::fs::write(&layout_path, &original).unwrap();
+            ad.layout = Layout::read(dir.path());
+            ad.sync_account_bookmarks();
+            assert!(ad.active_bookmarks().is_empty());
+            assert!(
+                !std::fs::read_to_string(&layout_path)
+                    .unwrap()
+                    .contains("foreign")
+            );
+            assert_eq!(
+                serde_json::from_slice::<Vec<SavedBookmark>>(
+                    &std::fs::read(dir.path().join("bookmarks/unassigned.json")).unwrap()
+                )
+                .unwrap(),
+                legacy
+            );
+        }
+        ad.commit_bookmarks(&window, vec![legacy[0].clone()]);
+        assert_eq!(ad.active_bookmarks(), &legacy[..1]);
+        // Switching to account 2 isolates bookmarks completely.
+        ad.app.state.discord_user = Some("acct-2".into());
+        ad.sync_account_bookmarks();
+        assert!(ad.active_bookmarks().is_empty());
+
+        // Switching back to account 1 reloads persisted account-1 bookmarks.
+        ad.app.state.discord_user = Some("acct-1".into());
+        ad.sync_account_bookmarks();
+        assert_eq!(ad.active_bookmarks().len(), 1);
+        assert!(dir.path().join("bookmarks").exists());
+    }
+
+    // Failed jump to an unavailable room shows localized notice and preserves the bookmark.
+    window.invoke_jump_bookmark("discord:missing:404".into(), "m-missing".into());
+    assert!(!window.get_notice().is_empty());
+    assert_eq!(adapter.borrow().active_bookmarks().len(), 1);
+
+    // Resource Monitor starts cleanly, produces valid snapshot, and stops on close/detach.
+    window.set_settings_open(true);
+    window.set_settings_section(6);
+    window.set_resource_monitor_open(true);
+    window.invoke_resource_monitor_toggled(true);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while window.get_resource_monitor_text().is_empty() && std::time::Instant::now() < deadline {
+        window.invoke_resource_monitor_ready();
+        std::thread::yield_now();
+    }
+    let snap = window.get_resource_monitor_text();
+    assert!(
+        snap.contains("MiB"),
+        "expected memory units in snapshot: {snap}"
+    );
+    assert!(adapter.borrow().resource_monitor_timer.running());
+
+    window.invoke_resource_monitor_toggled(false);
+    assert!(!adapter.borrow().resource_monitor_timer.running());
+
+    // Reopen then close settings -> timer stops cleanly.
+    window.set_resource_monitor_open(true);
+    window.invoke_resource_monitor_toggled(true);
+    assert!(adapter.borrow().resource_monitor_timer.running());
+    adapter.borrow_mut().stop_resource_monitor(Some(&window));
+    assert!(!adapter.borrow().resource_monitor_timer.running());
+    assert!(!window.get_resource_monitor_open());
 }

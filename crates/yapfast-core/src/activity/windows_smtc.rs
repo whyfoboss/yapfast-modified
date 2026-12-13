@@ -13,6 +13,11 @@ pub enum SmtcCommand {
     Next,
     Previous,
     SeekMs(u64),
+    Seek {
+        generation: u64,
+        id: u64,
+        position_ms: u64,
+    },
     SetShuffle(bool),
     SetRepeat(RepeatMode),
 }
@@ -51,10 +56,78 @@ pub fn seek_position_ms(duration_ms: u64, ratio: f32) -> Option<u64> {
     )
 }
 
+/// The last authoritative clock is independent of the optimistic UI clock.
+/// Superseding a seek must not turn its preview into a fallback sample.
+#[derive(Clone, Copy)]
+pub struct PendingMediaSeek {
+    pub id: u64,
+    pub target: u64,
+    fallback: (u64, Option<u64>),
+}
+
+impl PendingMediaSeek {
+    pub fn new(id: u64, target: u64, track: &MediaTrack, previous: Option<Self>) -> Self {
+        Self {
+            id,
+            target,
+            fallback: previous.map_or((track.position_ms, track.position_updated_ms), |s| {
+                s.fallback
+            }),
+        }
+    }
+
+    pub fn restore(self, track: &mut MediaTrack) {
+        (track.position_ms, track.position_updated_ms) = self.fallback;
+    }
+
+    /// Compare the clocks at the same instant, not a moving sample against the
+    /// original stationary target. A late pause freezes the optimistic clock too.
+    pub fn reconcile(
+        &mut self,
+        old: &MediaTrack,
+        sample: &mut MediaTrack,
+        now: u64,
+        delivered: bool,
+    ) -> bool {
+        let projected = |t: &MediaTrack| {
+            let elapsed = if t.is_playing {
+                now.saturating_sub(t.position_updated_ms.unwrap_or(now))
+            } else {
+                0
+            };
+            t.position_ms
+                .saturating_add(elapsed)
+                .min(t.duration_ms.max(t.position_ms))
+        };
+        if sample.observation.seek_result == Some((self.id, false)) {
+            return true;
+        }
+        let expected = projected(old);
+        let actual = projected(sample);
+        // Before the coalescing timer delivers this id, a nearby echo belongs
+        // to a previous command and cannot confirm the final drag position.
+        if delivered
+            && (expected.abs_diff(actual) <= 650 || self.target.abs_diff(sample.position_ms) <= 650)
+        {
+            return true;
+        }
+        if sample.position_updated_ms.is_none() || sample.position_updated_ms >= self.fallback.1 {
+            self.fallback = (sample.position_ms, sample.position_updated_ms.or(Some(now)));
+        }
+        (sample.position_ms, sample.position_updated_ms) = if old.is_playing == sample.is_playing {
+            (old.position_ms, old.position_updated_ms)
+        } else {
+            (expected, Some(now))
+        };
+        false
+    }
+}
+
 /// Bounded non-blocking handle for sending playback commands to the SMTC worker thread.
 #[derive(Clone, Debug)]
 pub struct SmtcController {
     sender: std::sync::mpsc::SyncSender<SmtcCommand>,
+    preferred_player: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     #[cfg(windows)]
     wake: Option<winrt::CommandWake>,
 }
@@ -66,6 +139,7 @@ impl SmtcController {
         (
             Self {
                 sender,
+                preferred_player: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 #[cfg(windows)]
                 wake: None,
             },
@@ -81,6 +155,24 @@ impl SmtcController {
             wake.wake();
         }
         sent
+    }
+
+    /// Updates the preferred music player (`None` or `"auto"` restores automatic ranking)
+    /// and wakes the SMTC session picker immediately.
+    pub fn set_preferred_player(&self, player: Option<String>) {
+        let normalized = player
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("auto"));
+        if let Ok(mut guard) = self.preferred_player.lock() {
+            if *guard == normalized {
+                return;
+            }
+            *guard = normalized;
+        }
+        #[cfg(windows)]
+        if let Some(wake) = &self.wake {
+            wake.wake_session();
+        }
     }
 }
 
@@ -182,6 +274,16 @@ impl TimelineSample {
                 position.min(duration)
             },
         }
+    }
+
+    // A late event from an earlier seek must not rewind an already confirmed
+    // clock. Some players reuse a timestamp even on seeks; accept equal stamps.
+    fn supersedes(self, previous: Option<Self>, now: u64) -> bool {
+        previous.is_none_or(|old| {
+            old != self
+                && !matches!((old.revision, self.revision),
+            (Some(a), Some(b)) if b < a && a <= now.saturating_add(1_000))
+        })
     }
 
     #[cfg(test)]
@@ -348,6 +450,7 @@ impl MediaSessionState {
         let source = clean_source_name(&self.source_id);
         let trusted_music_source = is_trusted_music_source(&source);
         Some(MediaTrack {
+            observation: Default::default(),
             requires_music_rpc: !trusted_music_source,
             title: self.title.clone(),
             artist: self.artist.clone(),
@@ -397,18 +500,353 @@ pub(crate) struct SessionCandidate {
 
 /// Picks the preferred SMTC session index from `GetSessions()`.
 /// Keeps SoundCloud and embedded WebView2 music players (such as Tauri `soundcloud-rs`)
-/// selected across pauses even when Windows promotes a background browser tab to `CurrentSession`.
+/// Stable playback track identity across metadata refreshes, including player family,
+/// title, artist, and album (avoiding title-only collisions).
 #[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TrackIdentity {
+    pub source_family: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+}
+
+#[cfg(any(windows, test))]
+impl TrackIdentity {
+    pub(crate) fn from_fields(source_id: &str, title: &str, artist: &str, album: &str) -> Self {
+        let cleaned = clean_source_name(source_id);
+        let source_family = if matches!(cleaned.as_str(), "SoundCloud" | "WebView2") {
+            "SoundCloud".to_owned()
+        } else {
+            cleaned
+        };
+        Self {
+            source_family,
+            title: title.trim().to_owned(),
+            artist: artist.trim().to_owned(),
+            album: album.trim().to_owned(),
+        }
+    }
+}
+
+/// Fast deterministic 64-bit FNV-1a fingerprint over raw SMTC thumbnail bytes.
+#[cfg(any(windows, test))]
+pub(crate) fn artwork_bytes_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= bytes.len() as u64;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    hash
+}
+
+/// Byte-bounded LRU cache for recently decoded SMTC thumbnails so revisiting or
+/// repeating a track applies local artwork immediately without redundant decoding.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct ArtworkCache {
+    entries: std::collections::VecDeque<(
+        TrackIdentity,
+        u64,
+        std::sync::Arc<crate::chat::Picture>,
+        usize,
+    )>,
+    total_bytes: usize,
+}
+
+#[cfg(any(windows, test))]
+impl ArtworkCache {
+    const MAX_ENTRIES: usize = 16;
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_ENTRY_BYTES: usize = 1024 * 1024;
+
+    fn picture_bytes(pic: &crate::chat::Picture) -> usize {
+        (pic.width as usize)
+            .saturating_mul(pic.height as usize)
+            .saturating_mul(4)
+            .max(pic.rgba.len())
+    }
+
+    pub(crate) fn get_with_hash(
+        &mut self,
+        key: &TrackIdentity,
+    ) -> Option<(u64, std::sync::Arc<crate::chat::Picture>)> {
+        let pos = self.entries.iter().position(|(k, _, _, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let hash = entry.1;
+        let pic = std::sync::Arc::clone(&entry.2);
+        self.entries.push_back(entry);
+        Some((hash, pic))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(
+        &mut self,
+        key: &TrackIdentity,
+    ) -> Option<std::sync::Arc<crate::chat::Picture>> {
+        self.get_with_hash(key).map(|(_, pic)| pic)
+    }
+
+    pub(crate) fn insert_with_hash(
+        &mut self,
+        key: TrackIdentity,
+        hash: u64,
+        pic: std::sync::Arc<crate::chat::Picture>,
+    ) {
+        let bytes = Self::picture_bytes(&pic);
+        if bytes == 0 || bytes > Self::MAX_ENTRY_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _, _, _)| k == &key)
+            && let Some((_, _, _, old_bytes)) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        self.entries.push_back((key, hash, pic, bytes));
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        while self.entries.len() > Self::MAX_ENTRIES || self.total_bytes > Self::MAX_BYTES {
+            if let Some((_, _, _, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted);
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, key: TrackIdentity, pic: std::sync::Arc<crate::chat::Picture>) {
+        let hash = artwork_bytes_hash(&pic.rgba);
+        self.insert_with_hash(key, hash, pic);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+pub(crate) enum ThumbnailLoad {
+    Missing,
+    Unchanged(u64),
+    Decoded {
+        hash: u64,
+        picture: crate::chat::Picture,
+    },
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+pub(crate) enum ArtworkOutcome {
+    Updated(std::sync::Arc<crate::chat::Picture>),
+    RetryAfter(std::time::Duration),
+    NoChange,
+}
+
+/// Tracks SMTC thumbnail fingerprints across track transitions so two-phase
+/// updates (e.g. WebView2/Chromium updating title/artist before downloading the
+/// new cover) never lock onto the previous track's cover or poison `ArtworkCache`.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct ArtworkTracker {
+    current_hash: Option<u64>,
+    last_smtc_hash: Option<u64>,
+    prev_smtc: Option<(u64, String)>,
+    prev_displayed: Option<(u64, String)>,
+    deferred_same: Option<(u64, std::sync::Arc<crate::chat::Picture>)>,
+    retries: u8,
+}
+
+#[cfg(any(windows, test))]
+impl ArtworkTracker {
+    const FIRST_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+    const SECOND_RETRY: std::time::Duration = std::time::Duration::from_millis(700);
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn skip_decode_hash(&self) -> Option<u64> {
+        self.current_hash
+            .or_else(|| self.deferred_same.as_ref().map(|(hash, _)| *hash))
+    }
+
+    pub(crate) fn on_track_changed(
+        &mut self,
+        previous: Option<&TrackIdentity>,
+        next: &TrackIdentity,
+        cache: &mut ArtworkCache,
+    ) -> Option<std::sync::Arc<crate::chat::Picture>> {
+        let prev_displayed_hash = self.current_hash.take();
+        self.deferred_same = None;
+        self.retries = 0;
+
+        if let Some(prev) = previous {
+            let smtc_hash = self.last_smtc_hash.or(prev_displayed_hash);
+            self.prev_smtc = smtc_hash.map(|hash| {
+                let album = if prev_displayed_hash == Some(hash) {
+                    prev.album.clone()
+                } else if let Some((existing_hash, existing_album)) = &self.prev_smtc
+                    && *existing_hash == hash
+                {
+                    existing_album.clone()
+                } else {
+                    prev.album.clone()
+                };
+                (hash, album)
+            });
+            self.prev_displayed = prev_displayed_hash.map(|hash| (hash, prev.album.clone()));
+        } else {
+            self.prev_smtc = None;
+            self.prev_displayed = None;
+        }
+
+        if let Some((hash, pic)) = cache.get_with_hash(next) {
+            self.current_hash = Some(hash);
+            Some(pic)
+        } else {
+            None
+        }
+    }
+
+    fn next_retry_delay(&mut self) -> Option<std::time::Duration> {
+        if self.retries < 2 {
+            self.retries += 1;
+            Some(if self.retries == 1 {
+                Self::FIRST_RETRY
+            } else {
+                Self::SECOND_RETRY
+            })
+        } else {
+            self.retries = 3;
+            None
+        }
+    }
+
+    pub(crate) fn on_loaded(
+        &mut self,
+        identity: &TrackIdentity,
+        from_retry: bool,
+        retry_already_armed: bool,
+        load: ThumbnailLoad,
+        cache: &mut ArtworkCache,
+    ) -> ArtworkOutcome {
+        match load {
+            ThumbnailLoad::Missing => {
+                self.deferred_same = None;
+                if self.current_hash.is_some() {
+                    return ArtworkOutcome::NoChange;
+                }
+                if from_retry || !retry_already_armed {
+                    self.next_retry_delay()
+                        .map_or(ArtworkOutcome::NoChange, ArtworkOutcome::RetryAfter)
+                } else {
+                    ArtworkOutcome::NoChange
+                }
+            }
+            ThumbnailLoad::Unchanged(hash) => {
+                self.last_smtc_hash = Some(hash);
+                if self.current_hash == Some(hash) {
+                    return ArtworkOutcome::NoChange;
+                }
+                if self.deferred_same.as_ref().is_some_and(|(h, _)| *h == hash)
+                    && (from_retry || !retry_already_armed)
+                {
+                    if let Some(delay) = self.next_retry_delay() {
+                        return ArtworkOutcome::RetryAfter(delay);
+                    }
+                    if let Some((h, pic)) = self.deferred_same.take() {
+                        self.current_hash = Some(h);
+                        return ArtworkOutcome::Updated(pic);
+                    }
+                }
+                ArtworkOutcome::NoChange
+            }
+            ThumbnailLoad::Decoded { hash, picture } => {
+                self.last_smtc_hash = Some(hash);
+                let stale_smtc = self
+                    .prev_smtc
+                    .as_ref()
+                    .is_some_and(|(prev_hash, _)| *prev_hash == hash);
+                let stale_displayed = self
+                    .prev_displayed
+                    .as_ref()
+                    .is_some_and(|(prev_hash, _)| *prev_hash == hash);
+                let stale_prev = stale_smtc || stale_displayed;
+                if stale_prev && self.current_hash.is_some() {
+                    return ArtworkOutcome::NoChange;
+                }
+                let same_album = !identity.album.is_empty()
+                    && ((stale_smtc
+                        && self
+                            .prev_smtc
+                            .as_ref()
+                            .is_some_and(|(_, album)| album == &identity.album))
+                        || (stale_displayed
+                            && self
+                                .prev_displayed
+                                .as_ref()
+                                .is_some_and(|(_, album)| album == &identity.album)));
+                let arc = std::sync::Arc::new(picture);
+                if stale_prev && !same_album {
+                    self.deferred_same = Some((hash, arc));
+                    if from_retry || !retry_already_armed {
+                        if let Some(delay) = self.next_retry_delay() {
+                            return ArtworkOutcome::RetryAfter(delay);
+                        }
+                        if let Some((h, pic)) = self.deferred_same.take() {
+                            self.current_hash = Some(h);
+                            return ArtworkOutcome::Updated(pic);
+                        }
+                    }
+                    return ArtworkOutcome::NoChange;
+                }
+                self.deferred_same = None;
+                self.current_hash = Some(hash);
+                self.retries = 0;
+                cache.insert_with_hash(identity.clone(), hash, std::sync::Arc::clone(&arc));
+                ArtworkOutcome::Updated(arc)
+            }
+        }
+    }
+}
+
+/// selected across pauses even when Windows promotes a background browser tab to `CurrentSession`.
+#[cfg(test)]
 pub(crate) fn pick_preferred_session(candidates: &[SessionCandidate]) -> Option<usize> {
+    pick_preferred_session_with_pref(candidates, None)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn pick_preferred_session_with_pref(
+    candidates: &[SessionCandidate],
+    preferred_player: Option<&str>,
+) -> Option<usize> {
+    let pref = preferred_player
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("auto"));
     candidates
         .iter()
         .enumerate()
         .filter(|(_, c)| c.active && c.playback_type != PlaybackType::Video)
         .max_by_key(|(idx, c)| {
             let source = clean_source_name(&c.raw_id);
-            // A proven music player outranks any ambiguous media session, even when paused.
-            // WebView2 may provide a clock for an independently matched local music RPC.
-            let rank = if is_trusted_music_source(&source) {
+            let matches_pref = pref.is_some_and(|p| {
+                source.eq_ignore_ascii_case(p)
+                    || (p.eq_ignore_ascii_case("SoundCloud") && source == "WebView2")
+            });
+            // User-preferred active player outranks auto; otherwise proven music player outranks ambiguous sessions.
+            let rank = if matches_pref {
+                3
+            } else if is_trusted_music_source(&source) {
                 2
             } else if source == "WebView2" {
                 1
@@ -640,6 +1078,7 @@ pub mod winrt {
     const ASYNC: u8 = 16;
     const COMMAND: u8 = 32;
     const PEER_CHANGE: u8 = 64;
+    const TIMELINE: u8 = 128;
 
     const WEBVIEW_HOST_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -686,13 +1125,14 @@ pub mod winrt {
     const SOUNDCLOUD_CONTROL_PIPE: &str = r"\\.\pipe\soundcloud-rs-control";
     const MODE_CMD_GRACE: std::time::Duration = std::time::Duration::from_millis(800);
     const MAX_BRIDGE_LINE_BYTES: usize = 4096;
+    const MAX_PENDING_BRIDGE_CMDS: usize = 16;
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(super) struct BridgeSnapshot {
-        connected: bool,
-        has_state: bool,
-        repeat: RepeatMode,
-        shuffle: bool,
+        pub(super) connected: bool,
+        pub(super) has_state: bool,
+        pub(super) repeat: RepeatMode,
+        pub(super) shuffle: bool,
     }
 
     pub(super) fn parse_bridge_state_line(line: &[u8]) -> Option<(RepeatMode, bool)> {
@@ -752,18 +1192,298 @@ pub mod winrt {
         *local
     }
 
+    pub(super) fn resolve_authoritative_modes(
+        bridge: BridgeSnapshot,
+        can_shuffle: bool,
+        can_repeat: bool,
+        native_shuffle: Option<bool>,
+        native_repeat: Option<RepeatMode>,
+        native_shuffle_seen: &mut bool,
+        native_repeat_seen: &mut bool,
+    ) -> (Option<bool>, Option<RepeatMode>) {
+        if native_shuffle == Some(true) {
+            *native_shuffle_seen = true;
+        }
+        if matches!(native_repeat, Some(RepeatMode::All | RepeatMode::One)) {
+            *native_repeat_seen = true;
+        }
+        let auth_shuffle = if bridge.has_state {
+            Some(bridge.shuffle)
+        } else if can_shuffle || *native_shuffle_seen {
+            native_shuffle
+        } else {
+            None
+        };
+        let auth_repeat = if bridge.has_state {
+            Some(bridge.repeat)
+        } else if can_repeat || *native_repeat_seen {
+            native_repeat
+        } else {
+            None
+        };
+        (auth_shuffle, auth_repeat)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum BridgeCmdKind {
+        SetShuffle,
+        SetRepeat,
+        Next,
+        Previous,
+        Other,
+    }
+
+    impl BridgeCmdKind {
+        fn from_command(command: SmtcCommand) -> Self {
+            match command {
+                SmtcCommand::SetShuffle(_) => Self::SetShuffle,
+                SmtcCommand::SetRepeat(_) => Self::SetRepeat,
+                SmtcCommand::Next => Self::Next,
+                SmtcCommand::Previous => Self::Previous,
+                _ => Self::Other,
+            }
+        }
+
+        fn is_idempotent(self) -> bool {
+            matches!(self, Self::SetShuffle | Self::SetRepeat)
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct QueuedBridgeCmd {
+        pub(super) kind: BridgeCmdKind,
+        pub(super) payload: Vec<u8>,
+        pub(super) connection_gen: u64,
+        pub(super) session_gen: u64,
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct BridgeCommandQueue {
+        items: std::collections::VecDeque<QueuedBridgeCmd>,
+    }
+
+    impl BridgeCommandQueue {
+        pub(super) fn push(&mut self, item: QueuedBridgeCmd) -> bool {
+            if item.kind.is_idempotent() {
+                for existing in self.items.iter_mut().rev() {
+                    if !existing.kind.is_idempotent() {
+                        break;
+                    }
+                    if existing.kind == item.kind
+                        && existing.connection_gen == item.connection_gen
+                        && existing.session_gen == item.session_gen
+                    {
+                        existing.payload = item.payload;
+                        return true;
+                    }
+                }
+            }
+            if self.items.len() >= MAX_PENDING_BRIDGE_CMDS {
+                return false;
+            }
+            self.items.push_back(item);
+            true
+        }
+
+        pub(super) fn pop_valid(
+            &mut self,
+            connection_gen: u64,
+            session_gen: u64,
+        ) -> Option<QueuedBridgeCmd> {
+            while let Some(item) = self.items.pop_front() {
+                if item.connection_gen == connection_gen && item.session_gen == session_gen {
+                    return Some(item);
+                }
+            }
+            None
+        }
+
+        pub(super) fn discard_stale(&mut self, connection_gen: u64, session_gen: u64) {
+            self.items.retain(|item| {
+                item.connection_gen == connection_gen && item.session_gen == session_gen
+            });
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.items.clear();
+        }
+
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.items.len()
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct BridgeShared {
+        pub(super) snapshot: BridgeSnapshot,
+        pub(super) connection_gen: u64,
+        pub(super) session_gen: u64,
+        pub(super) shutdown: bool,
+        pub(super) queue: BridgeCommandQueue,
+    }
+
+    impl BridgeShared {
+        pub(super) fn new(session_gen: u64) -> Self {
+            Self {
+                session_gen,
+                ..Self::default()
+            }
+        }
+
+        pub(super) fn try_enqueue(&mut self, command: SmtcCommand, session_gen: u64) -> bool {
+            let Some(payload) = encode_bridge_command(command) else {
+                return false;
+            };
+            if self.shutdown || !self.snapshot.connected || self.session_gen != session_gen {
+                return false;
+            }
+            self.queue.push(QueuedBridgeCmd {
+                kind: BridgeCmdKind::from_command(command),
+                payload,
+                connection_gen: self.connection_gen,
+                session_gen,
+            })
+        }
+
+        pub(super) fn on_connected(&mut self) -> u64 {
+            self.connection_gen = self.connection_gen.wrapping_add(1).max(1);
+            self.snapshot.connected = true;
+            // Discard commands belonging to any earlier disconnected/dead pipe.
+            self.queue.clear();
+            self.connection_gen
+        }
+
+        pub(super) fn on_disconnected(&mut self) -> bool {
+            self.queue.clear();
+            if self.snapshot.connected || self.snapshot.has_state {
+                self.snapshot.connected = false;
+                self.snapshot.has_state = false;
+                true
+            } else {
+                false
+            }
+        }
+
+        pub(super) fn set_session_gen(&mut self, session_gen: u64) {
+            if self.session_gen != session_gen {
+                self.session_gen = session_gen;
+                self.snapshot.has_state = false;
+                self.queue.discard_stale(self.connection_gen, session_gen);
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct ModeDeadlines {
+        pub(super) soundcloud_gap: Option<Instant>,
+        pub(super) repeat_deadline: Option<Instant>,
+        pub(super) shuffle_grace: Option<(bool, Instant)>,
+        pub(super) repeat_grace: Option<(RepeatMode, Instant)>,
+        pub(super) artwork_retry: Option<Instant>,
+        // A notification can race the property cache. One reread, never a ticker.
+        pub(super) timeline_retry: Option<Instant>,
+        /// Bounded post-Next/Previous metadata reconciliation (`stage` 1 at 250ms, stage 2 at 900ms).
+        pub(super) skip_reconcile: Option<(u8, Instant)>,
+    }
+
+    impl ModeDeadlines {
+        pub(super) fn arm_skip_reconcile(&mut self, now: Instant) {
+            self.skip_reconcile = Some((1, now + std::time::Duration::from_millis(250)));
+        }
+
+        /// Consumes any deadlines that have reached `now` once, returning
+        /// `(event_bits, soundcloud_gap_expired)`. Unexpired deadlines remain armed.
+        pub(super) fn poll(&mut self, now: Instant) -> (u8, bool) {
+            let mut events = 0u8;
+            let mut gap_expired = false;
+            if self.soundcloud_gap.is_some_and(|deadline| now >= deadline) {
+                self.soundcloud_gap = None;
+                events |= SESSION;
+                gap_expired = true;
+            }
+            if self.repeat_deadline.is_some_and(|deadline| now >= deadline) {
+                self.repeat_deadline = None;
+                events |= PLAYBACK;
+            }
+            if self
+                .shuffle_grace
+                .is_some_and(|(_, deadline)| now >= deadline)
+            {
+                self.shuffle_grace = None;
+                events |= PLAYBACK;
+            }
+            if self
+                .repeat_grace
+                .is_some_and(|(_, deadline)| now >= deadline)
+            {
+                self.repeat_grace = None;
+                events |= PLAYBACK;
+            }
+            if self.timeline_retry.is_some_and(|deadline| now >= deadline) {
+                self.timeline_retry = None;
+                events |= PLAYBACK;
+            }
+            if self.artwork_retry.is_some_and(|deadline| now >= deadline) {
+                self.artwork_retry = None;
+                events |= METADATA;
+            }
+            if let Some((stage, deadline)) = self.skip_reconcile
+                && now >= deadline
+            {
+                events |= METADATA;
+                if stage == 1 {
+                    self.skip_reconcile = Some((2, now + std::time::Duration::from_millis(650)));
+                } else {
+                    self.skip_reconcile = None;
+                }
+            }
+            (events, gap_expired)
+        }
+
+        pub(super) fn next_wake(&self) -> Option<Instant> {
+            [
+                self.soundcloud_gap,
+                self.repeat_deadline,
+                self.shuffle_grace.map(|(_, d)| d),
+                self.repeat_grace.map(|(_, d)| d),
+                self.artwork_retry,
+                self.timeline_retry,
+                self.skip_reconcile.map(|(_, d)| d),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        }
+
+        pub(super) fn clear_mode_graces(&mut self) {
+            self.shuffle_grace = None;
+            self.repeat_grace = None;
+        }
+
+        pub(super) fn clear_playback_deadlines(&mut self) {
+            self.repeat_deadline = None;
+            self.shuffle_grace = None;
+            self.repeat_grace = None;
+            self.artwork_retry = None;
+            self.timeline_retry = None;
+            self.skip_reconcile = None;
+        }
+    }
+
     struct SoundCloudBridgeClient {
-        state: Arc<std::sync::Mutex<BridgeSnapshot>>,
-        cmd_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        shared: Arc<std::sync::Mutex<BridgeShared>>,
+        cmd_notify: Arc<tokio::sync::Notify>,
         shutdown_tx: watch::Sender<bool>,
     }
 
     impl SoundCloudBridgeClient {
-        fn start(pipe_name: String, wake: Wake) -> Self {
-            let state = Arc::new(std::sync::Mutex::new(BridgeSnapshot::default()));
-            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        fn start(pipe_name: String, wake: Wake, session_gen: u64) -> Self {
+            let shared = Arc::new(std::sync::Mutex::new(BridgeShared::new(session_gen)));
+            let cmd_notify = Arc::new(tokio::sync::Notify::new());
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let shared = Arc::clone(&state);
+            let worker_shared = Arc::clone(&shared);
+            let worker_notify = Arc::clone(&cmd_notify);
             let _ = thread::Builder::new()
                 .name("sc-bridge-client".into())
                 .spawn(move || {
@@ -774,21 +1494,46 @@ pub mod winrt {
                     else {
                         return;
                     };
-                    rt.block_on(Self::run(pipe_name, shared, cmd_rx, shutdown_rx, wake));
+                    rt.block_on(Self::run(
+                        pipe_name,
+                        worker_shared,
+                        worker_notify,
+                        shutdown_rx,
+                        wake,
+                    ));
                 });
             Self {
-                state,
-                cmd_tx,
+                shared,
+                cmd_notify,
                 shutdown_tx,
             }
         }
 
         fn snapshot(&self) -> BridgeSnapshot {
-            self.state.lock().map(|guard| *guard).unwrap_or_default()
+            self.shared
+                .lock()
+                .map(|guard| guard.snapshot)
+                .unwrap_or_default()
         }
 
-        fn send(&self, payload: Vec<u8>) -> bool {
-            self.cmd_tx.send(payload).is_ok()
+        /// Atomically checks connection + session generation and enqueues the
+        /// command under one lock so only one transport ever accepts it.
+        fn try_send(&self, command: SmtcCommand, session_gen: u64) -> bool {
+            let accepted = self
+                .shared
+                .lock()
+                .is_ok_and(|mut st| st.try_enqueue(command, session_gen));
+            if accepted {
+                self.cmd_notify.notify_one();
+            }
+            accepted
+        }
+
+        fn set_session_gen(&self, session_gen: u64) {
+            if let Ok(mut st) = self.shared.lock() {
+                st.set_session_gen(session_gen);
+                self.cmd_notify.notify_one();
+            }
         }
 
         async fn write_all(
@@ -815,15 +1560,15 @@ pub mod winrt {
 
         async fn run(
             pipe_name: String,
-            state: Arc<std::sync::Mutex<BridgeSnapshot>>,
-            cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+            shared: Arc<std::sync::Mutex<BridgeShared>>,
+            cmd_notify: Arc<tokio::sync::Notify>,
             shutdown_rx: watch::Receiver<bool>,
             wake: Wake,
         ) {
             Self::run_with(
                 pipe_name,
-                state,
-                cmd_rx,
+                shared,
+                cmd_notify,
                 shutdown_rx,
                 wake,
                 |client, data| Box::pin(Self::write_all(client, data)),
@@ -833,8 +1578,8 @@ pub mod winrt {
 
         async fn run_with<F>(
             pipe_name: String,
-            state: Arc<std::sync::Mutex<BridgeSnapshot>>,
-            mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+            shared: Arc<std::sync::Mutex<BridgeShared>>,
+            cmd_notify: Arc<tokio::sync::Notify>,
             mut shutdown_rx: watch::Receiver<bool>,
             wake: Wake,
             mut write_fn: F,
@@ -849,7 +1594,6 @@ pub mod winrt {
             use std::time::Duration;
             use tokio::net::windows::named_pipe::ClientOptions;
 
-            let mut pending_cmd: Option<Vec<u8>> = None;
             loop {
                 if *shutdown_rx.borrow() {
                     break;
@@ -857,80 +1601,68 @@ pub mod winrt {
                 let client = match ClientOptions::new().open(&pipe_name) {
                     Ok(c) => c,
                     Err(_) => {
-                        let changed = state.lock().is_ok_and(|mut s| {
-                            if s.connected || s.has_state {
-                                s.connected = false;
-                                s.has_state = false;
-                                true
-                            } else {
-                                false
-                            }
-                        });
+                        let changed = shared.lock().is_ok_and(|mut st| st.on_disconnected());
                         if changed {
                             wake.notify(PLAYBACK);
                         }
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                             _ = shutdown_rx.changed() => break,
-                            cmd = cmd_rx.recv() => {
-                                match cmd {
-                                    Some(bytes) => pending_cmd = Some(bytes),
-                                    None => break,
-                                }
-                            }
                         }
                         continue;
                     }
                 };
 
-                if let Ok(mut s) = state.lock() {
-                    s.connected = true;
-                }
+                let conn_gen = shared
+                    .lock()
+                    .map(|mut st| st.on_connected())
+                    .unwrap_or_default();
                 wake.notify(PLAYBACK);
-
-                if let Some(bytes) = pending_cmd.take()
-                    && write_fn(&client, &bytes).await.is_err()
-                {
-                    pending_cmd = Some(bytes);
-                    let changed = state.lock().is_ok_and(|mut s| {
-                        if s.connected || s.has_state {
-                            s.connected = false;
-                            s.has_state = false;
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if changed {
-                        wake.notify(PLAYBACK);
-                    }
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                        _ = shutdown_rx.changed() => break,
-                        cmd = cmd_rx.recv() => {
-                            match cmd {
-                                Some(next) => pending_cmd = Some(next),
-                                None => break,
-                            }
-                        }
-                    }
-                    continue;
-                }
 
                 let mut buf = [0u8; 1024];
                 let mut line = Vec::with_capacity(256);
+                let mut write_failed = false;
                 loop {
+                    // Drain any valid queued commands for this connection/session generation.
+                    loop {
+                        let next_cmd = shared.lock().ok().and_then(|mut st| {
+                            let sgen = st.session_gen;
+                            st.queue.pop_valid(conn_gen, sgen)
+                        });
+                        let Some(item) = next_cmd else {
+                            break;
+                        };
+                        let valid = || {
+                            shared.lock().is_ok_and(|st| {
+                                !st.shutdown
+                                    && st.session_gen == item.session_gen
+                                    && st.connection_gen == item.connection_gen
+                            })
+                        };
+                        if !valid() {
+                            break;
+                        }
+                        // Once claimed there is no fallback, even if a partial write fails.
+                        let write = write_fn(&client, &item.payload);
+                        tokio::pin!(write);
+                        let ok = loop {
+                            tokio::select! {biased;
+                                _=shutdown_rx.changed()=>return,
+                                _=cmd_notify.notified()=>if !valid(){break false;},
+                                result=&mut write=>break result.is_ok(),
+                            }
+                        };
+                        if !ok {
+                            write_failed = true;
+                            break;
+                        }
+                    }
+                    if write_failed {
+                        break;
+                    }
                     tokio::select! {
                         _ = shutdown_rx.changed() => break,
-                        cmd = cmd_rx.recv() => {
-                            let Some(bytes) = cmd else {
-                                return;
-                            };
-                            if write_fn(&client, &bytes).await.is_err() {
-                                pending_cmd = Some(bytes);
-                                break;
-                            }
-                        }
+                        _ = cmd_notify.notified() => {}
                         ready = client.readable() => {
                             if ready.is_err() {
                                 break;
@@ -941,15 +1673,15 @@ pub mod winrt {
                                     for &byte in &buf[..n] {
                                         if byte == b'\n' {
                                             if let Some((repeat, shuffle)) = parse_bridge_state_line(&line) {
-                                                let changed = state.lock().is_ok_and(|mut s| {
+                                                let changed = shared.lock().is_ok_and(|mut st| {
                                                     let next = BridgeSnapshot {
                                                         connected: true,
                                                         has_state: true,
                                                         repeat,
                                                         shuffle,
                                                     };
-                                                    if *s != next {
-                                                        *s = next;
+                                                    if st.snapshot != next {
+                                                        st.snapshot = next;
                                                         true
                                                     } else {
                                                         false
@@ -972,23 +1704,20 @@ pub mod winrt {
                     }
                 }
 
-                let changed = state.lock().is_ok_and(|mut s| {
-                    if s.connected || s.has_state {
-                        s.connected = false;
-                        s.has_state = false;
-                        true
-                    } else {
-                        false
-                    }
-                });
+                let changed = shared.lock().is_ok_and(|mut st| st.on_disconnected());
                 if changed {
                     wake.notify(PLAYBACK);
                 }
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                let backoff = if write_failed {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_millis(800)
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+                    _ = tokio::time::sleep(backoff) => {}
                     _ = shutdown_rx.changed() => break,
                 }
             }
@@ -998,16 +1727,16 @@ pub mod winrt {
     #[cfg(test)]
     pub(super) async fn run_bridge_for_test_with_first_write_fail(
         pipe_name: String,
-        state: Arc<std::sync::Mutex<BridgeSnapshot>>,
-        cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        shared: Arc<std::sync::Mutex<BridgeShared>>,
+        cmd_notify: Arc<tokio::sync::Notify>,
         shutdown_rx: watch::Receiver<bool>,
         wake: Wake,
     ) {
         let mut fail_once = true;
         SoundCloudBridgeClient::run_with(
             pipe_name,
-            state,
-            cmd_rx,
+            shared,
+            cmd_notify,
             shutdown_rx,
             wake,
             move |client, data| {
@@ -1026,9 +1755,25 @@ pub mod winrt {
         .await;
     }
 
+    #[cfg(test)]
+    pub(super) async fn run_bridge_for_test(
+        pipe_name: String,
+        shared: Arc<std::sync::Mutex<BridgeShared>>,
+        cmd_notify: Arc<tokio::sync::Notify>,
+        shutdown_rx: watch::Receiver<bool>,
+        wake: Wake,
+    ) {
+        SoundCloudBridgeClient::run(pipe_name, shared, cmd_notify, shutdown_rx, wake).await;
+    }
+
     impl Drop for SoundCloudBridgeClient {
         fn drop(&mut self) {
+            if let Ok(mut st) = self.shared.lock() {
+                st.shutdown = true;
+                st.on_disconnected();
+            }
             let _ = self.shutdown_tx.send(true);
+            self.cmd_notify.notify_waiters();
         }
     }
 
@@ -1038,6 +1783,10 @@ pub mod winrt {
     impl CommandWake {
         pub(super) fn wake(&self) {
             self.0.notify(COMMAND);
+        }
+
+        pub(super) fn wake_session(&self) {
+            self.0.notify(SESSION);
         }
     }
 
@@ -1082,7 +1831,7 @@ pub mod winrt {
     }
 
     type Metadata = Pin<Box<dyn Future<Output = windows::core::Result<Properties>>>>;
-    type Artwork = Pin<Box<dyn Future<Output = Option<crate::chat::Picture>>>>;
+    type Artwork = Pin<Box<dyn Future<Output = ThumbnailLoad>>>;
 
     struct Subscription {
         session: Session,
@@ -1133,7 +1882,7 @@ pub mod winrt {
             if playback_event != SESSION {
                 sub.timeline = Some(
                     sub.session
-                        .TimelinePropertiesChanged(&wake.handler(playback_event))?,
+                        .TimelinePropertiesChanged(&wake.handler(TIMELINE))?,
                 );
             }
             Ok(sub)
@@ -1169,6 +1918,8 @@ pub mod winrt {
             let pending = Arc::new(AtomicU8::new(SESSION));
             let updates = pending.clone();
             let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(16);
+            let preferred_player = Arc::new(std::sync::Mutex::new(None));
+            let worker_pref = Arc::clone(&preferred_player);
             let worker = thread::Builder::new()
                 .name("windows-smtc".into())
                 .spawn(move || {
@@ -1179,6 +1930,7 @@ pub mod winrt {
                             let result = listen(
                                 &sender,
                                 &cmd_rx,
+                                &worker_pref,
                                 Wake {
                                     pending: updates,
                                     thread: thread::current(),
@@ -1198,6 +1950,7 @@ pub mod winrt {
             };
             let controller = SmtcController {
                 sender: cmd_tx,
+                preferred_player,
                 wake: Some(CommandWake(wake.clone())),
             };
             Ok((Self(wake), controller))
@@ -1220,20 +1973,28 @@ pub mod winrt {
         }
     }
 
+    type SeekResult = Pin<Box<dyn Future<Output = bool>>>;
+
+    fn seek_ticks(session: &Session, ms: u64) -> i64 {
+        let ticks = i64::try_from(ms.saturating_mul(10_000)).unwrap_or(i64::MAX);
+        let start = session
+            .GetTimelineProperties()
+            .and_then(|t| t.StartTime())
+            .map_or(0, |t| t.Duration);
+        start.saturating_add(ticks)
+    }
+
     fn dispatch_command(session: &Session, command: SmtcCommand) {
         let outcome = match command {
             SmtcCommand::TogglePlayPause => session.TryTogglePlayPauseAsync().map(|_| ()),
             SmtcCommand::Next => session.TrySkipNextAsync().map(|_| ()),
             SmtcCommand::Previous => session.TrySkipPreviousAsync().map(|_| ()),
-            SmtcCommand::SeekMs(ms) => {
-                let ticks = i64::try_from(ms.saturating_mul(10_000)).unwrap_or(i64::MAX);
-                let start = session
-                    .GetTimelineProperties()
-                    .and_then(|timeline| timeline.StartTime())
-                    .map_or(0, |time| time.Duration);
-                let ticks = start.saturating_add(ticks);
-                session.TryChangePlaybackPositionAsync(ticks).map(|_| ())
-            }
+            SmtcCommand::SeekMs(ms)
+            | SmtcCommand::Seek {
+                position_ms: ms, ..
+            } => session
+                .TryChangePlaybackPositionAsync(seek_ticks(session, ms))
+                .map(|_| ()),
             SmtcCommand::SetShuffle(active) => {
                 session.TryChangeShuffleActiveAsync(active).map(|_| ())
             }
@@ -1249,6 +2010,7 @@ pub mod winrt {
     fn listen(
         sender: &watch::Sender<Option<MediaTrack>>,
         cmd_rx: &std::sync::mpsc::Receiver<SmtcCommand>,
+        preferred_player: &Arc<std::sync::Mutex<Option<String>>>,
         wake: Wake,
     ) -> windows::core::Result<()> {
         let manager = Manager::RequestAsync()?.join()?;
@@ -1261,41 +2023,44 @@ pub mod winrt {
             let mut webview_host_cache = WebViewHostCache::default();
             let mut state = MediaSessionState::new();
             let mut metadata_dirty = true;
+            let mut metadata_from_retry = false;
             let mut last_timeline: Option<TimelineSample> = None;
-            let mut track_identity = None;
+            let mut track_identity: Option<TrackIdentity> = None;
+            let mut track_gen: u64 = 1;
+            let mut observation = crate::activity::MediaObservation::default();
+            let mut requested = None;
             let mut stale_timeline = None;
-            let mut soundcloud_gap: Option<Instant> = None;
+            let mut deadlines = ModeDeadlines::default();
             let mut local_shuffle = false;
             let mut local_repeat = RepeatMode::Off;
-            let mut shuffle_grace: Option<(bool, Instant)> = None;
-            let mut repeat_grace: Option<(RepeatMode, Instant)> = None;
+            let mut native_shuffle_seen = false;
+            let mut native_repeat_seen = false;
+            let mut session_gen: u64 = 1;
             let mut sc_bridge: Option<SoundCloudBridgeClient> = None;
             let mut last_repeat_seek: Option<Instant> = None;
-            let mut repeat_deadline: Option<Instant> = None;
             let mut was_paused = false;
-            let mut metadata: Option<Metadata> = None;
-            let mut artwork: Option<Artwork> = None;
+            let mut metadata: Option<(bool, Metadata)> = None;
+            let mut seeking: Option<(u64, SeekResult)> = None;
+            let mut artwork: Option<(u64, TrackIdentity, bool, Artwork)> = None;
+            let mut artwork_cache = ArtworkCache::default();
+            let mut artwork_tracker = ArtworkTracker::default();
             let async_waker = Waker::from(Arc::new(wake.clone()));
             loop {
                 let mut events = wake.pending.swap(0, Ordering::AcqRel);
-                if soundcloud_gap.is_some_and(|deadline| Instant::now() >= deadline) {
-                    events |= SESSION;
-                }
-                if repeat_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    events |= PLAYBACK;
-                    repeat_deadline = None;
-                }
+                let external_metadata = events & METADATA != 0;
+                let now = Instant::now();
+                let had_artwork_retry = deadlines.artwork_retry.is_some();
+                let (deadline_events, gap_expired) = deadlines.poll(now);
+                let artwork_retry_fired = had_artwork_retry && deadlines.artwork_retry.is_none();
+                let skip_reconcile_fired =
+                    (deadline_events & METADATA != 0) && !artwork_retry_fired;
+                events |= deadline_events;
                 if events & STOP != 0 {
                     break;
                 }
                 if events == 0 {
-                    let wake_at = match (soundcloud_gap, repeat_deadline) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (Some(a), None) | (None, Some(a)) => Some(a),
-                        (None, None) => None,
-                    };
-                    if let Some(deadline) = wake_at {
-                        thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                    if let Some(deadline) = deadlines.next_wake() {
+                        thread::park_timeout(deadline.saturating_duration_since(now));
                     } else {
                         thread::park();
                     }
@@ -1356,7 +2121,9 @@ pub mod winrt {
                     } else {
                         webview_host_cache.clear();
                     }
-                    let chosen_idx = pick_preferred_session(&candidates);
+                    let pref_player = preferred_player.lock().ok().and_then(|g| g.clone());
+                    let chosen_idx =
+                        pick_preferred_session_with_pref(&candidates, pref_player.as_deref());
                     let source = chosen_idx.map(|idx| std::mem::take(&mut candidates[idx].raw_id));
                     let current = chosen_idx.and_then(|idx| all_sessions.get(idx).cloned());
                     let chosen_changed =
@@ -1373,17 +2140,19 @@ pub mod winrt {
                     }
                     let prior_source = clean_source_name(&state.source_id);
                     if current.is_none()
+                        && !gap_expired
                         && matches!(prior_source.as_str(), "SoundCloud" | "WebView2")
                     {
                         // A track switch can briefly remove the session from Windows;
                         // bridge only the immediate WinRT remove+add pair without quarter-second lag.
-                        let deadline = soundcloud_gap
+                        let deadline = deadlines
+                            .soundcloud_gap
                             .get_or_insert_with(|| received + std::time::Duration::from_millis(40));
                         if received < *deadline {
                             continue;
                         }
                     }
-                    soundcloud_gap = None;
+                    deadlines.soundcloud_gap = None;
                     let is_soundcloud_family = |id: &str| {
                         matches!(clean_source_name(id).as_str(), "SoundCloud" | "WebView2")
                     };
@@ -1399,6 +2168,7 @@ pub mod winrt {
                                 sc_bridge = Some(SoundCloudBridgeClient::start(
                                     SOUNDCLOUD_CONTROL_PIPE.to_owned(),
                                     wake.clone(),
+                                    session_gen,
                                 ));
                             } else if !use_sc_bridge {
                                 sc_bridge = None;
@@ -1408,24 +2178,35 @@ pub mod winrt {
                         while cmd_rx.try_recv().is_ok() {}
                         let retain_soundcloud = is_soundcloud_family(&state.source_id)
                             && source.as_deref().is_some_and(is_soundcloud_family);
+                        session_gen = session_gen.wrapping_add(1).max(1);
+                        track_gen = track_gen.wrapping_add(1).max(1);
+                        seeking = None;
+                        deadlines.timeline_retry = None;
                         subscription = None;
+                        artwork_cache = ArtworkCache::default();
+                        artwork_tracker.reset();
                         state.on_session_closed();
                         metadata = None;
                         artwork = None;
+                        deadlines.artwork_retry = None;
+                        deadlines.skip_reconcile = None;
                         tracing::debug!(target: "yapfast_media", present = current.is_some(), "SMTC session changed");
                         last_timeline = None;
                         track_identity = None;
                         stale_timeline = None;
                         was_paused = false;
                         last_repeat_seek = None;
-                        repeat_deadline = None;
+                        deadlines.repeat_deadline = None;
                         if !retain_soundcloud {
                             local_shuffle = false;
                             local_repeat = RepeatMode::Off;
-                            shuffle_grace = None;
-                            repeat_grace = None;
+                            deadlines.clear_mode_graces();
+                            native_shuffle_seen = false;
+                            native_repeat_seen = false;
                             sc_bridge = None;
                             sender.send_if_modified(|track| track.take().is_some());
+                        } else if let Some(bridge) = sc_bridge.as_ref() {
+                            bridge.set_session_gen(session_gen);
                         }
                         if let Some((session, id)) = current.zip(source) {
                             let use_sc_bridge = is_soundcloud_family(&id);
@@ -1438,12 +2219,16 @@ pub mod winrt {
                                         sc_bridge = Some(SoundCloudBridgeClient::start(
                                             SOUNDCLOUD_CONTROL_PIPE.to_owned(),
                                             wake.clone(),
+                                            session_gen,
                                         ));
                                     } else if !use_sc_bridge {
                                         sc_bridge = None;
                                     }
                                 }
                                 Err(error) => {
+                                    deadlines.clear_playback_deadlines();
+                                    native_shuffle_seen = false;
+                                    native_repeat_seen = false;
                                     sc_bridge = None;
                                     sender.send_if_modified(|track| track.take().is_some());
                                     tracing::debug!(%error, "could not subscribe to the Windows media session")
@@ -1451,46 +2236,74 @@ pub mod winrt {
                             }
                         }
                         metadata_dirty = true;
+                        metadata_from_retry = false;
                     }
                 }
-                if soundcloud_gap.is_some() {
+                if deadlines.soundcloud_gap.is_some() {
                     while cmd_rx.try_recv().is_ok() {}
                     continue;
                 }
                 let Some(sub) = &subscription else {
+                    deadlines.clear_playback_deadlines();
                     while cmd_rx.try_recv().is_ok() {}
                     continue;
                 };
                 if events & COMMAND != 0 {
                     while let Ok(command) = cmd_rx.try_recv() {
                         match command {
+                            SmtcCommand::Seek {
+                                generation,
+                                id,
+                                position_ms,
+                            } => {
+                                if generation == track_gen {
+                                    let session = sub.session.clone();
+                                    seeking = Some((
+                                        id,
+                                        Box::pin(async move {
+                                            match session.TryChangePlaybackPositionAsync(
+                                                seek_ticks(&session, position_ms),
+                                            ) {
+                                                Ok(op) => op.await.unwrap_or(false),
+                                                Err(_) => false,
+                                            }
+                                        }),
+                                    ));
+                                }
+                                continue;
+                            }
                             SmtcCommand::SetShuffle(active) => {
                                 local_shuffle = active;
-                                shuffle_grace = Some((active, received + MODE_CMD_GRACE));
+                                deadlines.shuffle_grace = Some((active, received + MODE_CMD_GRACE));
                             }
                             SmtcCommand::SetRepeat(mode) => {
                                 local_repeat = mode;
-                                repeat_grace = Some((mode, received + MODE_CMD_GRACE));
+                                deadlines.repeat_grace = Some((mode, received + MODE_CMD_GRACE));
                                 last_repeat_seek = None;
                             }
                             SmtcCommand::Next | SmtcCommand::Previous => {
                                 last_repeat_seek = None;
+                                deadlines.arm_skip_reconcile(received);
                             }
                             _ => {}
                         }
-                        let mut bridged = false;
-                        if let Some(bridge) = sc_bridge.as_ref()
-                            && bridge.snapshot().connected
-                            && let Some(encoded) = encode_bridge_command(command)
-                        {
-                            bridged = bridge.send(encoded);
-                        }
+                        let bridged = sc_bridge
+                            .as_ref()
+                            .is_some_and(|bridge| bridge.try_send(command, session_gen));
                         if !bridged {
                             dispatch_command(&sub.session, command);
                         }
                     }
                 }
-                metadata_dirty |= events & METADATA != 0;
+                if external_metadata || skip_reconcile_fired {
+                    metadata_dirty = true;
+                    metadata_from_retry = false;
+                } else if artwork_retry_fired {
+                    if !metadata_dirty {
+                        metadata_from_retry = true;
+                    }
+                    metadata_dirty = true;
+                }
                 let session = &sub.session;
                 let info = session.GetPlaybackInfo().ok();
                 let playback_type = classify(
@@ -1501,14 +2314,21 @@ pub mod winrt {
                 if !matches!(status, Some(Status::Playing | Status::Paused)) {
                     tracing::debug!(target: "yapfast_media", "SMTC playback inactive");
                     metadata_dirty = true;
+                    metadata_from_retry = false;
                     metadata = None;
                     artwork = None;
+                    artwork_tracker.reset();
                     was_paused = false;
                     last_timeline = None;
                     track_identity = None;
                     stale_timeline = None;
                     last_repeat_seek = None;
-                    repeat_deadline = None;
+                    deadlines.clear_playback_deadlines();
+                    session_gen = session_gen.wrapping_add(1).max(1);
+                    track_gen = track_gen.wrapping_add(1).max(1);
+                    if let Some(bridge) = sc_bridge.as_ref() {
+                        bridge.set_session_gen(session_gen);
+                    }
                     let source = std::mem::take(&mut state.source_id);
                     state.on_session_closed();
                     state.on_session_changed(source);
@@ -1518,13 +2338,20 @@ pub mod winrt {
                 if playback_type == PlaybackType::Video {
                     state.playback_type = PlaybackType::Video;
                     artwork = None;
+                    artwork_tracker.reset();
                     metadata = None;
                     metadata_dirty = true;
+                    metadata_from_retry = false;
                     last_timeline = None;
                     track_identity = None;
                     stale_timeline = None;
                     last_repeat_seek = None;
-                    repeat_deadline = None;
+                    deadlines.clear_playback_deadlines();
+                    session_gen = session_gen.wrapping_add(1).max(1);
+                    track_gen = track_gen.wrapping_add(1).max(1);
+                    if let Some(bridge) = sc_bridge.as_ref() {
+                        bridge.set_session_gen(session_gen);
+                    }
                     sender.send_if_modified(|track| track.take().is_some());
                     tracing::debug!(target: "yapfast_media", "SMTC video excluded");
                     continue;
@@ -1551,49 +2378,49 @@ pub mod winrt {
                     .unwrap_or_default();
                 let effective_can_shuffle = can_shuffle || bridge_snap.connected;
                 let effective_can_repeat = can_repeat || bridge_snap.connected;
-                let auth_shuffle = if bridge_snap.has_state {
-                    Some(bridge_snap.shuffle)
-                } else if can_shuffle {
-                    native_shuffle
-                } else {
-                    None
-                };
-                let auth_repeat = if bridge_snap.has_state {
-                    Some(bridge_snap.repeat)
-                } else if can_repeat {
-                    native_repeat
-                } else {
-                    None
-                };
+                let (auth_shuffle, auth_repeat) = resolve_authoritative_modes(
+                    bridge_snap,
+                    can_shuffle,
+                    can_repeat,
+                    native_shuffle,
+                    native_repeat,
+                    &mut native_shuffle_seen,
+                    &mut native_repeat_seen,
+                );
                 state.can_shuffle = effective_can_shuffle;
                 state.can_repeat = effective_can_repeat;
                 state.shuffle = resolve_mode_with_grace(
                     auth_shuffle,
                     &mut local_shuffle,
-                    &mut shuffle_grace,
+                    &mut deadlines.shuffle_grace,
                     received,
                 );
                 state.repeat_mode = resolve_mode_with_grace(
                     auth_repeat,
                     &mut local_repeat,
-                    &mut repeat_grace,
+                    &mut deadlines.repeat_grace,
                     received,
                 );
                 state.on_playback_info_changed(matches!(status, Some(Status::Playing)));
                 if metadata_dirty {
-                    artwork = None;
-                    metadata = session
-                        .TryGetMediaPropertiesAsync()
-                        .ok()
-                        .map(|operation| Box::pin(async move { operation.await }) as Metadata);
+                    let from_retry = metadata_from_retry;
+                    requested = Some(Instant::now());
+                    metadata = session.TryGetMediaPropertiesAsync().ok().map(|operation| {
+                        (
+                            from_retry,
+                            Box::pin(async move { operation.await }) as Metadata,
+                        )
+                    });
                     metadata_dirty = false;
+                    metadata_from_retry = false;
                 }
                 let mut track_changed = false;
-                if let Some(pending) = metadata.as_mut()
+                if let Some((from_retry, pending)) = metadata.as_mut()
                     && let Poll::Ready(result) = pending
                         .as_mut()
                         .poll(&mut Context::from_waker(&async_waker))
                 {
+                    let from_retry = *from_retry;
                     metadata = None;
                     if let Ok(props) = result {
                         state.playback_type = match classify(
@@ -1616,26 +2443,69 @@ pub mod winrt {
                                 .map(|s| s.to_string_lossy())
                                 .unwrap_or_default(),
                         );
-                        let identity = (
-                            updated.0.trim().to_owned(),
-                            updated.1.trim().to_owned(),
-                            updated.2.trim().to_owned(),
+                        let identity = TrackIdentity::from_fields(
+                            &state.source_id,
+                            &updated.0,
+                            &updated.1,
+                            &updated.2,
                         );
                         track_changed = track_identity.as_ref() != Some(&identity);
                         if track_changed {
+                            track_gen = track_gen.wrapping_add(1).max(1);
+                            artwork = None;
+                            deadlines.artwork_retry = None;
+                            deadlines.skip_reconcile = None;
                             stale_timeline = last_timeline.map(|old| (old, super::clock_ms()));
                             state.on_timeline_changed(0, 0);
                             state.position_updated_ms = Some(super::clock_ms());
-                            state.thumbnail = None;
+                            let at = Instant::now();
+                            state.thumbnail = artwork_tracker.on_track_changed(
+                                track_identity.as_ref(),
+                                &identity,
+                                &mut artwork_cache,
+                            );
+                            seeking = None;
+                            deadlines.timeline_retry = None;
+                            observation = crate::activity::MediaObservation {
+                                seek_result: None,
+                                generation: track_gen,
+                                requested,
+                                metadata: Some(at),
+                                thumbnail_request: None,
+                                thumbnail_ready: state.thumbnail.as_ref().map(|_| at),
+                            };
                         }
-                        track_identity = Some(identity);
+                        track_identity = Some(identity.clone());
                         state.on_media_properties_changed(updated.0, updated.1, updated.2);
                         if state.playback_type != PlaybackType::Video {
-                            artwork = Some(Box::pin(thumbnail(props)));
+                            if state.thumbnail.is_none() {
+                                observation
+                                    .thumbnail_request
+                                    .get_or_insert_with(Instant::now);
+                            }
+                            let skip_hash = artwork_tracker.skip_decode_hash();
+                            artwork = Some((
+                                track_gen,
+                                identity,
+                                from_retry && !track_changed,
+                                Box::pin(thumbnail(props, skip_hash)),
+                            ));
                         }
                     } else {
                         tracing::debug!(target: "yapfast_media", "SMTC metadata unavailable");
                     }
+                }
+                // Resolve simultaneous track notifications before starting a queued seek.
+                let mut seek_completed = false;
+                if metadata.is_none()
+                    && let Some((id, operation)) = seeking.as_mut()
+                    && let Poll::Ready(ok) = operation
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&async_waker))
+                {
+                    observation.seek_result = Some((*id, ok));
+                    seek_completed = ok;
+                    seeking = None;
                 }
                 let mut timeline_updated = false;
                 if !state.title.is_empty()
@@ -1662,7 +2532,7 @@ pub mod winrt {
                     }) {
                         let had_stale_track = stale_timeline.take().is_some();
                         let rebasing = track_changed || had_stale_track;
-                        if rebasing || last_timeline != Some(sample) {
+                        if rebasing || sample.supersedes(last_timeline, super::clock_ms()) {
                             let updated_ms = sample.resolve_updated_ms(
                                 last_timeline,
                                 had_stale_track,
@@ -1671,9 +2541,17 @@ pub mod winrt {
                             state.on_timeline_changed(sample.duration, sample.position);
                             state.position_updated_ms = Some(updated_ms);
                             timeline_updated = true;
+                            last_timeline = Some(sample);
                         }
-                        last_timeline = Some(sample);
                     }
+                }
+                if timeline_updated {
+                    deadlines.timeline_retry = None;
+                } else if (events & TIMELINE != 0 || seek_completed)
+                    && deadlines.timeline_retry.is_none()
+                {
+                    deadlines.timeline_retry =
+                        Some(received + std::time::Duration::from_millis(100));
                 }
                 if !was_paused && !state.is_playing && !timeline_updated {
                     state.freeze_playing_position(super::clock_ms());
@@ -1681,7 +2559,7 @@ pub mod winrt {
                     state.position_updated_ms = Some(super::clock_ms());
                 }
                 was_paused = !state.is_playing;
-                repeat_deadline = None;
+                deadlines.repeat_deadline = None;
                 if !state.can_repeat
                     && state.repeat_mode == RepeatMode::One
                     && state.is_playing
@@ -1701,17 +2579,20 @@ pub mod winrt {
                         state.position_updated_ms = Some(now_ms);
                         last_timeline = None;
                         last_repeat_seek = Some(Instant::now());
-                        repeat_deadline = Some(
+                        deadlines.repeat_deadline = Some(
                             Instant::now()
                                 + std::time::Duration::from_millis(trigger_ms.max(2_500)),
                         );
                     } else if est_pos < trigger_ms {
                         let wait_ms = trigger_ms.saturating_sub(est_pos).max(50);
-                        repeat_deadline =
+                        deadlines.repeat_deadline =
                             Some(Instant::now() + std::time::Duration::from_millis(wait_ms));
                     }
                 }
-                let next = state.to_media_track();
+                let mut next = state.to_media_track();
+                if let Some(track) = next.as_mut() {
+                    track.observation = observation.clone();
+                }
                 if sender.send_if_modified(|track| {
                     if *track == next {
                         return false;
@@ -1728,17 +2609,38 @@ pub mod winrt {
                         position_ms = state.position_ms, elapsed_ms = received.elapsed().as_millis() as u64,
                         published_at_ms, "SMTC state published");
                 }
-                if let Some(pending) = artwork.as_mut()
-                    && let Poll::Ready(picture) = pending
+                if let Some((art_gen, art_id, art_from_retry, pending)) = artwork.as_mut()
+                    && let Poll::Ready(load) = pending
                         .as_mut()
                         .poll(&mut Context::from_waker(&async_waker))
                 {
+                    let (art_gen, art_id, art_from_retry) =
+                        (*art_gen, art_id.clone(), *art_from_retry);
                     artwork = None;
-                    if let Some(picture) = picture {
-                        state.thumbnail = Some(Arc::new(picture));
+                    // Discard late artwork completions belonging to an obsolete track generation.
+                    if art_gen == track_gen && track_identity.as_ref() == Some(&art_id) {
+                        match artwork_tracker.on_loaded(
+                            &art_id,
+                            art_from_retry,
+                            deadlines.artwork_retry.is_some(),
+                            load,
+                            &mut artwork_cache,
+                        ) {
+                            ArtworkOutcome::Updated(arc) => {
+                                state.thumbnail = Some(arc);
+                                observation.thumbnail_ready = Some(Instant::now());
+                                deadlines.artwork_retry = None;
+                                // Process any pending track change before publishing this result.
+                                wake.notify(ASYNC);
+                            }
+                            ArtworkOutcome::RetryAfter(delay) => {
+                                deadlines
+                                    .artwork_retry
+                                    .get_or_insert_with(|| Instant::now() + delay);
+                            }
+                            ArtworkOutcome::NoChange => {}
+                        }
                     }
-                    // Process any pending track change before publishing this result.
-                    wake.notify(ASYNC);
                 }
             }
             drop(peer_watchers);
@@ -1750,20 +2652,46 @@ pub mod winrt {
         result
     }
 
-    async fn thumbnail(props: Properties) -> Option<crate::chat::Picture> {
-        let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.await.ok()?;
-        let size = u32::try_from(stream.Size().ok()?).ok()?;
+    async fn thumbnail(props: Properties, skip_hash: Option<u64>) -> ThumbnailLoad {
+        let Ok(thumb) = props.Thumbnail() else {
+            return ThumbnailLoad::Missing;
+        };
+        let Ok(op) = thumb.OpenReadAsync() else {
+            return ThumbnailLoad::Missing;
+        };
+        let Ok(stream) = op.await else {
+            return ThumbnailLoad::Missing;
+        };
+        let Some(size) = stream.Size().ok().and_then(|s| u32::try_from(s).ok()) else {
+            return ThumbnailLoad::Missing;
+        };
         if size == 0 || size > 2 * 1024 * 1024 {
-            return None;
+            return ThumbnailLoad::Missing;
         }
-        let input = stream.GetInputStreamAt(0).ok()?;
-        let reader = DataReader::CreateDataReader(&input).ok()?;
-        if reader.LoadAsync(size).ok()?.await.ok()? != size {
-            return None;
+        let Ok(input) = stream.GetInputStreamAt(0) else {
+            return ThumbnailLoad::Missing;
+        };
+        let Ok(reader) = DataReader::CreateDataReader(&input) else {
+            return ThumbnailLoad::Missing;
+        };
+        let Ok(load_op) = reader.LoadAsync(size) else {
+            return ThumbnailLoad::Missing;
+        };
+        if load_op.await.ok() != Some(size) {
+            return ThumbnailLoad::Missing;
         }
         let mut bytes = vec![0; size as usize];
-        reader.ReadBytes(&mut bytes).ok()?;
-        crate::chat::decode_picture(&bytes, 128, 128)
+        if reader.ReadBytes(&mut bytes).is_err() {
+            return ThumbnailLoad::Missing;
+        }
+        let hash = artwork_bytes_hash(&bytes);
+        if skip_hash == Some(hash) {
+            return ThumbnailLoad::Unchanged(hash);
+        }
+        match crate::chat::decode_picture(&bytes, 128, 128) {
+            Some(picture) => ThumbnailLoad::Decoded { hash, picture },
+            None => ThumbnailLoad::Missing,
+        }
     }
 }
 
@@ -2013,6 +2941,60 @@ mod tests {
     }
 
     #[test]
+    fn media_seek_orders_source_samples_and_projects_both_clocks() {
+        let t = 1_800_000_000_000;
+        let initial = TimelineSample::new(Some(t), 0, 240_000, 20_000);
+        let forward = TimelineSample::new(Some(t + 30), 0, 240_000, 130_000);
+        let back = TimelineSample::new(Some(t + 120), 0, 240_000, 35_000);
+        assert!(forward.supersedes(Some(initial), t + 40));
+        assert!(back.supersedes(Some(forward), t + 140));
+        assert!(!forward.supersedes(Some(back), t + 1_500));
+        assert!(!back.supersedes(Some(back), t + 1_500));
+        let reused = TimelineSample {
+            position: 87_000,
+            ..back
+        };
+        assert!(reused.supersedes(Some(back), t + 1_500));
+        assert_eq!(
+            reused.resolve_updated_ms(Some(back), false, t + 1_500),
+            t + 1_500
+        );
+        assert_eq!(
+            back.resolve_updated_ms(Some(forward), false, t + 140),
+            t + 120
+        );
+        for playing in [true, false] {
+            let mut old = MediaTrack {
+                duration_ms: 240_000,
+                position_ms: 20_000,
+                position_updated_ms: Some(t),
+                is_playing: playing,
+                ..Default::default()
+            };
+            let mut stale = old.clone();
+            let first = PendingMediaSeek::new(1, 130_000, &old, None);
+            old.position_ms = 130_000;
+            let mut last = PendingMediaSeek::new(2, 35_000, &old, Some(first));
+            old.position_ms = 35_000;
+            stale.observation.seek_result = Some((1, false));
+            assert!(!last.reconcile(&old, &mut stale, t + 1_600, true));
+            assert_eq!(stale.position_ms, 35_000);
+            assert_eq!(stale.position_updated_ms, Some(t));
+            let mut paused = stale.clone();
+            paused.is_playing = false;
+            paused.position_ms = 20_000;
+            assert!(!last.reconcile(&stale, &mut paused, t + 1_600, true));
+            assert_eq!(paused.position_ms, if playing { 36_600 } else { 35_000 });
+            let mut confirmed = stale.clone();
+            confirmed.position_ms = if playing { 36_600 } else { 35_000 };
+            confirmed.position_updated_ms = Some(t + 1_600);
+            assert!(last.reconcile(&stale, &mut confirmed, t + 1_700, true));
+            last.restore(&mut old);
+            assert_eq!(old.position_ms, 20_000);
+        }
+    }
+
+    #[test]
     fn mid_track_attach_and_webview2_track_switch_keep_accurate_position() {
         let now = 1_800_000_100_000_u64;
         // WebView2/SoundCloud playing for 29s and 100s reports Position ≈ 11ms with LastUpdatedTime at track start.
@@ -2216,57 +3198,824 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn soundcloud_bridge_preserves_pending_cmd_and_backs_off_on_write_error() {
+    async fn soundcloud_bridge_discards_failed_cmd_and_backs_off_on_write_error() {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
         use tokio::io::AsyncReadExt;
         use tokio::net::windows::named_pipe::ServerOptions;
 
         let pipe_name = format!(r"\\.\pipe\yapfast-sc-bridge-test-{}", std::process::id());
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Arc::new(std::sync::Mutex::new(winrt::BridgeShared::new(1)));
+        let cmd_notify = Arc::new(tokio::sync::Notify::new());
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let state = Arc::new(std::sync::Mutex::new(winrt::BridgeSnapshot::default()));
         let wake = winrt::Wake::for_test();
 
-        let pipe_for_client = pipe_name.clone();
-        let client_task = tokio::spawn(winrt::run_bridge_for_test_with_first_write_fail(
-            pipe_for_client,
-            state,
-            cmd_rx,
-            shutdown_rx,
-            wake,
-        ));
-
-        // Let client enter the disconnected wait branch first, then create the first
-        // server instance and queue a command so `pending_cmd` is populated before connect.
-        tokio::time::sleep(Duration::from_millis(50)).await;
         let first_server = ServerOptions::new()
             .first_pipe_instance(true)
             .create(&pipe_name)
             .unwrap();
-        let payload = b"{\"cmd\":\"set_shuffle\",\"active\":true}\n".to_vec();
-        cmd_tx.send(payload.clone()).unwrap();
+        let client_task = tokio::spawn(winrt::run_bridge_for_test_with_first_write_fail(
+            pipe_name.clone(),
+            Arc::clone(&shared),
+            Arc::clone(&cmd_notify),
+            shutdown_rx,
+            wake,
+        ));
 
         first_server.connect().await.unwrap();
+        let wait_connected = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_connected {
+            if shared.lock().unwrap().snapshot.connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(shared.lock().unwrap().snapshot.connected);
+
+        // Enqueue a command on the active connection whose write fails -> bridge
+        // disconnects, discards the uncertain command (no stale replay), and backs off.
+        let accepted = shared
+            .lock()
+            .unwrap()
+            .try_enqueue(SmtcCommand::SetShuffle(true), 1);
+        assert!(accepted);
+        cmd_notify.notify_one();
+
+        let started = Instant::now();
+        let wait_disc = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_disc {
+            if !shared.lock().unwrap().snapshot.connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!shared.lock().unwrap().snapshot.connected);
+        assert_eq!(shared.lock().unwrap().queue.len(), 0);
         drop(first_server);
 
-        // Client's pending_cmd write fails -> preserves payload and backs off 2s before retry.
-        let started = Instant::now();
-        tokio::time::sleep(Duration::from_millis(50)).await;
         let second_server = ServerOptions::new().create(&pipe_name).unwrap();
         second_server.connect().await.unwrap();
         assert!(
             started.elapsed() >= Duration::from_millis(1500),
             "bridge must back off after write failure instead of tight-looping"
         );
-        let mut received = vec![0u8; payload.len()];
+        // Verify no stale command from connection 1 is replayed on connection 2.
+        let mut probe = [0u8; 64];
         let mut reader = second_server;
-        let n = tokio::time::timeout(Duration::from_secs(2), reader.read(&mut received))
+        let stale = tokio::time::timeout(Duration::from_millis(120), reader.read(&mut probe)).await;
+        assert!(
+            stale.is_err(),
+            "obsolete command from dead connection must not replay after reconnect"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn resolve_authoritative_modes_prefers_bridge_and_picks_up_readonly_native_state() {
+        let mut shuf_seen = false;
+        let mut rep_seen = false;
+
+        // Bridge state wins immediately on startup (e.g. SoundCloud has both shuffle and repeat active).
+        let bridge = winrt::BridgeSnapshot {
+            connected: true,
+            has_state: true,
+            repeat: RepeatMode::All,
+            shuffle: true,
+        };
+        assert_eq!(
+            winrt::resolve_authoritative_modes(
+                bridge,
+                false,
+                false,
+                None,
+                None,
+                &mut shuf_seen,
+                &mut rep_seen,
+            ),
+            (Some(true), Some(RepeatMode::All))
+        );
+
+        // Read-only native SMTC player reports active shuffle/repeat even when controls are disabled.
+        let no_bridge = winrt::BridgeSnapshot::default();
+        assert_eq!(
+            winrt::resolve_authoritative_modes(
+                no_bridge,
+                false,
+                false,
+                Some(true),
+                Some(RepeatMode::One),
+                &mut shuf_seen,
+                &mut rep_seen,
+            ),
+            (Some(true), Some(RepeatMode::One))
+        );
+        // Once seen active, turning them back off natively is still reflected.
+        assert_eq!(
+            winrt::resolve_authoritative_modes(
+                no_bridge,
+                false,
+                false,
+                Some(false),
+                Some(RepeatMode::Off),
+                &mut shuf_seen,
+                &mut rep_seen,
+            ),
+            (Some(false), Some(RepeatMode::Off))
+        );
+
+        // Fresh non-supporting session (never active, controls disabled) yields None so local toggles stay intact.
+        shuf_seen = false;
+        rep_seen = false;
+        assert_eq!(
+            winrt::resolve_authoritative_modes(
+                no_bridge,
+                false,
+                false,
+                Some(false),
+                Some(RepeatMode::Off),
+                &mut shuf_seen,
+                &mut rep_seen,
+            ),
+            (None, None)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn soundcloud_bridge_preserves_simultaneous_shuffle_and_repeat_commands() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let pipe_name = format!(
+            r"\\.\pipe\yapfast-sc-bridge-multi-test-{}",
+            std::process::id()
+        );
+        let shared = Arc::new(std::sync::Mutex::new(winrt::BridgeShared::new(1)));
+        let cmd_notify = Arc::new(tokio::sync::Notify::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let wake = winrt::Wake::for_test();
+
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe_name)
+            .unwrap();
+        let client_task = tokio::spawn(winrt::run_bridge_for_test(
+            pipe_name.clone(),
+            Arc::clone(&shared),
+            Arc::clone(&cmd_notify),
+            shutdown_rx,
+            wake,
+        ));
+
+        server.connect().await.unwrap();
+        let wait_connected = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_connected {
+            if shared.lock().unwrap().snapshot.connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(shared.lock().unwrap().snapshot.connected);
+
+        {
+            let mut st = shared.lock().unwrap();
+            assert!(st.try_enqueue(SmtcCommand::SetShuffle(false), 1));
+            // Rapid shuffle toggles coalesce while preserving simultaneous repeat.
+            assert!(st.try_enqueue(SmtcCommand::SetShuffle(true), 1));
+            assert!(st.try_enqueue(SmtcCommand::SetRepeat(RepeatMode::All), 1));
+        }
+        cmd_notify.notify_one();
+
+        let shuf = winrt::encode_bridge_command(SmtcCommand::SetShuffle(true)).unwrap();
+        let rep = winrt::encode_bridge_command(SmtcCommand::SetRepeat(RepeatMode::All)).unwrap();
+        let mut expected = shuf;
+        expected.extend_from_slice(&rep);
+        let mut received = vec![0u8; expected.len()];
+        let mut reader = server;
+        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut received))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(&received[..n], payload.as_slice());
+        assert_eq!(received, expected);
+
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn mode_deadlines_consume_once_preserve_active_and_idle_cleanly() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        // Expired shuffle grace during inactive playback is consumed once; no loop spin.
+        let mut deadlines = winrt::ModeDeadlines {
+            shuffle_grace: Some((true, t0 + Duration::from_millis(800))),
+            ..Default::default()
+        };
+        let (ev1, gap1) = deadlines.poll(t0 + Duration::from_millis(900));
+        assert_ne!(ev1, 0);
+        assert!(!gap1);
+        assert!(deadlines.shuffle_grace.is_none());
+        // Next iteration (after inactive early `continue`) sees zero events and idles.
+        let (ev2, _) = deadlines.poll(t0 + Duration::from_millis(901));
+        assert_eq!(ev2, 0);
+        assert!(deadlines.next_wake().is_none());
+
+        // Expired repeat grace during video playback is consumed once; no loop spin.
+        deadlines.repeat_grace = Some((RepeatMode::One, t0 + Duration::from_millis(500)));
+        let (ev3, _) = deadlines.poll(t0 + Duration::from_millis(600));
+        assert_ne!(ev3, 0);
+        assert_eq!(deadlines.poll(t0 + Duration::from_millis(601)).0, 0);
+        assert!(deadlines.next_wake().is_none());
+
+        // Both deadlines active with different expiry times: earlier consumed, later kept.
+        let d_shuf = t0 + Duration::from_millis(400);
+        let d_rep = t0 + Duration::from_millis(1200);
+        deadlines.shuffle_grace = Some((true, d_shuf));
+        deadlines.repeat_grace = Some((RepeatMode::All, d_rep));
+        assert_eq!(deadlines.next_wake(), Some(d_shuf));
+        let (ev4, _) = deadlines.poll(t0 + Duration::from_millis(500));
+        assert_ne!(ev4, 0);
+        assert!(deadlines.shuffle_grace.is_none());
+        assert_eq!(deadlines.repeat_grace, Some((RepeatMode::All, d_rep)));
+        assert_eq!(deadlines.next_wake(), Some(d_rep));
+
+        // Session closed while a deadline is pending clears obsolete deadlines and idles.
+        deadlines.clear_playback_deadlines();
+        assert!(deadlines.next_wake().is_none());
+
+        // SoundCloud gap fires once on expiry and leaves no lingering deadline.
+        deadlines.soundcloud_gap = Some(t0 + Duration::from_millis(40));
+        assert_eq!(deadlines.poll(t0 + Duration::from_millis(20)), (0, false));
+        let (ev_gap, expired_gap) = deadlines.poll(t0 + Duration::from_millis(45));
+        assert_ne!(ev_gap, 0);
+        assert!(expired_gap);
+        assert!(deadlines.soundcloud_gap.is_none());
+        assert!(deadlines.next_wake().is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn bridge_command_queue_enforces_transport_ownership_generations_and_ordering() {
+        let mut shared = winrt::BridgeShared::new(1);
+
+        // Disconnected before submission -> rejected without queuing (WinRT takes ownership).
+        assert!(!shared.try_enqueue(SmtcCommand::SetShuffle(true), 1));
+        assert_eq!(shared.queue.len(), 0);
+
+        // Connected -> accepted once with current connection & session generation.
+        let conn1 = shared.on_connected();
+        assert!(shared.try_enqueue(SmtcCommand::SetShuffle(true), 1));
+        assert!(shared.try_enqueue(SmtcCommand::SetShuffle(false), 1));
+        assert!(shared.try_enqueue(SmtcCommand::SetRepeat(RepeatMode::One), 1));
+        // Rapid shuffle toggles coalesced into one item while repeat remained separate.
+        assert_eq!(shared.queue.len(), 2);
+
+        // Non-idempotent commands preserve strict FIFO order and are never coalesced.
+        shared.queue.push(winrt::QueuedBridgeCmd {
+            kind: winrt::BridgeCmdKind::Next,
+            payload: b"next1".to_vec(),
+            connection_gen: conn1,
+            session_gen: 1,
+        });
+        shared.queue.push(winrt::QueuedBridgeCmd {
+            kind: winrt::BridgeCmdKind::Previous,
+            payload: b"prev1".to_vec(),
+            connection_gen: conn1,
+            session_gen: 1,
+        });
+        shared.queue.push(winrt::QueuedBridgeCmd {
+            kind: winrt::BridgeCmdKind::Next,
+            payload: b"next2".to_vec(),
+            connection_gen: conn1,
+            session_gen: 1,
+        });
+        assert_eq!(shared.queue.len(), 5);
+        assert_eq!(
+            shared.queue.pop_valid(conn1, 1).unwrap().payload,
+            winrt::encode_bridge_command(SmtcCommand::SetShuffle(false)).unwrap()
+        );
+        assert_eq!(
+            shared.queue.pop_valid(conn1, 1).unwrap().payload,
+            winrt::encode_bridge_command(SmtcCommand::SetRepeat(RepeatMode::One)).unwrap()
+        );
+        assert_eq!(shared.queue.pop_valid(conn1, 1).unwrap().payload, b"next1");
+        assert_eq!(shared.queue.pop_valid(conn1, 1).unwrap().payload, b"prev1");
+        assert_eq!(shared.queue.pop_valid(conn1, 1).unwrap().payload, b"next2");
+        for n in 0..16 {
+            assert!(shared.queue.push(winrt::QueuedBridgeCmd {
+                kind: winrt::BridgeCmdKind::Next,
+                payload: vec![n],
+                connection_gen: conn1,
+                session_gen: 1
+            }));
+        }
+        assert!(!shared.try_enqueue(SmtcCommand::SetShuffle(true), 1));
+        for n in 0..16 {
+            assert_eq!(shared.queue.pop_valid(conn1, 1).unwrap().payload, [n]);
+        }
+
+        // Player / session switch discards commands from old session generation.
+        assert!(shared.try_enqueue(SmtcCommand::SetShuffle(true), 1));
+        assert_eq!(shared.queue.len(), 1);
+        shared.set_session_gen(2);
+        assert_eq!(shared.queue.len(), 0);
+        // Stale caller submitting with old session_gen=1 is rejected.
+        assert!(!shared.try_enqueue(SmtcCommand::SetRepeat(RepeatMode::All), 1));
+        assert!(shared.try_enqueue(SmtcCommand::SetRepeat(RepeatMode::All), 2));
+        assert_eq!(shared.queue.len(), 1);
+
+        // Reconnect clears stale commands from previous connection generation.
+        let conn2 = shared.on_connected();
+        assert_ne!(conn1, conn2);
+        assert_eq!(shared.queue.len(), 0);
+    }
+
+    #[test]
+    fn track_identity_distinguishes_artists_albums_and_players_while_unifying_soundcloud_family() {
+        let sc = TrackIdentity::from_fields("soundcloud-rs.exe", "Intro", "Artist A", "Album 1");
+        let wv = TrackIdentity::from_fields("msedgewebview2.exe", "Intro", "Artist A", "Album 1");
+        let diff_artist =
+            TrackIdentity::from_fields("soundcloud-rs.exe", "Intro", "Artist B", "Album 1");
+        let diff_album =
+            TrackIdentity::from_fields("soundcloud-rs.exe", "Intro", "Artist A", "Album 2");
+        let diff_player = TrackIdentity::from_fields("Spotify.exe", "Intro", "Artist A", "Album 1");
+
+        assert_eq!(sc, wv);
+        assert_ne!(sc, diff_artist);
+        assert_ne!(sc, diff_album);
+        assert_ne!(sc, diff_player);
+    }
+
+    #[test]
+    fn artwork_cache_enforces_entry_and_byte_limits_with_lru_eviction() {
+        let mut cache = ArtworkCache::default();
+        let make_pic = |w: u32, h: u32, tag: u8| {
+            std::sync::Arc::new(crate::chat::Picture {
+                width: w,
+                height: h,
+                rgba: crate::chat::Pixels::new(w, h, vec![tag; (w * h * 4) as usize]),
+                animation: None,
+            })
+        };
+        let key = |idx: usize| {
+            TrackIdentity::from_fields("Spotify.exe", &format!("Song {idx}"), "Artist", "Album")
+        };
+
+        // Insert 20 small entries -> capped at MAX_ENTRIES (16), oldest 4 evicted.
+        for i in 0..20 {
+            cache.insert(key(i), make_pic(64, 64, i as u8));
+        }
+        assert_eq!(cache.len(), ArtworkCache::MAX_ENTRIES);
+        assert!(cache.get(&key(0)).is_none());
+        assert!(cache.get(&key(4)).is_some()); // promotes 4 to MRU
+
+        // Inserting one more evicts 5 (now LRU), preserving promoted 4.
+        cache.insert(key(20), make_pic(64, 64, 20));
+        assert!(cache.get(&key(4)).is_some());
+        assert!(cache.get(&key(5)).is_none());
+
+        // Oversized single entry (> 1 MiB) is skipped without corrupting cache.
+        let oversized = make_pic(600, 600, 99);
+        cache.insert(key(99), oversized);
+        assert!(cache.get(&key(99)).is_none());
+        assert!(cache.total_bytes() <= ArtworkCache::MAX_BYTES);
+    }
+
+    #[test]
+    fn preferred_player_selection_outranks_auto_and_falls_back_cleanly() {
+        let candidates = vec![
+            SessionCandidate {
+                raw_id: "Spotify.exe".into(),
+                active: true,
+                playback_type: PlaybackType::Music,
+                reported: true,
+            },
+            SessionCandidate {
+                raw_id: "AppleMusic.exe".into(),
+                active: true,
+                playback_type: PlaybackType::Music,
+                reported: false,
+            },
+        ];
+        // Auto chooses reported trusted session (Spotify).
+        assert_eq!(pick_preferred_session_with_pref(&candidates, None), Some(0));
+        assert_eq!(
+            pick_preferred_session_with_pref(&candidates, Some("auto")),
+            Some(0)
+        );
+        // Preferred Apple Music overrides Spotify.
+        assert_eq!(
+            pick_preferred_session_with_pref(&candidates, Some("Apple Music")),
+            Some(1)
+        );
+        // Inactive preferred player falls back cleanly to Spotify.
+        assert_eq!(
+            pick_preferred_session_with_pref(&candidates, Some("SoundCloud")),
+            Some(0)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn skip_reconcile_and_artwork_retry_deadlines_are_bounded_and_cancellable() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut deadlines = winrt::ModeDeadlines::default();
+        deadlines.timeline_retry = Some(t0 + Duration::from_millis(100));
+        assert_eq!(deadlines.poll(t0 + Duration::from_millis(99)), (0, false));
+        assert_ne!(deadlines.poll(t0 + Duration::from_millis(100)).0, 0);
+        assert!(deadlines.next_wake().is_none());
+        deadlines.arm_skip_reconcile(t0);
+
+        // Stage 1 fires at 250ms and arms stage 2 at +650ms (900ms total).
+        assert_eq!(deadlines.poll(t0 + Duration::from_millis(200)), (0, false));
+        let (ev1, _) = deadlines.poll(t0 + Duration::from_millis(260));
+        assert_ne!(ev1, 0);
+        assert!(deadlines.skip_reconcile.is_some());
+
+        // Stage 2 fires once at ~910ms and disarms permanently.
+        assert_eq!(deadlines.poll(t0 + Duration::from_millis(850)), (0, false));
+        let (ev2, _) = deadlines.poll(t0 + Duration::from_millis(920));
+        assert_ne!(ev2, 0);
+        assert!(deadlines.skip_reconcile.is_none());
+        assert!(deadlines.next_wake().is_none());
+
+        // Artwork retry fires once and disarms.
+        deadlines.artwork_retry = Some(t0 + Duration::from_millis(1200));
+        let (ev_art, _) = deadlines.poll(t0 + Duration::from_millis(1250));
+        assert_ne!(ev_art, 0);
+        assert!(deadlines.artwork_retry.is_none());
+        assert!(deadlines.next_wake().is_none());
+    }
+
+    fn test_picture(tag: u8) -> crate::chat::Picture {
+        crate::chat::Picture {
+            width: 4,
+            height: 4,
+            rgba: crate::chat::Pixels::new(4, 4, vec![tag; 4 * 4 * 4]),
+            animation: None,
+        }
+    }
+
+    #[test]
+    fn two_phase_skip_replaces_stale_previous_cover_and_never_poisons_cache() {
+        let mut cache = ArtworkCache::default();
+        let mut tracker = ArtworkTracker::default();
+        let track_a = TrackIdentity::from_fields("soundcloud-rs.exe", "Track A", "Artist A", "");
+        let track_b = TrackIdentity::from_fields("soundcloud-rs.exe", "Track B", "Artist B", "");
+        let track_c = TrackIdentity::from_fields("soundcloud-rs.exe", "Track C", "Artist C", "");
+        let hash_a = artwork_bytes_hash(b"cover-a");
+        let hash_b = artwork_bytes_hash(b"cover-b");
+        let hash_c = artwork_bytes_hash(b"cover-c");
+
+        // Initial Track A loads cover A.
+        assert!(
+            tracker
+                .on_track_changed(None, &track_a, &mut cache)
+                .is_none()
+        );
+        let ArtworkOutcome::Updated(pic_a) = tracker.on_loaded(
+            &track_a,
+            false,
+            false,
+            ThumbnailLoad::Decoded {
+                hash: hash_a,
+                picture: test_picture(1),
+            },
+            &mut cache,
+        ) else {
+            panic!("expected Track A cover to apply immediately");
+        };
+        assert_eq!(pic_a.rgba[0], 1);
+
+        // Skip A -> B: WebView2 emits MediaPropertiesChanged #1 with Track A's stale cover.
+        assert!(
+            tracker
+                .on_track_changed(Some(&track_a), &track_b, &mut cache)
+                .is_none()
+        );
+        let outcome = tracker.on_loaded(
+            &track_b,
+            false,
+            false,
+            ThumbnailLoad::Decoded {
+                hash: hash_a,
+                picture: test_picture(1),
+            },
+            &mut cache,
+        );
+        assert!(matches!(outcome, ArtworkOutcome::RetryAfter(_)));
+        assert!(cache.get(&track_b).is_none());
+
+        // An extra metadata ping before the retry deadline still carrying cover A must not commit it.
+        assert_eq!(tracker.skip_decode_hash(), Some(hash_a));
+        let extra = tracker.on_loaded(
+            &track_b,
+            false,
+            true,
+            ThumbnailLoad::Unchanged(hash_a),
+            &mut cache,
+        );
+        assert!(matches!(extra, ArtworkOutcome::NoChange));
+
+        // MediaPropertiesChanged #2 arrives with Track B's real cover -> accepted & cached.
+        let ArtworkOutcome::Updated(pic_b) = tracker.on_loaded(
+            &track_b,
+            false,
+            true,
+            ThumbnailLoad::Decoded {
+                hash: hash_b,
+                picture: test_picture(2),
+            },
+            &mut cache,
+        ) else {
+            panic!("expected Track B real cover to replace deferred stale cover");
+        };
+        assert_eq!(pic_b.rgba[0], 2);
+
+        // Skip B -> C: MediaPropertiesChanged #1 carries Track B's cover, #2 carries Track C's cover.
+        assert!(
+            tracker
+                .on_track_changed(Some(&track_b), &track_c, &mut cache)
+                .is_none()
+        );
+        assert!(matches!(
+            tracker.on_loaded(
+                &track_c,
+                false,
+                false,
+                ThumbnailLoad::Decoded {
+                    hash: hash_b,
+                    picture: test_picture(2),
+                },
+                &mut cache,
+            ),
+            ArtworkOutcome::RetryAfter(_)
+        ));
+        let ArtworkOutcome::Updated(pic_c) = tracker.on_loaded(
+            &track_c,
+            false,
+            true,
+            ThumbnailLoad::Decoded {
+                hash: hash_c,
+                picture: test_picture(3),
+            },
+            &mut cache,
+        ) else {
+            panic!("expected Track C real cover to apply");
+        };
+        assert_eq!(pic_c.rgba[0], 3);
+
+        // Revisiting Track B hits the unpoisoned cache immediately and ignores Track C's stale cover.
+        let cached_b = tracker
+            .on_track_changed(Some(&track_c), &track_b, &mut cache)
+            .expect("Track B should be cached with its real cover");
+        assert_eq!(cached_b.rgba[0], 2);
+        assert!(matches!(
+            tracker.on_loaded(
+                &track_b,
+                false,
+                false,
+                ThumbnailLoad::Decoded {
+                    hash: hash_c,
+                    picture: test_picture(3),
+                },
+                &mut cache,
+            ),
+            ArtworkOutcome::NoChange
+        ));
+        assert_eq!(tracker.skip_decode_hash(), Some(hash_b));
+        assert!(matches!(
+            tracker.on_loaded(
+                &track_b,
+                false,
+                false,
+                ThumbnailLoad::Unchanged(hash_b),
+                &mut cache,
+            ),
+            ArtworkOutcome::NoChange
+        ));
+    }
+
+    #[test]
+    fn rapid_double_skip_and_slow_network_late_cover_update() {
+        let mut cache = ArtworkCache::default();
+        let mut tracker = ArtworkTracker::default();
+        let track_a = TrackIdentity::from_fields("soundcloud-rs.exe", "Track A", "Artist A", "");
+        let track_b = TrackIdentity::from_fields("soundcloud-rs.exe", "Track B", "Artist B", "");
+        let track_c = TrackIdentity::from_fields("soundcloud-rs.exe", "Track C", "Artist C", "");
+        let hash_a = artwork_bytes_hash(b"cover-a");
+        let hash_c = artwork_bytes_hash(b"cover-c");
+
+        tracker.on_track_changed(None, &track_a, &mut cache);
+        assert!(matches!(
+            tracker.on_loaded(
+                &track_a,
+                false,
+                false,
+                ThumbnailLoad::Decoded {
+                    hash: hash_a,
+                    picture: test_picture(1),
+                },
+                &mut cache,
+            ),
+            ArtworkOutcome::Updated(_)
+        ));
+
+        // Skip A -> B (stale cover A arrives and is deferred), then skip B -> C before B finishes.
+        tracker.on_track_changed(Some(&track_a), &track_b, &mut cache);
+        assert!(matches!(
+            tracker.on_loaded(
+                &track_b,
+                false,
+                false,
+                ThumbnailLoad::Decoded {
+                    hash: hash_a,
+                    picture: test_picture(1),
+                },
+                &mut cache,
+            ),
+            ArtworkOutcome::RetryAfter(_)
+        ));
+        tracker.on_track_changed(Some(&track_b), &track_c, &mut cache);
+
+        // C still recognizes cover A as stale, confirms across 2 retries, then displays fallback without caching.
+        assert!(matches!(
+            tracker.on_loaded(
+                &track_c,
+                false,
+                false,
+                ThumbnailLoad::Decoded {
+                    hash: hash_a,
+                    picture: test_picture(1),
+                },
+                &mut cache,
+            ),
+            ArtworkOutcome::RetryAfter(_)
+        ));
+        assert!(matches!(
+            tracker.on_loaded(
+                &track_c,
+                true,
+                false,
+                ThumbnailLoad::Unchanged(hash_a),
+                &mut cache,
+            ),
+            ArtworkOutcome::RetryAfter(_)
+        ));
+        let ArtworkOutcome::Updated(fallback) = tracker.on_loaded(
+            &track_c,
+            true,
+            false,
+            ThumbnailLoad::Unchanged(hash_a),
+            &mut cache,
+        ) else {
+            panic!("expected confirmed shared cover fallback after retries");
+        };
+        assert_eq!(fallback.rgba[0], 1);
+        assert!(cache.get(&track_c).is_none());
+
+        // A late real cover (e.g. slow CDN) still replaces the fallback and enters the cache.
+        let ArtworkOutcome::Updated(late_c) = tracker.on_loaded(
+            &track_c,
+            false,
+            false,
+            ThumbnailLoad::Decoded {
+                hash: hash_c,
+                picture: test_picture(3),
+            },
+            &mut cache,
+        ) else {
+            panic!("expected late real cover to replace fallback");
+        };
+        assert_eq!(late_c.rgba[0], 3);
+        assert_eq!(cache.get(&track_c).unwrap().rgba[0], 3);
+    }
+
+    #[test]
+    fn same_album_shares_cover_immediately_and_still_accepts_override() {
+        let mut cache = ArtworkCache::default();
+        let mut tracker = ArtworkTracker::default();
+        let track_1 = TrackIdentity::from_fields("Spotify.exe", "Intro", "Artist", "Album X");
+        let track_2 = TrackIdentity::from_fields("Spotify.exe", "Track 2", "Artist", "Album X");
+        let hash_x = artwork_bytes_hash(b"album-x");
+        let hash_x2 = artwork_bytes_hash(b"track-2-override");
+
+        tracker.on_track_changed(None, &track_1, &mut cache);
+        assert!(matches!(
+            tracker.on_loaded(
+                &track_1,
+                false,
+                false,
+                ThumbnailLoad::Decoded {
+                    hash: hash_x,
+                    picture: test_picture(10),
+                },
+                &mut cache,
+            ),
+            ArtworkOutcome::Updated(_)
+        ));
+
+        tracker.on_track_changed(Some(&track_1), &track_2, &mut cache);
+        let ArtworkOutcome::Updated(shared) = tracker.on_loaded(
+            &track_2,
+            false,
+            false,
+            ThumbnailLoad::Decoded {
+                hash: hash_x,
+                picture: test_picture(10),
+            },
+            &mut cache,
+        ) else {
+            panic!("same non-empty album should accept shared cover without delay");
+        };
+        assert_eq!(shared.rgba[0], 10);
+
+        // If a distinct track cover arrives later, it still replaces the shared album cover.
+        let ArtworkOutcome::Updated(override_pic) = tracker.on_loaded(
+            &track_2,
+            false,
+            false,
+            ThumbnailLoad::Decoded {
+                hash: hash_x2,
+                picture: test_picture(20),
+            },
+            &mut cache,
+        ) else {
+            panic!("distinct later cover must replace same-album cover");
+        };
+        assert_eq!(override_pic.rgba[0], 20);
+        assert_eq!(cache.get(&track_2).unwrap().rgba[0], 20);
+    }
+
+    #[test]
+    fn missing_thumbnail_clears_deferred_stale_cover_and_recovers_later() {
+        let mut cache = ArtworkCache::default();
+        let mut tracker = ArtworkTracker::default();
+        let track_a = TrackIdentity::from_fields("soundcloud-rs.exe", "Track A", "Artist A", "");
+        let track_b = TrackIdentity::from_fields("soundcloud-rs.exe", "Track B", "Artist B", "");
+        let hash_a = artwork_bytes_hash(b"cover-a");
+        let hash_b = artwork_bytes_hash(b"cover-b");
+
+        tracker.on_track_changed(None, &track_a, &mut cache);
+        assert!(matches!(
+            tracker.on_loaded(
+                &track_a,
+                false,
+                false,
+                ThumbnailLoad::Decoded {
+                    hash: hash_a,
+                    picture: test_picture(1),
+                },
+                &mut cache,
+            ),
+            ArtworkOutcome::Updated(_)
+        ));
+
+        tracker.on_track_changed(Some(&track_a), &track_b, &mut cache);
+        assert!(matches!(
+            tracker.on_loaded(
+                &track_b,
+                false,
+                false,
+                ThumbnailLoad::Decoded {
+                    hash: hash_a,
+                    picture: test_picture(1),
+                },
+                &mut cache,
+            ),
+            ArtworkOutcome::RetryAfter(_)
+        ));
+        // Player clears old cover while fetching new one.
+        assert!(matches!(
+            tracker.on_loaded(&track_b, true, false, ThumbnailLoad::Missing, &mut cache),
+            ArtworkOutcome::RetryAfter(_)
+        ));
+        assert!(matches!(
+            tracker.on_loaded(&track_b, true, false, ThumbnailLoad::Missing, &mut cache),
+            ArtworkOutcome::NoChange
+        ));
+        // Late real cover still applies even after retries stopped.
+        let ArtworkOutcome::Updated(pic_b) = tracker.on_loaded(
+            &track_b,
+            false,
+            false,
+            ThumbnailLoad::Decoded {
+                hash: hash_b,
+                picture: test_picture(2),
+            },
+            &mut cache,
+        ) else {
+            panic!("late cover must apply even after retries exhausted");
+        };
+        assert_eq!(pic_b.rgba[0], 2);
     }
 }

@@ -359,6 +359,7 @@ impl Gateway {
             server_confirmed: false,
             awaiting_confirm: false,
             last_op3_written: None,
+            timing: PresenceTiming::default(),
             resumes: 0,
         };
         connection.greeted().await?;
@@ -866,14 +867,62 @@ pub(crate) fn take_artwork_pending(presence: &mut Value) -> bool {
     pending
 }
 
+#[derive(PartialEq, Eq)]
+struct ActivitySignature<'a> {
+    kind: u64,
+    name: &'a str,
+    application_id: Option<&'a str>,
+    details: Option<&'a str>,
+    state: Option<&'a str>,
+}
+
+fn primary_activity_signature(presence: &Value) -> Option<ActivitySignature<'_>> {
+    presence["activities"]
+        .as_array()?
+        .iter()
+        .find(|activity| activity["type"] != 4)
+        .and_then(|activity| {
+            Some(ActivitySignature {
+                kind: activity["type"].as_u64()?,
+                name: activity["name"].as_str()?,
+                application_id: activity["application_id"].as_str(),
+                details: activity["details"].as_str(),
+                state: activity["state"].as_str(),
+            })
+        })
+}
+
+/// Checks whether a server-confirmed session payload matches the latest presence
+/// we wrote via OP 3, preventing an unrelated `SESSIONS_REPLACE` (e.g. from another
+/// device or before Discord applied our update) from falsely confirming a newer track,
+/// while still accepting valid confirmations where Discord normalized or dropped cover art.
+pub(crate) fn presence_matches_expected(confirmed: Option<&Value>, expected: &Value) -> bool {
+    let expected_sig = primary_activity_signature(expected);
+    let confirmed_sig = confirmed.and_then(primary_activity_signature);
+    expected_sig == confirmed_sig
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PresenceTiming {
+    pub queued: Option<std::time::Instant>,
+    pub eligible: Option<std::time::Instant>,
+    pub written: Option<std::time::Instant>,
+    pub confirmed: Option<std::time::Instant>,
+    pub activity: Option<Arc<crate::activity::Activity>>,
+}
+
 /// The activity confirmed (or written on fallback peers) for this session.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PresencePreview {
+    /// Local transport observations. Never serialized into a presence.
+    pub timing: PresenceTiming,
     pub sent: Option<Arc<crate::activity::Activity>>,
     pub sent_presence: Option<Arc<Value>>,
     pub pending: bool,
     /// True when `sent` / `sent_presence` reflects Discord's `READY.sessions` / `SESSIONS_REPLACE`.
     pub server_confirmed: bool,
+    /// True only when `server_confirmed` AND the confirmed session matches our latest written OP 3.
+    pub confirmed_matches_latest: bool,
     /// True only when an update is genuinely queued behind Discord's 5/20s limit.
     pub rate_limited: bool,
 }
@@ -919,6 +968,7 @@ struct Connection {
     server_confirmed: bool,
     awaiting_confirm: bool,
     last_op3_written: Option<Instant>,
+    timing: PresenceTiming,
     /// Resumes tried since Discord last confirmed one.
     resumes: u32,
 }
@@ -939,10 +989,14 @@ impl Connection {
         let rate_limited = self.presences.is_limited(Instant::now());
         self.preview.send_if_modified(|preview| {
             let pending = external || awaiting || preview.sent.as_deref() != candidate.as_ref();
+            let confirmed_matches = self.timing.confirmed.is_some() && !pending && !awaiting;
             let changed_pending = std::mem::replace(&mut preview.pending, pending) != pending;
             let changed_limited =
                 std::mem::replace(&mut preview.rate_limited, rate_limited) != rate_limited;
-            changed_pending || changed_limited
+            let changed_match =
+                std::mem::replace(&mut preview.confirmed_matches_latest, confirmed_matches)
+                    != confirmed_matches;
+            changed_pending || changed_limited || changed_match
         });
     }
 
@@ -958,20 +1012,31 @@ impl Connection {
                 .is_some_and(|next| preview_activity(&next.data) != sent);
         let rate_limited = self.presence.is_some() && self.presences.is_limited(Instant::now());
         let server_confirmed = self.server_confirmed;
+        let confirmed_matches_latest = server_confirmed
+            && !self.awaiting_confirm
+            && !pending
+            && self.timing.confirmed.is_some()
+            && self.last_presence.as_ref().is_some_and(|expected| {
+                presence_matches_expected(self.confirmed_presence.as_ref(), expected)
+            });
         self.preview.send_if_modified(|preview| {
-            if preview.sent.as_deref() == sent.as_ref()
+            if preview.timing == self.timing
+                && preview.sent.as_deref() == sent.as_ref()
                 && preview.sent_presence == sent_presence
                 && preview.pending == pending
                 && preview.server_confirmed == server_confirmed
+                && preview.confirmed_matches_latest == confirmed_matches_latest
                 && preview.rate_limited == rate_limited
             {
                 return false;
             }
             *preview = PresencePreview {
+                timing: self.timing.clone(),
                 sent: sent.map(Arc::new),
                 sent_presence,
                 pending,
                 server_confirmed,
+                confirmed_matches_latest,
                 rate_limited,
             };
             true
@@ -996,11 +1061,14 @@ impl Connection {
             let pending = self.external_pending
                 || self.presence.is_some()
                 || self.preview.borrow().sent.is_some();
+            self.timing = PresenceTiming::default();
             self.preview.send_replace(PresencePreview {
+                timing: PresenceTiming::default(),
                 sent: None,
                 sent_presence: None,
                 pending,
                 server_confirmed: self.server_confirmed,
+                confirmed_matches_latest: false,
                 rate_limited: false,
             });
             if let Err(error) = self.resume(lost).await {
@@ -1060,6 +1128,11 @@ impl Connection {
                         self.presences.sent.push_back(written_at);
                         let slots_used = self.presences.used(written_at);
                         self.last_op3_written = Some(written_at);
+                        self.timing=PresenceTiming{
+                            queued:Some(pending.queued_at.into_std()),eligible:Some(presence_at.into_std()),
+                            written:Some(written_at.into_std()),confirmed:None,
+                            activity:preview_activity(&pending.data).map(Arc::new),
+                        };
                         if self.server_confirmed {
                             self.awaiting_confirm = true;
                         }
@@ -1210,6 +1283,11 @@ impl Connection {
     /// Acts on a message from the gateway, returning it if it's an event.
     async fn handle(&mut self, mut message: Value) -> Result<Option<Dispatch>> {
         if let Some(sequence) = message["s"].as_u64() {
+            if self.sequence.is_some_and(|last| sequence <= last)
+                && message["t"] == "SESSIONS_REPLACE"
+            {
+                return Ok(None);
+            }
             self.sequence = Some(sequence);
         }
         match message["op"].as_u64() {
@@ -1221,6 +1299,10 @@ impl Connection {
                         if let Some(token) = crate::ready::auth_token(&data) {
                             set_token(&self.token, token);
                         }
+                        self.timing = PresenceTiming::default();
+                        self.awaiting_confirm = false;
+                        self.confirmed_presence = None;
+                        self.server_confirmed = false;
                         self.session_id = data["session_id"].as_str().map(str::to_owned);
                         self.resume_url = data["resume_gateway_url"]
                             .as_str()
@@ -1241,11 +1323,37 @@ impl Connection {
                     Event::SessionsReplace => {
                         if let Some(sessions) = data.as_array() {
                             self.server_confirmed = true;
-                            self.awaiting_confirm = false;
                             self.confirmed_presence = confirmed_presence_from_sessions(
                                 sessions,
                                 self.session_id.as_deref(),
                             );
+                            // The aggregate remains useful for display, but is not an ack.
+                            let own = self
+                                .session_id
+                                .as_deref()
+                                .filter(|id| !id.is_empty() && *id != "all")
+                                .and_then(|id| {
+                                    let mut matching = sessions
+                                        .iter()
+                                        .filter(|s| s["session_id"].as_str() == Some(id));
+                                    let first = matching.next()?;
+                                    (matching.next().is_none() && first["status"] != "offline")
+                                        .then_some(first)
+                                });
+                            let matched_expected = self.timing.written.is_some()
+                                && own.is_some_and(|session| {
+                                    self.last_presence.as_ref().is_some_and(|expected| {
+                                        presence_matches_expected(Some(session), expected)
+                                    })
+                                });
+                            if matched_expected {
+                                self.awaiting_confirm = false;
+                                self.timing
+                                    .confirmed
+                                    .get_or_insert_with(std::time::Instant::now);
+                            } else {
+                                self.timing.confirmed = None;
+                            }
                             let since_op3_ms = self
                                 .last_op3_written
                                 .map(|at| at.elapsed().as_millis() as u64);
@@ -1257,6 +1365,7 @@ impl Connection {
                             tracing::debug!(
                                 target: "yapfast_media",
                                 ?since_op3_ms,
+                                matched_expected,
                                 corr_id = soundcloud
                                     .and_then(|track| track["details"].as_str())
                                     .map(crate::own_activity::trace_track),
@@ -1623,6 +1732,7 @@ mod tests {
             server_confirmed: false,
             awaiting_confirm: false,
             last_op3_written: None,
+            timing: PresenceTiming::default(),
             resumes: 0,
         };
         let message = json!({
@@ -1976,6 +2086,7 @@ mod tests {
             server_confirmed: false,
             awaiting_confirm: false,
             last_op3_written: None,
+            timing: PresenceTiming::default(),
             resumes: 0,
         };
         let task = tokio::spawn(connection.run(commands_rx, events_tx));
@@ -2467,6 +2578,7 @@ mod tests {
             server_confirmed: false,
             awaiting_confirm: false,
             last_op3_written: None,
+            timing: PresenceTiming::default(),
             resumes: 0,
         };
         let token = connection.token.clone();
@@ -2859,6 +2971,7 @@ mod tests {
             server_confirmed: false,
             awaiting_confirm: false,
             last_op3_written: None,
+            timing: PresenceTiming::default(),
             resumes: 0,
         };
         let token = connection.token.clone();
@@ -3228,12 +3341,143 @@ mod tests {
         let mut zlib = flate2::Decompress::new(true);
         // Simulate an output buffer already within <32 KiB of max_payload (where clamp(32KiB, rem) panicked).
         let cap = 40 * 1024;
-        let mut out = Vec::with_capacity(cap - 1024);
-        out.resize(cap - 1024, 0);
+        let mut out = vec![0u8; cap - 1024];
         let res = inflate_capped(&mut zlib, &compressed, &mut out, cap);
         assert!(
             res.is_err(),
             "oversized inflation must return Err, not panic"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrelated_sessions_replace_does_not_confirm_newer_op3_and_rapid_switches_coalesce() {
+        let discord = Discord::new().await;
+        let mut reconnects = Reconnects::default();
+        let (gateway, mut peer) = tokio::join!(
+            Gateway::connect_to(
+                &discord.url,
+                "token",
+                json!({"status": "online", "activities": []}),
+                &mut reconnects,
+                limiter(),
+            ),
+            async {
+                let mut peer = discord.accept(SLOW_HEARTBEAT).await;
+                assert_eq!(peer.command().await["op"], IDENTIFY);
+                peer.dispatch(
+                    "READY",
+                    json!({
+                        "session_id": "sess-confirm",
+                        "resume_gateway_url": discord.url,
+                        "sessions": [{
+                            "session_id": "sess-confirm",
+                            "status": "online",
+                            "client_info": {"client": "desktop"},
+                            "activities": [],
+                        }],
+                    }),
+                )
+                .await;
+                peer
+            }
+        );
+        let (mut gateway, _) = gateway.unwrap();
+        let mut preview = gateway.presence_preview();
+
+        let track = |name: &str, cover: Option<&str>| {
+            let mut act = json!({
+                "type": 2,
+                "name": "SoundCloud",
+                "application_id": "1090770350251458592",
+                "details": name,
+                "state": "Artist",
+            });
+            if let Some(img) = cover {
+                act["assets"] = json!({"large_image": img});
+            }
+            json!({
+                "status": "online",
+                "afk": false,
+                "since": null,
+                "activities": [act],
+            })
+        };
+
+        // Send Track B via OP 3.
+        gateway
+            .update_presence(track("Track B", None))
+            .await
+            .unwrap();
+        let op3 = peer.command().await;
+        assert_eq!(op3["d"]["activities"][0]["details"], "Track B");
+
+        // An unrelated SESSIONS_REPLACE still carrying stale Track A must NOT confirm Track B!
+        peer.dispatch(
+            "SESSIONS_REPLACE",
+            json!([{
+                "session_id": "sess-confirm",
+                "status": "online",
+                "client_info": {"client": "desktop"},
+                "activities": [{
+                    "type": 2,
+                    "name": "SoundCloud",
+                    "application_id": "1090770350251458592",
+                    "details": "Track A",
+                    "state": "Artist",
+                }],
+            }]),
+        )
+        .await;
+        let _ = gateway.next().await.unwrap();
+        let snap = preview.borrow_and_update().clone();
+        assert!(
+            snap.pending,
+            "stale SESSIONS_REPLACE must keep pending=true"
+        );
+        assert!(
+            !snap.confirmed_matches_latest,
+            "stale SESSIONS_REPLACE must not mark confirmed_matches_latest"
+        );
+
+        for foreign in ["all", "another-session"] {
+            peer.dispatch(
+                "SESSIONS_REPLACE",
+                json!([{
+                "session_id":foreign,"status":"online","client_info":{"client":"desktop"},
+                "activities":op3["d"]["activities"],
+            },{"session_id":"sess-confirm","status":"online","activities":[]}]),
+            )
+            .await;
+            let _ = gateway.next().await.unwrap();
+            let snap = preview.borrow_and_update().clone();
+            assert!(snap.pending && !snap.confirmed_matches_latest);
+            assert!(snap.timing.written.is_some() && snap.timing.confirmed.is_none());
+        }
+        // Matching SESSIONS_REPLACE for Track B confirms it honestly.
+        peer.dispatch(
+            "SESSIONS_REPLACE",
+            json!([{
+                "session_id": "sess-confirm",
+                "status": "online",
+                "client_info": {"client": "desktop"},
+                "activities": [{
+                    "type": 2,
+                    "name": "SoundCloud",
+                    "application_id": "1090770350251458592",
+                    "details": "Track B",
+                    "state": "Artist",
+                }],
+            }]),
+        )
+        .await;
+        let _ = gateway.next().await.unwrap();
+        let snap = preview.borrow_and_update().clone();
+        assert!(!snap.pending);
+        assert!(snap.server_confirmed);
+        assert!(snap.confirmed_matches_latest);
+        assert!(
+            snap.timing.confirmed >= snap.timing.written
+                && snap.timing.written >= snap.timing.queued
         );
     }
 }

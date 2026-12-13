@@ -519,6 +519,9 @@ impl Application {
         }
         let mut extra_effects = Vec::new();
         if self.state.discord_user != snapshot.user_id {
+            self.invalidate_logger(true, Vec::new());
+            self.set_translation_consent(false);
+            self.clear_translations();
             self.state.discord_presence_preview = Default::default();
             if self.state.discord_user.is_some() {
                 self.invalidate_report_on_account_change();
@@ -652,14 +655,30 @@ impl Application {
             }
         };
         let playing = snapshot.playing.as_deref();
+        let rpc_timing = playing
+            .and_then(|p| p.rpc_timing)
+            .filter(|_| self.state.discord_online && snapshot.show_game);
         // Snapshots come often; the game rarely changes.
         let shown = self.state.discord_playing.as_ref();
-        if shown.map(|shown| (shown.name.as_str(), shown.started_ms, &shown.activity))
-            != playing.map(|playing| (playing.name.as_str(), playing.started_ms, &playing.activity))
-        {
+        if shown.map(|shown| {
+            (
+                shown.name.as_str(),
+                shown.started_ms,
+                &shown.activity,
+                shown.rpc_timing,
+            )
+        }) != playing.map(|playing| {
+            (
+                playing.name.as_str(),
+                playing.started_ms,
+                &playing.activity,
+                rpc_timing,
+            )
+        }) {
             tracing::debug!(target: "yapfast_media", source = "discord_snapshot",
                 active = playing.is_some(), "activity snapshot received");
             self.state.discord_playing = playing.map(|playing| chat::Playing {
+                rpc_timing,
                 name: playing.name.clone(),
                 started_ms: playing.started_ms,
                 activity: playing.activity.clone(),
@@ -839,8 +858,9 @@ impl Application {
         self.state.found_members.clear();
         self.state.mention_groups.clear();
         self.state.locked_roles.clear();
+        self.set_translation_consent(false);
         self.clear_translations();
-        self.pending_export = None;
+        self.invalidate_logger(true, Vec::new());
         self.state.picture_changes = self.state.picture_changes.wrapping_add(1);
         let mut effects = Vec::new();
         if self
@@ -974,6 +994,9 @@ impl Application {
         active: Option<String>,
         accounts: Vec<yapfast_discord::token::SavedAccount>,
     ) -> Vec<Effect> {
+        self.invalidate_logger(true, Vec::new());
+        self.set_translation_consent(false);
+        self.clear_translations();
         self.discord_generation.0 = generation;
         self.next_discord_generation.0 = self.next_discord_generation.0.max(generation);
         self.state.switching_account = false;
@@ -1152,6 +1175,10 @@ mod tests {
                 item: "d:2".into(),
                 target_lang: "ru".into(),
                 source_text: "Secret".into(),
+                auto: true,
+                account: Some("100".into()),
+                session: 1,
+                cancel: tokio::sync::watch::channel(()).0,
             },
         );
         app.translate_cache.insert(

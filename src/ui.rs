@@ -57,6 +57,7 @@ mod i18n;
 mod keybinds;
 mod menus;
 mod messages;
+mod monitor;
 #[cfg(windows)]
 mod move_loop;
 mod name_style;
@@ -2120,6 +2121,12 @@ struct Layout {
     /// Active simulated scenario index (1..=10) for testing / Fake Discord preview; None = live detection.
     #[serde(default)]
     pub active_simulated_scenario: Option<i32>,
+    /// Preferred music player for Windows SMTC selection (`None` / `"auto"` = automatic).
+    #[serde(default)]
+    pub preferred_music_player: Option<String>,
+    /// Keep showing music activity while playback is paused (`None` / `Some(true)` = on).
+    #[serde(default)]
+    pub keep_music_while_paused: Option<bool>,
     /// Messages from people this account blocked don't show at all.
     hide_blocked: bool,
     /// Hide friends' server voice channel activity from the DM list and Friends screen.
@@ -2258,9 +2265,28 @@ struct Layout {
     /// Automatically enable Streamer Mode when OBS/Streamlabs/XSplit or Go Live is active.
     #[serde(default)]
     streamer_mode_auto_obs: bool,
-    /// Locally saved message bookmarks shown in Inbox -> Saved.
+    // Never overwrite a legacy file if its private records could not be secured.
+    #[serde(skip)]
+    protect_legacy_layout: bool,
+    /// Independent animation category toggles (Stage 5.7, backward-compatible defaults).
     #[serde(default)]
-    bookmarks: Vec<SavedBookmark>,
+    anim_ui_menus: Option<bool>,
+    #[serde(default)]
+    anim_avatars: Option<bool>,
+    #[serde(default)]
+    anim_gifs: Option<bool>,
+    #[serde(default)]
+    anim_emoji: Option<bool>,
+    #[serde(default)]
+    anim_profile_effects: Option<bool>,
+    /// Persisted one-time user consent for sending channel messages to external Google Translate.
+    #[serde(skip)]
+    translator_external_consent: bool,
+    #[serde(default)]
+    translation_grants: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Explicit opt-in for including Message Logger deleted/edit data in Chat Export (default OFF).
+    #[serde(default)]
+    export_include_logger: bool,
     /// The Keybinds page's keybinds, in its order.
     keybinds: Vec<crate::keybinds::Binding>,
     /// How loud every call sends the microphone and plays, as sliders'
@@ -2314,7 +2340,7 @@ struct Layout {
     #[serde(default)]
     translate_target_lang: Option<String>,
     /// Channels and DMs with auto-translation enabled.
-    #[serde(default)]
+    #[serde(skip)]
     auto_translate_rooms: std::collections::BTreeSet<String>,
     /// Auto-compress oversized image/video uploads: Ask (default), Auto, or Off.
     #[serde(default)]
@@ -2764,7 +2790,9 @@ fn show_motion(window: &YapfastWindow) {
         .set_never(ANIMATE.get() == Animate::Never);
     // Animated emoji hold still with everything else, at once rather than at
     // the next refresh.
-    i_slint_core::yapfast_emoji::set_playing(playing);
+    i_slint_core::yapfast_emoji::set_playing(
+        playing && window.get_anim_emoji() && !REDUCED_MOTION.get(),
+    );
 }
 
 /// Where a setting's value is among its choices.
@@ -2869,11 +2897,29 @@ impl Layout {
         }));
     }
 
+    pub(super) fn anim_ui_menus_enabled(&self) -> bool {
+        self.anim_ui_menus.unwrap_or(self.better_animations)
+    }
+
+    pub(super) fn anim_avatars_enabled(&self) -> bool {
+        self.anim_avatars.unwrap_or(true)
+    }
+
+    pub(super) fn anim_gifs_enabled(&self) -> bool {
+        self.anim_gifs.unwrap_or(true)
+    }
+
+    pub(super) fn anim_emoji_enabled(&self) -> bool {
+        self.anim_emoji.unwrap_or(true)
+    }
+
+    pub(super) fn anim_profile_effects_enabled(&self) -> bool {
+        self.anim_profile_effects
+            .unwrap_or(self.profile_effects.unwrap_or(true))
+    }
+
     fn language_choice(&self) -> clock::Language {
-        match self.language.as_deref() {
-            Some("ru") => clock::Language::Russian,
-            _ => clock::Language::English,
-        }
+        resolve_initial_language(self.language.as_deref(), detect_system_locale_once())
     }
 
     fn apply_language(&self, window: &YapfastWindow) -> clock::Language {
@@ -2993,7 +3039,25 @@ impl Layout {
     fn read(root: &std::path::Path) -> Self {
         let mut layout: Self = std::fs::read(root.join(LAYOUT))
             .ok()
-            .map(|bytes| Self::read_fields(&bytes))
+            .map(|bytes| {
+                let mut layout = Self::read_fields(&bytes);
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    && let Some(legacy) = value.get("bookmarks")
+                    && !legacy.as_array().is_some_and(Vec::is_empty)
+                {
+                    // There was no owner field in this format. Never use channel membership
+                    // as proof; keep an exact, private recovery copy, not an account inbox.
+                    layout.protect_legacy_layout = preserve_unassigned(root, legacy).is_err();
+                    if !layout.protect_legacy_layout {
+                        layout.write(root);
+                    } else {
+                        tracing::warn!(
+                            "could not secure legacy bookmarks; retaining original settings"
+                        );
+                    }
+                }
+                layout
+            })
             .unwrap_or_default();
         if layout.notification_sound.take() == Some(false) {
             layout.adjust_each_sound = true;
@@ -3110,7 +3174,12 @@ impl Layout {
         REDUCED_MOTION.set(reduced);
         let cosmetics = self.cosmetics();
         let looks = window.global::<Looks>();
-        looks.set_profile_effects(cosmetics.effects);
+        let allow_profile_effects = self.anim_profile_effects_enabled();
+        let allow_ui_menus = self.anim_ui_menus_enabled();
+        let allow_avatars = self.anim_avatars_enabled();
+        let allow_gifs = self.anim_gifs_enabled();
+        let allow_emoji = self.anim_emoji_enabled();
+        looks.set_profile_effects(cosmetics.effects && allow_profile_effects);
         looks.set_decorations(cosmetics.decorations);
         looks.set_moving(cosmetics.moving && !reduced);
         looks.set_name_styles(cosmetics.name_styles);
@@ -3119,6 +3188,11 @@ impl Layout {
         let effective = self.better_animations && !reduced;
         looks.set_better_animations(effective);
         let anim = window.global::<AnimConfig>();
+        anim.set_anim_ui_menus(allow_ui_menus && !reduced);
+        window.set_anim_avatars(allow_avatars);
+        window.set_anim_gifs(allow_gifs);
+        window.set_anim_emoji(allow_emoji);
+        window.set_anim_profile_effects(allow_profile_effects);
         anim.set_switch_style(self.anim.switch_style.clamp(0, 4));
         anim.set_workspace_style(self.anim.workspace_style.clamp(0, 3));
         anim.set_tooltip_style(self.anim.tooltip_style.clamp(0, 4));
@@ -3136,7 +3210,8 @@ impl Layout {
         anim.set_speed(self.anim.speed.clamp(0, 4));
         anim.set_high_fps(self.anim.high_fps);
         anim.set_settings_expanded(self.anim.settings_expanded);
-        pictures::set_moving_collectibles(cosmetics.moving && !reduced);
+        pictures::set_moving_collectibles(cosmetics.moving && allow_profile_effects && !reduced);
+        pictures::set_animation_gates(allow_avatars && !reduced, allow_gifs && !reduced);
     }
 
     /// Reads Settings' profile switches.
@@ -3145,7 +3220,9 @@ impl Layout {
         let reduced = self.effective_reduced_motion();
         REDUCED_MOTION.set(reduced);
         let looks = window.global::<Looks>();
-        self.profile_effects = Some(looks.get_profile_effects());
+        if self.anim_profile_effects_enabled() {
+            self.profile_effects = Some(looks.get_profile_effects());
+        }
         self.decorations = Some(looks.get_decorations());
         if !reduced && !was_reduced {
             self.moving_cosmetics = Some(looks.get_moving());
@@ -3178,7 +3255,7 @@ impl Layout {
             high_fps: anim.get_high_fps(),
             settings_expanded: anim.get_settings_expanded(),
         };
-        pictures::set_moving_collectibles(self.cosmetics().moving && !reduced);
+        self.show_cosmetics(window);
     }
 
     /// Applies internal legacy game rules and disabled-game exclusions.
@@ -3569,7 +3646,13 @@ impl Layout {
         window.set_fake_deafen_plugin(self.fake_deafen_plugin.unwrap_or(false));
         window.set_instant_replay_plugin(self.instant_replay_plugin);
         window.set_translator_plugin(self.translator_plugin);
+        window.set_translator_consented(self.translator_external_consent);
         window.set_chat_export_plugin(self.chat_export_plugin);
+        window.set_export_include_logger(self.export_include_logger);
+        window.set_preferred_music_player_index(music_player_index(
+            self.preferred_music_player.as_deref(),
+        ));
+        window.set_keep_music_while_paused(self.keep_music_while_paused.unwrap_or(true));
         window.set_auto_update(self.auto_update);
         window.set_read_all_notifications_button(self.read_all_notifications_button);
         window.set_notifications(self.notifications.unwrap_or(true));
@@ -3702,6 +3785,9 @@ impl Layout {
     fn write(&self, root: &std::path::Path) {
         use std::io::Write as _;
 
+        if self.protect_legacy_layout {
+            return;
+        }
         let result = std::fs::create_dir_all(root).and_then(|()| {
             let mut beside = tempfile::NamedTempFile::new_in(root)?;
             beside.write_all(&serde_json::to_vec(self).expect("layout serializes"))?;
@@ -4082,6 +4168,9 @@ struct StreamPreviewTarget {
     y: f32,
 }
 
+#[cfg(all(test, feature = "discord"))]
+type TestTranslation = (String, tokio::sync::oneshot::Sender<String>);
+
 struct Adapter {
     // Cancel the UI event receiver before releasing the actor and runtime.
     events: Option<slint::JoinHandle<()>>,
@@ -4093,9 +4182,13 @@ struct Adapter {
     #[cfg(all(windows, not(test)))]
     media_listener: Option<yapfast_core::activity::windows_smtc::winrt::WindowsSmtcListener>,
     media_task: Option<slint::JoinHandle<()>>,
+    invite_camera: bool,
+    #[cfg(all(windows, not(test)))]
+    invite_devices: Option<slint::JoinHandle<()>>,
     media_controller: Option<yapfast_core::activity::windows_smtc::SmtcController>,
     media_cover_source: Option<std::sync::Weak<yapfast_core::chat::Picture>>,
-    pending_media_seek: Option<games::PendingMediaSeek>,
+    pending_media_seek: Option<yapfast_core::activity::windows_smtc::PendingMediaSeek>,
+    media_seek_id: u64,
     media_seek_due: slint::Timer,
     media_seek_coalesce: slint::Timer,
     media_seek_deferred: bool,
@@ -4304,6 +4397,25 @@ struct Adapter {
     meter: Option<InputMeter>,
     /// Films with the chosen camera while voice settings try it.
     camera_test: Option<(yapfast_core::camera::Camera, yapfast_core::picture::Feed)>,
+    camera_test_gen: u64,
+    camera_test_opening: Option<u64>,
+    camera_test_wanted: bool,
+    video_placement_epoch: Cell<u64>,
+    high_res_timer_reason: &'static str,
+    /// Account-scoped bookmarks loaded for `account_bookmarks_key` (never leaking across accounts).
+    account_bookmarks: Vec<SavedBookmark>,
+    account_bookmarks_key: Option<String>,
+    /// Periodic 1 Hz sampler active ONLY while Advanced Resource Monitor is open and visible.
+    resource_monitor_timer: slint::Timer,
+    monitor: monitor::Monitor,
+    /// Target stream user ID waiting in the 4/4 stream replacement dialog.
+    pending_stream_limit_target: Option<voice::StreamRequest>,
+    /// Room ID waiting for one-time external Google Translate auto-translate consent.
+    translation_session: Option<(String, u64)>,
+    #[cfg(all(test, feature = "discord"))]
+    test_translator: Option<std::sync::mpsc::Sender<TestTranslation>>,
+    pending_auto_translate_room: Option<String>,
+    bookmarks_unreadable: bool,
     /// Films for a preview call with the camera on.
     preview_camera: Option<yapfast_core::camera::Camera>,
     /// Whose camera picture each place in the call's grid holds.
@@ -4352,6 +4464,7 @@ struct Adapter {
     clip_notice_id: u64,
     /// Transient local notice (e.g. saved clip or auto-compression summary).
     local_notice: Option<String>,
+    local_notice_action: Option<(String, PathBuf)>,
     local_notice_timer: slint::Timer,
     /// Temporary folder holding locally compressed attachments until exit.
     compressed_dir: Option<tempfile::TempDir>,
@@ -4406,6 +4519,9 @@ struct Adapter {
     stage_video_sig: u64,
     /// Cached device-list signatures for microphones, speakers, and cameras.
     voice_devices_sig: [u64; 3],
+    converters: RefCell<callbacks::Converters>,
+    camera_reclaim: slint::Timer,
+    camera_feeds: Vec<Option<yapfast_core::picture::Feed>>,
     popout: popout::PopoutManager,
     overlay: overlay::OverlayManager,
     overlay_positioning: bool,
@@ -4419,7 +4535,9 @@ struct Adapter {
     /// `Event::Saved` errors surface locally on the matching `FileCard`.
     pending_saves: std::collections::VecDeque<(String, String, String, i32)>,
     #[cfg(feature = "discord")]
-    voice_recorder: Option<yapfast_core::voice_recorder::VoiceRecorder>,
+    voice_recorder: Option<ActiveVoiceRecording>,
+    #[cfg(feature = "discord")]
+    voice_recording_seq: u64,
     voice_record_timer: slint::Timer,
     obs_running: bool,
     ptt_edge_task: Option<slint::JoinHandle<()>>,
@@ -4429,11 +4547,19 @@ struct Adapter {
 
 impl Adapter {
     /// Keeps Windows' 1 ms timer resolution active whenever live calls,
-    /// streams, cameras, or video playback are running.
+    /// active video playback, or a visible settings camera preview are running.
     fn sync_high_res_timer(&mut self) {
-        let needed = self.app.state.voice.active()
-            || self.app.state.video.is_some()
-            || self.camera_test.is_some();
+        let reason = if self.app.state.voice.active() {
+            "voice_call"
+        } else if self.app.state.video.as_ref().is_some_and(|v| v.playing) {
+            "video_player"
+        } else if self.camera_test.is_some() && !SURFACE_PAUSED.get() {
+            "camera_preview"
+        } else {
+            ""
+        };
+        let needed = !reason.is_empty();
+        self.high_res_timer_reason = reason;
         match (needed, self.high_res_timer.is_some()) {
             (true, false) => {
                 self.high_res_timer = Some(yapfast_core::timer::HighResTimerGuard::acquire());
@@ -4443,6 +4569,89 @@ impl Adapter {
             }
             _ => {}
         }
+    }
+
+    /// Releases camera preview off the UI thread so DirectShow/capture `join()` never
+    /// stalls interaction, cancels any in-flight async open, and updates timer resolution.
+    pub(super) fn stop_camera_test(
+        &mut self,
+        window: Option<&YapfastWindow>,
+        keep_wanted_for_resume: bool,
+    ) {
+        self.camera_test_gen = self.camera_test_gen.wrapping_add(1);
+        self.camera_test_opening = None;
+        if !keep_wanted_for_resume {
+            self.camera_test_wanted = false;
+        }
+        if let Some((camera, feed)) = self.camera_test.take() {
+            feed.set_frame_wake(None);
+            feed.show_at(None);
+            feed.release();
+            drop(self.runtime.spawn_blocking(move || drop(camera)));
+        }
+        if let Some(window) = window {
+            window.set_camera_preview(slint::Image::default());
+        } else if let Some(window) = self.window.upgrade() {
+            window.set_camera_preview(slint::Image::default());
+        }
+        self.sync_high_res_timer();
+    }
+
+    fn suspend_camera(&self, feed: &yapfast_core::picture::Feed) {
+        feed.set_frame_wake(None);
+        feed.show_large(false);
+        if !feed.suspend() || self.camera_reclaim.running() {
+            return;
+        }
+        // One shared, non-extending grace period: never accumulate timers as
+        // tiles move in and out of view during a scroll.
+        let weak = self.weak.clone();
+        self.camera_reclaim.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_secs(2),
+            move || {
+                if let Some(adapter) = weak.upgrade() {
+                    for person in &adapter.borrow().app.state.voice.participants {
+                        if let Some(feed) = &person.video
+                            && feed.shown_at().is_none()
+                        {
+                            feed.release();
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    /// Clears requested visibility, wake callbacks, and presentation buffers for
+    /// incoming cameras and watched streams that have no visible consumer (preserving
+    /// any stream/camera still shown in an independent Popout window).
+    pub(super) fn release_invisible_video_demand(&self) {
+        let popout_target = self.popout.active_target();
+        let voice = &self.app.state.voice;
+        for person in &voice.participants {
+            if let Some(feed) = &person.video {
+                self.suspend_camera(feed);
+                if !self.visibility.is_low_memory() {
+                    feed.release();
+                }
+            }
+        }
+        for watching in &voice.watching {
+            if let Some(frames) = watching.frames.as_ref()
+                && popout_target != Some(watching.user.as_str())
+            {
+                frames.set_watch_visible(false);
+            }
+        }
+        if let Some(sharing) = voice.sharing.as_ref()
+            && popout_target != Some("__local__")
+        {
+            sharing.frames.set_preview_visible(false);
+        }
+        self.video_placement_epoch
+            .set(self.video_placement_epoch.get().wrapping_add(1));
+        self.stream_refresh_needed.set(true);
     }
 
     /// What the channel's composer holds, or the thread's beside it with `aside`.
@@ -4653,9 +4862,8 @@ impl Adapter {
                 .clone()
                 .unwrap_or_else(|| "auto".into()),
         ));
-        app.dispatch(Action::SetAutoTranslateRooms(
-            layout.auto_translate_rooms.iter().cloned().collect(),
-        ));
+        app.dispatch(Action::SetExportIncludeLogger(layout.export_include_logger));
+        layout.show_cosmetics(window);
         let notifier = crate::notify::Notifier::start(open_from_notification, &root);
         let mut activity_manager = yapfast_core::activity::ActivityManager::new();
         for rule in &layout.game_activity_rules {
@@ -4668,6 +4876,9 @@ impl Adapter {
         }
         activity_manager.set_priority_order(layout.activity_priority_order.clone());
         activity_manager.set_preferred_app(layout.preferred_activity_id.clone());
+        activity_manager
+            .set_keep_music_while_paused(layout.keep_music_while_paused.unwrap_or(true));
+        activity_manager.set_preferred_music_player(layout.preferred_music_player.clone());
         activity_manager.set_custom_activity(
             layout
                 .custom_activity_plugin
@@ -4727,9 +4938,13 @@ impl Adapter {
                 #[cfg(all(windows, not(test)))]
                 media_listener: None,
                 media_task: None,
+                invite_camera: false,
+                #[cfg(all(windows, not(test)))]
+                invite_devices: None,
                 media_controller: None,
                 media_cover_source: None,
                 pending_media_seek: None,
+                media_seek_id: 0,
                 media_seek_due: slint::Timer::default(),
                 media_seek_coalesce: slint::Timer::default(),
                 media_seek_deferred: false,
@@ -4806,6 +5021,21 @@ impl Adapter {
                 dialog_open: Rc::new(Cell::new(false)),
                 meter: None,
                 camera_test: None,
+                camera_test_gen: 0,
+                camera_test_opening: None,
+                camera_test_wanted: false,
+                video_placement_epoch: Cell::new(0),
+                high_res_timer_reason: "",
+                account_bookmarks: Vec::new(),
+                account_bookmarks_key: None,
+                resource_monitor_timer: slint::Timer::default(),
+                monitor: Default::default(),
+                pending_stream_limit_target: None,
+                translation_session: None,
+                #[cfg(all(test, feature = "discord"))]
+                test_translator: None,
+                pending_auto_translate_room: None,
+                bookmarks_unreadable: false,
                 preview_camera: None,
                 frame_ids: vec![],
                 soundboard_shown: None,
@@ -4830,6 +5060,7 @@ impl Adapter {
                 drag_over: false,
                 clip_notice_id: 0,
                 local_notice: None,
+                local_notice_action: None,
                 local_notice_timer: slint::Timer::default(),
                 compressed_dir: None,
                 pending_compression: None,
@@ -4863,6 +5094,9 @@ impl Adapter {
                 participants_structural_sig: 0,
                 stage_video_sig: 0,
                 voice_devices_sig: [0; 3],
+                converters: Default::default(),
+                camera_feeds: Vec::new(),
+                camera_reclaim: Default::default(),
                 popout: popout::PopoutManager::default(),
                 overlay: overlay::OverlayManager::default(),
                 overlay_positioning: false,
@@ -4875,6 +5109,8 @@ impl Adapter {
                 pending_saves: std::collections::VecDeque::new(),
                 #[cfg(feature = "discord")]
                 voice_recorder: None,
+                #[cfg(feature = "discord")]
+                voice_recording_seq: 0,
                 voice_record_timer: slint::Timer::default(),
                 obs_running: false,
                 ptt_edge_task: None,
@@ -5223,6 +5459,7 @@ impl Adapter {
             self.link_code = None;
         }
         self.window = window.as_weak();
+        window.set_popout_active(self.popout.active_target().is_some());
     }
 
     /// Ctrl+V in the composer, or with `aside` the thread beside's: files and
@@ -5438,7 +5675,29 @@ impl Adapter {
     }
 
     pub(super) fn show_local_notice(&mut self, window: &YapfastWindow, text: String, seconds: u64) {
+        self.set_local_notice(window, text, None, seconds);
+    }
+
+    pub(super) fn show_local_notice_with_action(
+        &mut self,
+        window: &YapfastWindow,
+        text: String,
+        action_label: String,
+        action_path: PathBuf,
+        seconds: u64,
+    ) {
+        self.set_local_notice(window, text, Some((action_label, action_path)), seconds);
+    }
+
+    fn set_local_notice(
+        &mut self,
+        window: &YapfastWindow,
+        text: String,
+        action: Option<(String, PathBuf)>,
+        seconds: u64,
+    ) {
         self.local_notice = Some(text);
+        self.local_notice_action = action;
         self.sync_notice(window);
         self.local_notice_timer.stop();
         let weak = self.weak.clone();
@@ -5458,19 +5717,26 @@ impl Adapter {
 
     pub(super) fn clear_local_notice(&mut self, window: &YapfastWindow) {
         self.local_notice = None;
+        self.local_notice_action = None;
         self.local_notice_timer.stop();
         self.sync_notice(window);
     }
 
     fn sync_notice(&self, window: &YapfastWindow) {
-        let notice = self
-            .app
-            .state
-            .notice
-            .as_deref()
+        let app_notice = self.app.state.notice.as_deref();
+        let notice = app_notice
             .or(self.local_notice.as_deref())
             .unwrap_or_default();
         window.set_notice(notice.into());
+        let action = if app_notice.is_none() {
+            self.local_notice_action
+                .as_ref()
+                .map(|(label, _)| label.as_str())
+                .unwrap_or_default()
+        } else {
+            ""
+        };
+        window.set_notice_action(action.into());
     }
 
     fn current_compression_room_id(&self, aside: bool) -> Option<&str> {
@@ -5478,6 +5744,52 @@ impl Adapter {
             self.app.state.aside_room().map(|r| r.id.as_str())
         } else {
             self.app.state.selected_room().map(|r| r.id.as_str())
+        }
+    }
+
+    /// Cancels any active voice-message recording and releases its timer and
+    /// microphone handle immediately.
+    pub(super) fn cancel_voice_recording(&mut self, window: Option<&YapfastWindow>) {
+        self.voice_record_timer.stop();
+        #[cfg(feature = "discord")]
+        {
+            self.voice_recording_seq = self.voice_recording_seq.wrapping_add(1);
+            if let Some(active) = self.voice_recorder.take() {
+                active.recorder.request_stop();
+                self.runtime
+                    .handle()
+                    .spawn_blocking(move || active.recorder.cancel());
+            }
+        }
+        if let Some(win) = window {
+            win.set_voice_recording(false);
+            win.set_voice_record_time("0:00".into());
+        } else if let Some(win) = self.window.upgrade() {
+            win.set_voice_recording(false);
+            win.set_voice_record_time("0:00".into());
+        }
+        self.models.voice_record_bars.set_vec(Vec::new());
+    }
+
+    /// Cancels an active voice-message recording if the user switched rooms,
+    /// switched accounts, logged out, or lost write permission in the origin room.
+    pub(super) fn reconcile_voice_recording(&mut self, window: Option<&YapfastWindow>) {
+        #[cfg(feature = "discord")]
+        {
+            let invalid = self.voice_recorder.as_ref().is_some_and(|active| {
+                self.app.state.selected.as_deref() != Some(active.room.as_str())
+                    || self.app.state.discord_user != active.account
+                    || self.app.discord_generation() != active.discord_generation
+                    || !self.app.state.discord_linked
+                    || !self.app.state.can_write()
+            });
+            if invalid {
+                self.cancel_voice_recording(window);
+            }
+        }
+        #[cfg(not(feature = "discord"))]
+        {
+            let _ = window;
         }
     }
 
@@ -6082,15 +6394,41 @@ impl Adapter {
                     text,
                     target_lang,
                 } => {
-                    #[cfg(all(feature = "discord", not(test)))]
+                    #[cfg(feature = "discord")]
                     {
                         let weak = self.weak.clone();
+                        let Some(mut cancel) = self.app.translation_permit(request_id) else {
+                            continue;
+                        };
+                        #[cfg(test)]
+                        let Some(provider) = self.test_translator.clone() else {
+                            continue;
+                        };
+                        #[cfg(not(test))]
                         let target = target_lang.clone();
                         let pending = self.runtime.spawn(async move {
-                            yapfast_core::yapfast_discord::translate::translate(&text, &target)
-                                .await
-                                .map(|out| (out.text, out.source_lang))
-                                .map_err(|err| err.to_string())
+                            let send = async move {
+                                #[cfg(not(test))]
+                                {
+                                    yapfast_core::yapfast_discord::translate::translate(
+                                        &text, &target,
+                                    )
+                                    .await
+                                    .map(|out| (out.text, out.source_lang))
+                                    .map_err(|err| err.to_string())
+                                }
+                                #[cfg(test)]
+                                {
+                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                    provider.send((text, tx)).map_err(|_| String::new())?;
+                                    rx.await.map(|text| (text, None)).map_err(|_| String::new())
+                                }
+                            };
+                            tokio::select! {
+                                biased;
+                                _ = cancel.changed() => Err(String::new()),
+                                result = send => result,
+                            }
                         });
                         let fallback_room = room.clone();
                         let fallback_item = item.clone();
@@ -6118,10 +6456,6 @@ impl Adapter {
                                 result: Err("Translation could not be scheduled.".into()),
                             });
                         }
-                    }
-                    #[cfg(all(feature = "discord", test))]
-                    {
-                        let _ = (request_id, room, item, text, target_lang);
                     }
                     #[cfg(not(feature = "discord"))]
                     {
@@ -6159,6 +6493,7 @@ impl Adapter {
                     }
                 }
                 Effect::ExportChat(data) => {
+                    let permit = self.app.export_permit();
                     let weak = self.weak.clone();
                     let runtime = self.runtime.clone();
                     let suggested =
@@ -6182,9 +6517,13 @@ impl Adapter {
                         let write_path = path.clone();
                         let result = runtime
                             .spawn_blocking(move || {
-                                let content = yapfast_core::export::render(&data, format);
-                                std::fs::write(&write_path, content.as_bytes())
-                                    .map_err(|err| err.to_string())
+                                yapfast_core::export::write_atomic_if(
+                                    &write_path,
+                                    &data,
+                                    format,
+                                    permit,
+                                )
+                                .map_err(|err| err.to_string())
                             })
                             .await
                             .unwrap_or_else(|err| Err(err.to_string()));
@@ -7016,6 +7355,7 @@ impl Adapter {
         let had_effects = !effects.is_empty();
         self.execute(effects);
         self.reconcile_compression_target(window);
+        self.reconcile_voice_recording(Some(window));
         #[cfg(windows)]
         self.update_media_heap_release(previous_heap);
         if quiet {
@@ -7128,6 +7468,15 @@ impl Adapter {
         let previous_heap = self.media_heap_state();
         let reach = Reach::of_for_state(&event, &self.app.state);
         let effects = self.app.apply(event);
+        if self.window.upgrade().is_none() && self.popout.active_target().is_some() {
+            let voice = &self.app.state.voice;
+            if self.popout.source_changed(voice) {
+                if !self.popout.source_alive(voice) {
+                    self.popout.close_detached();
+                }
+                self.converters.get_mut().detach(voice, &self.popout);
+            }
+        }
         if maybe_prune_pasted {
             self.prune_pasted_files();
         }
@@ -7144,6 +7493,7 @@ impl Adapter {
             Reach::EVERYTHING
         };
         self.execute(effects);
+        self.reconcile_voice_recording(None);
         reach
     }
 
@@ -7386,8 +7736,14 @@ impl Adapter {
 
 impl Drop for Adapter {
     fn drop(&mut self) {
+        self.popout.close_detached();
+        self.cancel_voice_recording(None);
         self.flush_layout();
         self.updater.cancel();
+        #[cfg(all(windows, not(test)))]
+        if let Some(task) = self.invite_devices.take() {
+            task.abort();
+        }
         if let Some(task) = self.media_task.take() {
             task.abort();
         }
@@ -7398,6 +7754,15 @@ impl Drop for Adapter {
         }
         self.stop_backend();
     }
+}
+
+#[cfg(feature = "discord")]
+pub(super) struct ActiveVoiceRecording {
+    pub(super) recorder: yapfast_core::voice_recorder::VoiceRecorder,
+    pub(super) room: String,
+    pub(super) account: Option<String>,
+    pub(super) discord_generation: u64,
+    pub(super) session_id: u64,
 }
 
 struct PendingCompression {
@@ -7934,6 +8299,284 @@ fn update_model_by_id<T: Clone + PartialEq + 'static>(
 /// (join/leave, streams, viewers), toggles, and notifications keep playing.
 fn should_play_sound(_voice: &voice::State, _sound: Sound) -> bool {
     true
+}
+
+/// Resolves the initial UI language deterministically: an explicitly saved preference
+/// always wins; otherwise a Russian Windows UI locale selects Russian and any other
+/// or unavailable locale falls back to English.
+pub(super) fn resolve_initial_language(
+    saved: Option<&str>,
+    system_locale: Option<&str>,
+) -> clock::Language {
+    if let Some(pref) = saved.map(str::trim).filter(|s| !s.is_empty()) {
+        return if pref.eq_ignore_ascii_case("ru") || pref.to_ascii_lowercase().starts_with("ru-") {
+            clock::Language::Russian
+        } else {
+            clock::Language::English
+        };
+    }
+    if let Some(sys) = system_locale {
+        let lower = sys.trim().to_ascii_lowercase();
+        if lower == "ru" || lower.starts_with("ru-") || lower.starts_with("ru_") {
+            return clock::Language::Russian;
+        }
+    }
+    clock::Language::English
+}
+
+/// Queries the Windows UI language once per process (cached in `OnceLock` so zero
+/// repeated Win32 calls happen on refresh).
+fn detect_system_locale_once() -> Option<&'static str> {
+    static LOCALE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *LOCALE.get_or_init(|| {
+        #[cfg(test)]
+        {
+            None
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            // SAFETY: Win32 `GetUserDefaultUILanguage` takes no pointers and returns a LANGID.
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetUserDefaultUILanguage() -> u16;
+            }
+            let lang_id = unsafe { GetUserDefaultUILanguage() };
+            let primary = lang_id & 0x03ff;
+            // LANG_RUSSIAN = 0x19
+            if primary == 0x19 {
+                return Some("ru");
+            }
+            Some("en")
+        }
+        #[cfg(all(not(windows), not(test)))]
+        {
+            None
+        }
+    })
+}
+
+fn preserve_unassigned(root: &std::path::Path, records: &serde_json::Value) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = root.join("bookmarks");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("unassigned.json");
+    let bytes = serde_json::to_vec(records)?;
+    if !path.try_exists()? {
+        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&path).map_err(|e| e.error)?;
+    }
+    if std::fs::read(path)? != bytes {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    Ok(())
+}
+
+fn bookmark_file_path(root: &std::path::Path, key: &str) -> PathBuf {
+    // Preserve canonical Discord snowflake paths. Hex is injective even on NTFS.
+    let name = if key
+        .strip_prefix("discord-")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    {
+        key.to_owned()
+    } else {
+        use std::fmt::Write;
+        let mut name = String::from("id-");
+        for byte in key.bytes() {
+            let _ = write!(name, "{byte:02x}");
+        }
+        name
+    };
+    root.join("bookmarks").join(format!("{name}.json"))
+}
+
+fn read_account_bookmarks(
+    root: &std::path::Path,
+    key: &str,
+) -> std::io::Result<Vec<SavedBookmark>> {
+    match std::fs::read(bookmark_file_path(root, key)) {
+        Ok(data) => {
+            serde_json::from_slice(&data).map_err(|_| std::io::ErrorKind::InvalidData.into())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_account_bookmarks_atomic(
+    root: &std::path::Path,
+    account_key: &str,
+    bookmarks: &[SavedBookmark],
+) -> std::io::Result<()> {
+    let dir = root.join("bookmarks");
+    std::fs::create_dir_all(&dir)?;
+    let target = bookmark_file_path(root, account_key);
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    let bytes = serde_json::to_vec_pretty(bookmarks).map_err(std::io::Error::other)?;
+    use std::io::Write;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(&target).map(|_| ()).map_err(|e| e.error)
+}
+
+impl Adapter {
+    fn active_account_key(&self) -> Option<String> {
+        if self.app.state.switching_account {
+            return None;
+        }
+        if let Some(id) = self
+            .app
+            .state
+            .discord_user
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            return Some(format!("discord-{id}"));
+        }
+        self.app
+            .state
+            .account
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|id| format!("matrix-{id}"))
+    }
+
+    fn sync_privacy_session(&mut self, window: &YapfastWindow) {
+        let generation = self.app.discord_generation();
+        let current = self
+            .app
+            .state
+            .discord_user
+            .as_deref()
+            .filter(|s| !s.is_empty() && !self.app.state.switching_account);
+        if self
+            .translation_session
+            .as_ref()
+            .map(|(user, g)| (user.as_str(), *g))
+            == current.map(|user| (user, generation))
+        {
+            return;
+        }
+        self.translation_session = current.map(|user| (user.to_owned(), generation));
+        self.pending_auto_translate_room = None;
+        window.set_translate_consent_open(false);
+        self.account_bookmarks.clear();
+        self.account_bookmarks_key = None;
+        self.bookmarks_unreadable = false;
+        update_model(&self.models.inbox_bookmarks, Vec::new());
+        let saved = current.and_then(|id| self.layout.translation_grants.get(id));
+        let allowed = saved.is_some();
+        self.layout.translator_external_consent = allowed;
+        window.set_translator_consented(allowed);
+        self.layout.auto_translate_rooms = saved.cloned().unwrap_or_default();
+        self.app
+            .dispatch(Action::SetAutoTranslationConsent(allowed));
+        self.app.dispatch(Action::SetAutoTranslateRooms(
+            self.layout.auto_translate_rooms.iter().cloned().collect(),
+        ));
+    }
+
+    fn persist_translation_rooms(&mut self) {
+        if let Some((id, _)) = &self.translation_session {
+            if self.layout.translator_external_consent {
+                self.layout.auto_translate_rooms = self
+                    .app
+                    .state
+                    .auto_translate_rooms
+                    .iter()
+                    .cloned()
+                    .collect();
+                self.layout
+                    .translation_grants
+                    .insert(id.clone(), self.layout.auto_translate_rooms.clone());
+            } else {
+                self.layout.auto_translate_rooms.clear();
+                self.layout.translation_grants.remove(id);
+            }
+            self.layout.write(&self.root);
+        }
+    }
+
+    pub(super) fn sync_account_bookmarks(&mut self) {
+        let key = self.active_account_key();
+        if key == self.account_bookmarks_key {
+            return;
+        }
+        self.account_bookmarks.clear();
+        self.bookmarks_unreadable = false;
+        self.account_bookmarks_key = key;
+        if let Some(key) = &self.account_bookmarks_key {
+            match read_account_bookmarks(&self.root, key) {
+                Ok(items) => self.account_bookmarks = items,
+                Err(err) => {
+                    self.bookmarks_unreadable = true;
+                    tracing::warn!(kind=?err.kind(),"bookmark store unavailable; writes blocked");
+                    self.app.state.notice = Some(
+                        i18n::tr(
+                            "Could not read bookmarks. The file was left unchanged.",
+                            "Не удалось прочитать закладки. Файл не изменён.",
+                        )
+                        .into(),
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn active_bookmarks(&self) -> &[SavedBookmark] {
+        if self.account_bookmarks_key.is_some()
+            && self.account_bookmarks_key == self.active_account_key()
+        {
+            &self.account_bookmarks
+        } else {
+            &[]
+        }
+    }
+
+    fn commit_bookmarks(&mut self, window: &YapfastWindow, items: Vec<SavedBookmark>) {
+        if let Some(key) = self.active_account_key()
+            && Some(&key) == self.account_bookmarks_key.as_ref()
+            && !self.bookmarks_unreadable
+            && read_account_bookmarks(&self.root, &key)
+                .is_ok_and(|old| old == self.account_bookmarks)
+            && write_account_bookmarks_atomic(&self.root, &key, &items).is_ok()
+        {
+            self.account_bookmarks = items;
+        } else {
+            self.show_local_notice(
+                window,
+                i18n::tr(
+                    "Could not save bookmarks. Check the account and file access.",
+                    "Не удалось сохранить закладки. Проверьте аккаунт и доступ к файлу.",
+                )
+                .into(),
+                5,
+            );
+        }
+    }
+}
+
+pub(super) fn music_player_index(pref: Option<&str>) -> i32 {
+    match pref.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("soundcloud") => 1,
+        Some("spotify") => 2,
+        Some("apple" | "apple music") => 3,
+        Some("youtube" | "youtube music") => 4,
+        Some("yandex" | "yandex music") => 5,
+        _ => 0,
+    }
+}
+
+pub(super) fn music_player_from_index(idx: i32) -> Option<String> {
+    match idx {
+        1 => Some("soundcloud".to_owned()),
+        2 => Some("spotify".to_owned()),
+        3 => Some("apple".to_owned()),
+        4 => Some("youtube".to_owned()),
+        5 => Some("yandex".to_owned()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

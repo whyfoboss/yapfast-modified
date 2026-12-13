@@ -6,6 +6,61 @@ use super::*;
 use yapfast_core::yapfast_discord;
 
 pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_preferred_music_player_chosen(move |idx| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let pref = music_player_from_index(idx);
+            let mut ad = state.borrow_mut();
+            ad.layout.preferred_music_player = pref.clone();
+            ad.activity_manager.set_preferred_music_player(pref.clone());
+            #[cfg(windows)]
+            if let Some(controller) = ad.media_controller.as_ref() {
+                controller.set_preferred_player(pref);
+            }
+            ad.write_layout_soon();
+            refresh_game_activity(&mut ad, &window);
+        });
+    }
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_keep_music_while_paused_toggled(move |on| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let mut ad = state.borrow_mut();
+            ad.layout.keep_music_while_paused = Some(on);
+            ad.activity_manager.set_keep_music_while_paused(on);
+            ad.write_layout_soon();
+            #[cfg(feature = "discord")]
+            publish_music_playback(&mut ad);
+            refresh_game_activity(&mut ad, &window);
+        });
+    }
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_refresh_music_diagnostics(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let ad = state.borrow();
+            #[cfg(feature = "discord")]
+            {
+                let text = format_transition_diagnostics(&ad.activity_manager.last_transition);
+                window.set_music_transition_diag(text.into());
+            }
+            #[cfg(not(feature = "discord"))]
+            {
+                let _ = &ad;
+                window.set_music_transition_diag(SharedString::default());
+            }
+        });
+    }
     let state = adapter.clone();
     let weak = window.as_weak();
     window.on_show_game_toggled(move |shown| {
@@ -282,8 +337,15 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
     });
     media.on_prev(move || {
         use yapfast_core::activity::windows_smtc::SmtcCommand;
-        if let Some(controller) = state.borrow().media_controller.as_ref() {
-            controller.send(SmtcCommand::Previous);
+        let mut ad = state.borrow_mut();
+        if ad
+            .media_controller
+            .as_ref()
+            .is_some_and(|controller| controller.send(SmtcCommand::Previous))
+        {
+            ad.activity_manager
+                .last_transition
+                .begin(std::time::Instant::now(), true);
         }
     });
     let state = adapter.clone();
@@ -296,8 +358,15 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
     let state = adapter.clone();
     media.on_next(move || {
         use yapfast_core::activity::windows_smtc::SmtcCommand;
-        if let Some(controller) = state.borrow().media_controller.as_ref() {
-            controller.send(SmtcCommand::Next);
+        let mut ad = state.borrow_mut();
+        if ad
+            .media_controller
+            .as_ref()
+            .is_some_and(|controller| controller.send(SmtcCommand::Next))
+        {
+            ad.activity_manager
+                .last_transition
+                .begin(std::time::Instant::now(), true);
         }
     });
     let state = adapter.clone();
@@ -341,7 +410,7 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
     let state = adapter.clone();
     let seek_weak = weak.clone();
     media.on_seek(move |ratio| {
-        use yapfast_core::activity::windows_smtc::{SmtcCommand, seek_position_ms};
+        use yapfast_core::activity::windows_smtc::{PendingMediaSeek, seek_position_ms};
         let Some(window) = seek_weak.upgrade() else {
             return;
         };
@@ -349,71 +418,54 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
         let Some(track) = ad.activity_manager.raw_media() else {
             return;
         };
-        let Some(pos_ms) = seek_position_ms(track.duration_ms, ratio) else {
+        let Some(target) = seek_position_ms(track.duration_ms, ratio) else {
             return;
         };
-        let last_sample = ad
-            .pending_media_seek
-            .as_ref()
-            .map(|seek| seek.last_sample)
-            .unwrap_or((track.position_ms, track.position_updated_ms));
-        ad.activity_manager.seek_media(pos_ms, now_ms());
+        if ad.activity_manager.active_scenario.is_some() {
+            ad.activity_manager.seek_media(target, now_ms());
+            sync_media_player(&mut ad, &window);
+            ad.refresh_own_activity(&window);
+            return;
+        }
+        let id = ad.media_seek_id.wrapping_add(1);
+        let pending = PendingMediaSeek::new(id, target, track, ad.pending_media_seek);
+        ad.media_seek_id = id;
+        ad.pending_media_seek = Some(pending);
+        ad.activity_manager.seek_media(target, now_ms());
+        // The slider and the local profile do not wait for the transport or presence.
         sync_media_player(&mut ad, &window);
         ad.refresh_own_activity(&window);
-        if ad.media_controller.is_some() {
-            ad.pending_media_seek = Some(PendingMediaSeek {
-                target: pos_ms,
-                last_sample,
-            });
-            if !ad.media_seek_coalesce.running() {
-                ad.media_seek_deferred = false;
-                if let Some(controller) = ad.media_controller.as_ref() {
-                    controller.send(SmtcCommand::SeekMs(pos_ms));
-                }
-                #[cfg(feature = "discord")]
-                publish_music_playback(&mut ad);
-                let adapter = Rc::downgrade(&state);
-                let window = window.as_weak();
-                ad.media_seek_coalesce.start(
-                    slint::TimerMode::SingleShot,
-                    Duration::from_millis(120),
-                    move || {
-                        if let (Some(adapter), Some(window)) = (adapter.upgrade(), window.upgrade())
-                        {
-                            let mut ad = adapter.borrow_mut();
-                            if std::mem::take(&mut ad.media_seek_deferred)
-                                && let Some(target) =
-                                    ad.pending_media_seek.as_ref().map(|s| s.target)
-                            {
-                                if let Some(controller) = ad.media_controller.as_ref() {
-                                    controller.send(SmtcCommand::SeekMs(target));
-                                }
-                                #[cfg(feature = "discord")]
-                                publish_music_playback(&mut ad);
-                                ad.refresh_own_activity(&window);
-                            }
-                        }
-                    },
-                );
-            } else {
-                ad.media_seek_deferred = true;
-            }
+        if ad.media_seek_coalesce.running() {
+            ad.media_seek_deferred = true;
+        } else {
+            deliver_seek(&mut ad, &window);
             let adapter = Rc::downgrade(&state);
-            let window = window.as_weak();
+            let weak = window.as_weak();
+            ad.media_seek_coalesce.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(120),
+                move || {
+                    if let (Some(adapter), Some(window)) = (adapter.upgrade(), weak.upgrade()) {
+                        let mut ad = adapter.borrow_mut();
+                        if std::mem::take(&mut ad.media_seek_deferred) {
+                            deliver_seek(&mut ad, &window);
+                        }
+                    }
+                },
+            );
+        }
+        if ad.pending_media_seek.is_some() {
+            let adapter = Rc::downgrade(&state);
+            let weak = window.as_weak();
+            // Only silent players need this watchdog. An explicit rejection is immediate.
             ad.media_seek_due.start(
                 slint::TimerMode::SingleShot,
-                Duration::from_millis(600),
+                Duration::from_secs(5),
                 move || {
-                    if let (Some(adapter), Some(window)) = (adapter.upgrade(), window.upgrade()) {
+                    if let (Some(adapter), Some(window)) = (adapter.upgrade(), weak.upgrade()) {
                         let mut ad = adapter.borrow_mut();
-                        let pending = ad.pending_media_seek.take();
-                        if let Some((position_ms, stamp)) = pending.map(|seek| seek.last_sample)
-                            && let Some(track) = ad.activity_manager.active_media.as_mut()
-                        {
-                            track.position_ms = position_ms;
-                            track.position_updated_ms = stamp;
-                            refresh_game_activity(&mut ad, &window);
-                            ad.refresh_own_activity(&window);
+                        if ad.pending_media_seek.is_some_and(|s| s.id == id) {
+                            restore_seek(&mut ad, &window);
                         }
                     }
                 },
@@ -440,10 +492,16 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
         };
         match started {
             Ok(true) => {
+                {
+                    let ad = adapter.borrow();
+                    if let Some(controller) = ad.media_controller.as_ref() {
+                        controller.set_preferred_player(ad.layout.preferred_music_player.clone());
+                    }
+                }
                 let weak_adapter = Rc::downgrade(adapter);
                 if let Ok(handle) = slint::spawn_local(async move {
                     while rx.changed().await.is_ok() {
-                        let track = rx.borrow().clone();
+                        let track = rx.borrow_and_update().clone();
                         let Some(adapter_rc) = weak_adapter.upgrade() else {
                             break;
                         };
@@ -598,7 +656,7 @@ pub(super) fn sync_media_player(adapter: &mut Adapter, window: &YapfastWindow) {
     if media.get_duration_text().as_str() != duration_text {
         media.set_duration_text(duration_text.into());
     }
-    if (media.get_progress() - progress).abs() > 0.001 {
+    if media.get_progress() != progress {
         media.set_progress(progress);
     }
     let same_cover = match (&adapter.media_cover_source, &track.thumbnail) {
@@ -617,10 +675,40 @@ pub(super) fn sync_media_player(adapter: &mut Adapter, window: &YapfastWindow) {
     }
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub(super) struct PendingMediaSeek {
-    target: u64,
-    last_sample: (u64, Option<u64>),
+fn restore_seek(adapter: &mut Adapter, window: &YapfastWindow) {
+    if let Some(seek) = adapter.pending_media_seek.take()
+        && let Some(track) = adapter.activity_manager.active_media.as_mut()
+    {
+        seek.restore(track);
+        adapter.media_seek_deferred = false;
+        refresh_game_activity(adapter, window);
+        adapter.refresh_own_activity(window);
+    }
+}
+
+fn deliver_seek(adapter: &mut Adapter, window: &YapfastWindow) {
+    use yapfast_core::activity::windows_smtc::SmtcCommand;
+    let (Some(seek), Some(track)) = (
+        adapter.pending_media_seek,
+        adapter.activity_manager.active_media.as_ref(),
+    ) else {
+        return;
+    };
+    let command = SmtcCommand::Seek {
+        generation: track.observation.generation,
+        id: seek.id,
+        position_ms: seek.target,
+    };
+    if !adapter
+        .media_controller
+        .as_ref()
+        .is_some_and(|c| c.send(command))
+    {
+        restore_seek(adapter, window);
+        return;
+    }
+    #[cfg(feature = "discord")]
+    publish_music_playback(adapter);
 }
 
 #[cfg(any(windows, test))]
@@ -639,7 +727,8 @@ fn same_media(
     old: &yapfast_core::activity::MediaTrack,
     new: &yapfast_core::activity::MediaTrack,
 ) -> bool {
-    compatible_media_source(old.source.as_deref(), new.source.as_deref())
+    old.observation.generation == new.observation.generation
+        && compatible_media_source(old.source.as_deref(), new.source.as_deref())
         && (&old.title, &old.artist, &old.album) == (&new.title, &new.artist, &new.album)
 }
 
@@ -651,11 +740,52 @@ pub(super) fn apply_media_update(
     mut track: Option<yapfast_core::activity::MediaTrack>,
 ) {
     let now = now_ms();
+    let mono_now = std::time::Instant::now();
     let old = adapter.activity_manager.active_media.as_ref();
     let same_track = old
         .zip(track.as_ref())
         .is_some_and(|(old, new)| same_media(old, new));
     if !same_track {
+        if let Some(track) = track.as_ref() {
+            let observed = &track.observation;
+            let recent_cmd = adapter
+                .activity_manager
+                .last_transition
+                .started_at
+                .is_some_and(|at| {
+                    adapter
+                        .activity_manager
+                        .last_transition
+                        .command_ms
+                        .is_some()
+                        && adapter
+                            .activity_manager
+                            .last_transition
+                            .smtc_metadata_ms
+                            .is_none()
+                        && mono_now.saturating_duration_since(at) < Duration::from_secs(3)
+                });
+            if !recent_cmd {
+                adapter
+                    .activity_manager
+                    .last_transition
+                    .begin(observed.requested.unwrap_or(mono_now), false);
+            }
+            if let Some(at) = observed.metadata {
+                adapter
+                    .activity_manager
+                    .last_transition
+                    .mark_smtc_metadata(at);
+            }
+            if let Some(at) = observed.thumbnail_request {
+                let diag = &mut adapter.activity_manager.last_transition;
+                diag.artwork_request_ms = Some(diag.elapsed_ms(at));
+            }
+            adapter
+                .activity_manager
+                .last_transition
+                .mark_local_state(mono_now);
+        }
         let media = window.global::<yapfast_ui::MediaPlayer>();
         media.set_track_generation(media.get_track_generation().wrapping_add(1));
         adapter.pending_media_seek = None;
@@ -663,18 +793,22 @@ pub(super) fn apply_media_update(
         adapter.media_seek_coalesce.stop();
         adapter.media_seek_deferred = false;
     }
+    if let Some(at) = track
+        .as_ref()
+        .and_then(|track| track.observation.thumbnail_ready)
+    {
+        adapter
+            .activity_manager
+            .last_transition
+            .mark_thumbnail_ready(at);
+    }
     if let Some(track) = track.as_mut() {
-        if let Some(seek) = adapter.pending_media_seek.as_mut() {
-            if track.position_ms.abs_diff(seek.target) <= 650 {
-                adapter.pending_media_seek = None;
-                adapter.media_seek_due.stop();
-                adapter.media_seek_coalesce.stop();
-                adapter.media_seek_deferred = false;
-            } else if let Some(old) = old {
-                seek.last_sample = (track.position_ms, track.position_updated_ms);
-                track.position_ms = old.position_ms;
-                track.position_updated_ms = old.position_updated_ms;
-            }
+        if let Some(seek) = adapter.pending_media_seek.as_mut()
+            && let Some(old) = old
+            && seek.reconcile(old, track, now, !adapter.media_seek_deferred)
+        {
+            adapter.pending_media_seek = None;
+            adapter.media_seek_due.stop();
         }
         let resumed_with_stale_stamp =
             adapter
@@ -797,41 +931,26 @@ fn refresh_game_activity_inner(
     {
         let state = &adapter.app.state;
         let simulated = adapter.activity_manager.active_scenario.is_some();
-        let local = || {
-            local_activity_row(
+        let (row, status_kind) = if state.discord_linked && !simulated && state.discord_show_game {
+            resolve_connected_preview(state, &adapter.activity_manager, now_ms())
+        } else {
+            let row = local_activity_row(
                 &adapter.activity_manager,
                 state.discord_playing.as_ref(),
                 now_ms(),
-            )
-        };
-        let (row, status) = if state.discord_linked && !simulated && state.discord_show_game {
-            let row = state
-                .discord_online
-                .then_some(state.discord_presence_preview.sent.as_deref())
-                .flatten()
-                .map(profile::activity_row);
-            let status = if row.is_some() {
-                super::i18n::tr("Active on Discord", "Активно в Discord")
-            } else {
-                ""
-            };
-            (row, status)
-        } else {
-            let row = local();
-            let status = if row.is_none() {
-                ""
+            );
+            let kind = if row.is_none() {
+                yapfast_core::activity::PublicationStatus::None
             } else if simulated {
-                super::i18n::tr("SIMULATED SCENARIO (TEST/DEMO)", "СИМУЛЯЦИЯ (ТЕСТ/ДЕМО)")
+                yapfast_core::activity::PublicationStatus::Simulated
             } else if state.discord_linked {
-                super::i18n::tr(
-                    "Local preview (sharing disabled)",
-                    "Локальный предпросмотр (показ отключён)",
-                )
+                yapfast_core::activity::PublicationStatus::LocalPreviewDisabled
             } else {
-                super::i18n::tr("Local preview", "Локальный предпросмотр")
+                yapfast_core::activity::PublicationStatus::LocalPreview
             };
-            (row, status)
+            (row, kind)
         };
+        let status = publication_status_text(status_kind);
         if let Some(row) = row {
             if !window.get_has_game_activity_preview() || window.get_game_activity_preview() != row
             {
@@ -843,6 +962,96 @@ fn refresh_game_activity_inner(
             window.set_has_game_activity_preview(false);
         }
         window.set_game_activity_preview_status(status.into());
+        #[cfg(feature = "discord")]
+        {
+            let rpc_music = state
+                .discord_playing
+                .as_ref()
+                .and_then(|p| p.activity.as_deref())
+                .is_some_and(|act| yapfast_discord::activity::music_integration(&act.name));
+            let source_kind = adapter.activity_manager.music_source_kind(rpc_music);
+            window.set_music_source_badge(music_source_text(source_kind).into());
+            window.set_music_missing_hint(music_missing_details_hint(adapter).into());
+            let media = window.global::<yapfast_ui::MediaPlayer>();
+            let manager = &mut adapter.activity_manager;
+            let observed_rpc = state
+                .discord_playing
+                .as_ref()
+                .and_then(|playing| Some((playing.activity.as_deref()?, playing.rpc_timing?)))
+                .filter(|_| state.discord_show_game && !simulated);
+            if let Some(track) = manager.active_media.as_ref() {
+                let diag = &mut manager.last_transition;
+                if let Some(start) = diag.started_at
+                    && diag.local_state_ms.is_some()
+                {
+                    let now = std::time::Instant::now();
+                    if media.get_has_track()
+                        && media.get_title().as_str() == track.title
+                        && media.get_artist().as_str() == track.artist
+                    {
+                        diag.mark_ui_title(now);
+                        if track.thumbnail.is_some() && media.get_cover().size().width > 0 {
+                            diag.mark_ui_artwork(now);
+                        }
+                    }
+                    if let Some((raw, timing)) = observed_rpc
+                        && timing.received >= start
+                        && track.source.as_deref().is_none_or(|source| {
+                            source.eq_ignore_ascii_case(&raw.name)
+                                || source == "WebView2"
+                                || yapfast_discord::activity::browser_media_source(source)
+                        })
+                        && (track.album.is_empty()
+                            || raw
+                                .large_text
+                                .as_deref()
+                                .is_none_or(|album| album.is_empty() || track.album == album))
+                        && music_playback(track, now_ms()).matches(raw)
+                    {
+                        diag.observe_rpc(timing);
+                    }
+                    let proof = &state.discord_presence_preview.timing;
+                    if let Some(queued) = proof.queued.filter(|at| *at >= start)
+                        && proof
+                            .activity
+                            .as_deref()
+                            .is_some_and(|act| music_playback(track, now_ms()).matches(act))
+                    {
+                        diag.queued_ms
+                            .get_or_insert(queued.duration_since(start).as_millis() as u64);
+                        if let Some(at) = proof.eligible {
+                            diag.eligible_ms.get_or_insert(
+                                at.saturating_duration_since(start).as_millis() as u64,
+                            );
+                        }
+                        if let Some(at) = proof.written {
+                            diag.mark_op3_written(at);
+                        }
+                        if let Some(at) = proof.confirmed {
+                            diag.mark_confirmed(at);
+                        }
+                    }
+                }
+            } else if let Some((_, timing)) = observed_rpc {
+                // RPC without SMTC can only be timed from IPC receipt, not from
+                // a guessed player action. Duplicate artwork updates keep that origin.
+                let diag = &mut manager.last_transition;
+                if diag.started_at.is_none_or(|at| timing.received > at)
+                    && diag.rpc_received != Some(timing.received)
+                {
+                    diag.begin(timing.received, false);
+                }
+                diag.observe_rpc(timing);
+            }
+            if window.get_music_diag_open()
+                && window.get_settings_section() == 8
+                && window.get_settings_open()
+            {
+                window.set_music_transition_diag(
+                    format_transition_diagnostics(&manager.last_transition).into(),
+                );
+            }
+        }
     }
 }
 
@@ -1477,10 +1686,11 @@ pub(super) fn publish_music_playback(adapter: &mut Adapter) {
             .active_media
             .as_ref()
             .filter(|track| {
-                track
-                    .source
-                    .as_deref()
-                    .is_none_or(|source| adapter.activity_manager.activity_enabled(source))
+                (adapter.activity_manager.keep_music_while_paused || track.is_playing)
+                    && track
+                        .source
+                        .as_deref()
+                        .is_none_or(|source| adapter.activity_manager.activity_enabled(source))
             })
             .map(|track| music_playback(track, now_ms()));
         let changed = match (&playback, &adapter.published_music) {
@@ -1506,6 +1716,268 @@ pub(super) fn publish_music_playback(adapter: &mut Adapter) {
 }
 
 #[cfg(feature = "discord")]
+pub(super) fn publication_status_text(
+    status: yapfast_core::activity::PublicationStatus,
+) -> &'static str {
+    use yapfast_core::activity::PublicationStatus;
+    match status {
+        PublicationStatus::None => "",
+        PublicationStatus::NowPlaying => super::i18n::tr("Now playing", "Сейчас играет"),
+        PublicationStatus::UpdatingOnDiscord => {
+            super::i18n::tr("Updating on Discord…", "Обновляется в Discord…")
+        }
+        PublicationStatus::SentToDiscord => {
+            super::i18n::tr("Sent to Discord", "Отправлено в Discord")
+        }
+        PublicationStatus::ActiveOnDiscord => {
+            super::i18n::tr("Active on Discord", "Активно в Discord")
+        }
+        PublicationStatus::RateLimited => {
+            super::i18n::tr("Waiting for Discord rate limit", "Ожидание лимита Discord")
+        }
+        PublicationStatus::Unavailable => super::i18n::tr(
+            "Discord publication unavailable",
+            "Публикация в Discord недоступна",
+        ),
+        PublicationStatus::LocalPreviewDisabled => super::i18n::tr(
+            "Local preview (sharing disabled)",
+            "Локальный предпросмотр (показ отключён)",
+        ),
+        PublicationStatus::LocalPreview => {
+            super::i18n::tr("Local preview", "Локальный предпросмотр")
+        }
+        PublicationStatus::Simulated => {
+            super::i18n::tr("SIMULATED SCENARIO (TEST/DEMO)", "СИМУЛЯЦИЯ (ТЕСТ/ДЕМО)")
+        }
+    }
+}
+
+#[cfg(feature = "discord")]
+#[allow(dead_code)]
+pub(super) fn music_source_text(kind: yapfast_core::activity::MusicSourceKind) -> &'static str {
+    use yapfast_core::activity::MusicSourceKind;
+    match kind {
+        MusicSourceKind::None => super::i18n::tr("None", "Нет"),
+        MusicSourceKind::Smtc => "SMTC",
+        MusicSourceKind::Rpc => "RPC",
+        MusicSourceKind::SmtcAndRpc => "SMTC + RPC",
+    }
+}
+
+#[cfg(feature = "discord")]
+#[allow(dead_code)]
+pub(super) fn music_missing_details_hint(adapter: &Adapter) -> String {
+    let rpc_music = adapter
+        .app
+        .state
+        .discord_playing
+        .as_ref()
+        .and_then(|p| p.activity.as_deref())
+        .is_some_and(|act| yapfast_discord::activity::music_integration(&act.name));
+    let Some(track) = adapter.activity_manager.raw_media() else {
+        if rpc_music {
+            return String::new();
+        }
+        return super::i18n::tr(
+            "No active desktop media session detected.",
+            "Активная медиа-сессия не обнаружена.",
+        )
+        .to_owned();
+    };
+    let mut notes: Vec<&'static str> = Vec::new();
+    let preview = &adapter.app.state.discord_presence_preview;
+    let sent_has_art = preview
+        .sent
+        .as_deref()
+        .and_then(|a| a.large_image.as_deref())
+        .is_some_and(|u| !u.is_empty());
+    if track.thumbnail.is_none() && !sent_has_art {
+        notes.push(super::i18n::tr(
+            "Artwork unavailable: player did not supply a local thumbnail or Discord proxy has not resolved it yet.",
+            "Обложка недоступна: плеер не передал миниатюру или прокси Discord ещё не обработал её.",
+        ));
+    }
+    if !rpc_music {
+        notes.push(super::i18n::tr(
+            "Activity buttons require a local RPC integration (SMTC supplies metadata and timeline only).",
+            "Кнопки активности требуют локальной RPC-интеграции (SMTC передаёт только метаданные и время).",
+        ));
+    }
+    notes.join(" ")
+}
+
+#[cfg(feature = "discord")]
+pub(super) fn format_transition_diagnostics(
+    diag: &yapfast_core::activity::TrackTransitionDiag,
+) -> String {
+    if diag.started_at.is_none() {
+        return super::i18n::tr(
+            "No track transition recorded yet.",
+            "Переходы треков ещё не зафиксированы.",
+        )
+        .to_owned();
+    }
+    let unit = super::i18n::tr("ms", "мс");
+    let fmt = |v: Option<u64>| v.map_or_else(|| "—".to_owned(), |ms| format!("{ms} {unit}"));
+    if super::i18n::is_ru() {
+        format!(
+            "Переход #{}: SMTC={} · Локально={} · UI заголовок={} · Запрос обложки={} · Миниатюра={} · UI обложка={} · RPC={} · Внешняя обложка={} → {} · Очередь={} · Слот={} · OP3={} · Подтв.={}",
+            diag.generation,
+            fmt(diag.smtc_metadata_ms),
+            fmt(diag.local_state_ms),
+            fmt(diag.ui_title_ms),
+            fmt(diag.artwork_request_ms),
+            fmt(diag.thumbnail_ready_ms),
+            fmt(diag.ui_artwork_ms),
+            fmt(diag.rpc_metadata_ms),
+            fmt(diag.external_started_ms),
+            fmt(diag.external_finished_ms),
+            fmt(diag.queued_ms),
+            fmt(diag.eligible_ms),
+            fmt(diag.op3_written_ms),
+            fmt(diag.confirmed_ms),
+        )
+    } else {
+        format!(
+            "Transition #{}: SMTC={} · Local={} · UI title={} · Art request={} · Thumb={} · UI art={} · RPC={} · External art={} → {} · Queue={} · Eligible={} · OP3={} · Confirmed={}",
+            diag.generation,
+            fmt(diag.smtc_metadata_ms),
+            fmt(diag.local_state_ms),
+            fmt(diag.ui_title_ms),
+            fmt(diag.artwork_request_ms),
+            fmt(diag.thumbnail_ready_ms),
+            fmt(diag.ui_artwork_ms),
+            fmt(diag.rpc_metadata_ms),
+            fmt(diag.external_started_ms),
+            fmt(diag.external_finished_ms),
+            fmt(diag.queued_ms),
+            fmt(diag.eligible_ms),
+            fmt(diag.op3_written_ms),
+            fmt(diag.confirmed_ms),
+        )
+    }
+}
+
+#[cfg(feature = "discord")]
+fn same_preview_activity(
+    manager: &yapfast_core::activity::ActivityManager,
+    local: &ActivityRow,
+    sent: &yapfast_core::chat::Activity,
+    now: u64,
+) -> bool {
+    if let Some(track) = manager.enabled_media()
+        && (local.name.as_str() == track.title
+            || local.name.as_str() == sent.details.as_deref().unwrap_or_default())
+    {
+        if let Some(source) = track.source.as_deref()
+            && source != "WebView2"
+            && !sent.name.eq_ignore_ascii_case(source)
+        {
+            return false;
+        }
+        if !track.album.is_empty()
+            && sent
+                .large_text
+                .as_deref()
+                .is_some_and(|album| !album.is_empty() && album != track.album)
+        {
+            return false;
+        }
+        return music_playback(track, now).matches(sent);
+    }
+    let row = profile::activity_row(sent);
+    local.name == row.name
+        && local.details == row.details
+        && local.state == row.state
+        && local.paused == row.paused
+}
+
+#[cfg(feature = "discord")]
+fn resolve_connected_preview(
+    state: &yapfast_core::application::AppState,
+    manager: &yapfast_core::activity::ActivityManager,
+    now: u64,
+) -> (
+    Option<ActivityRow>,
+    yapfast_core::activity::PublicationStatus,
+) {
+    use yapfast_core::activity::PublicationStatus;
+
+    let local_row = local_activity_row(manager, state.discord_playing.as_ref(), now);
+    if !state.discord_online {
+        return match local_row {
+            Some(row) => (Some(row), PublicationStatus::Unavailable),
+            None => (None, PublicationStatus::None),
+        };
+    }
+
+    let preview = &state.discord_presence_preview;
+    let sent_row = preview.sent.as_deref().map(profile::activity_row);
+    let sent_status = || {
+        if preview.rate_limited {
+            PublicationStatus::RateLimited
+        } else if preview.pending {
+            PublicationStatus::UpdatingOnDiscord
+        } else if preview.server_confirmed && preview.confirmed_matches_latest {
+            PublicationStatus::ActiveOnDiscord
+        } else {
+            PublicationStatus::SentToDiscord
+        }
+    };
+
+    match (local_row, sent_row) {
+        (Some(local), Some(mut sent))
+            if local.paused == sent.paused
+                && preview
+                    .sent
+                    .as_deref()
+                    .is_some_and(|rpc| same_preview_activity(manager, &local, rpc, now)) =>
+        {
+            // Apply locally available SMTC artwork immediately when Discord has not supplied a cover URL.
+            if sent.large_url.is_empty() && local.artwork.size().width > 0 {
+                sent.artwork = local.artwork;
+            }
+            (Some(sent), sent_status())
+        }
+        (Some(local), Some(_stale_sent)) => {
+            let status = if preview.rate_limited {
+                PublicationStatus::RateLimited
+            } else if preview.pending {
+                PublicationStatus::UpdatingOnDiscord
+            } else {
+                PublicationStatus::NowPlaying
+            };
+            (Some(local), status)
+        }
+        (Some(local), None) => {
+            let status = if preview.rate_limited {
+                PublicationStatus::RateLimited
+            } else if preview.pending {
+                PublicationStatus::UpdatingOnDiscord
+            } else {
+                PublicationStatus::NowPlaying
+            };
+            (Some(local), status)
+        }
+        (None, Some(_))
+            if preview.sent.as_ref().is_some_and(|act| {
+                !manager.activity_enabled(&act.name)
+                    || (!manager.keep_music_while_paused
+                        && manager
+                            .active_media
+                            .as_ref()
+                            .is_some_and(|track| !track.is_playing)
+                        && yapfast_discord::activity::music_integration(&act.name))
+            }) =>
+        {
+            (None, PublicationStatus::None)
+        }
+        (None, Some(sent)) => (Some(sent), sent_status()),
+        (None, None) => (None, PublicationStatus::None),
+    }
+}
+
+#[cfg(feature = "discord")]
 pub(super) fn own_activity_rows(
     state: &yapfast_core::application::AppState,
     manager: &yapfast_core::activity::ActivityManager,
@@ -1520,13 +1992,8 @@ pub(super) fn own_activity_rows(
         if !state.discord_online || !state.discord_show_game {
             return ModelRc::default();
         }
-        let rows: Vec<ActivityRow> = state
-            .discord_presence_preview
-            .sent
-            .as_deref()
-            .map(profile::activity_row)
-            .into_iter()
-            .collect();
+        let (row, _) = resolve_connected_preview(state, manager, now_ms());
+        let rows: Vec<ActivityRow> = row.into_iter().collect();
         return ModelRc::new(VecModel::from(rows));
     }
     let playing = state.discord_playing.as_ref();
@@ -1753,6 +2220,7 @@ fn soundcloud_matches_browser_metadata_and_holds_the_smtc_position() {
         now,
     );
     let playing = Playing {
+        rpc_timing: None,
         name: "SoundCloud".into(),
         started_ms: rpc.start,
         activity: Some(Arc::new(rpc)),

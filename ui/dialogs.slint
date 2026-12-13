@@ -1727,3 +1727,129 @@ export component ShortcutsDialog inherits Rectangle {
         }
     }
 }
+
+export struct StreamLimitRow {
+    id: string,
+    name: string,
+    detail: string,
+}
+
+// Compact 4/4 simultaneous stream limit replacement dialog (Stage 5.6).
+export component StreamLimitDialog inherits Rectangle {
+    in property <bool> open;
+    in property <string> target-name;
+    in property <[StreamLimitRow]> watched;
+    callback replace(string);
+    callback close;
+    background: #00000099;
+    TouchArea { clicked => { root.close(); } }
+    Rectangle {
+        width: min(420px, parent.width - 32px);
+        height: min(card.preferred-height, parent.height - 48px);
+        border-radius: ThemeStyle.card-radius;
+        background: Theme.raised;
+        border-width: 1px; border-color: Theme.edge;
+        drop-shadow-blur: Popup.shadow-blur(24px, true);
+        drop-shadow-color: Popup.shadow-color(#00000066, true);
+        drop-shadow-offset-y: 8px;
+        TouchArea { }
+        card := VerticalLayout {
+            padding: 20px; spacing: 12px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: I18n.t("Stream limit reached (4/4)", "Достигнут лимит стримов (4/4)");
+                    color: Theme.text; font-size: 16px; font-weight: 700;
+                    horizontal-stretch: 1; vertical-alignment: center;
+                }
+                IconButton {
+                    icon: @image-url("icons/x.svg"); label: I18n.t("Close", "Закрыть"); size: 28px; glyph: 14px;
+                    clicked => { root.close(); }
+                }
+            }
+            Text {
+                text: root.target-name != ""
+                    ? I18n.t("Choose an active stream to replace with " + root.target-name + ":", "Выберите активный стрим для замены на " + root.target-name + ":")
+                    : I18n.t("Choose an active stream to replace:", "Выберите активный стрим для замены:");
+                color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+            }
+            VerticalLayout {
+                spacing: 6px;
+                for row in root.watched: Rectangle {
+                    height: 44px; border-radius: 8px;
+                    background: Theme.sunken; border-width: 1px; border-color: Theme.line;
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 8px; spacing: 8px;
+                        VerticalLayout {
+                            alignment: center; horizontal-stretch: 1; spacing: 1px;
+                            Text { text: row.name; color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
+                            if row.detail != "": Text { text: row.detail; color: Theme.muted; font-size: 11px; overflow: elide; }
+                        }
+                        Middle {
+                            ActionButton {
+                                small: true; primary: true;
+                                text: I18n.t("Replace", "Заменить");
+                                clicked => { root.replace(row.id); }
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: end; spacing: 8px;
+                ActionButton {
+                    small: true; ghost: true;
+                    text: I18n.t("Cancel", "Отмена");
+                    clicked => { root.close(); }
+                }
+            }
+        }
+    }
+}
+
+// Explicit one-time confirmation before enabling channel auto-translate via Google Translate (Stage 5.8).
+export component TranslateConsentDialog inherits Rectangle {
+    in property <bool> open;
+    callback confirm;
+    callback cancel;
+    background: #00000099;
+    TouchArea { clicked => { root.cancel(); } }
+    Rectangle {
+        width: min(440px, parent.width - 32px);
+        height: min(card.preferred-height, parent.height - 48px);
+        border-radius: ThemeStyle.card-radius;
+        background: Theme.raised;
+        border-width: 1px; border-color: Theme.edge;
+        drop-shadow-blur: Popup.shadow-blur(24px, true);
+        drop-shadow-color: Popup.shadow-color(#00000066, true);
+        drop-shadow-offset-y: 8px;
+        TouchArea { }
+        card := VerticalLayout {
+            padding: 20px; spacing: 12px;
+            Text {
+                text: I18n.t("Enable channel auto-translate?", "Включить автоперевод канала?");
+                color: Theme.text; font-size: 16px; font-weight: 700;
+            }
+            Text {
+                text: I18n.t(
+                    "Message Translator sends message text from auto-translated channels to the external Google Translate service over HTTPS. You can disable auto-translate per channel at any time.",
+                    "Переводчик сообщений отправляет текст сообщений из каналов с автопереводом во внешний сервис Google Translate по HTTPS. Вы можете отключить автоперевод для канала в любой момент."
+                );
+                color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: end; spacing: 8px;
+                ActionButton {
+                    small: true; ghost: true;
+                    text: I18n.t("Cancel", "Отмена");
+                    clicked => { root.cancel(); }
+                }
+                ActionButton {
+                    small: true; primary: true;
+                    text: I18n.t("Enable with Google Translate", "Включить через Google Translate");
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
+}

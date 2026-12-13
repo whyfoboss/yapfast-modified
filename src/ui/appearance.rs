@@ -465,6 +465,12 @@ impl Adapter {
         window.set_picker_a(a);
     }
 
+    fn sync_editor_contrast(&self, window: &YapfastWindow, theme: &theme::Theme) {
+        let (summary, warning) = super::theme_pkg::contrast_summary(theme, super::i18n::is_ru());
+        window.set_theme_contrast_summary(summary.into());
+        window.set_theme_contrast_warning(warning);
+    }
+
     fn sync_editor_ui(&self, window: &YapfastWindow, editor: &theme::Editor) {
         self.sync_editor_base_options(window);
         window.set_theme_author(editor.author.as_str().into());
@@ -482,6 +488,7 @@ impl Adapter {
         window.set_override_compact(style.compact_density);
         window.set_override_dividers(style.show_dividers);
         self.sync_selected_colour_ui(window, editor);
+        self.sync_editor_contrast(window, &editor.theme);
     }
 
     /// Opens the editor on a copy of the theme shown, which the person can
@@ -578,6 +585,7 @@ impl Adapter {
         window.set_theme_can_save(true);
         let editor_ref = self.theme_editor.as_ref().unwrap();
         self.sync_selected_colour_ui(window, editor_ref);
+        self.sync_editor_contrast(window, &theme);
         self.set_theme(window, &theme);
         if (theme.accent, theme.on_accent) != prev_icons {
             self.sync_preview_icons(window, theme.accent, theme.on_accent);
@@ -600,6 +608,7 @@ impl Adapter {
         window.set_theme_can_save(valid);
         let editor_ref = self.theme_editor.as_ref().unwrap();
         self.sync_selected_colour_ui(window, editor_ref);
+        self.sync_editor_contrast(window, &theme);
         if changed {
             self.set_theme(window, &theme);
             if (theme.accent, theme.on_accent) != prev_icons {
@@ -653,6 +662,7 @@ impl Adapter {
         window.set_picker_s(s.clamp(0.0, 1.0));
         window.set_picker_v(v.clamp(0.0, 1.0));
         window.set_picker_a(a.clamp(0.0, 1.0));
+        self.sync_editor_contrast(window, &theme);
         if changed {
             self.set_theme(window, &theme);
             if (theme.accent, theme.on_accent) != prev_icons {

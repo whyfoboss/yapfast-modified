@@ -244,6 +244,8 @@ pub struct CustomStatus {
 /// The game the Discord account shows it plays.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Playing {
+    #[cfg(feature = "discord")]
+    pub rpc_timing: Option<yapfast_discord::own_activity::RpcTiming>,
     pub name: String,
     /// When it started, in Unix milliseconds, when the game says.
     pub started_ms: Option<u64>,
@@ -3722,6 +3724,7 @@ pub enum DiscordCommand {
     },
     /// Look up a message's edit history in its channel.
     EditHistory {
+        request: u64,
         room: String,
         item: String,
     },
@@ -5200,8 +5203,13 @@ pub enum Event {
     Sync(bool),
     Error(String),
     LoggedOut,
+    LogInvalidated {
+        all: bool,
+        items: Vec<(String, bool)>,
+    },
     /// A message's edit history, for the right-hand sidebar.
     EditHistory {
+        request: u64,
         room: String,
         item: String,
         history: Option<EditHistoryData>,

@@ -67,17 +67,19 @@ pub(super) enum Pip {
 }
 
 /// The call's tiles in order: this account's shared screen leads, then the
-/// watched remote streams in tiles of their own, then everyone.
+/// remote streams in tiles of their own (watched-only in server channels, or
+/// all active remote streams in DM/group calls without auto-subscribing), then
+/// everyone.
 #[derive(Clone, Copy)]
 pub(super) struct Stage<'a> {
     pub participants: &'a [Participant],
     pub sharing: bool,
     pub watching: &'a [Watching],
+    pub include_unwatched_streams: bool,
 }
 
 impl Stage<'_> {
     /// The streams with tiles of their own, as indexes of their participants.
-    /// Watched streams are separate from their participants.
     pub(super) fn streams(&self) -> impl Iterator<Item = usize> + '_ {
         self.participants
             .iter()
@@ -85,7 +87,8 @@ impl Stage<'_> {
             .filter(|(_, person)| {
                 person.streaming
                     && !person.local
-                    && self.watching.iter().any(|watch| watch.user == person.id)
+                    && (self.include_unwatched_streams
+                        || self.watching.iter().any(|watch| watch.user == person.id))
             })
             .map(|(index, _)| index)
     }
@@ -137,7 +140,10 @@ impl Stage<'_> {
             }
         }
         self.streams()
-            .next()
+            .find(|&person| {
+                let id = &self.participants[person].id;
+                self.watching.iter().any(|watch| &watch.user == id)
+            })
             .map(|person| Focus::Stream(self.participants[person].id.clone()))
     }
 
@@ -292,6 +298,7 @@ mod tests {
             participants: &people,
             sharing: true,
             watching: &watching,
+            include_unwatched_streams: false,
         };
         assert_eq!(stage.streams().collect::<Vec<_>>(), [1]);
         assert_eq!(stage.before(), 2);
@@ -328,6 +335,7 @@ mod tests {
             participants: &people,
             sharing: false,
             watching: &watching,
+            include_unwatched_streams: false,
         };
         let cy = Focus::Person("cy".into());
         assert_eq!(stage.pip(Some(&cy), Some("ana")), Pip::Camera(2));
@@ -401,6 +409,7 @@ mod tests {
             participants: &people,
             sharing: true,
             watching: &watching,
+            include_unwatched_streams: false,
         };
         // With no explicit focus while sharing + watching, Your screen (slot 0) is large.
         assert_eq!(stage.large_focus(None, Some("ana")), Some(Focus::OwnScreen));
@@ -426,5 +435,27 @@ mod tests {
             watch_only.large_focus(Some(&stale), Some("ana")),
             Some(Focus::Stream("ana".into()))
         );
+    }
+
+    #[test]
+    fn dm_call_stage_gives_unwatched_streams_dedicated_tiles_without_auto_focusing() {
+        let people = [
+            person("me", true, false, false),
+            person("ana", false, true, false),
+            person("bo", false, false, false),
+        ];
+        let stage = Stage {
+            participants: &people,
+            sharing: false,
+            watching: &[],
+            include_unwatched_streams: true,
+        };
+        // Ana's available unwatched stream gets dedicated slot 0, while Ana's participant tile stays separate.
+        assert_eq!(stage.streams().collect::<Vec<_>>(), [1]);
+        assert_eq!(stage.before(), 1);
+        assert_eq!(stage.slot(&Focus::Stream("ana".into())), Some(0));
+        assert_eq!(stage.slot(&Focus::Person("ana".into())), Some(2));
+        // Unwatched stream must NOT be auto-focused in Focus mode.
+        assert_eq!(stage.large_focus(None, None), None);
     }
 }

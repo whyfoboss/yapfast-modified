@@ -35,6 +35,19 @@ const PACKED_I420: u32 = 1;
 const PREVIEW_HIDDEN: u32 = 2;
 const PREVIEW_REFRESH: u32 = 4;
 const PREVIEW_THROTTLED: u32 = 8;
+/// Set by the UI when a watched stream currently has no visible consumer
+/// (neither grid, PiP, nor popout). Distinct from Discord's remote `StreamPaused`.
+const WATCH_HIDDEN: u32 = 16;
+/// Set on hidden -> visible transition so the watch worker immediately
+/// republishes its latest valid picture without waiting for a new RTP frame.
+const WATCH_REFRESH: u32 = 32;
+// A hidden worker holds a newer picture than both the front and middle slots.
+// Readers must not redisplay the old front or drain a stale FRESH on resume.
+const WATCH_DEFERRED: u32 = 64;
+/// Sustained smaller frames per slot before discarding oversized tail pages.
+const DOWNSCALE_RECLAIM_FRAMES: u32 = 60;
+/// Minimum reclaimable tail bytes per slot before invoking OS page discard (avoids thrashing).
+const DOWNSCALE_MIN_SAVINGS: usize = 2 * 1024 * 1024;
 #[cfg(feature = "discord")]
 const BACKGROUND_PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
 
@@ -282,7 +295,39 @@ mod win_section {
             Ok(())
         }
 
-        #[cfg(test)]
+        /// Hints Windows that the committed tail `[offset, offset + len)` past an
+        /// active downscaled frame no longer holds useful data so its physical pages
+        /// can be reclaimed from the working set without paging to disk.
+        pub(super) fn discard_range(&self, offset: usize, len: usize) -> usize {
+            if len == 0 {
+                return 0;
+            }
+            let Some(end) = offset.checked_add(len).filter(|&end| end <= self.len) else {
+                return 0;
+            };
+            const PAGE_SIZE: usize = 4096;
+            let base = self.view.Value as usize;
+            let Some(start_addr) = (base + offset)
+                .checked_add(PAGE_SIZE - 1)
+                .map(|v| v & !(PAGE_SIZE - 1))
+            else {
+                return 0;
+            };
+            let end_addr = (base + end) & !(PAGE_SIZE - 1);
+            if end_addr <= start_addr {
+                return 0;
+            }
+            let discard_len = end_addr - start_addr;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn DiscardVirtualMemory(virtual_address: *mut c_void, size: usize) -> u32;
+            }
+            // SAFETY: `[start_addr, end_addr)` is page-aligned, strictly inside committed
+            // tail pages of `self.view`, and owned exclusively by the caller's back slot.
+            let status = unsafe { DiscardVirtualMemory(start_addr as *mut c_void, discard_len) };
+            if status == 0 { discard_len } else { 0 }
+        }
+
         pub(super) fn committed_bytes(&self) -> usize {
             let mut committed = 0usize;
             let mut cursor = self.view.Value as usize;
@@ -431,6 +476,20 @@ impl Mapping {
         #[cfg(not(windows))]
         let _ = (index, len);
         Ok(())
+    }
+
+    fn discard_slot_tail(&self, index: u32, active_len: usize, committed_len: usize) -> usize {
+        if committed_len <= active_len {
+            return 0;
+        }
+        #[cfg(windows)]
+        if let MapBacking::Section(section) = &self.map {
+            let slot_offset = HEADER + index as usize * self.capacity;
+            return section.discard_range(slot_offset + active_len, committed_len - active_len);
+        }
+        #[cfg(not(windows))]
+        let _ = (index, active_len, committed_len);
+        0
     }
 
     fn signal_fresh(&self) {
@@ -586,6 +645,38 @@ impl Frames {
         );
     }
 
+    /// Whether the UI currently has at least one visible consumer (grid, PiP, or popout)
+    /// for this watched stream. Transitioning from hidden to visible atomically requests
+    /// an immediate static-picture refresh from the worker.
+    pub fn set_watch_visible(&self, visible: bool) {
+        let demand = if visible { 0 } else { WATCH_HIDDEN };
+        let _ = self.mapping.header().flags.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |value| {
+                let was_hidden = value & WATCH_HIDDEN != 0;
+                if was_hidden == !visible {
+                    return None;
+                }
+                let next = (value & !WATCH_HIDDEN) | demand;
+                Some(if visible && was_hidden {
+                    next | WATCH_REFRESH
+                } else {
+                    next & !WATCH_REFRESH
+                })
+            },
+        );
+    }
+
+    /// Whether the UI currently reports a visible consumer for this watched stream.
+    pub fn watch_visible(&self) -> bool {
+        self.mapping.header().flags.load(Ordering::Acquire) & WATCH_HIDDEN == 0
+    }
+
+    fn watch_deferred(&self) -> bool {
+        self.mapping.header().flags.load(Ordering::Acquire) & WATCH_DEFERRED != 0
+    }
+
     /// Where the worker opens the file, until [`Self::unlink`].
     pub fn path(&self) -> Option<PathBuf> {
         self.name
@@ -630,6 +721,9 @@ impl Frames {
         &self,
         show: impl FnOnce(u32, u32, &[u8], Option<I420<'_>>) -> T,
     ) -> Option<T> {
+        if self.watch_deferred() {
+            return None;
+        }
         let front = self
             .front
             .lock()
@@ -659,7 +753,7 @@ impl Frames {
 
     /// Whether the writer has published a frame that the UI has not taken yet.
     pub fn has_fresh(&self) -> bool {
-        self.mapping.header().middle.load(Ordering::Acquire) & FRESH != 0
+        !self.watch_deferred() && self.mapping.header().middle.load(Ordering::Acquire) & FRESH != 0
     }
 
     /// Monotonic wake sequence incremented by [`Self::wake_waiter`].
@@ -708,6 +802,17 @@ impl Frames {
         self.mapping.signal_fresh();
     }
 
+    /// Total bytes currently committed by this shared mapping in the OS (Windows
+    /// `SEC_RESERVE` sections report actual `MEM_COMMIT` bytes; file mappings report
+    /// their mapped byte length).
+    pub fn committed_bytes(&self) -> usize {
+        #[cfg(windows)]
+        if let MapBacking::Section(section) = &self.mapping.map {
+            return section.committed_bytes();
+        }
+        self.mapping.map.len()
+    }
+
     /// Total number of fresh frames consumed from this shared mapping.
     pub fn taken_frames(&self) -> u64 {
         self.mapping.header().taken.load(Ordering::Relaxed)
@@ -716,14 +821,14 @@ impl Frames {
     /// As [`Self::take`], with when the frame shows in a video file.
     pub fn take_timed<T>(&self, show: impl FnOnce(u32, u32, &[u8]) -> T) -> Option<(T, u64)> {
         let header = self.mapping.header();
-        if header.middle.load(Ordering::Acquire) & FRESH == 0 {
+        if self.watch_deferred() || header.middle.load(Ordering::Acquire) & FRESH == 0 {
             return None;
         }
         let mut front = self
             .front
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if header.middle.load(Ordering::Acquire) & FRESH == 0 {
+        if self.watch_deferred() || header.middle.load(Ordering::Acquire) & FRESH == 0 {
             return None;
         }
         *front = header.middle.swap(*front, Ordering::AcqRel) & !FRESH;
@@ -750,6 +855,12 @@ pub struct Writer {
     mapping: Mapping,
     back: u32,
     slot_committed: [usize; SLOTS as usize],
+    /// High-water mark currently resident in each slot (tracks tail discards after downscaling).
+    slot_resident: [usize; SLOTS as usize],
+    /// Consecutive frames smaller than `slot_resident[slot]` by at least `DOWNSCALE_MIN_SAVINGS`.
+    slot_small_streak: [u32; SLOTS as usize],
+    /// Cumulative tail bytes discarded via OS hints after sustained downscaling.
+    reclaimed_tail_bytes: u64,
 }
 
 impl Writer {
@@ -764,6 +875,9 @@ impl Writer {
                 mapping: Mapping::from_backing(MapBacking::Section(section))?,
                 back: 0,
                 slot_committed: [0; SLOTS as usize],
+                slot_resident: [0; SLOTS as usize],
+                slot_small_streak: [0; SLOTS as usize],
+                reclaimed_tail_bytes: 0,
             });
         }
         let file = OpenOptions::new()
@@ -775,7 +889,54 @@ impl Writer {
             mapping: Mapping::open(&file)?,
             back: 0,
             slot_committed: [0; SLOTS as usize],
+            slot_resident: [0; SLOTS as usize],
+            slot_small_streak: [0; SLOTS as usize],
+            reclaimed_tail_bytes: 0,
         })
+    }
+
+    /// Cumulative oversized slot tail bytes returned via OS discard hints after sustained downscaling.
+    pub fn reclaimed_tail_bytes(&self) -> u64 {
+        self.reclaimed_tail_bytes
+    }
+
+    /// Whether the UI currently has a visible consumer for this watched stream.
+    pub fn watch_visible(&self) -> bool {
+        self.mapping.header().flags.load(Ordering::Acquire) & WATCH_HIDDEN == 0
+    }
+
+    /// Linearize with the visible transition. If the UI already resumed,
+    /// the decoder must publish this picture normally instead of caching it.
+    pub(crate) fn defer_watch_picture(&self) -> bool {
+        let flags = &self.mapping.header().flags;
+        let mut old = flags.load(Ordering::Acquire);
+        while old & WATCH_HIDDEN != 0 {
+            if old & WATCH_DEFERRED != 0 {
+                return true;
+            }
+            match flags.compare_exchange_weak(
+                old,
+                old | WATCH_DEFERRED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => old = actual,
+            }
+        }
+        false
+    }
+
+    /// Consumes a pending hidden -> visible refresh request from the UI.
+    /// Returns `true` if the worker should immediately republish its latest valid picture.
+    pub fn take_watch_refresh(&self) -> bool {
+        let flags = &self.mapping.header().flags;
+        let value = flags.load(Ordering::Acquire);
+        if value & WATCH_HIDDEN != 0 || value & WATCH_REFRESH == 0 {
+            return false;
+        }
+        let prev = flags.fetch_and(!WATCH_REFRESH, Ordering::AcqRel);
+        prev & WATCH_HIDDEN == 0 && prev & WATCH_REFRESH != 0
     }
 
     /// The largest frame, in pixels, that fits.
@@ -784,8 +945,8 @@ impl Writer {
     }
 
     /// Writes a frame with `fill`, which gets its RGBA pixels, then shows it.
-    pub fn write(&mut self, width: u32, height: u32, fill: impl FnOnce(&mut [u8])) {
-        self.write_timed(width, height, 0, fill);
+    pub fn write(&mut self, width: u32, height: u32, fill: impl FnOnce(&mut [u8])) -> Result<()> {
+        self.write_timed(width, height, 0, fill)
     }
 
     #[cfg_attr(not(feature = "discord"), allow(dead_code))]
@@ -795,7 +956,8 @@ impl Writer {
         width: u32,
         height: u32,
         scratch: &mut Vec<u8>,
-    ) {
+    ) -> Result<()> {
+        picture.validate_planes().map_err(anyhow::Error::msg)?;
         let packed = self.mapping.packed();
         self.write(width, height, |pixels| {
             if packed {
@@ -803,7 +965,7 @@ impl Writer {
             } else {
                 picture.to_rgba(scratch, pixels, width, height);
             }
-        });
+        })
     }
 
     #[cfg(feature = "discord")]
@@ -857,22 +1019,47 @@ impl Writer {
     }
 
     /// As [`Self::write`], for a frame of a video file showing at `time_ms`.
+    /// Returns an error without publishing or marking the slot `FRESH` if the frame
+    /// exceeds slot capacity or backing page commit fails.
     pub fn write_timed(
         &mut self,
         width: u32,
         height: u32,
         time_ms: u64,
         fill: impl FnOnce(&mut [u8]),
-    ) {
-        assert!(self.fits(width, height), "a frame larger than its slot");
+    ) -> Result<()> {
+        ensure!(
+            width > 0 && height > 0 && self.fits(width, height),
+            "video frame {width}x{height} does not fit slot capacity {}",
+            self.mapping.capacity
+        );
         let frame_len = self.mapping.frame_len(width, height);
         let slot = self.back as usize;
         if frame_len > self.slot_committed[slot] {
             if let Err(error) = self.mapping.commit_slot(self.back, frame_len) {
                 tracing::warn!(%error, width, height, "could not commit video frame slot");
-                return;
+                return Err(error);
             }
             self.slot_committed[slot] = frame_len;
+        }
+        if frame_len > self.slot_resident[slot] {
+            self.slot_resident[slot] = frame_len;
+            self.slot_small_streak[slot] = 0;
+        } else if self.slot_resident[slot].saturating_sub(frame_len) >= DOWNSCALE_MIN_SAVINGS {
+            self.slot_small_streak[slot] = self.slot_small_streak[slot].saturating_add(1);
+            if self.slot_small_streak[slot] >= DOWNSCALE_RECLAIM_FRAMES {
+                let discarded =
+                    self.mapping
+                        .discard_slot_tail(self.back, frame_len, self.slot_resident[slot]);
+                if discarded > 0 {
+                    self.reclaimed_tail_bytes =
+                        self.reclaimed_tail_bytes.saturating_add(discarded as u64);
+                    self.slot_resident[slot] = frame_len;
+                }
+                self.slot_small_streak[slot] = 0;
+            }
+        } else {
+            self.slot_small_streak[slot] = 0;
         }
         // SAFETY: the back slot is committed through `frame_len` and owned by the
         // worker alone until it's swapped in.
@@ -889,7 +1076,13 @@ impl Writer {
             header.overwritten.fetch_add(1, Ordering::Relaxed);
         }
         self.back = previous & !FRESH;
+        // Only this writer sets DEFERRED. Publish the new middle slot before
+        // letting a resumed reader touch it; preserve concurrent demand bits.
+        if header.flags.load(Ordering::Relaxed) & WATCH_DEFERRED != 0 {
+            header.flags.fetch_and(!WATCH_DEFERRED, Ordering::Release);
+        }
         self.mapping.signal_fresh();
+        Ok(())
     }
 }
 
@@ -910,7 +1103,7 @@ mod tests {
             let mut scratch = Vec::new();
             let mut expected = vec![0; (w * h * 4) as usize];
             source.to_rgba(&mut scratch, &mut expected, w, h);
-            writer.write_video(source, w, h, &mut scratch);
+            writer.write_video(source, w, h, &mut scratch).unwrap();
             let shown = frames
                 .take_stream(|w, h, pixels, picture| {
                     assert_eq!(pixels.len(), I420::packed_len(w, h));
@@ -940,15 +1133,15 @@ mod tests {
         assert!(frames.take(|_, _, _| ()).is_none(), "nothing yet");
         assert!(writer.fits(2, 4) && !writer.fits(5, 2));
 
-        writer.write(2, 1, |pixels| pixels.fill(1));
-        writer.write(4, 2, |pixels| pixels.fill(2));
+        writer.write(2, 1, |pixels| pixels.fill(1)).unwrap();
+        writer.write(4, 2, |pixels| pixels.fill(2)).unwrap();
         let newest = frames.take(|width, height, pixels| (width, height, pixels.to_vec()));
         assert_eq!(newest, Some((4, 2, vec![2; 32])), "only the newest");
         assert!(frames.take(|_, _, _| ()).is_none(), "taken once");
 
         // Many frames while the UI holds one: it never sees a partial frame.
         for value in 3..10 {
-            writer.write(1, 1, |pixels| pixels.fill(value));
+            writer.write(1, 1, |pixels| pixels.fill(value)).unwrap();
         }
         assert_eq!(
             frames.take(|_, _, pixels| pixels.to_vec()),
@@ -956,7 +1149,9 @@ mod tests {
         );
 
         // A video's frames carry their time.
-        writer.write_timed(1, 1, 1234, |pixels| pixels.fill(0));
+        writer
+            .write_timed(1, 1, 1234, |pixels| pixels.fill(0))
+            .unwrap();
         assert_eq!(frames.take_timed(|_, _, _| ()), Some(((), 1234)));
 
         drop((writer, frames));
@@ -985,7 +1180,7 @@ mod tests {
             wake_seq: AtomicU64::new(0),
         };
         let mut writer = Writer::open(temp.path()).unwrap();
-        writer.write(2, 2, |pixels| pixels.fill(7));
+        writer.write(2, 2, |pixels| pixels.fill(7)).unwrap();
         assert_eq!(
             frames.take(|width, height, pixels| (width, height, pixels.to_vec())),
             Some((2, 2, vec![7; 16]))
@@ -1000,7 +1195,7 @@ mod tests {
         frames.unlink();
 
         assert!(frames.current_stream(|w, h, _, _| (w, h)).is_none());
-        writer.write(2, 2, |pixels| pixels.fill(5));
+        writer.write(2, 2, |pixels| pixels.fill(5)).unwrap();
         assert!(
             frames.current_stream(|w, h, _, _| (w, h)).is_none(),
             "unread middle frame is not in front yet"
@@ -1063,9 +1258,9 @@ mod tests {
         assert_eq!(writer.overwritten_frames(), 0);
         assert!(!frames.has_fresh());
 
-        writer.write(4, 2, |buf| buf.fill(1));
+        writer.write(4, 2, |buf| buf.fill(1)).unwrap();
         assert!(frames.has_fresh());
-        writer.write(4, 2, |buf| buf.fill(2));
+        writer.write(4, 2, |buf| buf.fill(2)).unwrap();
         assert_eq!(writer.overwritten_frames(), 1);
         assert_eq!(frames.take(|_, _, p| p[0]), Some(2));
         assert_eq!(writer.taken_frames(), 1);
@@ -1076,7 +1271,7 @@ mod tests {
         let waiter =
             std::thread::spawn(move || reader.wait_fresh(std::time::Duration::from_millis(500)));
         std::thread::sleep(std::time::Duration::from_millis(10));
-        writer.write(4, 2, |buf| buf.fill(9));
+        writer.write(4, 2, |buf| buf.fill(9)).unwrap();
         assert!(waiter.join().unwrap());
         assert_eq!(frames.take(|_, _, p| p[0]), Some(9));
         assert_eq!(writer.taken_frames(), 2);
@@ -1134,12 +1329,14 @@ mod tests {
         .enumerate()
         {
             let expected_len = I420::packed_len(w, h);
-            writer.write(w, h, |buf| {
-                assert_eq!(buf.len(), expected_len);
-                buf[0] = marker;
-                buf[expected_len / 2] = marker.wrapping_add(1);
-                buf[expected_len - 1] = marker.wrapping_add(2);
-            });
+            writer
+                .write(w, h, |buf| {
+                    assert_eq!(buf.len(), expected_len);
+                    buf[0] = marker;
+                    buf[expected_len / 2] = marker.wrapping_add(1);
+                    buf[expected_len - 1] = marker.wrapping_add(2);
+                })
+                .unwrap();
             let (rw, rh, first, mid, last) = frames
                 .take_stream(|fw, fh, pixels, pic| {
                     assert!(pic.is_some());
@@ -1164,5 +1361,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn write_errors_on_oversized_or_empty_frame_without_marking_fresh_or_overwritten() {
+        let frames = Frames::create(4, 2).unwrap();
+        let path = frames.path().unwrap();
+        let mut writer = Writer::open(&path).unwrap();
+        frames.unlink();
+
+        assert!(writer.write(0, 2, |_| {}).is_err());
+        assert!(writer.write(5, 2, |_| {}).is_err());
+        assert!(!frames.has_fresh());
+        assert_eq!(writer.overwritten_frames(), 0);
+        assert_eq!(frames.taken_frames(), 0);
+    }
+
+    #[test]
+    fn watch_visibility_flags_request_refresh_only_on_hidden_to_visible() {
+        let frames = Frames::create_i420(4, 2).unwrap();
+        let path = frames.path().unwrap();
+        let writer = Writer::open(&path).unwrap();
+        frames.unlink();
+
+        assert!(frames.watch_visible());
+        assert!(writer.watch_visible());
+        assert!(!writer.take_watch_refresh());
+
+        frames.set_watch_visible(false);
+        assert!(!frames.watch_visible());
+        assert!(!writer.watch_visible());
+        assert!(!writer.take_watch_refresh());
+
+        frames.set_watch_visible(false);
+        assert!(!writer.take_watch_refresh());
+
+        frames.set_watch_visible(true);
+        assert!(writer.watch_visible());
+        assert!(writer.take_watch_refresh());
+        assert!(!writer.take_watch_refresh());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sustained_4k_to_720p_downscale_discards_oversized_tail_pages_safely() {
+        let frames = Frames::create_i420(3840, 2160).unwrap();
+        let path = frames.path().unwrap();
+        let mut writer = Writer::open(&path).unwrap();
+        frames.unlink();
+
+        for i in 0..6u8 {
+            writer
+                .write(3840, 2160, |buf| {
+                    buf[0] = i;
+                    *buf.last_mut().unwrap() = i;
+                })
+                .unwrap();
+            let _ = frames.take_stream(|w, h, _, _| (w, h));
+        }
+        assert_eq!(writer.reclaimed_tail_bytes(), 0);
+
+        // Brief 720p dip below hysteresis threshold does not thrash discard.
+        for _ in 0..10 {
+            writer.write(1280, 720, |buf| buf.fill(0x33)).unwrap();
+            let _ = frames.take_stream(|w, h, _, _| (w, h));
+        }
+        assert_eq!(writer.reclaimed_tail_bytes(), 0);
+
+        // Sustained 720p playback triggers tail page discard across all 3 slots.
+        for step in 0..(DOWNSCALE_RECLAIM_FRAMES * 3 + 6) {
+            let tag = (step & 0xff) as u8;
+            writer
+                .write(1280, 720, |buf| {
+                    buf[0] = tag;
+                    *buf.last_mut().unwrap() = tag.wrapping_add(1);
+                })
+                .unwrap();
+            let read = frames
+                .take_stream(|w, h, pixels, _| (w, h, pixels[0], *pixels.last().unwrap()))
+                .unwrap();
+            assert_eq!(read, (1280, 720, tag, tag.wrapping_add(1)));
+        }
+        assert!(
+            writer.reclaimed_tail_bytes() >= 20 * 1024 * 1024,
+            "expected >= 20 MiB tail pages discarded across 3 slots, got {}",
+            writer.reclaimed_tail_bytes()
+        );
+
+        // Upscaling back to 4K after discard still writes and reads cleanly.
+        writer
+            .write(3840, 2160, |buf| {
+                buf[0] = 0xAA;
+                *buf.last_mut().unwrap() = 0x55;
+            })
+            .unwrap();
+        let back_4k = frames
+            .take_stream(|w, h, pixels, _| (w, h, pixels[0], *pixels.last().unwrap()))
+            .unwrap();
+        assert_eq!(back_4k, (3840, 2160, 0xAA, 0x55));
     }
 }

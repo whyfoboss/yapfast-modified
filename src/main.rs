@@ -104,6 +104,7 @@ fn main() -> Result<()> {
 
     #[cfg(all(windows, feature = "desktop"))]
     match data_directory(&arguments) {
+        _ if arguments.as_slice() == ["--smoke-test"] => logging::init(),
         Some(directory) if std::env::var_os("YAPFAST_MEDIA_LOG").is_some() || !has_console() => {
             logging::init_to_file(&directory.join("yapfast.log"))
         }
@@ -274,7 +275,7 @@ fn launch(
     let fallback = std::env::var(GPU_FALLBACK_REASON).ok();
     #[cfg(feature = "discord")]
     yapfast_core::keep_discord_files(&root);
-    match ui::run(
+    let exit = ui::run(
         runtime,
         root,
         preview,
@@ -282,7 +283,10 @@ fn launch(
         fallback,
         start.background,
         start.open_link.clone(),
-    )? {
+    )?;
+    #[cfg(feature = "discord")]
+    yapfast_core::stream_worker::flush_worker_shutdowns(std::time::Duration::from_secs(2));
+    match exit {
         ui::Exit::Closed => Ok(()),
         // The GPU failed before anything opened the link: the next start does.
         ui::Exit::UseSoftware(reason) => relaunch(

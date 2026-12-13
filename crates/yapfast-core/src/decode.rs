@@ -6,27 +6,21 @@
 use std::ffi::{c_int, c_uchar, c_uint};
 
 use anyhow::{Result, bail};
-use livekit::webrtc::native::yuv_helper;
 use yapfast_discord::rtp::Codec;
+
+use crate::picture::RawPicture;
 
 #[repr(C)]
 struct Raw {
     _private: [u8; 0],
 }
 
-#[repr(C)]
-struct RawPicture {
-    width: c_int,
-    height: c_int,
-    y: *const c_uchar,
-    u: *const c_uchar,
-    v: *const c_uchar,
-    y_stride: c_int,
-    u_stride: c_int,
-    v_stride: c_int,
-}
-
 unsafe extern "C" {
+    fn yapfast_decoder_direct_frame(decoder: *mut Raw) -> *const Raw;
+    #[cfg(hevcdec)]
+    fn yapfast_hevc_direct_frame(decoder: *mut Raw) -> *const Raw;
+    fn av_frame_clone(frame: *const Raw) -> *mut Raw;
+    fn av_frame_free(frame: *mut *mut Raw);
     fn yapfast_decoder_new(codec: c_int, threads: c_uint) -> *mut Raw;
     fn yapfast_decoder_decode(
         decoder: *mut Raw,
@@ -143,6 +137,8 @@ pub const DECODES: &[Codec] = if cfg!(hevcdec) {
 };
 
 pub struct Decoder {
+    #[cfg(test)]
+    instance_id: usize,
     raw: *mut Raw,
     codec: Codec,
     frame_threaded: bool,
@@ -157,6 +153,7 @@ unsafe impl Send for Decoder {}
 
 /// A decoded picture, valid until the decoder's next frame.
 pub struct Picture<'a> {
+    owner: &'a Decoder,
     pub width: u32,
     pub height: u32,
     /// True when the decoder substituted a nearby reference picture after RTP
@@ -250,7 +247,11 @@ impl Decoder {
         };
         #[cfg(not(hevcdec))]
         let frame_threaded = false;
+        #[cfg(test)]
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         Ok(Self {
+            #[cfg(test)]
+            instance_id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             raw,
             codec,
             frame_threaded,
@@ -270,8 +271,8 @@ impl Decoder {
     }
 
     #[cfg(test)]
-    pub(crate) fn raw_ptr(&self) -> usize {
-        self.raw as usize
+    pub(crate) fn instance_id(&self) -> usize {
+        self.instance_id
     }
 
     /// Discards queued/reference decoder state before decoding a fresh
@@ -320,29 +321,27 @@ impl Decoder {
             ..0 => bail!("could not decode a {:?} frame ({decoded})", self.codec),
             0 => Ok(None),
             code => {
-                if raw.width <= 0
-                    || raw.height <= 0
-                    || raw.y_stride <= 0
-                    || raw.u_stride <= 0
-                    || raw.v_stride <= 0
-                {
-                    bail!("the {:?} decoder gave an empty picture", self.codec);
-                }
-                let (width, height) = (raw.width as u32, raw.height as u32);
-                let chroma = height.div_ceil(2) as usize;
-                // SAFETY: the decoder's planes hold `height` rows of luma and
-                // half as many of each chroma plane, at these strides.
-                let plane = |data: *const c_uchar, stride: c_int, rows: usize| unsafe {
-                    std::slice::from_raw_parts(data, stride as usize * rows)
-                };
+                let (width, height, y_len, u_len, v_len) =
+                    crate::picture::I420::validate_raw_planes(&raw).map_err(|error| {
+                        anyhow::anyhow!(
+                            "the {:?} decoder returned malformed planes: {error}",
+                            self.codec
+                        )
+                    })?;
+                // SAFETY: `validate_raw_planes` verified non-null pointers, positive bounded
+                // dimensions, strides >= row widths, and checked byte extents <= isize::MAX.
+                // FFmpeg: covers() checks AVBufferRef extent; converted outputs are
+                // sized in native code. libvpx and dav1d guarantee accessible image
+                // rows through the next decoder call. No final padding is borrowed.
                 Ok(Some(Picture {
+                    owner: self,
                     width,
                     height,
                     recovered: code == 2 || code == 4,
                     input_pending: code == 3 || code == 4,
-                    y: plane(raw.y, raw.y_stride, height as usize),
-                    u: plane(raw.u, raw.u_stride, chroma),
-                    v: plane(raw.v, raw.v_stride, chroma),
+                    y: unsafe { std::slice::from_raw_parts(raw.y, y_len) },
+                    u: unsafe { std::slice::from_raw_parts(raw.u, u_len) },
+                    v: unsafe { std::slice::from_raw_parts(raw.v, v_len) },
                     strides: [
                         raw.y_stride as u32,
                         raw.u_stride as u32,
@@ -367,7 +366,51 @@ fn empty_raw_picture() -> RawPicture {
     }
 }
 
+/// Exactly one last hidden software frame. AVBufferRefs keep all direct planes
+/// alive across decoder.receive(), flush and destruction, without a pixel copy.
+pub(crate) struct RetainedFrame {
+    frame: *mut Raw,
+    planes: RawPicture,
+}
+
+impl Drop for RetainedFrame {
+    fn drop(&mut self) {
+        // SAFETY: owned non-null AVFrame clone, never sent across the FFI for mutation.
+        unsafe { av_frame_free(&mut self.frame) };
+    }
+}
+
+impl RetainedFrame {
+    pub(crate) fn i420(&self) -> crate::picture::I420<'_> {
+        // SAFETY: direct planar output is checked by covers() in the native
+        // exporter; clone holds the same reference-counted plane buffers.
+        unsafe { crate::picture::I420::from_raw(&self.planes) }
+            .expect("previously validated picture")
+    }
+}
+
 impl Picture<'_> {
+    pub(crate) fn retain(&self) -> Option<RetainedFrame> {
+        // SAFETY: mutable decoder calls are excluded by Picture's borrow. Both
+        // exporters return NULL for converted formats backed by scratch memory.
+        let frame = unsafe {
+            let src = match self.owner.codec {
+                Codec::H264 => yapfast_decoder_direct_frame(self.owner.raw),
+                #[cfg(hevcdec)]
+                Codec::H265 => yapfast_hevc_direct_frame(self.owner.raw),
+                _ => return None,
+            };
+            if src.is_null() {
+                return None;
+            }
+            av_frame_clone(src)
+        };
+        (!frame.is_null()).then(|| RetainedFrame {
+            frame,
+            planes: self.i420().raw(),
+        })
+    }
+
     /// The picture's planes, as a feed's sink takes them.
     pub fn i420(&self) -> crate::picture::I420<'_> {
         crate::picture::I420 {
@@ -382,19 +425,8 @@ impl Picture<'_> {
 
     /// Writes the picture as RGBA, `width * 4` bytes a row.
     pub fn to_rgba(&self, out: &mut [u8]) {
-        // libyuv's ABGR is R, G, B, A in memory.
-        yuv_helper::i420_to_abgr(
-            self.y,
-            self.strides[0],
-            self.u,
-            self.strides[1],
-            self.v,
-            self.strides[2],
-            out,
-            self.width * 4,
-            self.width as i32,
-            self.height as i32,
-        );
+        self.i420()
+            .to_rgba(&mut Vec::new(), out, self.width, self.height);
     }
 }
 

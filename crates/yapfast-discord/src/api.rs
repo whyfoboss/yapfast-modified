@@ -414,6 +414,7 @@ pub fn may_work_later(error: &anyhow::Error) -> bool {
 const REPORT_TIMEOUT_MS: u64 = 15_000;
 
 pub struct Api {
+    pub(crate) rpc_observations: crate::own_activity::RpcObservations,
     http: Client,
     /// Empty without a login; Discord may refresh it in READY.
     token: RwLock<String>,
@@ -471,6 +472,7 @@ impl Api {
             downloads: tokio::sync::Semaphore::new(DOWNLOADS),
             stall: STALL,
             report_timeout_ms: AtomicU64::new(REPORT_TIMEOUT_MS),
+            rpc_observations: Default::default(),
         })
     }
 

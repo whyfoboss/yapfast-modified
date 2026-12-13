@@ -2430,12 +2430,31 @@ impl Reorder {
         now: std::time::Instant,
         repair_window: std::time::Duration,
     ) -> (Vec<Held>, u64) {
+        self.ready_batch(now, repair_window, false)
+    }
+
+    pub(crate) fn held_payload_bytes(&self) -> usize {
+        self.held.values().map(|p| p.payload.len()).sum()
+    }
+
+    // During a layer probe, keep dependent packets in the reorder queue until
+    // the decoder and the output queue have accepted the keyframe.
+    pub(crate) fn ready_batch(
+        &mut self,
+        now: std::time::Instant,
+        repair_window: std::time::Duration,
+        one_frame: bool,
+    ) -> (Vec<Held>, u64) {
         let mut ready = vec![];
         let mut skipped = 0;
         while let Some(next) = self.next {
             if let Some(packet) = self.held.remove(&next) {
+                let stop = one_frame && packet.marker;
                 ready.push(packet);
                 self.next = Some(next + 1);
+                if stop {
+                    break;
+                }
                 continue;
             }
             let Some(&after) = self.held.keys().next() else {

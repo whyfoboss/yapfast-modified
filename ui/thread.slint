@@ -81,8 +81,6 @@ export component ThreadPanel inherits Rectangle {
     callback view-reactions(string, string);
     /// The More button, with where its menu opens.
     callback more(length, length);
-    in property <bool> chat-export-enabled: false;
-    callback export-chat;
     callback earlier;
     callback draft-edited(string);
     callback send;
@@ -202,12 +200,6 @@ export component ThreadPanel inherits Rectangle {
                 padding-left: 16px; padding-right: 10px; spacing: 8px;
                 Middle { Image { source: @image-url("icons/thread.svg"); width: 18px; height: 18px; colorize: Theme.muted; } }
                 Text { text: root.name; accessible-label: root.name; color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-                if root.chat-export-enabled: Middle {
-                    IconButton {
-                        icon: @image-url("icons/download.svg"); label: I18n.t("Export Chat", "Экспортировать чат"); size: 28px; glyph: 18px; tip-side: 2;
-                        clicked => { root.export-chat(); }
-                    }
-                }
                 Middle {
                     IconButton {
                         icon: @image-url("icons/ellipsis.svg"); label: I18n.t("More", "Ещё"); size: 28px; glyph: 18px; tip-side: 2;

@@ -3,7 +3,12 @@
 //! Preserves timestamps, authors, reply quotes, attachment links, deleted
 //! messages, and Message Logger edit history versions when available.
 
-use std::{collections::HashMap, fmt::Write, sync::Arc};
+use std::{
+    collections::HashMap,
+    io::{BufWriter, Write as IoWrite},
+    path::Path,
+    sync::Arc,
+};
 
 use crate::chat::{CardRow, ChatMessage, HistoricalVersion, Placement, VersionLabel};
 
@@ -361,7 +366,8 @@ pub fn build_export_data(
 ) -> ChatExportData {
     let exported = messages
         .iter()
-        .map(|msg| export_message_from_chat(msg, histories))
+        .filter(|msg| msg.flags & 64 == 0 && (message_logger_enabled || !msg.deleted))
+        .map(|msg| export_message_from_chat(msg, histories.filter(|_| message_logger_enabled)))
         .collect();
     ChatExportData {
         room_id,
@@ -374,28 +380,82 @@ pub fn build_export_data(
     }
 }
 
+/// Streams [`ChatExportData`] directly into `out` without buffering an entire
+/// second giant `String` copy in memory.
+pub fn write_to_writer<W: IoWrite>(
+    data: &ChatExportData,
+    format: ExportFormat,
+    out: &mut W,
+) -> std::io::Result<()> {
+    match format {
+        ExportFormat::Html => write_html(data, out),
+        ExportFormat::Markdown => write_markdown(data, out),
+    }
+}
+
+/// Streams [`ChatExportData`] atomically to `path` via a sibling temp file and
+/// `BufWriter`, removing the temp file on error so partial corrupted exports
+/// never replace or masquerade as complete files.
+pub fn write_atomic(
+    path: &Path,
+    data: &ChatExportData,
+    format: ExportFormat,
+) -> std::io::Result<()> {
+    write_atomic_if(path, data, format, || true)
+}
+
+pub fn write_atomic_if(
+    path: &Path,
+    data: &ChatExportData,
+    format: ExportFormat,
+    valid: impl Fn() -> bool,
+) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::with_capacity(64 * 1024, temp.as_file_mut());
+        write_to_writer(data, format, &mut writer)?;
+        writer.flush()?;
+    }
+    if !valid() {
+        return Err(std::io::Error::other(crate::clock::tr(
+            "Export cancelled: data or settings changed.",
+            "Экспорт отменён: данные или настройки изменились.",
+        )));
+    }
+    temp.persist(path).map(|_| ()).map_err(|err| err.error)
+}
+
 /// Renders [`ChatExportData`] in the requested format.
 pub fn render(data: &ChatExportData, format: ExportFormat) -> String {
-    match format {
-        ExportFormat::Html => render_html(data),
-        ExportFormat::Markdown => render_markdown(data),
-    }
+    let mut buf = Vec::with_capacity(2048 + data.messages.len().saturating_mul(200));
+    let _ = write_to_writer(data, format, &mut buf);
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 /// Renders a clean, self-contained HTML5 document with full HTML escaping.
 pub fn render_html(data: &ChatExportData) -> String {
+    let mut buf = Vec::with_capacity(4096 + data.messages.len().saturating_mul(320));
+    let _ = write_html(data, &mut buf);
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+/// Streams a clean, self-contained HTML5 document into `out`.
+pub fn write_html<W: IoWrite>(data: &ChatExportData, out: &mut W) -> std::io::Result<()> {
     let title = match &data.server_name {
         Some(server) if !server.is_empty() => format!("{} — {}", server, data.room_name),
         _ => data.room_name.clone(),
     };
     let escaped_title = escape_html(&title);
-    let mut out = String::with_capacity(4096 + data.messages.len() * 320);
 
-    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
-    out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
-    let _ = writeln!(out, "<title>{escaped_title}</title>");
-    out.push_str(
-        "<style>\
+    out.write_all(b"<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")?;
+    out.write_all(b"<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")?;
+    writeln!(out, "<title>{escaped_title}</title>")?;
+    out.write_all(
+        b"<style>\
 :root{color-scheme:dark light;--bg:#18191e;--card:#202229;--border:#2d3039;--text:#eef0f4;--muted:#9aa0ad;--accent:#ffbf47;--link:#64adf6;--danger:#ff7074;--danger-bg:rgba(223,49,55,.12);--quote:#262831}\
 @media(prefers-color-scheme:light){:root{--bg:#f6f7f9;--card:#ffffff;--border:#dfe2e8;--text:#1c1e24;--muted:#5c6370;--accent:#c27803;--link:#0969da;--danger:#cf222e;--danger-bg:rgba(207,34,46,.08);--quote:#f0f2f6}}\
 *{box-sizing:border-box}body{margin:0;padding:24px;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}\
@@ -424,10 +484,10 @@ details.edits{margin-top:8px;padding:6px 10px;background:var(--quote);border-rad
 details.edits summary{cursor:pointer;color:var(--muted);font-weight:600}\
 .edit-ver{margin-top:6px;padding-top:6px;border-top:1px solid var(--border)}.edit-ver .vhead{color:var(--muted);margin-bottom:2px}\
 </style>\n</head>\n<body>\n<div class=\"wrap\">\n",
-    );
+    )?;
 
-    let _ = writeln!(out, "<header><h1>{escaped_title}</h1>");
-    let _ = writeln!(
+    writeln!(out, "<header><h1>{escaped_title}</h1>")?;
+    writeln!(
         out,
         "<div class=\"meta\">Exported {} &middot; {} messages{}{}</div></header>",
         escape_html(&data.exported_at),
@@ -438,147 +498,150 @@ details.edits summary{cursor:pointer;color:var(--muted);font-weight:600}\
             ""
         },
         if data.truncated {
-            " &middot; Truncated to newest 10,000 messages"
+            " &middot; Truncated to newest 10,000 fetched messages"
         } else {
             ""
         }
-    );
+    )?;
 
     let mut current_day: Option<String> = None;
     for msg in &data.messages {
+        if msg.deleted && !data.message_logger_enabled {
+            continue;
+        }
         let ts = resolve_timestamp(msg.timestamp, &msg.item);
         if let Some((day_key, day_label)) = day_divider_parts(ts)
             && current_day.as_deref() != Some(day_key.as_str())
         {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "<div class=\"day-divider\"><span>{}</span></div>",
                 escape_html(&day_label)
-            );
+            )?;
             current_day = Some(day_key);
         }
         let class = if msg.deleted { "msg deleted" } else { "msg" };
-        let _ = writeln!(out, "<article class=\"{class}\">");
-        out.push_str("<div class=\"head\">");
-        let _ = write!(
+        writeln!(out, "<article class=\"{class}\">")?;
+        out.write_all(b"<div class=\"head\">")?;
+        write!(
             out,
             "<span class=\"author\">{}</span>",
             escape_html(&msg.author)
-        );
+        )?;
         if msg.bot {
-            out.push_str("<span class=\"badge bot\">BOT</span>");
+            out.write_all(b"<span class=\"badge bot\">BOT</span>")?;
         }
         let time_text = message_time_text(msg);
-        let _ = write!(
+        write!(
             out,
             "<span class=\"time\">{}</span>",
             escape_html(&time_text)
-        );
+        )?;
         if msg.forwarded {
-            out.push_str("<span class=\"badge\">Forwarded</span>");
+            out.write_all(b"<span class=\"badge\">Forwarded</span>")?;
         }
         if msg.edited && !msg.deleted {
-            out.push_str("<span class=\"badge\">edited</span>");
+            out.write_all(b"<span class=\"badge\">edited</span>")?;
         }
         if msg.deleted {
-            out.push_str("<span class=\"badge deleted\">DELETED</span>");
+            out.write_all(b"<span class=\"badge deleted\">DELETED</span>")?;
         }
-        out.push_str("</div>\n");
+        out.write_all(b"</div>\n")?;
 
         if let Some(reply) = &msg.reply {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "<div class=\"reply\"><strong>{}</strong>: {}</div>",
                 escape_html(&reply.author),
                 escape_html(&reply.body)
-            );
+            )?;
         }
 
         if !msg.body.is_empty() {
-            let _ = writeln!(out, "<div class=\"body\">{}</div>", escape_html(&msg.body));
+            writeln!(out, "<div class=\"body\">{}</div>", escape_html(&msg.body))?;
         }
 
         for text in &msg.card_texts {
-            let _ = writeln!(out, "<div class=\"card-text\">{}</div>", escape_html(text));
+            writeln!(out, "<div class=\"card-text\">{}</div>", escape_html(text))?;
         }
 
         for embed in &msg.embeds {
-            out.push_str("<div class=\"embed\">");
+            out.write_all(b"<div class=\"embed\">")?;
             if !embed.author.is_empty() {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "<div class=\"e-author\">{}</div>",
                     escape_html(&embed.author)
-                );
+                )?;
             }
             if !embed.title.is_empty() {
                 let title = escape_html(&embed.title);
                 if let Some(href) = sanitize_href(&embed.url) {
-                    let _ = writeln!(
+                    writeln!(
                         out,
                         "<div class=\"e-title\"><a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">{title}</a></div>",
                         escape_html(href)
-                    );
+                    )?;
                 } else {
-                    let _ = writeln!(out, "<div class=\"e-title\">{title}</div>");
+                    writeln!(out, "<div class=\"e-title\">{title}</div>")?;
                 }
             } else if let Some(href) = sanitize_href(&embed.url) {
                 let escaped = escape_html(href);
-                let _ = writeln!(
+                writeln!(
                     out,
                     "<div class=\"e-title\"><a href=\"{escaped}\" target=\"_blank\" rel=\"noopener noreferrer\">{escaped}</a></div>"
-                );
+                )?;
             }
             if !embed.description.is_empty() {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "<div class=\"body\">{}</div>",
                     escape_html(&embed.description)
-                );
+                )?;
             }
             if !embed.fields.is_empty() {
-                out.push_str("<div class=\"e-fields\">");
+                out.write_all(b"<div class=\"e-fields\">")?;
                 for field in &embed.fields {
-                    let _ = writeln!(
+                    writeln!(
                         out,
                         "<div><div class=\"e-fname\">{}</div><div class=\"body\">{}</div></div>",
                         escape_html(&field.name),
                         escape_html(&field.value)
-                    );
+                    )?;
                 }
-                out.push_str("</div>");
+                out.write_all(b"</div>")?;
             }
             if !embed.footer.is_empty() {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "<div class=\"e-footer\">{}</div>",
                     escape_html(&embed.footer)
-                );
+                )?;
             }
-            out.push_str("</div>\n");
+            out.write_all(b"</div>\n")?;
         }
 
         if let Some(poll) = &msg.poll {
             let status = if poll.closed { "Closed" } else { "Open" };
-            let _ = writeln!(
+            writeln!(
                 out,
                 "<div class=\"poll\"><div class=\"p-q\">Poll: {} ({status} &middot; {} votes)</div><ul>",
                 escape_html(&poll.question),
                 poll.total_votes
-            );
+            )?;
             for ans in &poll.answers {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "<li>{} ({} votes)</li>",
                     escape_html(&ans.text),
                     ans.votes
-                );
+                )?;
             }
-            out.push_str("</ul></div>\n");
+            out.write_all(b"</ul></div>\n")?;
         }
 
         if !msg.attachments.is_empty() {
-            out.push_str("<ul class=\"atts\">\n");
+            out.write_all(b"<ul class=\"atts\">\n")?;
             for att in &msg.attachments {
                 let name = escape_html(&att.name);
                 let meta = match att.size {
@@ -586,53 +649,59 @@ details.edits summary{cursor:pointer;color:var(--muted);font-weight:600}\
                     None => format!(" ({})", escape_html(&att.kind)),
                 };
                 if let Some(href) = att.url.as_deref().and_then(sanitize_href) {
-                    let _ = writeln!(
+                    writeln!(
                         out,
                         "<li><a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">{name}</a>{meta}</li>",
                         escape_html(href)
-                    );
+                    )?;
                 } else {
-                    let _ = writeln!(out, "<li>{name}{meta}</li>");
+                    writeln!(out, "<li>{name}{meta}</li>")?;
                 }
             }
-            out.push_str("</ul>\n");
+            out.write_all(b"</ul>\n")?;
         }
 
-        if !msg.edit_history.is_empty() {
-            let _ = writeln!(
+        if data.message_logger_enabled && !msg.edit_history.is_empty() {
+            writeln!(
                 out,
                 "<details class=\"edits\"><summary>Edit history ({})</summary>",
                 msg.edit_history.len()
-            );
+            )?;
             for version in &msg.edit_history {
                 let ts = version.edited_at.unwrap_or(version.timestamp);
-                let _ = writeln!(
+                writeln!(
                     out,
                     "<div class=\"edit-ver\"><div class=\"vhead\">{} &middot; {}</div><div class=\"body\">{}</div></div>",
                     escape_html(version_label_text(version.label)),
                     escape_html(&format_timestamp(ts)),
                     escape_html(&version.content)
-                );
+                )?;
             }
-            out.push_str("</details>\n");
+            out.write_all(b"</details>\n")?;
         }
 
-        out.push_str("</article>\n");
+        out.write_all(b"</article>\n")?;
     }
 
-    out.push_str("</div>\n</body>\n</html>\n");
-    out
+    out.write_all(b"</div>\n</body>\n</html>\n")?;
+    Ok(())
 }
 
 /// Renders a clean, readable Markdown export document.
 pub fn render_markdown(data: &ChatExportData) -> String {
+    let mut buf = Vec::with_capacity(2048 + data.messages.len().saturating_mul(200));
+    let _ = write_markdown(data, &mut buf);
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+/// Streams a clean, readable Markdown export document into `out`.
+pub fn write_markdown<W: IoWrite>(data: &ChatExportData, out: &mut W) -> std::io::Result<()> {
     let title = match &data.server_name {
         Some(server) if !server.is_empty() => format!("{server} — {}", data.room_name),
         _ => data.room_name.clone(),
     };
-    let mut out = String::with_capacity(2048 + data.messages.len() * 200);
-    let _ = writeln!(out, "# {title}\n");
-    let _ = writeln!(
+    writeln!(out, "# {title}\n")?;
+    writeln!(
         out,
         "_Exported {} · {} messages{}{}_\n",
         data.exported_at,
@@ -643,20 +712,23 @@ pub fn render_markdown(data: &ChatExportData) -> String {
             ""
         },
         if data.truncated {
-            " · Truncated to newest 10,000 messages"
+            " · Truncated to newest 10,000 fetched messages"
         } else {
             ""
         }
-    );
-    out.push_str("---\n\n");
+    )?;
+    out.write_all(b"---\n\n")?;
 
     let mut current_day: Option<String> = None;
     for msg in &data.messages {
+        if msg.deleted && !data.message_logger_enabled {
+            continue;
+        }
         let ts = resolve_timestamp(msg.timestamp, &msg.item);
         if let Some((day_key, day_label)) = day_divider_parts(ts)
             && current_day.as_deref() != Some(day_key.as_str())
         {
-            let _ = writeln!(out, "## {day_label}\n");
+            writeln!(out, "## {day_label}\n")?;
             current_day = Some(day_key);
         }
         let mut flags = String::new();
@@ -673,60 +745,60 @@ pub fn render_markdown(data: &ChatExportData) -> String {
             flags.push_str(" **`[DELETED]`**");
         }
         let time_text = message_time_text(msg);
-        let _ = writeln!(out, "### {} — {}{}\n", msg.author, time_text, flags);
+        writeln!(out, "### {} — {}{}\n", msg.author, time_text, flags)?;
 
         if let Some(reply) = &msg.reply {
             let snippet = reply.body.replace('\n', " ");
-            let _ = writeln!(out, "> Replying to **{}**: {}\n", reply.author, snippet);
+            writeln!(out, "> Replying to **{}**: {}\n", reply.author, snippet)?;
         }
 
         if !msg.body.is_empty() {
-            let _ = writeln!(out, "{}\n", msg.body);
+            writeln!(out, "{}\n", msg.body)?;
         }
 
         for text in &msg.card_texts {
-            let _ = writeln!(out, "{text}\n");
+            writeln!(out, "{text}\n")?;
         }
 
         for embed in &msg.embeds {
             if !embed.author.is_empty() {
-                let _ = writeln!(out, "> _{}_", embed.author);
+                writeln!(out, "> _{}_", embed.author)?;
             }
             if !embed.title.is_empty() {
                 if let Some(href) = sanitize_href(&embed.url) {
-                    let _ = writeln!(out, "> **[{}](<{}>)**", embed.title, href);
+                    writeln!(out, "> **[{}](<{}>)**", embed.title, href)?;
                 } else {
-                    let _ = writeln!(out, "> **{}**", embed.title);
+                    writeln!(out, "> **{}**", embed.title)?;
                 }
             } else if let Some(href) = sanitize_href(&embed.url) {
-                let _ = writeln!(out, "> <{href}>");
+                writeln!(out, "> <{href}>")?;
             }
             if !embed.description.is_empty() {
                 for line in embed.description.lines() {
-                    let _ = writeln!(out, "> {line}");
+                    writeln!(out, "> {line}")?;
                 }
             }
             for field in &embed.fields {
                 let val = field.value.replace('\n', " ");
-                let _ = writeln!(out, "> **{}**: {}", field.name, val);
+                writeln!(out, "> **{}**: {}", field.name, val)?;
             }
             if !embed.footer.is_empty() {
-                let _ = writeln!(out, "> _{}_", embed.footer);
+                writeln!(out, "> _{}_", embed.footer)?;
             }
-            out.push('\n');
+            out.write_all(b"\n")?;
         }
 
         if let Some(poll) = &msg.poll {
             let status = if poll.closed { "Closed" } else { "Open" };
-            let _ = writeln!(
+            writeln!(
                 out,
                 "**Poll:** {} _({status} · {} votes)_",
                 poll.question, poll.total_votes
-            );
+            )?;
             for ans in &poll.answers {
-                let _ = writeln!(out, "- {} ({} votes)", ans.text, ans.votes);
+                writeln!(out, "- {} ({} votes)", ans.text, ans.votes)?;
             }
-            out.push('\n');
+            out.write_all(b"\n")?;
         }
 
         if !msg.attachments.is_empty() {
@@ -736,32 +808,32 @@ pub fn render_markdown(data: &ChatExportData) -> String {
                     None => format!(" ({})", att.kind),
                 };
                 if let Some(href) = att.url.as_deref().and_then(sanitize_href) {
-                    let _ = writeln!(out, "- [{}](<{}>){meta}", att.name, href);
+                    writeln!(out, "- [{}](<{}>){meta}", att.name, href)?;
                 } else {
-                    let _ = writeln!(out, "- {}{meta}", att.name);
+                    writeln!(out, "- {}{meta}", att.name)?;
                 }
             }
-            out.push('\n');
+            out.write_all(b"\n")?;
         }
 
-        if !msg.edit_history.is_empty() {
-            out.push_str("**Edit history:**\n");
+        if data.message_logger_enabled && !msg.edit_history.is_empty() {
+            out.write_all(b"**Edit history:**\n")?;
             for version in &msg.edit_history {
                 let ts = version.edited_at.unwrap_or(version.timestamp);
                 let content = version.content.replace('\n', " ");
-                let _ = writeln!(
+                writeln!(
                     out,
                     "- _{}_ ({}): {}",
                     version_label_text(version.label),
                     format_timestamp(ts),
                     content
-                );
+                )?;
             }
-            out.push('\n');
+            out.write_all(b"\n")?;
         }
     }
 
-    out
+    Ok(())
 }
 
 #[cfg(test)]
@@ -954,5 +1026,25 @@ mod tests {
         );
         assert_eq!(suggested_filename("   ...", "md"), "chat-export.md");
         assert_eq!(suggested_filename("общий чат", "html"), "общий-чат.html");
+    }
+
+    #[test]
+    fn streaming_write_atomic_matches_render_for_large_history_and_html_markdown() {
+        let mut data = sample_export();
+        let template = data.messages[0].clone();
+        for i in 0..500u64 {
+            let mut m = template.clone();
+            m.item = format!("d:{}", 1000 + i);
+            m.timestamp = 1_700_000_000 + i * 60;
+            m.body = format!("Message #{i} — Привет <test> & \"quote\"");
+            data.messages.push(m);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (ext, fmt) in [("html", ExportFormat::Html), ("md", ExportFormat::Markdown)] {
+            let target = dir.path().join(format!("out.{ext}"));
+            write_atomic(&target, &data, fmt).unwrap();
+            let disk = std::fs::read_to_string(&target).unwrap();
+            assert_eq!(disk, render(&data, fmt));
+        }
     }
 }

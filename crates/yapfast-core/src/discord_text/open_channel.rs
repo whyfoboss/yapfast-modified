@@ -110,7 +110,7 @@ impl Run {
             // A full page of messages Yapfast doesn't show says nothing of
             // what's kept; a short one is the whole channel.
             if !page.full {
-                self.messages.clear();
+                self.messages.retain(|_, m| m.deleted || m.ephemeral);
                 self.hidden = None;
             }
             return;
@@ -120,7 +120,11 @@ impl Run {
         // Discord's history never has an answer only this account sees, so
         // one stays until it's dismissed or the app closes.
         self.messages.retain(|order, message| {
-            *order < since || *order > until || listed.contains(order) || message.ephemeral
+            *order < since
+                || *order > until
+                || listed.contains(order)
+                || message.ephemeral
+                || message.deleted
         });
     }
 
@@ -176,6 +180,7 @@ pub struct OpenChannel {
     /// Messages deleted while the channel is open. A page asked for before
     /// Discord deleted one can still carry it, and mustn't bring it back.
     deleted: HashSet<u64>,
+    pub(super) page_epoch: u64,
     /// Messages in this channel that have edit history recorded.
     pub(super) history_messages: HashSet<u64>,
     /// This account's reactions on their way to Discord, by message and
@@ -252,9 +257,13 @@ impl OpenChannel {
         {
             open.members_of = parent;
         }
-        for message in yapfast_discord::cache::messages(&open.channel) {
+        let (cached, stripped_legacy) = yapfast_discord::cache::messages_sanitized(&open.channel);
+        for message in cached {
             open.shown.messages.insert(message.order(), message);
             open.loaded = true;
+        }
+        if stripped_legacy {
+            open.dirty = true;
         }
         if beside {
             discord.beside(&open.guild, Some(&open.channel));
@@ -277,6 +286,7 @@ impl OpenChannel {
             pending: Vec::new(),
             sent: HashSet::new(),
             deleted: HashSet::new(),
+            page_epoch: Self::next_page_epoch(),
             history_messages: HashSet::new(),
             reacting: Arc::default(),
             loading_earlier: false,
@@ -430,6 +440,7 @@ impl OpenChannel {
         let (discord, done) = (discord.clone(), done.clone());
         let (room, guild, channel) = (self.room.clone(), self.guild.clone(), self.channel.clone());
         let generation = self.generation;
+        let epoch = self.page_epoch;
         self.tasks.spawn(async move {
             let span = match (load, anchor.as_deref()) {
                 (Load::Earlier, Some(id)) => Span::Before(id),
@@ -442,6 +453,7 @@ impl OpenChannel {
                 .await
                 .map_err(|error| error.to_string());
             let _ = done.send(Done::History {
+                epoch,
                 room,
                 load,
                 generation,
@@ -592,6 +604,11 @@ impl OpenChannel {
         self.prune_metadata();
     }
 
+    fn next_page_epoch() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn prune_metadata(&mut self) {
         const MAX_DELETED_IDS: usize = 512;
         if !self.sent.is_empty() {
@@ -626,6 +643,9 @@ impl OpenChannel {
             }
         }
         if self.deleted.len() > MAX_DELETED_IDS {
+            // Retire all outstanding pages (including Latest) before forgetting any ID.
+            self.page_epoch = Self::next_page_epoch();
+            self.replaced();
             let mut ids: Vec<u64> = self.deleted.iter().copied().collect();
             ids.sort_unstable();
             let drop_count = ids.len() - MAX_DELETED_IDS;
@@ -644,14 +664,18 @@ impl OpenChannel {
         }
     }
 
-    /// Its newest messages to keep on disk, once they've changed. An answer
-    /// only this account sees is never kept: it lives as long as the app.
+    /// Its newest messages to keep on disk, once they've changed. Ephemeral
+    /// answers and Message-Logger-retained deleted entries are never persisted.
     pub(super) fn take_changes(&mut self) -> Option<(String, Vec<Message>)> {
         if !std::mem::take(&mut self.dirty) {
             return None;
         }
         let newest = &self.latest.as_ref().unwrap_or(&self.shown).messages;
-        let kept = || newest.values().filter(|message| !message.ephemeral);
+        let kept = || {
+            newest
+                .values()
+                .filter(|message| !message.ephemeral && !message.deleted)
+        };
         let skip = kept()
             .count()
             .saturating_sub(yapfast_discord::cache::CHANNEL_MESSAGES);
@@ -682,8 +706,41 @@ impl OpenChannel {
         true
     }
 
-    fn insert(&mut self, message: Message) {
-        if self.deleted.contains(&message.order()) {
+    fn remember_delete(&mut self, id: &str) {
+        let Ok(order) = id.parse() else {
+            return;
+        };
+        if !self.deleted.insert(order) {
+            return;
+        }
+        for run in std::iter::once(&mut self.shown).chain(self.latest.as_mut()) {
+            for (order, row) in &mut run.messages {
+                if matches!(&row.reply,Some(DiscordReply::Unknown{id:target}|DiscordReply::Message{id:target,..}) if target==id)
+                {
+                    row.reply = Some(DiscordReply::Deleted);
+                    self.rendered.remove(order);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn sanitize_quote(&self, message: &mut Message) {
+        if let Some(DiscordReply::Unknown { id } | DiscordReply::Message { id, .. }) =
+            &message.reply
+            && id
+                .parse::<u64>()
+                .is_ok_and(|order| self.deleted.contains(&order))
+        {
+            message.reply = Some(DiscordReply::Deleted);
+        }
+    }
+
+    fn insert(&mut self, mut message: Message) {
+        self.sanitize_quote(&mut message);
+        if self.deleted.contains(&message.order())
+            || self.message(message.order()).is_some_and(|m| m.deleted)
+        {
             return;
         }
         self.dirty = true;
@@ -695,8 +752,11 @@ impl OpenChannel {
     }
 
     /// Adds a message to the newest kept while a window shows.
-    fn insert_latest(&mut self, message: Message) {
-        if self.deleted.contains(&message.order()) {
+    fn insert_latest(&mut self, mut message: Message) {
+        self.sanitize_quote(&mut message);
+        if self.deleted.contains(&message.order())
+            || self.message(message.order()).is_some_and(|m| m.deleted)
+        {
             return;
         }
         if let Some(nonce) = &message.nonce {
@@ -725,16 +785,29 @@ impl OpenChannel {
     pub fn live_with_logger(
         &mut self,
         event: &Live,
-        mut logger: Option<&mut super::logger::MessageLogger>,
+        logger: Option<&mut super::logger::MessageLogger>,
     ) -> bool {
+        self.live_with_logger_invalidations(event, logger).0
+    }
+
+    /// Applies a gateway event with an optional message logger and returns
+    /// `(shown_changed, logger_invalidations)` so cross-channel evictions can
+    /// propagate to other open/aside/recent channels.
+    pub fn live_with_logger_invalidations(
+        &mut self,
+        event: &Live,
+        mut logger: Option<&mut super::logger::MessageLogger>,
+    ) -> (bool, Vec<super::logger::LoggerInvalidation>) {
         let now_sec = crate::clock::now_ms() / 1000;
         let logger_enabled = logger.as_ref().is_some_and(|l| l.enabled);
-        if !logger_enabled
-            && let Live::Deleted { channel, id } = event
+        if let Live::Deleted { channel, id } = event
             && *channel == self.channel
         {
-            self.deleted.insert(id.parse().unwrap_or_default());
+            self.remember_delete(id);
+            self.prune_metadata();
         }
+        let mut all_evicted = Vec::new();
+        let mut logged_once = false;
         // The newest kept behind a window follow it as a closed channel's do.
         if self.latest.is_some() {
             if let Live::Created(message) = event
@@ -742,36 +815,87 @@ impl OpenChannel {
             {
                 self.insert_latest(message.clone());
             } else if let Some(latest) = &mut self.latest {
-                let mut dummy_history = HashSet::new();
-                let (ch, evicted) = change(
+                let (ch, evicted, did_log) = change(
                     &mut latest.messages,
                     &self.channel,
                     event,
                     logger.as_deref_mut(),
                     now_sec,
-                    &mut dummy_history,
+                    &mut self.history_messages,
                 );
-                self.apply_evicted(&evicted);
+                logged_once = did_log;
+                self.apply_invalidations(&evicted);
+                all_evicted.extend(evicted);
                 self.dirty |= ch.is_some();
             }
             if let Some(latest) = &mut self.latest {
                 latest.keep_newest(KEPT_MESSAGES);
             }
         }
-        let changed = self.apply_live(event, logger, now_sec);
+        let (changed, evicted) = self.apply_live(
+            event,
+            if logged_once { None } else { logger },
+            logger_enabled,
+            now_sec,
+        );
+        self.apply_invalidations(&evicted);
+        all_evicted.extend(evicted);
         self.dirty |= changed;
+        (changed, all_evicted)
+    }
+
+    /// Applies structured logger invalidations relevant to this channel.
+    /// Returns whether any visible state changed (requiring a re-publish).
+    pub(super) fn apply_invalidations(
+        &mut self,
+        invalidations: &[super::logger::LoggerInvalidation],
+    ) -> bool {
+        let mut changed = false;
+        for inv in invalidations {
+            if !inv.channel_id.is_empty() && inv.channel_id != self.channel {
+                continue;
+            }
+            let Ok(order) = inv.message_id.parse::<u64>() else {
+                continue;
+            };
+            if inv.was_deleted {
+                self.deleted.insert(order);
+                let removed_shown = self.shown.messages.remove(&order).is_some();
+                let removed_latest = self
+                    .latest
+                    .as_mut()
+                    .is_some_and(|latest| latest.messages.remove(&order).is_some());
+                let removed_hist = self.history_messages.remove(&order);
+                self.rendered.remove(&order);
+                if removed_shown || removed_latest || removed_hist {
+                    self.dirty |= removed_shown || removed_latest;
+                    changed |= removed_shown || removed_hist;
+                }
+            } else if inv.had_history && self.history_messages.remove(&order) {
+                self.rendered.remove(&order);
+                changed = true;
+            }
+        }
+        if self.deleted.len() > 512 {
+            self.prune_metadata();
+        }
         changed
     }
 
-    pub(super) fn apply_evicted(&mut self, evicted: &[String]) {
-        for id in evicted {
-            if let Ok(order) = id.parse::<u64>() {
-                self.shown.messages.remove(&order);
-                self.rendered.remove(&order);
-                self.history_messages.remove(&order);
-                if let Some(latest) = self.latest.as_mut() {
-                    latest.messages.remove(&order);
-                }
+    /// Synchronizes this channel's `history_messages` badges with the logger's
+    /// current entries (e.g. when opening or reopening a channel after evictions).
+    pub(super) fn sync_logger_history(&mut self, logger: &super::logger::MessageLogger) {
+        self.history_messages.clear();
+        if !logger.enabled {
+            return;
+        }
+        for entry in logger.entries.values() {
+            if entry.channel_id == self.channel
+                && !entry.versions.is_empty()
+                && let Ok(order) = entry.message_id.parse::<u64>()
+                && self.message(order).is_some()
+            {
+                self.history_messages.insert(order);
             }
         }
     }
@@ -788,21 +912,39 @@ impl OpenChannel {
         &mut self,
         event: &Live,
         logger: Option<&mut super::logger::MessageLogger>,
+        logger_enabled: bool,
         now_sec: u64,
-    ) -> bool {
+    ) -> (bool, Vec<super::logger::LoggerInvalidation>) {
         match event {
             // A window of older messages takes no new ones.
             Live::Created(message) if message.channel_id == self.channel => {
                 if self.detached() {
-                    return false;
+                    return (false, Vec::new());
                 }
                 self.insert(message.clone());
-                true
+                (true, Vec::new())
             }
             // Rendered with what Names has, which publishing checks.
-            Live::Names => true,
+            Live::Names => (true, Vec::new()),
             _ => {
-                let (order, evicted) = change(
+                // If `latest` already logged this delete while `logger_enabled`,
+                // preserve the deleted marker in `shown` without logging twice.
+                if logger.is_none()
+                    && logger_enabled
+                    && let Live::Deleted { channel, id } = event
+                    && *channel == self.channel
+                {
+                    let order = id.parse().unwrap_or_default();
+                    if let Some(known) = self.shown.messages.get_mut(&order)
+                        && !known.ephemeral
+                    {
+                        known.deleted = true;
+                        self.rendered.remove(&order);
+                        return (true, Vec::new());
+                    }
+                    return (false, Vec::new());
+                }
+                let (order, evicted, _) = change(
                     &mut self.shown.messages,
                     &self.channel,
                     event,
@@ -810,14 +952,15 @@ impl OpenChannel {
                     now_sec,
                     &mut self.history_messages,
                 );
-                self.apply_evicted(&evicted);
-                match order {
+                let local_changed = self.apply_invalidations(&evicted);
+                let changed = match order {
                     Some(order) => {
                         self.rendered.remove(&order);
                         true
                     }
-                    None => !evicted.is_empty(),
-                }
+                    None => local_changed,
+                };
+                (changed, evicted)
             }
         }
     }
@@ -1073,7 +1216,16 @@ impl OpenChannel {
     }
 
     pub fn edited(&mut self, message: Message, logger: Option<&mut super::logger::MessageLogger>) {
-        self.live_with_logger(&Live::Updated(message), logger);
+        let _ = self.edited_with_invalidations(message, logger);
+    }
+
+    pub(super) fn edited_with_invalidations(
+        &mut self,
+        message: Message,
+        logger: Option<&mut super::logger::MessageLogger>,
+    ) -> Vec<super::logger::LoggerInvalidation> {
+        self.live_with_logger_invalidations(&Live::Updated(message), logger)
+            .1
     }
 
     pub fn delete(&mut self, discord: &Discord, done: &UnboundedSender<Done>, item: &str) {
@@ -1136,21 +1288,38 @@ impl OpenChannel {
     }
 
     pub fn deleted(&mut self, id: &str, logger: Option<&mut super::logger::MessageLogger>) {
+        let _ = self.deleted_with_invalidations(id, logger);
+    }
+
+    pub(super) fn deleted_with_invalidations(
+        &mut self,
+        id: &str,
+        logger: Option<&mut super::logger::MessageLogger>,
+    ) -> Vec<super::logger::LoggerInvalidation> {
         let order = id.parse().unwrap_or_default();
+        self.remember_delete(id);
         if let Some(logger) = logger
             && logger.enabled
             && !self.message(order).is_some_and(|message| message.ephemeral)
         {
+            let mut touched = false;
             if let Some(known) = self.shown.messages.get_mut(&order) {
                 known.deleted = true;
-                let (_, evicted) = logger.record_delete(&self.channel, id);
-                self.apply_evicted(&evicted);
                 self.rendered.remove(&order);
-                self.dirty = true;
-            } else {
-                let (_, evicted) = logger.record_delete(&self.channel, id);
-                self.apply_evicted(&evicted);
+                touched = true;
             }
+            if let Some(latest) = self.latest.as_mut()
+                && let Some(known) = latest.messages.get_mut(&order)
+            {
+                known.deleted = true;
+                touched = true;
+            }
+            let (_, evicted) = logger.record_delete(&self.channel, id);
+            self.apply_invalidations(&evicted);
+            if touched {
+                self.dirty = true;
+            }
+            evicted
         } else {
             self.deleted.insert(order);
             let latest = self
@@ -1159,6 +1328,8 @@ impl OpenChannel {
                 .is_some_and(|latest| latest.messages.remove(&order).is_some());
             self.dirty |= self.shown.messages.remove(&order).is_some() || latest;
             self.rendered.remove(&order);
+            self.history_messages.remove(&order);
+            Vec::new()
         }
     }
 
@@ -1534,6 +1705,14 @@ impl OpenChannel {
     /// What came of looking up an original: the replies quoting it show it,
     /// or that it's gone. Without an answer, they say it couldn't be loaded.
     pub(super) fn original(&mut self, id: &str, result: Result<Option<DiscordReply>, String>) {
+        let result = if id
+            .parse::<u64>()
+            .is_ok_and(|order| self.deleted.contains(&order))
+        {
+            Ok(None)
+        } else {
+            result
+        };
         let quote = match result {
             Ok(original) => {
                 self.originals.remove(id);
@@ -2337,7 +2516,7 @@ impl OpenChannel {
                 .as_ref()
                 .map(|interaction| interaction.id.clone()),
             used: used_command(discord, Some(&self.guild), server, message),
-            flags: message.flags,
+            flags: message.flags | if message.ephemeral { 1 << 6 } else { 0 },
             author,
             sender: discord::sender_id(&message.author_id),
             spoilers: true,
@@ -2613,6 +2792,7 @@ const SPOILER: &str = "SPOILER_";
 
 /// Applies an edit, a deletion or a reaction in `channel` to the messages
 /// it changes; the snowflake of the one it changed, if any.
+/// Applies a gateway event to `messages`, returning `(changed_order, evicted, logged_to_logger)`.
 fn change(
     messages: &mut BTreeMap<u64, Message>,
     channel: &str,
@@ -2620,14 +2800,18 @@ fn change(
     mut logger: Option<&mut super::logger::MessageLogger>,
     now_sec: u64,
     history_messages: &mut HashSet<u64>,
-) -> (Option<u64>, Vec<String>) {
+) -> (Option<u64>, Vec<super::logger::LoggerInvalidation>, bool) {
     match event {
         Live::Updated(message) if message.channel_id == channel => {
             let order = message.order();
             let Some(known) = messages.get_mut(&order) else {
-                return (None, Vec::new());
+                return (None, Vec::new(), false);
             };
+            if known.deleted {
+                return (None, Vec::new(), false);
+            }
             let mut evicted = Vec::new();
+            let mut did_log = false;
             if let Some(logger) = logger.as_deref_mut()
                 && !known.ephemeral
                 && !message.ephemeral
@@ -2635,6 +2819,7 @@ fn change(
                 let (recorded, ev) = logger.record_edit(channel, known, message, now_sec);
                 if recorded {
                     history_messages.insert(order);
+                    did_log = true;
                 }
                 evicted = ev;
             }
@@ -2660,14 +2845,18 @@ fn change(
                 ephemeral,
                 ..message.clone()
             };
-            (Some(message.order()), evicted)
+            (Some(message.order()), evicted, did_log)
         }
         Live::Patched(patch) if patch.channel_id == channel => {
             let order = patch.id.parse().unwrap_or_default();
             let Some(known) = messages.get_mut(&order) else {
-                return (None, Vec::new());
+                return (None, Vec::new(), false);
             };
+            if known.deleted {
+                return (None, Vec::new(), false);
+            }
             let mut evicted = Vec::new();
+            let mut did_log = false;
             let mut next = known.clone();
             next.apply_patch(patch);
             if let Some(logger) = logger.as_deref_mut()
@@ -2678,11 +2867,12 @@ fn change(
                 let (recorded, ev) = logger.record_edit(channel, known, &next, now_sec);
                 if recorded {
                     history_messages.insert(order);
+                    did_log = true;
                 }
                 evicted = ev;
             }
             *known = next;
-            (Some(order), evicted)
+            (Some(order), evicted, did_log)
         }
         Live::Vote {
             channel: id,
@@ -2696,7 +2886,7 @@ fn change(
                 m.vote(*answer, *me, *added);
                 order
             });
-            (res, Vec::new())
+            (res, Vec::new(), false)
         }
         Live::Deleted {
             channel: id,
@@ -2712,13 +2902,13 @@ fn change(
                 if let Some(known) = messages.get_mut(&order) {
                     known.deleted = true;
                     let (_, evicted) = logger.record_delete(channel, message);
-                    (Some(order), evicted)
+                    (Some(order), evicted, true)
                 } else {
                     let (_, evicted) = logger.record_delete(channel, message);
-                    (None, evicted)
+                    (None, evicted, true)
                 }
             } else {
-                (messages.remove(&order).map(|_| order), Vec::new())
+                (messages.remove(&order).map(|_| order), Vec::new(), false)
             }
         }
         Live::Reaction {
@@ -2734,7 +2924,7 @@ fn change(
                 m.react(key, emoji, *me, *added);
                 order
             });
-            (res, Vec::new())
+            (res, Vec::new(), false)
         }
         Live::ReactionsCleared {
             channel: id,
@@ -2747,9 +2937,9 @@ fn change(
                     .retain(|reaction| key.as_ref().is_some_and(|key| &reaction.key != key));
                 order
             });
-            (res, Vec::new())
+            (res, Vec::new(), false)
         }
-        _ => (None, Vec::new()),
+        _ => (None, Vec::new(), false),
     }
 }
 

@@ -143,20 +143,70 @@ fn canonical_key(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolves the active trailing `from:` / `от:` or `mentions:` / `упоминает:` query prefix while typing.
-pub(super) fn active_person_filter_query(text: &str) -> Option<(SearchUserFilter, &str)> {
-    if text.is_empty() || text.ends_with(char::is_whitespace) {
+/// Converts a 0-based character offset into a valid UTF-8 byte index in `text`.
+pub(super) fn char_offset_to_byte(text: &str, caret_chars: usize) -> usize {
+    text.char_indices()
+        .nth(caret_chars)
+        .map_or(text.len(), |(byte_idx, _)| byte_idx)
+}
+
+/// Finds the active filter/query token byte span `(start, end)` enclosing `caret_chars`,
+/// respecting quoted filter values such as `from:"Alice Smith"`.
+/// Returns `None` when the caret sits on whitespace outside any token.
+pub(super) fn active_token_span(text: &str, caret_chars: usize) -> Option<(usize, usize)> {
+    if text.is_empty() {
         return None;
     }
-    let last_token = text.split_whitespace().last()?;
-    let (key, value) = last_token.split_once(':')?;
+    let caret = char_offset_to_byte(text, caret_chars);
+    let mut in_quotes = false;
+    let mut token_start: Option<usize> = None;
+
+    for (idx, ch) in text.char_indices() {
+        if ch == '"' {
+            if token_start.is_none() {
+                token_start = Some(idx);
+            }
+            in_quotes = !in_quotes;
+        } else if ch.is_whitespace() && !in_quotes {
+            if let Some(start) = token_start.take()
+                && (start..=idx).contains(&caret)
+            {
+                return Some((start, idx));
+            }
+        } else if token_start.is_none() {
+            token_start = Some(idx);
+        }
+    }
+    token_start
+        .filter(|&start| caret >= start)
+        .map(|start| (start, text.len()))
+}
+
+/// Resolves the active `from:` / `от:` or `mentions:` / `упоминает:` query at `caret_chars`.
+pub(super) fn active_person_filter_query_at(
+    text: &str,
+    caret_chars: usize,
+) -> Option<(SearchUserFilter, &str)> {
+    let (start, end) = active_token_span(text, caret_chars)?;
+    let token = &text[start..end];
+    let (key, value) = token.split_once(':')?;
     let filter = match canonical_key(key)? {
         "from" => SearchUserFilter::From,
         "mentions" => SearchUserFilter::Mentions,
         _ => return None,
     };
-    let clean = value.trim_start_matches('"').trim_start_matches('@').trim();
+    let clean = value
+        .trim_matches('"')
+        .trim_start_matches('@')
+        .trim_matches('"')
+        .trim();
     Some((filter, clean))
+}
+
+/// Slint TextInput reports UTF-8 byte offsets, including on Windows.
+pub(super) fn caret_chars(text: &str, byte: i32) -> usize {
+    let end = text.floor_char_boundary(usize::try_from(byte).unwrap_or(text.len()));
+    text[..end].chars().count()
 }
 
 /// Keeps only bound user IDs whose `from:` or `mentions:` token still exists verbatim
@@ -745,9 +795,19 @@ pub(super) fn missing_suggestion_avatars(
 }
 
 /// Computes the search filter suggestions based on the current search text.
+#[cfg(test)]
 pub(super) fn compute_search_suggestions(
     state: &AppState,
     text: &str,
+    pictures: &mut HashMap<String, slint::Image>,
+    role_colors: bool,
+) -> Vec<SearchFilterItem> {
+    compute_search_suggestions_at(state, text, text.chars().count(), pictures, role_colors)
+}
+pub(super) fn compute_search_suggestions_at(
+    state: &AppState,
+    text: &str,
+    caret: usize,
     pictures: &mut HashMap<String, slint::Image>,
     role_colors: bool,
 ) -> Vec<SearchFilterItem> {
@@ -761,11 +821,7 @@ pub(super) fn compute_search_suggestions(
         .as_deref()
         .is_some_and(|p| discord::parse_server(p).is_some());
 
-    let last_token = if text.ends_with(' ') || text.is_empty() {
-        ""
-    } else {
-        text.split_whitespace().last().unwrap_or("")
-    };
+    let last_token = active_token_span(text, caret).map_or("", |(start, end)| &text[start..end]);
 
     let make_category_item = |idx: usize, (cat, desc): &(&str, &str)| SearchFilterItem {
         kind: 0,
@@ -879,7 +935,7 @@ pub(super) fn compute_search_suggestions(
                             kind: 2,
                             token: token.into(),
                             label: c.name.as_str().into(),
-                            detail: "channel".into(),
+                            detail: super::i18n::tr("channel", "канал").into(),
                             avatar: Default::default(),
                             picture_url: SharedString::default(),
                             initial: Default::default(),
@@ -887,7 +943,7 @@ pub(super) fn compute_search_suggestions(
                             color: Default::default(),
                             has_color: false,
                             heading: if idx == 0 {
-                                "CHANNELS".into()
+                                super::i18n::tr("CHANNELS", "КАНАЛЫ").into()
                             } else {
                                 SharedString::default()
                             },
@@ -1041,145 +1097,77 @@ pub(super) fn compute_search_suggestions(
     }
 }
 
-/// Applies a selected search suggestion to the current query string.
-pub(super) fn apply_search_suggestion(
+/// Applies a selected search suggestion at `caret_chars`, replacing only the active
+/// token span while preserving surrounding query text and unrelated filters.
+/// Returns `(updated_query, new_caret_chars)`.
+pub(super) fn apply_search_suggestion_at(
     current_query: &str,
+    caret_chars: usize,
     kind: i32,
     token: &str,
     label: &str,
-) -> String {
-    match kind {
-        0 => {
-            // Category: e.g. "from:"
-            if current_query.trim().is_empty() {
-                token.to_string()
-            } else if current_query.ends_with(' ') {
-                format!("{current_query}{token}")
-            } else if let Some(idx) = current_query.rfind(' ') {
-                format!("{}{token}", &current_query[..=idx])
+) -> (String, usize) {
+    let caret = char_offset_to_byte(current_query, caret_chars);
+    if let Some((start, end)) = active_token_span(current_query, caret_chars) {
+        let prefix = &current_query[..start];
+        let suffix = &current_query[end..];
+        let active = &current_query[start..end];
+        let inserted = if kind == 1
+            && let Some((raw_key, _)) = active.split_once(':')
+            && let Some(canon) = canonical_key(raw_key)
+            && matches!(canon, "from" | "mentions")
+        {
+            let canon_op = format!("{canon}:");
+            if token.to_ascii_lowercase().starts_with(&canon_op) {
+                token.to_owned()
+            } else if label.contains(' ') {
+                format!("{canon_op}\"{label}\" ")
             } else {
-                token.to_string()
+                format!("{canon_op}{label} ")
             }
-        }
-        1 => {
-            // Member for from:/от: or mentions:/упоминает:
-            // Only replace an open trailing operator token, never a finished one.
-            let active_op = if !current_query.ends_with(char::is_whitespace) {
-                [
-                    "mentions:",
-                    "from:",
-                    "от:",
-                    "упоминает:",
-                    "упоминания:",
-                    "упоминание:",
-                ]
-                .into_iter()
-                .filter_map(|op| {
-                    current_query
-                        .to_lowercase()
-                        .rfind(op)
-                        .and_then(|_| current_query.rfind(':'))
-                        .and_then(|colon| {
-                            let start = current_query[..colon]
-                                .rfind(char::is_whitespace)
-                                .map_or(0, |ws| ws + 1);
-                            let raw_op = &current_query[start..=colon];
-                            (canonical_key(raw_op.trim_end_matches(':'))
-                                .is_some_and(|k| k == "from" || k == "mentions"))
-                            .then_some((start, raw_op))
-                        })
-                })
-                .max_by_key(|(index, _)| *index)
-                .filter(|(idx, op)| {
-                    let tail = &current_query[idx + op.len()..];
-                    let quoted = tail.starts_with('"') || tail.starts_with("@\"");
-                    if quoted {
-                        let after_open = tail
-                            .strip_prefix("@\"")
-                            .or_else(|| tail.strip_prefix('"'))
-                            .unwrap_or(tail);
-                        !after_open.contains('"')
-                    } else {
-                        !tail.contains(char::is_whitespace)
-                    }
-                })
-            } else {
-                None
-            };
-            if let Some((idx, op_str)) = active_op {
-                let canon_op = match canonical_key(op_str.trim_end_matches(':')) {
-                    Some("mentions") => "mentions:",
-                    _ => "from:",
-                };
-                if token.to_ascii_lowercase().starts_with(canon_op) {
-                    format!("{}{token}", &current_query[..idx])
-                } else {
-                    let val = if label.contains(' ') {
-                        format!("\"{label}\" ")
-                    } else {
-                        format!("{label} ")
-                    };
-                    format!("{}{canon_op}{val}", &current_query[..idx])
-                }
-            } else if current_query.is_empty() || current_query.ends_with(char::is_whitespace) {
-                format!("{current_query}{token}")
-            } else {
-                format!("{current_query} {token}")
-            }
-        }
-        2 => {
-            // Channel for in: / в:
-            let val = format!("{label} ");
-            if let Some(idx) = current_query
-                .rfind("in:")
-                .or_else(|| current_query.rfind("в:"))
-                .or_else(|| current_query.rfind("В:"))
-            {
-                format!("{}in:{val}", &current_query[..idx])
-            } else {
-                format!("{current_query}in:{val}")
-            }
-        }
-        3 => {
-            // Content type for has: / имеет:
-            let val = format!("{label} ");
-            if let Some(idx) = current_query
-                .rfind("has:")
-                .or_else(|| current_query.rfind("имеет:"))
-                .or_else(|| current_query.rfind("содержит:"))
-            {
-                format!("{}has:{val}", &current_query[..idx])
-            } else {
-                format!("{current_query}has:{val}")
-            }
-        }
-        _ => {
-            // Date / pinned / other (EN + RU aliases)
-            let last_op = [
-                "before:",
-                "after:",
-                "during:",
-                "pinned:",
-                "до:",
-                "после:",
-                "дата:",
-                "закреплено:",
-                "закреп:",
-            ]
-            .iter()
-            .filter_map(|op| current_query.rfind(op).map(|idx| (idx, *op)))
-            .max_by_key(|(idx, _)| *idx);
-            if let Some((idx, _)) = last_op {
-                format!("{}{token}", &current_query[..idx])
-            } else if current_query.ends_with(' ') || current_query.is_empty() {
-                format!("{current_query}{token}")
-            } else if let Some(idx) = current_query.rfind(' ') {
-                format!("{}{token}", &current_query[..=idx])
-            } else {
-                token.to_string()
-            }
+        } else if kind == 2 {
+            format!("in:{label} ")
+        } else if kind == 3 {
+            format!("has:{label} ")
+        } else {
+            token.to_owned()
+        };
+        // Avoid double spaces when suffix already begins with whitespace.
+        let inserted_trimmed = if suffix.starts_with(char::is_whitespace) && inserted.ends_with(' ')
+        {
+            &inserted[..inserted.len() - 1]
+        } else {
+            inserted.as_str()
+        };
+        let mut out = String::with_capacity(prefix.len() + inserted_trimmed.len() + suffix.len());
+        out.push_str(prefix);
+        out.push_str(inserted_trimmed);
+        let new_caret_byte = out.len();
+        out.push_str(suffix);
+        let next = out[..new_caret_byte].chars().count();
+        return (out, next);
+    }
+    let prefix = &current_query[..caret];
+    let suffix = &current_query[caret..];
+    let sep = if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace) {
+        " "
+    } else {
+        ""
+    };
+    let mut out = format!("{prefix}{sep}{token}{suffix}");
+    let new_caret = prefix.chars().count() + sep.chars().count() + token.chars().count();
+    if out.contains("  ") && suffix.starts_with(' ') && token.ends_with(' ') {
+        let at = prefix.len() + sep.len() + token.len();
+        if out.as_bytes().get(at) == Some(&b' ') {
+            out.remove(at);
         }
     }
+    (out, new_caret)
+}
+
+#[cfg(test)]
+pub(super) fn apply_search_suggestion(text: &str, kind: i32, token: &str, label: &str) -> String {
+    apply_search_suggestion_at(text, text.chars().count(), kind, token, label).0
 }
 
 /// Highlights search keywords in the message body using bold markdown styling.
@@ -1288,4 +1276,34 @@ fn search_highlight_keeps_unicode_character_boundaries() {
         highlight_search_terms("https://example.test/İЖ потом", "потом i\u{307}ж"),
         "https://example.test/İЖ **потом**"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_aware_filters_edit_middle_cyrillic_and_quoted_tokens_preserving_neighbors() {
+    // Middle-of-query Cyrillic filter editing:
+    let q = "привет от:Алиса has:image";
+    let caret_in_from = "привет от:Али".chars().count();
+    assert_eq!(
+        active_person_filter_query_at(q, caret_in_from),
+        Some((SearchUserFilter::From, "Алиса"))
+    );
+    // Replace ONLY the middle `от:Алиса` token while preserving `привет ` and ` has:image`!
+    let (updated, new_caret) =
+        apply_search_suggestion_at(q, caret_in_from, 1, "from:@alice ", "alice");
+    assert_eq!(updated, "привет from:@alice has:image");
+    assert_eq!(new_caret, "привет from:@alice".chars().count());
+
+    // Quoted name with spaces stays one token:
+    let q2 = "from:\"Иван Петров\" mentions:bob";
+    let caret_in_quoted = "from:\"Иван П".chars().count();
+    assert_eq!(
+        active_person_filter_query_at(q2, caret_in_quoted),
+        Some((SearchUserFilter::From, "Иван Петров"))
+    );
+    let (updated2, _) = apply_search_suggestion_at(q2, caret_in_quoted, 1, "from:@ivan ", "ivan");
+    assert_eq!(updated2, "from:@ivan mentions:bob");
+
+    // Caret on whitespace outside any token yields None.
+    assert_eq!(active_person_filter_query_at("from:a  has:link", 7), None);
 }

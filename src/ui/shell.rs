@@ -218,9 +218,6 @@ impl Shell {
         });
         let mut adapter = self.adapter.borrow_mut();
         placement::moved(&mut adapter, &window);
-        if let Some(sharing) = adapter.app.state.voice.sharing.as_ref() {
-            sharing.frames.set_preview_visible(false);
-        }
         adapter.detach(&window);
         drop(adapter);
         window.window().purge_caches();
@@ -443,9 +440,14 @@ impl Adapter {
     pub(super) fn detach(&mut self, window: &YapfastWindow) {
         self.flush_layout();
         self.visibility.stop_timers();
+        self.stop_resource_monitor(Some(window));
         self.fullscreen.reset();
-        self.popout.close(window);
+        self.converters
+            .get_mut()
+            .detach(&self.app.state.voice, &self.popout);
+        self.stream_wake = None;
         self.clear_presented_frames(window);
+        self.release_invisible_video_demand();
         self.media_cover_source = None;
         crate::keybinds::pause(false);
         self.meter = None;
@@ -453,7 +455,8 @@ impl Adapter {
         {
             self.gate_meter = None;
         }
-        self.camera_test = None;
+        self.stop_camera_test(Some(window), false);
+        self.cancel_voice_recording(Some(window));
         self.viewer_image = None;
         if let Some(dialog) = self.dialog.take() {
             dialog.abort();

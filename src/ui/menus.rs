@@ -1515,7 +1515,19 @@ pub(super) fn choose(
             }
         }
         MenuChoice::ServerSettings => Some(Action::OpenServerSettings(target)),
-        MenuChoice::AutoTranslate => Some(Action::ToggleAutoTranslateRoom(target)),
+        MenuChoice::AutoTranslate => {
+            adapter.sync_privacy_session(window);
+            if adapter.translation_session.is_none() {
+                return;
+            }
+            let enabling = !adapter.app.state.auto_translate_rooms.contains(&target);
+            if enabling && !adapter.layout.translator_external_consent {
+                adapter.pending_auto_translate_room = Some(target);
+                window.set_translate_consent_open(true);
+                return;
+            }
+            Some(Action::ToggleAutoTranslateRoom(target))
+        }
         MenuChoice::ExportChat => Some(Action::ExportChat(target)),
         // A server's notifications change above; their rows are submenus.
         MenuChoice::MuteServer
@@ -1534,14 +1546,7 @@ pub(super) fn choose(
         adapter.layout.write(&adapter.root);
     }
     if auto_translate {
-        adapter.layout.auto_translate_rooms = adapter
-            .app
-            .state
-            .auto_translate_rooms
-            .iter()
-            .cloned()
-            .collect();
-        adapter.layout.write(&adapter.root);
+        adapter.persist_translation_rooms();
     }
 }
 

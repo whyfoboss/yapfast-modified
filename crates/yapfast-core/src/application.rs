@@ -307,6 +307,54 @@ pub const PEEK_CACHE_TTL_MS: u64 = 30_000;
 /// A search, while its results show: of a DM, or of a whole Discord server,
 /// which stays open while its channels do. Holds strictly one page (`<= 25`)
 /// of results plus a small bounded LRU cache of recently visited pages.
+/// Typed validation / limit feedback for search page or `#N` result jumps.
+/// Replaces fragile English string parsing (`strip_prefix`) in the UI layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchHint {
+    #[default]
+    None,
+    PageRange {
+        max: u32,
+    },
+    PageCap {
+        cap: u32,
+    },
+    ResultRange {
+        max: u32,
+    },
+    ResultCap {
+        cap: u32,
+    },
+}
+
+impl SearchHint {
+    pub fn is_empty(self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub fn localized(self, ru: bool) -> String {
+        match (self, ru) {
+            (Self::None, _) => String::new(),
+            (Self::PageRange { max }, false) => {
+                format!("Enter a page from 1 to {max} (or #result)")
+            }
+            (Self::PageRange { max }, true) => {
+                format!("Введите страницу от 1 до {max} (или #номер)")
+            }
+            (Self::PageCap { cap }, false) => format!("Discord supports pages 1 to {cap}"),
+            (Self::PageCap { cap }, true) => format!("Discord поддерживает страницы от 1 до {cap}"),
+            (Self::ResultRange { max }, false) => format!("Enter a result # from 1 to {max}"),
+            (Self::ResultRange { max }, true) => {
+                format!("Введите номер результата от 1 до {max}")
+            }
+            (Self::ResultCap { cap }, false) => format!("Discord supports results 1 to {cap}"),
+            (Self::ResultCap { cap }, true) => {
+                format!("Discord поддерживает результаты от 1 до {cap}")
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Search {
     /// Where it looks: a DM's room id, or a Discord server's id.
@@ -332,7 +380,7 @@ pub struct Search {
     /// Bumps whenever displayed page content switches, so the UI resets scroll.
     pub page_revision: i32,
     pub jump_revision: i32,
-    pub jump_hint: String,
+    pub jump_hint: SearchHint,
     /// A page of results is on its way.
     pub loading: bool,
     pub error: Option<String>,
@@ -342,6 +390,9 @@ pub struct Search {
     pub page_cache: std::collections::VecDeque<(u32, Vec<chat::SearchHit>)>,
     /// Optional 0-based row index on the current page targeted by `#N` result jump.
     pub highlight_index: Option<usize>,
+    /// Pending `#N` result highlight `(request_id, target_page, row_index)` applied
+    /// only once the matching page arrives cleanly (never clobbered on fetch error).
+    pub pending_highlight: Option<(u64, u32, usize)>,
 }
 
 /// Resolution state for an inline `discord.gg/...` invite card in chat messages.
@@ -736,6 +787,9 @@ pub struct AppState {
     pub pending_watch: Option<(String, String)>,
     /// A video call's room: the camera goes on once its call connects.
     pub pending_camera: Option<String>,
+    /// Temporary member choices for ongoing DM calls only, never saved in layout.
+    /// A declined invitation stays out of scope while others remain in that call.
+    call_members: HashMap<String, Option<bool>>,
     /// The conversations visited before this one, newest last, and those
     /// stepped back from, for the title bar's back and forward arrows.
     pub nav_back: Vec<String>,
@@ -906,6 +960,8 @@ pub struct AppState {
     pub translator_plugin: bool,
     /// Built-in Chat Export plugin toggle (off by default).
     pub chat_export_plugin: bool,
+    /// Explicit opt-in to include Message Logger deleted/edit data in Chat Export (off by default).
+    pub export_include_logger: bool,
     /// Rooms with optional automatic message translation enabled.
     pub auto_translate_rooms: HashSet<String>,
     /// Configured translation target language (`"auto"`, `"en"`, `"ru"`, ...).
@@ -2129,6 +2185,8 @@ pub enum Action {
     SetTranslatorPlugin(bool),
     /// Enable or disable the built-in Chat Export plugin.
     SetChatExportPlugin(bool),
+    /// Explicitly opt in/out of including Message Logger deleted/edit history in Chat Export.
+    SetExportIncludeLogger(bool),
     /// Translate a message inline (by item ID) into the configured target language.
     TranslateMessage(String),
     /// Hide a message's inline translation (retaining cached text).
@@ -2137,6 +2195,7 @@ pub enum Action {
     SetTranslateTargetLang(String),
     /// Hydrate persisted auto-translate rooms from `layout.json`.
     SetAutoTranslateRooms(HashSet<String>),
+    SetAutoTranslationConsent(bool),
     /// Toggle automatic message translation for a channel or DM.
     ToggleAutoTranslateRoom(String),
     /// Delivery of an asynchronous message translation request.
@@ -2475,6 +2534,8 @@ pub enum Action {
     /// Send a recorded OggOpus voice message to `room`.
     SendVoiceMessage {
         room: String,
+        expected_account: Option<String>,
+        expected_generation: Option<u64>,
         ogg: Vec<u8>,
         duration_secs: f64,
         waveform: String,
@@ -2820,6 +2881,11 @@ pub enum Action {
     },
     ConfirmVoiceSwitch,
     CancelVoiceSwitch,
+    /// Join a DM/group call (asking confirmation if switching calls) and watch `user`'s stream.
+    WatchCallStream {
+        room: String,
+        user: String,
+    },
     /// Someone in a voice channel was clicked in the channel list, by
     /// user id: watch their stream, joining the call first, which asks if
     /// it isn't joined yet; or, with only a camera on, show the call.
@@ -2984,6 +3050,7 @@ pub struct Application {
     discord_generation: DiscordSessionGen,
     #[cfg(feature = "discord")]
     next_discord_generation: DiscordSessionGen,
+    call_intent: Option<calls::CallIntent>,
     search_request: u64,
     peek_request: u64,
     stream_preview_request: u64,
@@ -3109,10 +3176,16 @@ pub struct Application {
     last_member_range: Option<(String, usize, usize)>,
     translate_cache: crate::translate::TranslateCache,
     translate_request: u64,
+    translation_owner: Option<(String, u64)>,
     translate_in_flight: HashMap<u64, translate::PendingTranslation>,
+    /// Bounded pending queue `(room, item, source_text)` for channel auto-translate.
+    translate_pending: std::collections::VecDeque<(String, String, String)>,
     translate_order: std::collections::VecDeque<String>,
     auto_translated_items: HashSet<String>,
     export_request: u64,
+    export_epoch: Arc<std::sync::atomic::AtomicU64>,
+    history_request: u64,
+    requested_history: Option<(String, String)>,
     pending_export: Option<export::PendingExport>,
 }
 
@@ -3680,10 +3753,26 @@ fn shelved(messages: &[Arc<ChatMessage>]) -> Vec<Arc<ChatMessage>> {
 }
 
 impl Application {
+    /// Current active Discord session generation (monotonically advances across
+    /// account switches and logouts so async completions cannot leak across accounts).
+    pub fn discord_generation(&self) -> u64 {
+        #[cfg(feature = "discord")]
+        {
+            self.discord_generation.0
+        }
+        #[cfg(not(feature = "discord"))]
+        {
+            0
+        }
+    }
+
     pub fn dispatch(&mut self, action: Action) -> Vec<Effect> {
         // A keystroke in the composer shows no picture that wasn't on screen.
         let composing = matches!(action, Action::SetDraft(_) | Action::MentionQuery(_));
         let mut effects = self.dispatch_action(action);
+        if !composing {
+            self.prune_translations();
+        }
         effects.extend(self.send_pending_message());
         effects.extend(self.show_panel_profile());
         if !composing {
@@ -3694,6 +3783,8 @@ impl Application {
 
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
         let mut effects = self.apply_event(event);
+        self.check_call_intent();
+        self.prune_translations();
         // A DM just started, or a thread asked for, opens once the lists
         // have it.
         if let Some(room) = self
@@ -4329,9 +4420,15 @@ impl Application {
             Action::SubmitReport => self.submit_report(),
             Action::CloseReport => self.close_report(),
             Action::ViewEditHistory(item) => {
-                if let Some(room) = self.state.selected.as_ref() {
+                self.history_request = self.history_request.wrapping_add(1);
+                self.requested_history = None;
+                if self.state.message_logger
+                    && let Some(room) = self.state.room_of(&item).cloned()
+                {
+                    self.requested_history = Some((room.clone(), item.clone()));
                     vec![Effect::Backend(Command::Discord(
                         DiscordCommand::EditHistory {
+                            request: self.history_request,
                             room: room.clone(),
                             item,
                         },
@@ -4341,10 +4438,12 @@ impl Application {
                 }
             }
             Action::CloseEditHistory => {
+                self.requested_history = None;
                 self.state.edit_history = None;
                 vec![]
             }
             Action::ClearMessageLog => {
+                self.invalidate_logger(true, Vec::new());
                 self.state.edit_history = None;
                 vec![Effect::Backend(Command::Discord(
                     DiscordCommand::ClearMessageLog,
@@ -4370,6 +4469,9 @@ impl Application {
                 ))]
             }
             Action::SetMessageLogger(enabled) => {
+                if !enabled {
+                    self.invalidate_logger(true, Vec::new());
+                }
                 self.state.message_logger = enabled;
                 if !enabled {
                     self.state.edit_history = None;
@@ -4383,6 +4485,13 @@ impl Application {
                 vec![]
             }
             Action::SetChatExportPlugin(enabled) => self.set_chat_export_plugin(enabled),
+            Action::SetExportIncludeLogger(include) => {
+                if !include {
+                    self.cancel_private_export();
+                }
+                self.state.export_include_logger = include;
+                vec![]
+            }
             Action::TranslateMessage(item) => self.translate_message(item, None, None, false),
             Action::HideTranslation(item) => {
                 self.hide_translation(&item);
@@ -4390,6 +4499,10 @@ impl Application {
             }
             Action::SetTranslateTargetLang(code) => {
                 self.set_translate_target_lang(code);
+                vec![]
+            }
+            Action::SetAutoTranslationConsent(allowed) => {
+                self.set_translation_consent(allowed);
                 vec![]
             }
             Action::SetAutoTranslateRooms(rooms) => {
@@ -4403,10 +4516,7 @@ impl Application {
                 item,
                 target_lang,
                 result,
-            } => {
-                self.translation_ready(request_id, room, item, target_lang, result);
-                vec![]
-            }
+            } => self.translation_ready(request_id, room, item, target_lang, result),
             Action::ExportChat(room) => self.export_chat(room),
             Action::ToggleSwitcher => self.toggle_switcher(),
             Action::SearchSwitcher(query) => {
@@ -4551,9 +4661,28 @@ impl Application {
             Action::NavigateBack => self.walk_history(true),
             Action::NavigateForward => self.walk_history(false),
             Action::AcceptCall(id) => self.accept_call(id),
-            Action::DeclineCall(room) => vec![Effect::Backend(Command::Discord(
-                DiscordCommand::DeclineCall { room },
-            ))],
+            Action::DeclineCall(room) => {
+                if let Some(choice) = self.state.call_members.get_mut(&room) {
+                    *choice = None;
+                }
+                if self.state.switch_voice.as_deref() == Some(room.as_str()) {
+                    self.state.switch_voice = None;
+                }
+                if self.state.pending_camera.as_deref() == Some(room.as_str()) {
+                    self.state.pending_camera = None;
+                }
+                if self
+                    .state
+                    .pending_watch
+                    .as_ref()
+                    .is_some_and(|(pending_room, _)| pending_room == &room)
+                {
+                    self.state.pending_watch = None;
+                }
+                vec![Effect::Backend(Command::Discord(
+                    DiscordCommand::DeclineCall { room },
+                ))]
+            }
             Action::Befriend(user) => match self.state.relation(&user) {
                 Relation::Stranger | Relation::Incoming => {
                     vec![Effect::Backend(Command::Discord(DiscordCommand::Friend {
@@ -4698,14 +4827,47 @@ impl Application {
             }
             Action::SendVoiceMessage {
                 room,
+                expected_account,
+                expected_generation,
                 ogg,
                 duration_secs,
                 waveform,
             } => {
-                self.manual_unread_room = None;
-                if self.state.preview {
+                if self.state.preview || Network::of(&room) != Network::Discord {
                     return vec![];
                 }
+                if !self.state.discord_linked || self.state.switching_account {
+                    return vec![];
+                }
+                if expected_generation
+                    .is_some_and(|generation| generation != self.discord_generation())
+                {
+                    return vec![];
+                }
+                if expected_account.is_some() && expected_account != self.state.discord_user {
+                    return vec![];
+                }
+                let Some(dest) = self.state.rooms.iter().find(|listed| listed.id == room) else {
+                    self.state.notice = Some(
+                        crate::clock::tr(
+                            "Could not send voice message: the channel is no longer available.",
+                            "Не удалось отправить голосовое сообщение: канал больше недоступен.",
+                        )
+                        .into(),
+                    );
+                    return vec![];
+                };
+                if !self.state.writable(dest) {
+                    self.state.notice = Some(
+                        crate::clock::tr(
+                            "Could not send voice message: you can no longer write in this channel.",
+                            "Не удалось отправить голосовое сообщение: у вас больше нет прав писать в этот канал.",
+                        )
+                        .into(),
+                    );
+                    return vec![];
+                }
+                self.manual_unread_room = None;
                 vec![Effect::Backend(Command::Discord(
                     DiscordCommand::SendVoiceMessage {
                         room,
@@ -5158,6 +5320,7 @@ impl Application {
                 self.state.pending_camera = None;
                 vec![]
             }
+            Action::WatchCallStream { room, user } => self.request_watch_call_stream(room, user),
             Action::ShowVoicePerson { room, user } => self.show_voice_person(room, user),
             Action::DismissVoiceError => {
                 self.state.voice.error = None;
@@ -5323,6 +5486,67 @@ impl Application {
         }
     }
 
+    fn invalidate_logger(&mut self, all: bool, items: Vec<(String, bool)>) {
+        let removed: HashMap<_, _> = items.into_iter().collect();
+        if all
+            || self
+                .requested_history
+                .as_ref()
+                .is_some_and(|(_, item)| removed.contains_key(item))
+        {
+            self.requested_history = None;
+        }
+        if all
+            || self
+                .state
+                .edit_history
+                .as_ref()
+                .is_some_and(|h| removed.contains_key(&h.item))
+        {
+            self.state.edit_history = None;
+        }
+        if all || !removed.is_empty() {
+            self.cancel_private_export();
+        }
+        let clean = |rows: &mut Arc<Vec<Arc<ChatMessage>>>| {
+            let gone: HashSet<_> = rows
+                .iter()
+                .filter(|m| m.deleted && (all || removed.get(&m.item) == Some(&true)))
+                .map(|m| m.item.clone())
+                .collect();
+            let quoted = |m: &ChatMessage| {
+                m.reply
+                    .as_ref()
+                    .and_then(|r| r.item.as_ref())
+                    .is_some_and(|id| gone.contains(id) || removed.get(id) == Some(&true))
+            };
+            let badge =
+                |m: &ChatMessage| m.has_edit_history && (all || removed.contains_key(&m.item));
+            if gone.is_empty() && !rows.iter().any(|m| badge(m) || quoted(m)) {
+                return;
+            }
+            Arc::make_mut(rows).retain_mut(|m| {
+                if gone.contains(&m.item) {
+                    return false;
+                }
+                if quoted(m) {
+                    Arc::make_mut(m).reply = None;
+                }
+                if badge(m) {
+                    Arc::make_mut(m).has_edit_history = false;
+                }
+                true
+            });
+        };
+        clean(&mut self.state.messages);
+        if let Some(aside) = &mut self.state.aside {
+            clean(&mut aside.messages);
+        }
+        for shown in &mut self.shown {
+            clean(&mut shown.messages);
+        }
+    }
+
     fn apply_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             #[cfg(feature = "discord")]
@@ -5387,6 +5611,7 @@ impl Application {
                     state.error = self.state.voice.error.clone();
                     state.error_id = self.state.voice.error_id;
                 }
+                self.check_call_snapshot(&state);
                 let sounds = call_sounds(&self.state.voice, &state);
                 // Someone moved the call to another channel, as a bot does
                 // from one that makes rooms: its view goes along.
@@ -6129,16 +6354,28 @@ impl Application {
                 self.state.notice = Some(error);
             }
             Event::LoggedOut => self.reset(),
+            Event::LogInvalidated { all, items } => {
+                self.invalidate_logger(all, items);
+            }
             Event::EditHistory {
                 room,
-                item: _,
+                item,
+                request,
                 history,
             } => {
-                if self.state.selected.as_ref() == Some(&room) {
-                    if history.is_some() {
+                if self.state.message_logger
+                    && request == self.history_request
+                    && self
+                        .requested_history
+                        .as_ref()
+                        .is_some_and(|(r, i)| r == &room && i == &item)
+                {
+                    self.requested_history = None;
+                    if self.state.room_of(&item) == Some(&room) {
                         self.state.profile = None;
+                        self.state.edit_history =
+                            history.filter(|h| h.room == room && h.item == item);
                     }
-                    self.state.edit_history = history;
                 }
             }
             Event::ExportProgress {

@@ -286,14 +286,19 @@ impl Channels {
 
     /// Applies a live event to the closed channels. Each keeps only its
     /// newest messages, as on closing; a busy one would otherwise grow for
-    /// the whole session.
-    pub(super) fn follow(&mut self, event: &Live) {
+    /// the whole session. Returns any logger evictions to propagate across
+    /// open, aside, and other recent channels.
+    pub(super) fn follow(&mut self, event: &Live) -> Vec<super::logger::LoggerInvalidation> {
+        let mut evicted = Vec::new();
         let logger = &mut self.logger;
         for kept in &mut self.recent {
-            if kept.live_with_logger(event, Some(logger)) {
+            let (changed, ev) = kept.live_with_logger_invalidations(event, Some(logger));
+            if changed {
                 kept.trim();
             }
+            evicted.extend(ev);
         }
+        evicted
     }
 
     /// Live events went by without them, so every channel loads its latest

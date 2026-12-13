@@ -63,11 +63,13 @@ export global AnimConfig {
     in-out property <int> speed: 1;
     /// Opt-in 60–100 FPS animation frame cadence (off by default to conserve CPU/GPU).
     in-out property <bool> high-fps: false;
+    /// Independent toggle for UI & menu transitions (Stage 5.7).
+    in-out property <bool> anim-ui-menus: true;
     /// Whether the Better Animations section is expanded in Plugins settings.
     in-out property <bool> settings-expanded: false;
 
     public pure function enter(base: duration, preset: int) -> duration {
-        !Looks.better-animations || preset == 0 ? 0ms
+        !Looks.better-animations || !root.anim-ui-menus || preset == 0 ? 0ms
             : root.speed == 0 ? base * 0.85
             : root.speed == 2 ? base * 1.4
             : root.speed == 3 ? base * 0.65
@@ -247,6 +249,10 @@ export global Theme {
     in-out property <color> mentioned-hover: #f8a50029;
     in-out property <color> danger: #df3137;
     in-out property <color> danger-hover: #c0282e;
+    // Opaque faces avoid depending on the video pixels behind a control.
+    out property <color> video-action: self.dark ? #26282f : #f4f5f8;
+    out property <color> video-action-hover: self.dark ? #41434b : #dfe2e7;
+    out property <color> on-video-action: self.dark ? #ffffff : #16181e;
     out property <color> call-danger: #d22d39;
     out property <color> call-danger-hover: #a9232e;
     out property <color> alert-red: #ed4245;
@@ -345,6 +351,7 @@ export component TuiLegend inherits Rectangle {
         height: parent.height;
         text: root.label;
         color: root.ink;
+        animate color { duration: Theme.quick; }
         font-family: ThemeStyle.tui-legend-font;
         font-size: 15px;
         font-weight: 400;

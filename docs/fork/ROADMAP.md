@@ -302,3 +302,29 @@ The order favours small, independently verifiable changes and defers the
 largest text and media surfaces. If a release needs Russian first, split the
 language item: enable the mechanism and extract strings early, translate and
 switch the default late, keeping the extraction commits mechanical.
+
+## Windows stabilization and redesign (local candidate, partial validation)
+
+- **Stage 1:** Fixed paused `AsyncStreamConverter` busy spin, Windows SMTC grace deadline loops & SoundCloud bridge command transport races, voice-message destination immutability & cancellation, and Message Logger disk-cache privacy + incremental byte eviction + Clear Log synchronization.
+- **Stage 2:** Safe Go Live simulcast SSRC switching (`CandidatePool`), invisible incoming camera demand release, hidden-stream static-picture restoration & Windows `DiscardVirtualMemory` downscale reclamation, fair webcam decode queue recovery, checked frame publication + honest `WatchStats`/`StreamPhase`, Win32 overlay/FFI/capture hardening, non-blocking `WorkerReaper`, camera SSRC ownership wipe, async settings camera preview, and `--profile measure` baseline/post benchmarks.
+- **Stage 3:** Music RPC & Windows SMTC track identity/generation guards, byte-bounded artwork LRU cache, strict Discord presence confirmation, preferred music player & keep-while-paused settings, source badge, and expandable transition diagnostics.
+- **Stage 4:** DM and group call UI changes (`CallInvite` States A/B, voice-only centered circular avatars, floating 3-group `DmCallControls`, 2+1 balanced grid, banner-aware deep resize handle with window-coord anchor, fixed `StageTile` & `Flickable` hitboxes, double-click fullscreen disambiguation, and `WatchCallStream` / `pending_camera` switch preservation).
+- **Stage 5:** Zero-disk-write live overlay sliders, high-FPS elapsed-time animation + 5 independent animation category gates, cursor-aware Cyrillic/quoted search suggestions + RU/EN pagination hints + exact-offset highlight scroll, non-blocking Theme Editor contrast indicator, 4/4 `StreamLimitDialog`, bounded auto-translate queue + external Google Translate consent dialog, default-OFF streaming atomic Chat Export, first-run Windows locale detection, account-isolated bookmarks, and expandable Resource Monitor.
+
+### Implementation and validation boundaries
+
+- Account-scoped translation grants and bookmark recovery, history invalidation,
+  conditional export and cancellation of stale capture work are implemented.
+  Search uses the input caret. Call layout, video demand, focus and PiP owner
+  are tracked separately. The stream receiver retains its working layer while
+  the replacement is checked. Music confirmation requires the sending session.
+- Observed on native Windows with synthetic inputs: selected Core/Discord and
+  Slint tests, event-loop/Skia stream returns, 50 minimize/restore cycles,
+  loopback RTP with loss, queue backpressure, HEVC fallback, separate silent
+  workers, Replay, three synthetic cameras alongside two streams and a static
+  hidden-to-visible frame. These are not physical
+  presentation times or evidence of lower CPU across all configurations.
+- Still to validate: real desktop/DPI, cursor and device behavior, live
+  SoundCloud/SMTC and Discord echo, full Bun service scenarios, physical
+  camera and stream load, and prolonged reconnect and session churn. Matrix
+  and deployment are outside this Windows pass.

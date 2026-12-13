@@ -1,15 +1,12 @@
 //! End-to-end verification for incoming Go Live stream resilience (SF-01..SF-03):
 //! - SF-01: HEVC repeated IDRs and packet-loss + PLI recovery IDRs with SPS frame reordering
 //! - SF-02: Mid-stream SFU simulcast SSRC switch (`5001 -> 5011`) without reopening
-//! - SF-03: 10-bit HEVC Main 10 HDR (`-2`) immediate fallback to 8-bit H264 without reopening
+//! - SF-03: 10-bit HEVC Main 10 HDR decodes natively without reopening
 //! - Uninterrupted Opus stream audio and concurrent second watched stream throughout.
 
 #![cfg(feature = "discord")]
 
 use std::{
-    io::{BufRead, BufReader},
-    path::Path,
-    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -17,9 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "../../../testing/dual_stream.rs"]
+mod fixture;
+use fixture::{DualStreamServer, moving_tracks};
 use yapfast_core::{
     decode::{DECODES, Decoder, is_unsupported_format},
-    stream_worker::{Report, Worker},
+    stream_worker::{Report, Worker, validates_layer},
     yapfast_discord::{
         opus,
         rtp::Codec,
@@ -32,7 +32,7 @@ use yapfast_core::{
 #[ignore = "set YAPFAST_STREAM_WORKER to the built Yapfast executable"]
 fn watched_video_keeps_showing_frames_after_unrepaired_packet_loss() {
     assert!(std::env::var_os("YAPFAST_STREAM_WORKER").is_some());
-    let fake = DualStreamServer::start();
+    let fake = DualStreamServer::with_tracks(None);
     assert_video_continues(
         &fake.server_for("1400000000000000066", "sess-stalled-hevc"),
         "H265",
@@ -82,6 +82,11 @@ fn assert_video_continues(server: &StreamServer, codec: &str) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    eprintln!(
+        "{codec} gap_ms={} moving_during_loss={} reports={stats_reports}",
+        largest_gap.as_millis(),
+        pictures_during_loss.len()
+    );
     assert!(stats_reports >= 3);
     let (min_distinct, max_gap_ms) = if codec == "H265" { (8, 450) } else { (2, 650) };
     assert!(
@@ -99,7 +104,7 @@ fn assert_video_continues(server: &StreamServer, codec: &str) {
 #[ignore = "set YAPFAST_STREAM_WORKER to the built Yapfast executable"]
 fn watched_video_reopens_when_packets_cannot_form_pictures() {
     assert!(std::env::var_os("YAPFAST_STREAM_WORKER").is_some());
-    let fake = DualStreamServer::start();
+    let fake = DualStreamServer::with_tracks(None);
     let h264 = fake.server_for("1400000000000000055", "sess-stalled-h264");
     let (h264_worker, _frames, mut reports) = Worker::watch(&h264, None, true, 0.0, false).unwrap();
     let started = Instant::now();
@@ -116,6 +121,7 @@ fn watched_video_reopens_when_packets_cannot_form_pictures() {
             _ => std::thread::sleep(Duration::from_millis(10)),
         }
     };
+    eprintln!("stalled_after_ms={}", started.elapsed().as_millis());
     assert!(showing && reconnect.contains("stalled"), "{reconnect}");
     drop(h264_worker);
 
@@ -128,62 +134,11 @@ fn watched_video_reopens_when_packets_cannot_form_pictures() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-struct DualStreamServer {
-    child: Child,
-    port: u16,
-}
-
-impl DualStreamServer {
-    fn start() -> Self {
-        let script =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testing/fake_dual_stream_server.ts");
-        let mut child = Command::new("bun")
-            .arg(&script)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("bun must be on PATH to run fake_dual_stream_server.ts");
-        let stdout = child.stdout.take().unwrap();
-        let mut line = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut line)
-            .expect("server startup line");
-        let url = line
-            .trim()
-            .strip_prefix("LISTENING ")
-            .expect("LISTENING url");
-        let port: u16 = url
-            .rsplit(':')
-            .next()
-            .unwrap()
-            .parse()
-            .expect("server port");
-        Self { child, port }
-    }
-
-    fn server_for(&self, streamer_id: &str, session: &str) -> StreamServer {
-        let stream_key = format!("guild:100:200:{streamer_id}");
-        StreamServer {
-            token: format!("stream-token-{stream_key}"),
-            stream_key,
-            user_id: "1400000000000000001".into(),
-            session_id: session.into(),
-            rtc_server_id: "100".into(),
-            endpoint: format!("ws://127.0.0.1:{}/voice", self.port),
-        }
-    }
-}
-
-impl Drop for DualStreamServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    eprintln!("fresh_picture_ms={}", reopened.elapsed().as_millis());
 }
 
 struct WatchedMetrics {
+    layers: Vec<u32>,
     pictures_phase1: usize,
     pictures_phase2: usize,
     pictures_phase3: usize,
@@ -197,7 +152,8 @@ struct WatchedMetrics {
 }
 
 fn watch_for_duration(server: StreamServer, duration: Duration) -> WatchedMetrics {
-    let mut receiver = StreamReceiver::start(server, DECODES.to_vec()).unwrap();
+    let mut receiver =
+        StreamReceiver::start_checked(server, DECODES.to_vec(), validates_layer).unwrap();
     receiver.track_decoded();
     let sounds = receiver.take_sounds().unwrap();
 
@@ -244,7 +200,11 @@ fn watch_for_duration(server: StreamServer, duration: Duration) -> WatchedMetric
     let mut decoder: Option<Decoder> = None;
     let mut waiting = true;
     let mut consecutive_failures = 0u32;
+    let mut layer = None;
+    let mut last_picture = None;
+    let mut max_picture_gap = Duration::ZERO;
     let mut metrics = WatchedMetrics {
+        layers: Vec::new(),
         pictures_phase1: 0,
         pictures_phase2: 0,
         pictures_phase3: 0,
@@ -264,6 +224,11 @@ fn watch_for_duration(server: StreamServer, duration: Duration) -> WatchedMetric
         let Some(frame) = receiver.next(Duration::from_millis(50)) else {
             continue;
         };
+        assert_eq!(frame.connection, 1, "rejoined during playback");
+        if layer.replace(frame.ssrc) != Some(frame.ssrc) {
+            decoder = None;
+            waiting = true;
+        }
         let codec_changed = decoder
             .as_ref()
             .is_none_or(|current| current.codec() != frame.codec);
@@ -279,6 +244,14 @@ fn watch_for_duration(server: StreamServer, duration: Duration) -> WatchedMetric
                 assert!(picture.width >= 160 && picture.height >= 90);
                 consecutive_failures = 0;
                 receiver.note_decoded();
+                let now = started.elapsed();
+                if let Some(last) = last_picture.replace(now) {
+                    max_picture_gap = max_picture_gap.max(now - last);
+                }
+                if metrics.layers.last() != Some(&frame.ssrc) {
+                    metrics.layers.push(frame.ssrc);
+                }
+
                 match frame.codec {
                     Codec::H265 => metrics.saw_h265 = true,
                     Codec::H264 => metrics.saw_h264 = true,
@@ -317,6 +290,12 @@ fn watch_for_duration(server: StreamServer, duration: Duration) -> WatchedMetric
 
     stop.store(true, Ordering::Relaxed);
     audio_thread.join().unwrap();
+    assert_eq!(receiver.connection(), 1);
+    eprintln!(
+        "decoded layers={:?} largest_gap_ms={}",
+        metrics.layers,
+        max_picture_gap.as_millis()
+    );
     metrics.audio_decoded = audio_decoded.load(Ordering::Relaxed);
     metrics.audio_errors = audio_errors.load(Ordering::Relaxed);
     metrics.max_audio_gap_ms = max_gap_ms.load(Ordering::Relaxed) as u128;
@@ -325,7 +304,7 @@ fn watch_for_duration(server: StreamServer, duration: Duration) -> WatchedMetric
 
 #[test]
 fn watched_streams_survive_hevc_idrs_loss_simulcast_switch_and_10bit_fallback_without_rejoin() {
-    let fake = DualStreamServer::start();
+    let fake = DualStreamServer::with_tracks(None);
 
     // Part A: Bob (HEVC 2nd IDR + packet loss + PLI recovery + simulcast SSRC switch 5001->5011)
     // watched concurrently alongside Carol (second independent stream) on a single session!
@@ -359,6 +338,8 @@ fn watched_streams_survive_hevc_idrs_loss_simulcast_switch_and_10bit_fallback_wi
         carol.max_audio_gap_ms
     );
 
+    assert_eq!(bob.layers, [5001, 5011, 5013, 5015, 5017, 5019, 5021]);
+    assert_eq!(carol.layers, [6001]);
     assert!(bob.saw_h265, "Bob streamed in HEVC");
     assert!(bob.pictures_phase1 >= 15, "Bob decoded initial HEVC frames");
     assert!(
@@ -371,8 +352,8 @@ fn watched_streams_survive_hevc_idrs_loss_simulcast_switch_and_10bit_fallback_wi
         "Bob kept advancing after simulcast SSRC switch 5001->5011 without rejoin ({})",
         bob.pictures_phase3
     );
-    // The last unannounced layer is selected only after one second of silence
-    // on its predecessor, leaving about 400 ms at 25 FPS in this window.
+    // The last unannounced layer arrives at 10.9 s. Require advancing video,
+    // not just packets or an unchanged last picture.
     assert!(
         bob.pictures_after_rollovers >= 6 && !bob.saw_h264 && carol.pictures_after_rollovers >= 20,
         "picture progression after five SSRC changes (Bob={}, Carol={})",
@@ -439,4 +420,244 @@ fn watched_streams_survive_hevc_idrs_loss_simulcast_switch_and_10bit_fallback_wi
         carol2_total >= 55 && carol2.audio_decoded >= 110,
         "Second stream worked alongside 10-bit HEVC playback"
     );
+}
+
+#[test]
+fn moving_720p_survives_missing_idr_then_full_1080p_promotion() {
+    let dir = moving_tracks();
+    let fake = DualStreamServer::with_tracks(Some(dir.path()));
+    let target = fake.server_for("1400000000000000033", "test-full");
+    let second = fake.server_for("1400000000000000088", "test-independent");
+    std::thread::scope(|scope| {
+        let sibling = scope.spawn(|| watch_for_duration(second, Duration::from_secs(4)));
+        let receiver =
+            StreamReceiver::start_checked(target, DECODES.to_vec(), validates_layer).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut decoder = Decoder::with_threads(Codec::H264, 1).unwrap();
+        let mut previous = None;
+        let mut old_changes = 0;
+        let mut new_changes = 0;
+        let mut resumed = None;
+        let mut upgraded = false;
+        let mut last_old = None;
+        while new_changes < 5 {
+            assert!(
+                Instant::now() < deadline,
+                "old={old_changes} upgraded={upgraded} new={new_changes} stats={:?}",
+                receiver.transport_stats()
+            );
+            if old_changes >= 18 && resumed.is_none() {
+                while receiver.transport_stats().blocked_promotions == 0 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no Full; queued={} stats={:?}",
+                        receiver.pending_frames(),
+                        receiver.transport_stats()
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                eprintln!(
+                    "blocked_promotions={} queued={}",
+                    receiver.transport_stats().blocked_promotions,
+                    receiver.pending_frames()
+                );
+                resumed = Some(Instant::now());
+            }
+            let Some(frame) = receiver.next(Duration::from_millis(50)) else {
+                continue;
+            };
+            assert_eq!(frame.connection, 1);
+            if !upgraded && frame.ssrc == 8011 {
+                assert!(frame.keyframe && resumed.is_some());
+                upgraded = true;
+                decoder = Decoder::with_threads(Codec::H264, 1).unwrap();
+                previous = None;
+            }
+            let picture = decoder.decode(&frame.data).unwrap().unwrap();
+            let pixel = picture.i420().y[0];
+            let changed = previous
+                .replace(pixel)
+                .is_some_and(|p| pixel.abs_diff(p) > 100);
+            if upgraded {
+                assert_eq!(
+                    (frame.ssrc, picture.width, picture.height),
+                    (8011, 1920, 1080)
+                );
+                if let Some(old) = last_old.take() {
+                    eprintln!(
+                        "old_changes={old_changes} usable_after_drain_ms={} switch_gap_ms={}",
+                        resumed.unwrap().elapsed().as_millis(),
+                        Instant::now().duration_since(old).as_millis()
+                    );
+                }
+                new_changes += usize::from(changed);
+            } else {
+                assert_eq!(
+                    (frame.ssrc, picture.width, picture.height),
+                    (8001, 1280, 720)
+                );
+                last_old = Some(Instant::now());
+                old_changes += usize::from(changed);
+            }
+        }
+        assert!(old_changes >= 40);
+        let sibling = sibling.join().unwrap();
+        assert!(
+            sibling.pictures_phase2 >= 35
+                && sibling.audio_decoded >= 140
+                && sibling.audio_errors == 0
+                && sibling.max_audio_gap_ms < 250
+        );
+    });
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a matching test-fixtures worker with loopback audio isolation"]
+fn four_workers_static_resume_slow_reader_and_replay() {
+    use yapfast_core::{
+        process_stats::{ProcessMemory, current_process, process_by_pid},
+        stream_worker::flush_worker_shutdowns,
+    };
+    assert!(std::env::var_os("YAPFAST_STREAM_WORKER").is_some());
+    assert!(std::env::var_os("YAPFAST_TEST_AUDIO").is_none());
+    fn sample(label: &str, stats: ProcessMemory) {
+        eprintln!(
+            "{label} private={} working={} handles={} cpu_ms={}",
+            stats.private_bytes,
+            stats.working_set_bytes,
+            stats.handle_count,
+            stats.cpu_time.as_millis()
+        );
+    }
+    let dir = moving_tracks();
+    let fake = DualStreamServer::with_tracks(Some(dir.path()));
+    let clip = dir.path().join("test-replay.mp4");
+    let mut saved = false;
+    let mut requested = false;
+    let mut counts = [0; 4];
+    let mut first = [None; 4];
+    let mut paused = false;
+    let mut zero = false;
+    let mut resumed = None;
+    let mut saw_b = false;
+    let mut saw_high = false;
+    let mut sampled = false;
+    let mut active = Vec::new();
+    sample("before", current_process().unwrap());
+    let start = Instant::now();
+    for id in [22, 33, 88, 77] {
+        let server = fake.server_for(&format!("14000000000000000{id}"), "fake-four");
+        active.push(Worker::watch(&server, None, false, 1.0, false).unwrap());
+    }
+    let pids = active
+        .iter()
+        .map(|(worker, _, _)| worker.pid())
+        .collect::<Vec<_>>();
+    active[2].0.set_replay_enabled(true).unwrap();
+    while start.elapsed() < Duration::from_secs(7) {
+        let ms = start.elapsed().as_millis();
+        if !paused && counts[0] >= 3 {
+            active[0].1.set_watch_visible(false);
+            paused = true;
+        }
+        if paused && ms >= 4250 && resumed.is_none() {
+            active[0].1.set_watch_visible(true);
+            resumed = Some(Instant::now());
+        }
+        if ms > 5000 && !requested {
+            active[2].0.save_clip(clip.clone()).unwrap();
+            requested = true;
+        }
+        if ms >= 6000 && !sampled {
+            sample("parent", current_process().unwrap());
+            for (i, pid) in pids.iter().copied().enumerate() {
+                sample(&format!("worker{i}"), process_by_pid(pid).unwrap());
+            }
+            sampled = true;
+        }
+        for (i, (_, frames, reports)) in active.iter_mut().enumerate() {
+            while let Ok(report) = reports.try_recv() {
+                match report {
+                    Report::Watching(s) => {
+                        assert_eq!(s.publish_errors, 0);
+                        if i == 2
+                            && s.consumed_fps == 0
+                            && s.decoded_fps > 0
+                            && (1200..4000).contains(&ms)
+                        {
+                            zero = true;
+                            assert_eq!(s.fps, 0);
+                        }
+                        eprintln!(
+                            "worker{i} t={ms} {}x{} decoded={} published={} taken={} fps={} age={} overwritten={} phase={:?}",
+                            s.width,
+                            s.height,
+                            s.decoded_frames,
+                            s.published_frames,
+                            s.consumed_frames,
+                            s.fps,
+                            s.frame_age_ms,
+                            s.overwritten_frames,
+                            s.phase
+                        );
+                    }
+                    Report::ClipSaved { path, duration_ms } => {
+                        assert_eq!(path, clip);
+                        let metadata = std::fs::metadata(&path).unwrap();
+                        assert!(duration_ms > 1000 && metadata.len() > 1024);
+                        eprintln!("replay_saved_ms={duration_ms} bytes={}", metadata.len());
+                        saved = true;
+                    }
+                    Report::ClipFailed { .. }
+                    | Report::Ended { .. }
+                    | Report::ReconnectWatch { .. } => {
+                        panic!("worker{i} unexpectedly failed: {report:?}")
+                    }
+                    _ => {}
+                }
+            }
+            if (i == 0 && paused && resumed.is_none()) || (i == 2 && (1000..4000).contains(&ms)) {
+                continue;
+            }
+            if let Some((w, h, y)) = frames.take_stream(|w, h, _, p| (w, h, p.unwrap().y[0])) {
+                first[i].get_or_insert(ms);
+                counts[i] += 1;
+                if i == 0 && !paused {
+                    assert!(y.abs_diff(42) < 5);
+                }
+                if i == 0 && resumed.is_some() {
+                    assert!(y.abs_diff(198) < 5, "old A escaped after hidden B: {y}");
+                }
+                if i == 0 && !saw_b && y.abs_diff(198) < 5 {
+                    eprintln!(
+                        "fresh_static_b_ms={}",
+                        resumed.unwrap().elapsed().as_millis()
+                    );
+                    saw_b = true;
+                }
+                if i == 1 && (w, h) == (1920, 1080) {
+                    saw_high = true;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    eprintln!("counts={counts:?} first_ms={first:?}");
+    let end = Instant::now();
+    drop(active);
+    let returned = end.elapsed();
+    flush_worker_shutdowns(Duration::from_secs(4));
+    assert!(pids.into_iter().all(|pid| process_by_pid(pid).is_none()));
+    eprintln!(
+        "drop_us={} cleaned_ms={}",
+        returned.as_micros(),
+        end.elapsed().as_millis()
+    );
+    sample("closed", current_process().unwrap());
+    assert!(
+        saw_b && saw_high && zero && saved,
+        "static={saw_b} upgrade={saw_high} stopped_fps={zero} clip={saved}"
+    );
+    assert!(counts[1] > 120 && counts[2] > 60 && counts[3] > 120);
 }

@@ -529,6 +529,41 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
       `Message @name` input during async profile/member updates, read-only
       clickable `View Reactions` under timeout/read-only, and smooth
       `ImageViewer` wheel/double-click/drag zoom & pan (`1.0x..5.0x`).
+    - **Stabilization, Media/RAM, Music RPC, DM/Group Call Redesign & UI Polish (Stages 1–5):**
+      - **Stage 1 (Critical CPU, privacy & correctness):** Condvar-synchronized paused `AsyncStreamConverter` (`src/ui/callbacks.rs`) with 2s single-pass buffer reclamation; Windows SMTC `ModeDeadlines` + atomic single-lock `SoundCloudBridgeClient` (`crates/yapfast-core/src/activity/windows_smtc.rs`); immutable-destination voice recording with cancellation on room/account/logout/detach (`crates/yapfast-core/src/voice_recorder.rs`, `src/ui/callbacks.rs`, `src/ui/shell.rs`); Message Logger disk-cache exclusion (`crates/yapfast-discord/src/cache.rs`, `ChannelSaveGate`), incremental `total_bytes` eviction, `original_known` tracking, and cross-channel `LoggerInvalidation`.
+      - **Stage 2 (Go Live, webcams, screen capture & RAM stability):** Safe simulcast SSRC switching via bounded `CandidatePool` (`crates/yapfast-discord/src/stream_connection.rs`); invisible camera demand release (`src/ui/shell.rs`, `src/ui/visibility.rs`); hidden-stream `WATCH_HIDDEN`/`HiddenI420` static-picture B restoration & Windows `DiscardVirtualMemory` downscale tail reclamation (`crates/yapfast-core/src/frames.rs`, `stream_worker.rs`); fair camera decode backlog & drain recovery (`crates/yapfast-core/src/discord_video.rs`); checked `Writer::write* -> Result<()>`, honest `WatchStats` + `StreamPhase` + expandable stream diagnostics pill (`ui/voice.slint`); `UpdateLayeredWindow` Win32 error handling (`src/ui/overlay.rs`), `I420::validate_raw_planes` (`picture.rs`, `decode.rs`), and `CaptureHealth` (`windows_capture.rs`); non-blocking `WorkerReaper` (`stream_worker.rs`); camera SSRC ownership wipe (`call_video.rs`); async settings camera preview honoring `Motion.surface-paused` & `HighResTimerGuard` attribution (`ui/yapfast.slint`, `src/ui.rs`); native `--profile measure` benchmark harness (`crates/yapfast-core/tests/media_measure.rs`).
+      - **Stage 3 (Music RPC, SoundCloud & Windows SMTC):** `TrackIdentity` + monotonic `track_gen` stale-artwork guard, byte-bounded 4 MiB LRU `ArtworkCache`, bounded thumbnail retry (`[250ms, 700ms]`), and post-Next/Prev reconciliation (`windows_smtc.rs`); strict `presence_matches_expected` confirmation (`gateway.rs`), late-artwork guard (`discord.rs`), tightened external cover proxy retries (`service/session.rs`); separated local playback vs Discord confirmation status, preferred music player selector, keep-music-while-paused toggle, source indicator (`SMTC` / `RPC` / `SMTC + RPC`), missing-details hint, and expandable monotonic transition diagnostics (`src/ui/games.rs`, `ui/settings.slint`).
+      - **Stage 4 (DM & Group Call Redesign):** `Stage.include_unwatched_streams` giving available remote streams dedicated tiles without auto-subscribing (`src/ui/tiles.rs`); banner-aware deeply resizable DM call & `CallInvite` stage with full-width `10px` resize handle and window-coord anchored drag (`ui/yapfast.slint`); fixed `StageTile` `action-group` bounds, `ParticipantGrid::clamp-scroll()` (`content-y`), 2+1 centered incomplete grid rows, voice-only circular avatars, floating 3-group `DmCallControls` (separate Stop Watching vs Disconnect, mic/speaker device menus, double-click fullscreen disambiguation), and `CallInvite` States A & B with `Action::WatchCallStream` join-and-auto-watch and `pending_camera` survival across confirmed voice switch (`ui/voice.slint`, `crates/yapfast-core/src/application/calls.rs`).
+      - **Stage 5 (UI responsiveness, Search, Themes & Product Features):** Live vs committed overlay slider separation with zero per-drag disk writes/restyles (`ui/settings.slint`, `src/ui/callbacks.rs`); `AnimConfig.high-fps` elapsed-time jump timer + 5 independent animation category toggles (`anim_ui_menus`, `anim_avatars`, `anim_gifs`, `anim_emoji`, `anim_profile_effects`) wired to real decode/scheduling gates (`src/ui/pictures.rs`, `src/ui/emoji_animation.rs`); UTF-8/Cyrillic cursor-aware search filter suggestions (`src/ui/search.rs`), typed RU/EN `SearchHint` & success-only `pending_highlight` (`application/header.rs`), exact-offset search result highlight scrolling (`ui/header.slint`); non-blocking Theme Editor contrast summary (`src/ui/theme_pkg.rs`, `src/ui/appearance.rs`) & semantic `Theme.on-danger` / `Popup.shadow-*` cleanup; 4/4 `StreamLimitDialog` (`ui/dialogs.slint`); bounded `translate_pending` auto-translate queue + one-time `TranslateConsentDialog` (`application/translate.rs`, `src/ui/menus.rs`); default-OFF `export_include_logger` + streaming atomic Chat Export (`export.rs`); first-run Windows locale detection (`resolve_initial_language` / `GetUserDefaultUILanguage`); account-isolated `bookmarks/<account_key>.json` with conservative migration (`src/ui.rs`); expandable 1 Hz `AdvancedSettings` Resource Monitor active only while open & visible (`src/ui.rs`, `crates/yapfast-core/src/process_stats.rs`).
+
+### Local music observations (Windows fork)
+
+`rpc/proto.rs` measures accepted IPC metadata and the primary external resolver.
+`RpcObservations` is scoped to the account API. It matches weak references to the
+original activity passed through priority selection, not track names. The local
+`Playing` snapshot carries these observations separately from gateway delivery
+and session confirmation. `games.rs` only formats the expanded diagnostics for
+an open panel. UI timestamps refer to property updates, not display scanout.
+
+### Stream ownership and navigation (Windows fork)
+
+- `src/ui/tiles.rs`, `src/ui/refresh.rs`, `ui/voice.slint` and `ui/yapfast.slint`:
+  visibility comes from actual focus, viewport, PiP and detached surfaces.
+  Multi-stream Grid can have a PiP owner without a global Stop/Replay target.
+- `src/ui/callbacks.rs`: `Converters` belongs to the adapter, not to the main
+  window. A single reader feeds the participant row, current stage/PiP image
+  and popout. A change of presentation need not change the RTP subscription.
+  `src/ui/popout.rs` handles detached wake and closing.
+- `crates/yapfast-core/src/{frames,stream_worker}.rs`: `WATCH_DEFERRED` keeps
+  the old shared-memory image out of circulation until a newer decoded hidden
+  image has been published. `discord_video.rs` rejects superseded camera jobs.
+  `crates/yapfast-discord/src/stream_connection.rs` probes a candidate off the
+  receiver thread and commits the layer only after queue admission.
+- `src/ui/monitor.rs` samples Windows process counters off the UI thread.
+  `src/ui.rs` isolates legacy bookmarks without an owner in
+  `bookmarks/unassigned.json`; channel access is not proof of ownership.
+  The translation queue and its cancellation checks are in
+  `crates/yapfast-core/src/application/translate.rs` and `src/ui.rs`.
 
 ## 12. Clipboard and the local store
 
@@ -604,7 +639,19 @@ The UI crate is `crates/yapfast-ui`; it compiles `ui/yapfast.slint` from
   anything a test must observe, add a service method/test, then the core
   action/event, then the UI.
 
-## Build and verification notes
+- `src/ui/stream_return_tests.rs`: threaded Slint event loop, real async
+  conversion, image markers and in-memory Skia snapshots. Run these tests
+  individually; the backend is process-wide. The explicit timing and
+  minimize/restore tests are separate from the ordinary pointer test.
+- `testing/dual_stream.rs`, `testing/fake_dual_stream_server.ts` and
+  `testing/dual_node.ts` drive loopback media tests. `YAPFAST_DUAL_NODE=1`
+  selects the Node transport for that fixture only. For device-free worker
+  tests build a matching disposable `--profile measure --no-default-features
+  --features discord,yapfast-core/test-fixtures --bin yapfast` and point
+  `YAPFAST_STREAM_WORKER` at it. Do not distribute this test binary. This
+  setup is not the Bun Discord service fixture or a live Discord check.
+
+## Build and verification notes (historical, not Windows acceptance)
 
 - `cargo build --profile fast` in the dev shell: 6 m 24 s from a cold
   `target/` on this machine.

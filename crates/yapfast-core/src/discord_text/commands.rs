@@ -32,8 +32,13 @@ pub fn command(
     if matches!(command, Command::Open(_) | Command::CloseRoom) {
         channels.close();
     }
-    if let Command::Discord(DiscordCommand::EditHistory { room, item }) = &command {
-        handle_edit_history(room, item, discord, channels, events);
+    if let Command::Discord(DiscordCommand::EditHistory {
+        room,
+        item,
+        request,
+    }) = &command
+    {
+        handle_edit_history(room, item, *request, discord, channels, events);
         return;
     }
     if let Command::Discord(DiscordCommand::ExportHistory {
@@ -59,46 +64,54 @@ pub fn command(
     }
     if let Command::Discord(DiscordCommand::ClearMessageLog) = &command {
         let evicted = channels.logger.clear();
-        purge_deleted(channels, &evicted, discord, done, events);
+        apply_logger_invalidations(channels, &evicted, discord, done, events, true);
         return;
     }
     if let Command::Discord(DiscordCommand::SetMessageLogger(enabled)) = &command {
         let evicted = channels.logger.set_enabled(*enabled);
-        purge_deleted(channels, &evicted, discord, done, events);
+        apply_logger_invalidations(channels, &evicted, discord, done, events, !*enabled);
         return;
     }
     if let Command::Discord(DiscordCommand::HideDeletedMessage(item)) = &command {
         let id = item.strip_prefix("d:").unwrap_or(item);
-        channels.logger.hide_deleted(id);
-        purge_deleted(channels, &[id.to_string()], discord, done, events);
+        let inv =
+            channels
+                .logger
+                .hide_deleted(id)
+                .unwrap_or_else(|| super::logger::LoggerInvalidation {
+                    channel_id: String::new(),
+                    message_id: id.to_string(),
+                    was_deleted: true,
+                    had_history: true,
+                });
+        apply_logger_invalidations(channels, &[inv], discord, done, events, false);
         return;
     }
     if let Command::Discord(DiscordCommand::HideAllDeletedMessages) = &command {
         let mut evicted = channels.logger.hide_all_deleted();
-        if let Some(open) = channels.open.as_ref() {
-            for msg in open.shown.messages.values() {
+        for ch in channels
+            .open
+            .iter()
+            .chain(&channels.aside)
+            .chain(&channels.recent)
+        {
+            for msg in ch
+                .shown
+                .messages
+                .values()
+                .chain(ch.latest.iter().flat_map(|run| run.messages.values()))
+            {
                 if msg.deleted {
-                    evicted.push(msg.id.clone());
+                    evicted.push(super::logger::LoggerInvalidation {
+                        channel_id: ch.channel.clone(),
+                        message_id: msg.id.clone(),
+                        was_deleted: true,
+                        had_history: true,
+                    });
                 }
             }
         }
-        if let Some(aside) = channels.aside.as_ref() {
-            for msg in aside.shown.messages.values() {
-                if msg.deleted {
-                    evicted.push(msg.id.clone());
-                }
-            }
-        }
-        for ch in &channels.recent {
-            for msg in ch.shown.messages.values() {
-                if msg.deleted {
-                    evicted.push(msg.id.clone());
-                }
-            }
-        }
-        evicted.sort();
-        evicted.dedup();
-        purge_deleted(channels, &evicted, discord, done, events);
+        apply_logger_invalidations(channels, &evicted, discord, done, events, false);
         return;
     }
     if let Command::Aside(room) = command {
@@ -372,6 +385,7 @@ pub fn command(
         match OpenChannel::open(discord, &room, false, done, channels.previews.clone()) {
             // The member list follows as Live::Members.
             Some(mut channel) => {
+                channel.sync_logger_history(&channels.logger);
                 // Shown at once as it was kept on disk, while the latest page loads.
                 if channel.loaded {
                     publish(&mut channel, discord, done, events);
@@ -650,6 +664,7 @@ fn aside(
         });
         return;
     };
+    channel.sync_logger_history(&channels.logger);
     if channel.loaded {
         publish(&mut channel, discord, done, events);
     }
@@ -707,12 +722,13 @@ pub fn finished(
     let (channel, logger) = channels.get_mut_with_logger(&room);
     let mut changed = false;
     let mut history_loaded = None;
+    let mut logger_evicted = Vec::new();
     match (finished, channel) {
         (Done::Edited { item, result, .. }, channel) => {
             let result = match result {
                 Ok(message) => {
                     if let Some(channel) = channel {
-                        channel.edited(message, Some(logger));
+                        logger_evicted = channel.edited_with_invalidations(message, Some(logger));
                         changed = true;
                     }
                     Ok(())
@@ -745,6 +761,7 @@ pub fn finished(
         }
         (
             Done::History {
+                epoch,
                 load,
                 generation,
                 result,
@@ -759,6 +776,7 @@ pub fn finished(
                 Load::Around(_) => Direction::Around,
             };
             let history = match (result, channel) {
+                (_, Some(channel)) if epoch != channel.page_epoch => None,
                 // Drop old window pages. The latest page still updates the present cache.
                 (_, Some(channel)) if load != Load::Latest && generation != channel.generation => {
                     None
@@ -812,7 +830,7 @@ pub fn finished(
         }
         (Done::Deleted { id, result, .. }, Some(channel)) => match result {
             Ok(()) => {
-                channel.deleted(&id, Some(logger));
+                logger_evicted = channel.deleted_with_invalidations(&id, Some(logger));
                 changed = true;
             }
             Err(error) => {
@@ -872,6 +890,16 @@ pub fn finished(
         && let (Some(discord), Some(channel)) = (discord, channels.shown_mut(&shown))
     {
         publish(channel, discord, done, events);
+    }
+    if !logger_evicted.is_empty() {
+        apply_logger_invalidations(
+            channels,
+            &logger_evicted,
+            discord.ok_or(""),
+            done,
+            events,
+            false,
+        );
     }
     page.map(say);
 }
@@ -1047,11 +1075,14 @@ pub fn live(
             channels.typing_changed(&room, events);
         }
     }
-    match &event {
+    let mut logger_evicted = match &event {
         Ok(event) => channels.follow(event),
         // Behind on live events, the kept channels load again when opened.
-        Err(_) => channels.missed(),
-    }
+        Err(_) => {
+            channels.missed();
+            Vec::new()
+        }
+    };
     let Channels {
         open,
         aside,
@@ -1067,52 +1098,64 @@ pub fn live(
                 }
             }
             Ok(event) => {
-                if aside.live_with_logger(event, Some(logger)) {
+                let (changed, ev) = aside.live_with_logger_invalidations(event, Some(logger));
+                logger_evicted.extend(ev);
+                if changed {
                     publish(aside, discord, done, events);
                 }
             }
             Err(_) => aside.refresh(discord, done),
         }
     }
-    let Some(channel) = open.as_mut() else {
-        return;
-    };
-    match event {
-        Ok(Live::Members {
-            channel: id,
-            members,
-        }) => {
-            if id == channel.channel || id == channel.members_of {
-                let _ = events.send(Event::Members {
-                    room: channel.room.clone(),
-                    members: Ok(members.into_iter().map(chat_member).collect()),
-                });
+    if let Some(channel) = open.as_mut() {
+        match event {
+            Ok(Live::Members {
+                channel: id,
+                members,
+            }) => {
+                if id == channel.channel || id == channel.members_of {
+                    let _ = events.send(Event::Members {
+                        room: channel.room.clone(),
+                        members: Ok(members.into_iter().map(chat_member).collect()),
+                    });
+                }
+                // The list taught Names its members' roles and nicknames, which
+                // the messages show: their authors' colours follow.
+                if channel.names_changed(discord) {
+                    publish(channel, discord, done, events);
+                }
             }
-            // The list taught Names its members' roles and nicknames, which
-            // the messages show: their authors' colours follow.
-            if channel.names_changed(discord) {
-                publish(channel, discord, done, events);
+            Ok(event) => {
+                let (changed, ev) = channel.live_with_logger_invalidations(&event, Some(logger));
+                logger_evicted.extend(ev);
+                if changed {
+                    publish(channel, discord, done, events);
+                }
             }
+            Err(_) => channel.refresh(discord, done),
         }
-        Ok(event) => {
-            if channel.live_with_logger(&event, Some(logger)) {
-                publish(channel, discord, done, events);
-            }
-        }
-        Err(_) => channel.refresh(discord, done),
+    }
+    if !logger_evicted.is_empty() {
+        apply_logger_invalidations(channels, &logger_evicted, Ok(discord), done, events, false);
     }
 }
 
 fn handle_edit_history(
     room: &str,
     item: &str,
+    request: u64,
     discord: Result<&Discord, &str>,
     channels: &Channels,
     events: &UnboundedSender<Event>,
 ) {
     let id = item.strip_prefix("d:").unwrap_or(item);
-    let Some(entry) = channels.logger.get(id) else {
+    let Some(entry) = channels
+        .logger
+        .get(id)
+        .filter(|e| discord::parse_room(room).is_some_and(|(_, c)| c == e.channel_id))
+    else {
         let _ = events.send(Event::EditHistory {
+            request,
             room: room.to_owned(),
             item: item.to_owned(),
             history: None,
@@ -1128,6 +1171,7 @@ fn handle_edit_history(
         .or_else(|| channels.recent.iter().find_map(|ch| ch.message(order)));
     let Some(current_msg) = message else {
         let _ = events.send(Event::EditHistory {
+            request,
             room: room.to_owned(),
             item: item.to_owned(),
             history: None,
@@ -1136,6 +1180,7 @@ fn handle_edit_history(
     };
     let Ok(discord) = discord else {
         let _ = events.send(Event::EditHistory {
+            request,
             room: room.to_owned(),
             item: item.to_owned(),
             history: None,
@@ -1204,6 +1249,7 @@ fn handle_edit_history(
     };
 
     let _ = events.send(Event::EditHistory {
+        request,
         room: room.to_owned(),
         item: item.to_owned(),
         history: Some(history),
@@ -1488,6 +1534,9 @@ fn handle_export_history(
                 Ok(page) => {
                     pages += 1;
                     for msg in page.messages {
+                        if msg.ephemeral || msg.flags & 64 != 0 {
+                            continue;
+                        }
                         by_id.entry(msg.order()).or_insert(msg);
                     }
                     if by_id.len() >= last_progress + EXPORT_PROGRESS_STEP {
@@ -1546,51 +1595,56 @@ fn handle_export_history(
     channels.export_task.replace(handle.abort_handle());
 }
 
-fn purge_deleted(
+fn apply_logger_invalidations(
     channels: &mut Channels,
-    evicted: &[String],
+    invalidations: &[super::logger::LoggerInvalidation],
     discord: Result<&Discord, &str>,
     done: &UnboundedSender<Done>,
     events: &UnboundedSender<Event>,
+    clear_all_history: bool,
 ) {
-    if evicted.is_empty() {
+    if invalidations.is_empty() && !clear_all_history {
         return;
     }
-    let orders: HashSet<u64> = evicted.iter().filter_map(|id| id.parse().ok()).collect();
     if let Some(open) = channels.open.as_mut() {
-        let mut changed = false;
-        for order in &orders {
-            if open.shown.messages.remove(order).is_some() {
-                open.rendered.remove(order);
-                open.history_messages.remove(order);
-                changed = true;
+        let mut changed = open.apply_invalidations(invalidations);
+        if clear_all_history && !open.history_messages.is_empty() {
+            for order in open.history_messages.drain() {
+                open.rendered.remove(&order);
             }
+            changed = true;
         }
         if changed && let Ok(discord) = discord {
             publish(open, discord, done, events);
         }
     }
     if let Some(aside) = channels.aside.as_mut() {
-        let mut changed = false;
-        for order in &orders {
-            if aside.shown.messages.remove(order).is_some() {
-                aside.rendered.remove(order);
-                aside.history_messages.remove(order);
-                changed = true;
+        let mut changed = aside.apply_invalidations(invalidations);
+        if clear_all_history && !aside.history_messages.is_empty() {
+            for order in aside.history_messages.drain() {
+                aside.rendered.remove(&order);
             }
+            changed = true;
         }
         if changed && let Ok(discord) = discord {
             publish(aside, discord, done, events);
         }
     }
     for channel in &mut channels.recent {
-        for order in &orders {
-            if channel.shown.messages.remove(order).is_some() {
-                channel.rendered.remove(order);
-                channel.history_messages.remove(order);
+        channel.apply_invalidations(invalidations);
+        if clear_all_history && !channel.history_messages.is_empty() {
+            for order in channel.history_messages.drain() {
+                channel.rendered.remove(&order);
             }
         }
     }
+    let _ = events.send(Event::LogInvalidated {
+        all: clear_all_history,
+        items: invalidations
+            .iter()
+            .map(|inv| (format!("d:{}", inv.message_id), inv.was_deleted))
+            .collect(),
+    });
 }
 
 /// Forwards a Discord message to another Discord conversation, as Discord's

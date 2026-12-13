@@ -8,7 +8,10 @@ pub(super) struct PopoutManager {
     window: Option<StreamPopoutWindow>,
     target: Option<String>,
     pinned: bool,
+    generation: u64,
+    source: Option<std::sync::Weak<yapfast_core::frames::Frames>>,
     clip_notice_timer: slint::Timer,
+    clip_notice_path: Option<PathBuf>,
 }
 
 impl PopoutManager {
@@ -44,101 +47,108 @@ impl PopoutManager {
         popout.set_is_sharing(target == "__local__");
         popout.set_can_save_clip(main_window.get_instant_replay_plugin());
         popout.set_pinned_top(self.pinned);
-        {
-            let adapter = adapter.clone();
-            let main_weak = main_window.as_weak();
-            let stop_target = target.clone();
-            popout.on_stop_watching(move || {
-                let adapter = adapter.clone();
-                let main_weak = main_weak.clone();
-                let stop_target = stop_target.clone();
-                slint::Timer::single_shot(Duration::ZERO, move || {
-                    let Some(main) = main_weak.upgrade() else {
-                        if let Ok(mut ad) = adapter.try_borrow_mut() {
-                            ad.popout.close_detached();
-                        }
-                        return;
-                    };
-                    if let Ok(mut ad) = adapter.try_borrow_mut() {
-                        ad.popout.close(&main);
-                        ad.stream_refresh_needed.set(true);
-                    }
-                    if stop_target == "__local__" {
-                        main.invoke_toggle_share();
-                    } else {
-                        main.invoke_stop_watching(stop_target.as_str().into());
-                    }
-                });
-            });
-        }
-        {
-            let main_weak = main_window.as_weak();
-            let clip_target = target.clone();
-            popout.on_save_clip(move || {
-                let main_weak = main_weak.clone();
-                let clip_target = clip_target.clone();
-                slint::Timer::single_shot(Duration::ZERO, move || {
-                    if let Some(main) = main_weak.upgrade() {
-                        main.invoke_save_stream_clip(clip_target.as_str().into());
-                    }
-                });
-            });
-        }
-        {
-            let adapter = adapter.clone();
-            let pop_weak = popout.as_weak();
-            popout.on_toggle_pinned(move |pinned| {
-                if let Ok(mut ad) = adapter.try_borrow_mut() {
-                    ad.popout.pinned = pinned;
-                }
+        let generation = self.generation;
+        let owner = Rc::downgrade(&adapter);
+        let tick = owner.clone();
+        popout.on_frame_ready(move || {
+            if let Some(ad) = tick.upgrade()
+                && let Ok(ad) = ad.try_borrow()
+                && ad.popout.generation == generation
+                && ad.window.upgrade().is_none()
+                && let Some(id) = ad.popout.active_target()
+                && let Some(frame) = ad.converters.borrow().pop_frame(id)
+                && let Some(pop) = &ad.popout.window
+            {
+                pop.set_frame(frame);
+            }
+        });
+        let pin = owner.clone();
+        let pop_weak = popout.as_weak();
+        popout.on_toggle_pinned(move |pinned| {
+            if let Some(ad) = pin.upgrade()
+                && let Ok(mut ad) = ad.try_borrow_mut()
+                && ad.popout.generation == generation
+            {
+                ad.popout.pinned = pinned;
                 if let Some(pop) = pop_weak.upgrade() {
                     set_topmost(&pop, pinned);
                 }
+            }
+        });
+        let open_clip_owner = owner.clone();
+        popout.on_open_clip(move || {
+            let path = open_clip_owner.upgrade().and_then(|ad| {
+                ad.try_borrow().ok().and_then(|ad| {
+                    (ad.popout.generation == generation)
+                        .then(|| ad.popout.clip_notice_path.clone())
+                        .flatten()
+                })
             });
-        }
-        {
-            let adapter = adapter.clone();
-            let main_weak = main_window.as_weak();
-            popout.on_closed(move || {
-                let adapter = adapter.clone();
-                let main_weak = main_weak.clone();
-                slint::Timer::single_shot(Duration::ZERO, move || {
-                    if let Ok(mut ad) = adapter.try_borrow_mut() {
-                        if let Some(main) = main_weak.upgrade() {
-                            ad.popout.close(&main);
-                            ad.stream_refresh_needed.set(true);
-                            if let Some(wake) = &ad.stream_wake {
-                                wake();
-                            }
-                        } else {
-                            ad.popout.close_detached();
+            if let Some(path) = path {
+                browser::reveal_in_file_manager(&path);
+            }
+        });
+        let action = move |stop: bool, clip: bool| {
+            let owner = owner.clone();
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                let Some(owner) = owner.upgrade() else {
+                    return;
+                };
+                let mut ad = owner.borrow_mut();
+                if ad.popout.generation != generation {
+                    return;
+                }
+                let Some(id) = ad.popout.target.clone() else {
+                    return;
+                };
+                let valid = ad.popout.source_alive(&ad.app.state.voice);
+                let main = ad.window.upgrade();
+                if !clip {
+                    ad.popout.close_detached();
+                    if let Some(main) = &main {
+                        main.set_popout_active(false);
+                        ad.stream_refresh_needed.set(true);
+                        if let Some(wake) = &ad.stream_wake {
+                            wake();
                         }
+                    } else {
+                        *ad.converters.get_mut() = Default::default();
+                        ad.release_invisible_video_demand();
                     }
-                });
-            });
-        }
-        {
-            let adapter = adapter.clone();
-            let main_weak = main_window.as_weak();
-            popout.window().on_close_requested(move || {
-                let adapter = adapter.clone();
-                let main_weak = main_weak.clone();
-                slint::Timer::single_shot(Duration::ZERO, move || {
-                    if let Ok(mut ad) = adapter.try_borrow_mut() {
-                        if let Some(main) = main_weak.upgrade() {
-                            ad.popout.close(&main);
-                            ad.stream_refresh_needed.set(true);
-                            if let Some(wake) = &ad.stream_wake {
-                                wake();
-                            }
-                        } else {
-                            ad.popout.close_detached();
-                        }
+                }
+                if !valid {
+                    return;
+                }
+                let cmd = if clip && ad.layout.instant_replay_plugin {
+                    voice::Command::SaveClip {
+                        user: id,
+                        path: default_clip_base_path(&ad.root),
                     }
-                });
-                slint::CloseRequestResponse::HideWindow
+                } else if stop && id == "__local__" {
+                    voice::Command::StopLive
+                } else if stop {
+                    voice::Command::StopWatching(Some(id))
+                } else {
+                    return;
+                };
+                if let Some(window) = main {
+                    ad.action(&window, Action::Voice(cmd));
+                } else {
+                    let effects = ad.app.dispatch(Action::Voice(cmd));
+                    ad.execute(effects);
+                }
             });
-        }
+        };
+        let stop = action.clone();
+        popout.on_stop_watching(move || stop(true, false));
+        let clip = action.clone();
+        popout.on_save_clip(move || clip(false, true));
+        let close = action.clone();
+        popout.on_closed(move || close(false, false));
+        popout.window().on_close_requested(move || {
+            action(false, false);
+            slint::CloseRequestResponse::HideWindow
+        });
         #[cfg(not(test))]
         if let Err(err) = popout.show() {
             tracing::warn!(%err, "could not show stream popout window");
@@ -197,33 +207,97 @@ impl PopoutManager {
         main_window: &YapfastWindow,
         voice: &yapfast_core::voice::State,
     ) {
-        let Some(target) = self.target.as_deref() else {
-            return;
-        };
-        let alive = if target == "__local__" {
-            voice.sharing.is_some()
-        } else {
-            voice.watching.iter().any(|w| w.user == target)
-        };
-        if !alive {
+        if self.target.is_some() && self.source_changed(voice) && !self.source_alive(voice) {
             self.close(main_window);
         }
     }
 
-    pub(super) fn show_clip_notice(&mut self, text: &str, ok: bool) {
+    fn frames<'a>(&self, voice: &'a voice::State) -> Option<&'a Arc<yapfast_core::frames::Frames>> {
+        let id = self.active_target()?;
+        if id == "__local__" {
+            voice.sharing.as_ref().map(|s| &s.frames)
+        } else {
+            voice
+                .watching
+                .iter()
+                .find(|w| w.user == id)?
+                .frames
+                .as_ref()
+        }
+    }
+    pub(super) fn source_alive(&self, voice: &voice::State) -> bool {
+        let Some(id) = self.active_target() else {
+            return false;
+        };
+        if let Some(old) = &self.source {
+            return self
+                .frames(voice)
+                .is_some_and(|new| old.as_ptr() == Arc::as_ptr(new));
+        }
+        if id == "__local__" {
+            voice.sharing.is_some()
+        } else {
+            voice.watching.iter().any(|w| w.user == id)
+        }
+    }
+    pub(super) fn source_changed(&mut self, voice: &voice::State) -> bool {
+        if !self.source_alive(voice) {
+            return true;
+        }
+        if self.source.is_none()
+            && let Some(frames) = self.frames(voice)
+        {
+            self.source = Some(Arc::downgrade(frames));
+            return true;
+        }
+        false
+    }
+    pub(super) fn wake(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let weak = self.window.as_ref()?.as_weak();
+        let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Some(Arc::new(move || {
+            use std::sync::atomic::Ordering;
+            if pending.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let flag = pending.clone();
+            if weak
+                .upgrade_in_event_loop(move |pop| {
+                    flag.store(false, Ordering::Release);
+                    pop.invoke_frame_ready();
+                })
+                .is_err()
+            {
+                pending.store(false, Ordering::Release);
+            }
+        }))
+    }
+    #[cfg(test)]
+    pub(super) fn poll_width(&self) -> u32 {
+        let pop = self.window.as_ref().unwrap();
+        pop.invoke_frame_ready();
+        pop.get_frame().size().width
+    }
+
+    pub(super) fn show_clip_notice(&mut self, text: &str, ok: bool, path: Option<PathBuf>) {
+        self.clip_notice_path = path;
         let Some(popout) = &self.window else {
             return;
         };
+        let can_open = ok && self.clip_notice_path.is_some();
         popout.set_clip_notice(text.into());
         popout.set_clip_notice_error(!ok);
+        popout.set_clip_notice_can_open(can_open);
         self.clip_notice_timer.stop();
         let weak = popout.as_weak();
+        let seconds = if can_open { 8 } else { 5 };
         self.clip_notice_timer.start(
             slint::TimerMode::SingleShot,
-            Duration::from_secs(5),
+            Duration::from_secs(seconds),
             move || {
                 if let Some(pop) = weak.upgrade() {
                     pop.set_clip_notice(SharedString::default());
+                    pop.set_clip_notice_can_open(false);
                 }
             },
         );
@@ -231,10 +305,13 @@ impl PopoutManager {
 
     pub(super) fn close_detached(&mut self) {
         self.clip_notice_timer.stop();
+        self.clip_notice_path = None;
         if let Some(popout) = self.window.take() {
             let _ = popout.hide();
         }
         self.target = None;
+        self.source = None;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub(super) fn close(&mut self, main_window: &YapfastWindow) {

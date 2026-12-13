@@ -74,9 +74,22 @@ impl RepeatMode {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaObservation {
+    pub generation: u64,
+    pub requested: Option<std::time::Instant>,
+    pub metadata: Option<std::time::Instant>,
+    pub thumbnail_request: Option<std::time::Instant>,
+    pub thumbnail_ready: Option<std::time::Instant>,
+    /// Latest completed transport request; never serialized or shared in presence.
+    pub seek_result: Option<(u64, bool)>,
+}
+
 /// A media session track (from SMTC, Spotify, or compatible player).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MediaTrack {
+    #[serde(skip)]
+    pub observation: MediaObservation,
     /// An ambiguous session can enrich an identified music RPC, but cannot win on its own.
     #[serde(default)]
     pub requires_music_rpc: bool,
@@ -285,6 +298,152 @@ pub enum SelectedActivity {
     Custom(CustomActivity),
 }
 
+/// Which local/remote source(s) currently drive Music RPC metadata.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MusicSourceKind {
+    #[default]
+    None,
+    Smtc,
+    Rpc,
+    SmtcAndRpc,
+}
+
+/// Honest separation between local playback state and Discord presence confirmation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PublicationStatus {
+    #[default]
+    None,
+    NowPlaying,
+    UpdatingOnDiscord,
+    SentToDiscord,
+    ActiveOnDiscord,
+    RateLimited,
+    Unavailable,
+    LocalPreviewDisabled,
+    LocalPreview,
+    Simulated,
+}
+
+/// Privacy-safe monotonic timing snapshot for the most recent track transition.
+/// Stores elapsed millisecond deltas only (never track titles, artists, or URLs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackTransitionDiag {
+    pub generation: u64,
+    pub started_at: Option<std::time::Instant>,
+    pub command_ms: Option<u64>,
+    pub artwork_request_ms: Option<u64>,
+    pub queued_ms: Option<u64>,
+    pub eligible_ms: Option<u64>,
+    pub smtc_metadata_ms: Option<u64>,
+    pub local_state_ms: Option<u64>,
+    pub ui_title_ms: Option<u64>,
+    pub thumbnail_ready_ms: Option<u64>,
+    pub ui_artwork_ms: Option<u64>,
+    pub rpc_metadata_ms: Option<u64>,
+    pub rpc_received: Option<std::time::Instant>,
+    pub external_started_ms: Option<u64>,
+    pub external_finished_ms: Option<u64>,
+    pub op3_written_ms: Option<u64>,
+    pub confirmed_ms: Option<u64>,
+}
+
+impl TrackTransitionDiag {
+    pub fn begin(&mut self, now: std::time::Instant, from_command: bool) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.started_at = Some(now);
+        self.command_ms = from_command.then_some(0);
+        self.artwork_request_ms = None;
+        self.queued_ms = None;
+        self.eligible_ms = None;
+        self.smtc_metadata_ms = None;
+        self.local_state_ms = None;
+        self.ui_title_ms = None;
+        self.thumbnail_ready_ms = None;
+        self.ui_artwork_ms = None;
+        self.rpc_metadata_ms = None;
+        self.rpc_received = None;
+        self.external_started_ms = None;
+        self.external_finished_ms = None;
+        self.op3_written_ms = None;
+        self.confirmed_ms = None;
+    }
+
+    pub fn elapsed_ms(&self, now: std::time::Instant) -> u64 {
+        self.started_at.map_or(0, |start| {
+            now.saturating_duration_since(start).as_millis() as u64
+        })
+    }
+
+    pub fn mark_smtc_metadata(&mut self, now: std::time::Instant) {
+        if self.started_at.is_none() {
+            self.begin(now, false);
+        }
+        if self.smtc_metadata_ms.is_none() {
+            self.smtc_metadata_ms = Some(self.elapsed_ms(now));
+        }
+    }
+
+    pub fn mark_local_state(&mut self, now: std::time::Instant) {
+        if self.started_at.is_none() {
+            self.begin(now, false);
+        }
+        if self.local_state_ms.is_none() {
+            self.local_state_ms = Some(self.elapsed_ms(now));
+        }
+    }
+
+    pub fn mark_ui_title(&mut self, now: std::time::Instant) {
+        if self.started_at.is_some() && self.ui_title_ms.is_none() {
+            self.ui_title_ms = Some(self.elapsed_ms(now));
+        }
+    }
+
+    pub fn mark_thumbnail_ready(&mut self, now: std::time::Instant) {
+        if self.started_at.is_some() && self.thumbnail_ready_ms.is_none() {
+            self.thumbnail_ready_ms = Some(self.elapsed_ms(now));
+        }
+    }
+
+    pub fn mark_ui_artwork(&mut self, now: std::time::Instant) {
+        if self.started_at.is_some() && self.ui_artwork_ms.is_none() {
+            self.ui_artwork_ms = Some(self.elapsed_ms(now));
+        }
+    }
+
+    pub fn mark_rpc_metadata(&mut self, now: std::time::Instant) {
+        if self.started_at.is_some_and(|start| now >= start) && self.rpc_metadata_ms.is_none() {
+            self.rpc_received = Some(now);
+            self.rpc_metadata_ms = Some(self.elapsed_ms(now));
+        }
+    }
+
+    #[cfg(feature = "discord")]
+    pub fn observe_rpc(&mut self, timing: yapfast_discord::own_activity::RpcTiming) {
+        self.mark_rpc_metadata(timing.received);
+        if self.rpc_received == Some(timing.received)
+            && self.external_started_ms.is_none()
+            && let Some((began, ended)) = timing.external
+            && began >= timing.received
+            && ended >= began
+        {
+            self.external_started_ms = Some(self.elapsed_ms(began));
+            self.external_finished_ms = Some(self.elapsed_ms(ended));
+        }
+    }
+
+    pub fn mark_op3_written(&mut self, now: std::time::Instant) {
+        if self.started_at.is_some() && self.op3_written_ms.is_none() {
+            self.op3_written_ms = Some(self.elapsed_ms(now));
+        }
+    }
+
+    pub fn mark_confirmed(&mut self, now: std::time::Instant) {
+        if self.started_at.is_some() && self.confirmed_ms.is_none() {
+            self.confirmed_ms = Some(self.elapsed_ms(now));
+        }
+    }
+}
+
 /// Coordinates registered applications, media tracks, user preferences, and activity selection.
 #[derive(Clone, Debug)]
 pub struct ActivityManager {
@@ -296,8 +455,11 @@ pub struct ActivityManager {
     pub priority_order: Vec<String>,
     pub preferred_app_id: Option<String>,
     pub global_sharing_enabled: bool,
+    pub keep_music_while_paused: bool,
+    pub preferred_music_player: Option<String>,
     pub active_scenario: Option<SimulatedScenario>,
     pub live_rpc_app_id: Option<String>,
+    pub last_transition: TrackTransitionDiag,
 }
 
 impl Default for ActivityManager {
@@ -311,8 +473,11 @@ impl Default for ActivityManager {
             priority_order: Vec::new(),
             preferred_app_id: None,
             global_sharing_enabled: true,
+            keep_music_while_paused: true,
+            preferred_music_player: None,
             active_scenario: None,
             live_rpc_app_id: None,
+            last_transition: TrackTransitionDiag::default(),
         }
     }
 }
@@ -1001,6 +1166,9 @@ impl ActivityManager {
 
     pub fn enabled_media(&self) -> Option<&MediaTrack> {
         self.raw_media().filter(|track| {
+            if !self.keep_music_while_paused && !track.is_playing {
+                return false;
+            }
             let key = track
                 .source
                 .as_deref()
@@ -1009,6 +1177,26 @@ impl ActivityManager {
                 .unwrap_or("media");
             self.activity_enabled(key)
         })
+    }
+
+    pub fn set_keep_music_while_paused(&mut self, keep: bool) {
+        self.keep_music_while_paused = keep;
+    }
+
+    pub fn set_preferred_music_player(&mut self, player: Option<String>) {
+        self.preferred_music_player = player
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("auto"));
+    }
+
+    pub fn music_source_kind(&self, rpc_music_active: bool) -> MusicSourceKind {
+        let smtc_active = self.raw_media().is_some();
+        match (smtc_active, rpc_music_active) {
+            (true, true) => MusicSourceKind::SmtcAndRpc,
+            (true, false) => MusicSourceKind::Smtc,
+            (false, true) => MusicSourceKind::Rpc,
+            (false, false) => MusicSourceKind::None,
+        }
     }
 
     #[cfg(feature = "discord")]

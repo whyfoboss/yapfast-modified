@@ -177,28 +177,136 @@ pub struct StreamStats {
     pub resent: u64,
 }
 
+/// Explicit lifecycle stage for a watched Go Live stream so transport
+/// reconnection is never conflated with restored video playback.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamPhase {
+    #[default]
+    Connecting,
+    ReceivingMedia,
+    WaitingForKeyframe,
+    Decoding,
+    Recovering,
+    Displaying,
+    Hidden,
+    SenderPaused,
+    Ended,
+    Failed,
+}
+
 /// Decoded stream diagnostics for a watched Go Live stream, reported once a second.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct WatchStats {
     pub codec: String,
     pub width: u32,
     pub height: u32,
+    /// Honest consumed FPS (frames taken by the UI converter in the last second).
+    /// Decays to `0` when stalled or when the UI consumer stops taking frames.
     pub fps: u32,
     pub kbps: u32,
+    pub phase: StreamPhase,
+    pub decoded_fps: u32,
+    pub published_fps: u32,
+    pub consumed_fps: u32,
+    pub assembled_frames: u64,
+    pub decoded_frames: u64,
+    pub published_frames: u64,
+    pub consumed_frames: u64,
+    pub frame_age_ms: u64,
+    pub last_picture_age_ms: u64,
+    pub packets_lost: u64,
+    pub overwritten_frames: u64,
+    pub dropped_frames: u64,
+    pub decoder_queue: u32,
+    pub publish_errors: u64,
 }
 
 impl WatchStats {
-    /// Compact label for the viewer badge, e.g. `H264 · 1920x1080 · 60 FPS · 4.2 Mbps`.
+    /// Compact label for the viewer badge, e.g. `H264 · 1920×1080 · 60 FPS · 4.2 Mbps`.
     pub fn format_label(&self) -> String {
         let rate = if self.kbps >= 1000 {
             format!("{:.1} Mbps", f64::from(self.kbps) / 1000.0)
         } else {
             format!("{} kbps", self.kbps)
         };
+        let shown_fps = self.fps;
+        if self.width == 0 || self.height == 0 {
+            return match self.phase {
+                StreamPhase::Connecting => "Connecting…".into(),
+                StreamPhase::WaitingForKeyframe => "Waiting for keyframe…".into(),
+                StreamPhase::Recovering => "Recovering…".into(),
+                StreamPhase::SenderPaused => "Paused".into(),
+                _ => rate,
+            };
+        }
         format!(
             "{} · {}×{} · {} FPS · {}",
-            self.codec, self.width, self.height, self.fps, rate
+            self.codec, self.width, self.height, shown_fps, rate
         )
+    }
+
+    /// Detailed multi-stage diagnostics line for the expandable stream inspector.
+    pub fn format_details(&self, ru: bool) -> String {
+        let phase_str = match (self.phase, ru) {
+            (StreamPhase::Connecting, false) => "Connecting",
+            (StreamPhase::Connecting, true) => "Подключение",
+            (StreamPhase::ReceivingMedia, false) => "Receiving media",
+            (StreamPhase::ReceivingMedia, true) => "Приём медиа",
+            (StreamPhase::WaitingForKeyframe, false) => "Waiting for keyframe",
+            (StreamPhase::WaitingForKeyframe, true) => "Ожидание ключевого кадра",
+            (StreamPhase::Decoding, false) => "Decoding",
+            (StreamPhase::Decoding, true) => "Декодирование",
+            (StreamPhase::Recovering, false) => "Recovering",
+            (StreamPhase::Recovering, true) => "Восстановление",
+            (StreamPhase::Displaying, false) => "Picture available",
+            (StreamPhase::Displaying, true) => "Кадр доступен",
+            (StreamPhase::Hidden, false) => "Hidden",
+            (StreamPhase::Hidden, true) => "Скрыт",
+            (StreamPhase::SenderPaused, false) => "Sender paused",
+            (StreamPhase::SenderPaused, true) => "Пауза у стримера",
+            (StreamPhase::Ended, false) => "Ended",
+            (StreamPhase::Ended, true) => "Завершён",
+            (StreamPhase::Failed, false) => "Failed",
+            (StreamPhase::Failed, true) => "Ошибка",
+        };
+        let totals = if ru {
+            format!(
+                "собрано: {} · пропуски: {} · ошибки записи: {}",
+                self.assembled_frames, self.dropped_frames, self.publish_errors
+            )
+        } else {
+            format!(
+                "assembled: {} · drops: {} · write errors: {}",
+                self.assembled_frames, self.dropped_frames, self.publish_errors
+            )
+        };
+        if ru {
+            format!(
+                "{phase_str} · {totals} · дек: {} FPS · публ: {} FPS · конв: {} FPS · возр: {} мс · потери: {} · перез: {} · оч: {}",
+                self.decoded_fps,
+                self.published_fps,
+                self.consumed_fps,
+                self.frame_age_ms,
+                self.packets_lost,
+                self.overwritten_frames,
+                self.decoder_queue
+            )
+        } else {
+            format!(
+                "{phase_str} · {totals} · dec: {} FPS · pub: {} FPS · conv: {} FPS · age: {} ms · lost: {} · over: {} · q: {}",
+                self.decoded_fps,
+                self.published_fps,
+                self.consumed_fps,
+                self.frame_age_ms,
+                self.packets_lost,
+                self.overwritten_frames,
+                self.decoder_queue
+            )
+        }
     }
 }
 
@@ -260,6 +368,7 @@ pub enum CameraPhase {
 
 #[derive(Clone, Debug)]
 pub struct State {
+    pub stream_revision: u64,
     pub phase: Phase,
     pub room: Option<String>,
     pub name: String,
@@ -345,6 +454,7 @@ pub struct SoundChoice {
 impl Default for State {
     fn default() -> Self {
         Self {
+            stream_revision: 0,
             phase: Phase::Disconnected,
             room: None,
             name: String::new(),
@@ -444,6 +554,50 @@ impl State {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct StreamRequest {
+    pub room: String,
+    pub account_generation: u64,
+    revision: u64,
+    watched: Vec<String>,
+    pub user: String,
+    pub replace: Option<String>,
+}
+impl StreamRequest {
+    pub fn new(state: &State, account_generation: u64, user: String) -> Option<Self> {
+        let request = Self {
+            room: state.room.clone()?,
+            account_generation,
+            revision: state.stream_revision,
+            watched: state.watching.iter().map(|w| w.user.clone()).collect(),
+            user,
+            replace: None,
+        };
+        request.current(state).then_some(request)
+    }
+    pub fn current(&self, state: &State) -> bool {
+        state.phase == Phase::Connected
+            && state.room.as_ref() == Some(&self.room)
+            && self.revision == state.stream_revision
+            && self
+                .watched
+                .iter()
+                .eq(state.watching.iter().map(|w| &w.user))
+            && !self.watched.contains(&self.user)
+            && state
+                .participants
+                .iter()
+                .any(|p| p.id == self.user && p.streaming && !p.local)
+    }
+    pub(crate) fn valid(&self, state: &State) -> bool {
+        self.current(state)
+            && match &self.replace {
+                Some(user) => self.watched.len() == 4 && self.watched.contains(user),
+                None => self.watched.len() < 4,
+            }
+    }
+}
+
 #[derive(Clone)]
 pub enum Command {
     Join(String),
@@ -484,7 +638,7 @@ pub enum Command {
     /// Watch the participant with this id's stream, replacing the currently focused stream.
     Watch(String),
     /// Add the participant with this id's stream to active streams without stopping existing ones.
-    AddStream(String),
+    AddStream(StreamRequest),
     /// Stop watching someone's stream, or all streams if none is named.
     StopWatching(Option<String>),
     /// Focus on this stream for primary audio routing.

@@ -2139,6 +2139,9 @@ mod win32 {
             // 32-bit top-down BGRA DIBSection, then releases the screen DC immediately.
             unsafe {
                 let screen_dc = GetDC(std::ptr::null_mut());
+                if screen_dc.is_null() {
+                    return None;
+                }
                 let mem_dc = CreateCompatibleDC(screen_dc);
                 ReleaseDC(std::ptr::null_mut(), screen_dc);
                 if mem_dc.is_null() {
@@ -2173,6 +2176,12 @@ mod win32 {
                     return None;
                 }
                 let old_bmp = SelectObject(mem_dc, dib);
+                let hgdi_error = usize::MAX as HGDIOBJ;
+                if old_bmp.is_null() || old_bmp == hgdi_error {
+                    DeleteObject(dib);
+                    DeleteDC(mem_dc);
+                    return None;
+                }
                 Some(Self {
                     mem_dc,
                     dib,
@@ -2212,6 +2221,7 @@ mod win32 {
         hwnd: HWND,
         ctx: *mut WndContext,
         surface: Option<LayeredSurface>,
+        present_failures: u32,
     }
 
     impl NativeOverlayWindow {
@@ -2278,6 +2288,7 @@ mod win32 {
                 hwnd,
                 ctx,
                 surface: None,
+                present_failures: 0,
             })
         }
 
@@ -2391,81 +2402,121 @@ mod win32 {
             live_color: slint::Color,
             reveal: bool,
         ) {
-            let needs_surface = self
-                .surface
-                .as_ref()
-                .is_none_or(|s| s.width != phys_w || s.height != phys_h);
-            if needs_surface {
-                self.surface = LayeredSurface::create(phys_w, phys_h);
-            }
-            let Some(surface) = self.surface.as_mut() else {
+            const MAX_SURFACE_RECREATIONS: u32 = 2;
+            if phys_w <= 0 || phys_h <= 0 {
                 return;
-            };
-
-            let row_bytes = (phys_w as usize) * 4;
-            let info = ImageInfo::new(
-                (phys_w, phys_h),
-                ColorType::BGRA8888,
-                AlphaType::Premul,
-                ColorSpace::new_srgb(),
-            );
-            {
-                let pixels = surface.pixels_mut();
-                let Some(mut skia_surface) =
-                    surfaces::wrap_pixels(&info, pixels, Some(row_bytes), None)
-                else {
+            }
+            for attempt in 0..=1u8 {
+                let needs_surface = self
+                    .surface
+                    .as_ref()
+                    .is_none_or(|s| s.width != phys_w || s.height != phys_h);
+                if needs_surface {
+                    self.surface = LayeredSurface::create(phys_w, phys_h);
+                }
+                let Some(surface) = self.surface.as_mut() else {
+                    tracing::warn!(phys_w, phys_h, "could not create layered overlay surface");
                     return;
                 };
-                render_overlay(
-                    skia_surface.canvas(),
-                    phys_w as f32 / dpi_scale,
-                    phys_h as f32 / dpi_scale,
-                    dpi_scale,
-                    rows,
-                    config,
-                    live_color,
-                );
-            }
 
-            let pt_dst = POINT { x, y };
-            let size = SIZE {
-                cx: phys_w,
-                cy: phys_h,
-            };
-            let pt_src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            // SAFETY: updates the layered window's premultiplied BGRA bitmap, position, and size
-            // atomically via `UpdateLayeredWindow`, then reveals without stealing focus if needed.
-            unsafe {
-                let screen_dc = GetDC(std::ptr::null_mut());
-                UpdateLayeredWindow(
-                    self.hwnd,
-                    screen_dc,
-                    &pt_dst,
-                    &size,
-                    surface.mem_dc,
-                    &pt_src,
-                    0,
-                    &blend,
-                    ULW_ALPHA,
+                let Some(row_bytes) = (phys_w as usize).checked_mul(4) else {
+                    return;
+                };
+                let info = ImageInfo::new(
+                    (phys_w, phys_h),
+                    ColorType::BGRA8888,
+                    AlphaType::Premul,
+                    ColorSpace::new_srgb(),
                 );
-                ReleaseDC(std::ptr::null_mut(), screen_dc);
-                if reveal {
-                    ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                    SetWindowPos(
-                        self.hwnd,
-                        HWND_TOPMOST,
-                        x,
-                        y,
+                {
+                    let pixels = surface.pixels_mut();
+                    let Some(mut skia_surface) =
+                        surfaces::wrap_pixels(&info, pixels, Some(row_bytes), None)
+                    else {
+                        self.surface = None;
+                        return;
+                    };
+                    render_overlay(
+                        skia_surface.canvas(),
+                        phys_w as f32 / dpi_scale,
+                        phys_h as f32 / dpi_scale,
+                        dpi_scale,
+                        rows,
+                        config,
+                        live_color,
+                    );
+                }
+
+                let pt_dst = POINT { x, y };
+                let size = SIZE {
+                    cx: phys_w,
+                    cy: phys_h,
+                };
+                let pt_src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                // SAFETY: updates the layered window's premultiplied BGRA bitmap atomically
+                // via `UpdateLayeredWindow`, captures the exact Win32 error before `ReleaseDC`,
+                // and only reveals the window when presentation succeeded.
+                let (updated, win32_err) = unsafe {
+                    let screen_dc = GetDC(std::ptr::null_mut());
+                    if screen_dc.is_null() {
+                        (false, GetLastError())
+                    } else {
+                        let ok = UpdateLayeredWindow(
+                            self.hwnd,
+                            screen_dc,
+                            &pt_dst,
+                            &size,
+                            surface.mem_dc,
+                            &pt_src,
+                            0,
+                            &blend,
+                            ULW_ALPHA,
+                        ) != 0;
+                        let err = if ok { 0 } else { GetLastError() };
+                        ReleaseDC(std::ptr::null_mut(), screen_dc);
+                        (ok, err)
+                    }
+                };
+                if updated {
+                    self.present_failures = 0;
+                    if reveal {
+                        // SAFETY: reveals the validated layered window without stealing focus.
+                        unsafe {
+                            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                            SetWindowPos(
+                                self.hwnd,
+                                HWND_TOPMOST,
+                                x,
+                                y,
+                                phys_w,
+                                phys_h,
+                                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                            );
+                        }
+                    }
+                    return;
+                }
+                self.present_failures = self.present_failures.saturating_add(1);
+                if self.present_failures <= 3 || self.present_failures.is_power_of_two() {
+                    tracing::warn!(
+                        win32_error = win32_err,
+                        failures = self.present_failures,
                         phys_w,
                         phys_h,
-                        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                        "UpdateLayeredWindow failed; withholding overlay reveal"
                     );
+                }
+                // Drop potentially invalidated GDI surface and perform at most one bounded
+                // recreation attempt per call (capped across calls to avoid infinite retry loops).
+                self.surface = None;
+                if attempt > 0 || self.present_failures > MAX_SURFACE_RECREATIONS {
+                    return;
                 }
             }
         }

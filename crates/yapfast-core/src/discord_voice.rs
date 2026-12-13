@@ -477,6 +477,7 @@ async fn rung(ringing: &mut Ringing) -> Result<bool> {
 
 /// Watching someone's stream: Discord's answer, then a worker showing it.
 struct Watch {
+    restore: Option<String>,
     key: String,
     /// Whose stream it is, by Discord user id.
     user: String,
@@ -493,6 +494,11 @@ struct Watch {
 }
 
 const MAX_STREAMS: usize = 4;
+fn next_stream_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 impl Watch {
     /// Plays the stream's sound at the volume chosen for it, times the
@@ -531,6 +537,7 @@ impl Watch {
             .iter()
             .find(|person| person.id == user)
             .map_or_else(|| "Someone".into(), |person| person.user.clone());
+        state.stream_revision = next_stream_revision();
         if !state.watching.iter().any(|w| w.user == user) {
             state.watching.push(Watching {
                 user: user.to_owned(),
@@ -545,6 +552,7 @@ impl Watch {
         Self {
             key,
             user: user.to_owned(),
+            restore: None,
             generation: 1,
             opening: Some(Box::pin(async move { discord.watch(&asked).await })),
             worker: None,
@@ -613,6 +621,7 @@ impl Watch {
     fn stop(self, discord: &Discord, state: &mut State) {
         discord.end_stream(&self.key);
         drop(self.worker);
+        state.stream_revision = next_stream_revision();
         state.watching.retain(|w| w.user != self.user);
         state.reconnecting_watches.retain(|u| u != &self.user);
         state.watch_stats.remove(&self.user);
@@ -944,6 +953,13 @@ pub(crate) async fn call(
                         participants.iter().filter(|person| !person.local).count(),
                     );
                     if participants != state.participants {
+                        fn live(p:&Participant)->Option<&String>{p.streaming.then_some(&p.id)}
+                        if !participants.iter().filter_map(live).eq(state.participants.iter().filter_map(live)) {
+                            state.stream_revision=next_stream_revision();
+                            for w in &mut watches {
+                                if w.restore.as_ref().is_some_and(|old|!participants.iter().any(|p|&p.id==old && p.streaming)) { w.restore=None; }
+                            }
+                        }
                         state.participants = participants;
                         snapshots.send_replace(state.clone());
                     }
@@ -1270,20 +1286,18 @@ pub(crate) async fn call(
                                 }
                             }
                         }
-                        Some(Command::AddStream(user)) => {
-                            let is_watching = watches.iter().any(|w| w.user == user);
-                            if user != me && !is_watching {
-                                if watches.len() < MAX_STREAMS {
-                                    state.error = None;
-                                    tracing::info!(target: "yapfast_stream", "watch requested");
-                                    let watch = Watch::start(discord, guild, &channel, &user, state);
-                                    if focused_stream.is_none() {
-                                        focused_stream = watches.first().map(|w| w.user.clone()).or(Some(user.clone()));
-                                    }
-                                    watches.push(watch);
-                                } else {
-                                    tracing::warn!(user, "maximum of 4 simultaneous streams reached");
+                        Some(Command::AddStream(request)) => {
+                            if request.valid(state) && request.user!=me && watches.len()==state.watching.len()
+                               && watches.iter().all(|w|state.watching.iter().any(|s|s.user==w.user)) {
+                                if let Some(old)=&request.replace {
+                                    let Some(pos)=watches.iter().position(|w|&w.user==old) else{continue};
+                                    watches.remove(pos).stop(discord,state);
                                 }
+                                state.error=None;
+                                let mut watch=Watch::start(discord,guild,&channel,&request.user,state);
+                                if request.replace.is_some() || watches.is_empty(){focused_stream=Some(request.user);}
+                                watch.restore=request.replace;
+                                watches.push(watch);
                             }
                         }
                         Some(Command::StopWatching(target)) => {
@@ -1721,6 +1735,7 @@ pub(crate) async fn call(
                             if idx < watches.len() && watches[idx].generation == generation {
                                 watches[idx].reconnect.mark_healthy(std::time::Instant::now());
                                 watches[idx].not_live_since = None;
+                                watches[idx].restore=None;
                                 let user = watches[idx].user.clone();
                                 state.reconnecting_watches.retain(|u| u != &user);
                                 if let Some(watching) = state.watching.iter_mut().find(|w| w.user == user) {
@@ -1826,10 +1841,15 @@ pub(crate) async fn call(
                             gateway_online,
                             "stopping watched stream"
                         );
-                        let stopped = watches.remove(idx);
+                        let mut stopped = watches.remove(idx);
                         let user = stopped.user.clone();
+                        let restore=stopped.restore.take().filter(|old| !watches.iter().any(|w|&w.user==old) && state.participants.iter().any(|p|p.streaming && &p.id==old));
                         stopped.stop(discord, state);
-                        if focused_stream.as_deref() == Some(&user) {
+                        if let Some(old)=restore {
+                            watches.push(Watch::start(discord,guild,&channel,&old,state));
+                            if focused_stream.as_ref()==Some(&user){focused_stream=Some(old);}
+                            state.report_error(Some(crate::clock::tr("Replacement failed. Reopening the previous stream.","Замена не удалась. Повторно открываем прежнюю трансляцию.").into()));
+                        } else if focused_stream.as_deref() == Some(&user) {
                             focused_stream = watches.first().map(|w| w.user.clone());
                         }
                         if let Some(err) = watch_stop_error(error, still_live) {

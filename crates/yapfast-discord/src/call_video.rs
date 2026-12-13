@@ -660,11 +660,34 @@ impl Receiving {
         let past_report = Instant::now() - SENDER_REPORTS;
         let past_reassert = Instant::now() - SILENT_CAMERA_REASSERT;
         for (media, (rtx, primary, quality)) in new_set {
-            if let Some(existing) = self.incoming.get_mut(&media) {
-                existing.rtx = rtx;
-                existing.primary = primary;
-                existing.quality = quality;
+            // If another user previously held this media SSRC in dormant state, release it.
+            self.dormant
+                .retain(|&owner, &mut (dormant_ssrc, _)| owner == user || dormant_ssrc != media);
+            let same_owner = self
+                .incoming
+                .get(&media)
+                .is_some_and(|existing| existing.user == user);
+            if same_owner {
+                if let Some(existing) = self.incoming.get_mut(&media) {
+                    existing.rtx = rtx;
+                    existing.primary = primary;
+                    existing.quality = quality;
+                }
             } else {
+                // SSRC reused by a different participant: wipe previous owner's active
+                // mapping, reorder buffer, assembler, and recovery state completely so
+                // the new participant cannot inherit stale frames.
+                if let Some(previous) = self.incoming.remove(&media) {
+                    if self.active.get(&previous.user) == Some(&media) {
+                        self.active.remove(&previous.user);
+                    }
+                    tracing::info!(
+                        ssrc = media,
+                        previous_user = previous.user,
+                        new_user = user,
+                        "camera SSRC ownership changed; cleared previous participant state"
+                    );
+                }
                 self.incoming.insert(
                     media,
                     Incoming {
@@ -675,7 +698,7 @@ impl Receiving {
                         reorder: rtp::Reorder::default(),
                         assembler: None,
                         asked_quality: 0,
-                        needs_pli: false,
+                        needs_pli: true,
                         soft_pli: false,
                         fir_seq: 1,
                         asked: past_asked,
@@ -1890,5 +1913,101 @@ mod tests {
             camera_reassert_policy(false, true, Duration::from_secs(6), 5),
             (true, false)
         );
+    }
+
+    #[test]
+    fn camera_ssrc_ownership_change_resets_incompatible_state_without_disturbing_unchanged_owners()
+    {
+        let mut receiving = Receiving::new(VideoSink::default());
+        let now = Instant::now();
+
+        // Owner A (user 10) starts filming on SSRC 700, while Owner C (user 30) films on 800.
+        assert!(receiving.learn(
+            12,
+            &json!({"user_id": "10", "video_ssrc": 700, "streams": [
+                {"type": "video", "ssrc": 700, "rtx_ssrc": 701, "active": true, "quality": 100}
+            ]})
+        ));
+        assert!(receiving.learn(
+            12,
+            &json!({"user_id": "30", "video_ssrc": 800, "streams": [
+                {"type": "video", "ssrc": 800, "rtx_ssrc": 801, "active": true, "quality": 100}
+            ]})
+        ));
+        receiving.want(HashMap::from([
+            (10, (100, 1280 * 720)),
+            (20, (100, 1280 * 720)),
+            (30, (100, 1280 * 720)),
+        ]));
+        let _ = receiving.plan_ask();
+
+        let mk = |ssrc, seq, marker, payload: &'static [u8]| rtp::Packet {
+            payload_type: rtp::H264,
+            marker,
+            sequence: seq,
+            timestamp: u32::from(seq) * 90,
+            ssrc,
+            payload,
+        };
+        // Feed packets to A (partial fragment + active mapping) and C (simultaneous camera).
+        assert!(receiving.receive(&mk(700, 1, true, &[0x65, 1]), None, now));
+        assert!(receiving.receive(&mk(700, 2, false, &[0x7c, 0x81, 0xaa]), None, now));
+        assert!(receiving.receive(&mk(800, 1, true, &[0x65, 2]), None, now));
+        assert_eq!(receiving.active.get(&10), Some(&700));
+        assert_eq!(receiving.incoming[&700].packets_seen, 2);
+        assert!(receiving.incoming[&700].assembler.is_some());
+
+        // Duplicate op 12 update for unchanged owner C must preserve C's state.
+        assert!(!receiving.learn(
+            12,
+            &json!({"user_id": "30", "video_ssrc": 800, "streams": [
+                {"type": "video", "ssrc": 800, "rtx_ssrc": 801, "active": true, "quality": 100}
+            ]})
+        ));
+        assert_eq!(receiving.incoming[&800].packets_seen, 1);
+        assert!(receiving.incoming[&800].assembler.is_some());
+
+        // Owner B (user 20) receives the SAME SSRC 700 before A's leave op 12 even arrives!
+        assert!(receiving.learn(
+            12,
+            &json!({"user_id": "20", "video_ssrc": 700, "streams": [
+                {"type": "video", "ssrc": 700, "rtx_ssrc": 702, "active": true, "quality": 100}
+            ]})
+        ));
+        assert_eq!(receiving.incoming[&700].user, 20);
+        assert_eq!(receiving.incoming[&700].rtx, Some(702));
+        assert_eq!(receiving.incoming[&700].packets_seen, 0);
+        assert!(receiving.incoming[&700].assembler.is_none());
+        assert!(receiving.incoming[&700].needs_pli);
+        assert_eq!(
+            receiving.active.get(&10),
+            None,
+            "old owner A active cleared"
+        );
+        // Simultaneous camera C remains completely unaffected.
+        assert_eq!(receiving.incoming[&800].user, 30);
+        assert_eq!(receiving.incoming[&800].packets_seen, 1);
+
+        // Delayed tail fragment from A (seq 3, end of FU-A) cannot complete A's frame for B.
+        assert!(receiving.receive(&mk(700, 3, true, &[0x7c, 0x41, 0xbb]), None, now));
+        assert_eq!(receiving.active.get(&20), Some(&700));
+        assert!(
+            receiving.incoming[&700]
+                .assembler
+                .as_ref()
+                .is_some_and(|a| a.is_waiting()),
+            "B must stay waiting for its own keyframe"
+        );
+
+        // Owner A reconnects with a brand new SSRC 900 -> A and B both coexist cleanly.
+        assert!(receiving.learn(
+            12,
+            &json!({"user_id": "10", "video_ssrc": 900, "streams": [
+                {"type": "video", "ssrc": 900, "rtx_ssrc": 901, "active": true, "quality": 100}
+            ]})
+        ));
+        assert_eq!(receiving.incoming[&900].user, 10);
+        assert_eq!(receiving.incoming[&700].user, 20);
+        assert_eq!(receiving.incoming[&800].user, 30);
     }
 }

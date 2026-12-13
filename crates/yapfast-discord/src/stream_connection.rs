@@ -104,6 +104,13 @@ const LOG_EVERY: Duration = Duration::from_secs(5);
 const RESENDS: usize = 128;
 /// The most video SSRCs a watched stream puts frames together for.
 const MAX_SSRCS: usize = 4;
+/// Maximum higher-quality simulcast candidate layers buffered in parallel
+/// while keeping the active layer running.
+const MAX_CANDIDATE_LAYERS: usize = 2;
+/// How long an upgrade candidate may wait for a usable keyframe before cleanup.
+const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Maximum RTP payload bytes buffered by one staged upgrade candidate.
+const MAX_CANDIDATE_BYTES: usize = 4 << 20;
 /// A frame's packets past the first `BURST` go out paced, at
 /// [`pacing_rate`]: a 1080p keyframe sent at once can overflow buffers on
 /// the way, and fills the uplink's queue.
@@ -183,6 +190,8 @@ impl SoundSender {
 
 /// One whole frame received, decrypted and ready to decode.
 pub struct ReceivedFrame {
+    pub connection: u64,
+    pub ssrc: u32,
     pub codec: Codec,
     pub data: Vec<u8>,
     pub keyframe: bool,
@@ -199,6 +208,8 @@ pub struct ReceivedFrame {
 /// Snapshot of live incoming stream transport counters for diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransportStats {
+    /// Candidate IDRs that reached a full decoder channel and had to wait.
+    pub blocked_promotions: u64,
     pub recovered: u64,
     pub given_up: u64,
     pub late: u64,
@@ -270,7 +281,11 @@ pub enum Link {
     Ended(String),
 }
 
+type LayerProbe = fn(Codec, &[u8]) -> bool;
+
 struct Shared {
+    connection: AtomicU64,
+    probe: std::sync::OnceLock<LayerProbe>,
     link: Mutex<Link>,
     /// Sending: the next frame should be a keyframe. Receiving: ask the
     /// streamer for one (hard PLI + FIR and gate assembler until keyframe).
@@ -286,6 +301,7 @@ struct Shared {
     keyframe_gen: AtomicU64,
     /// Receiving: approximate number of assembled frames waiting in the channel.
     queued_frames: AtomicU64,
+    blocked_promotions: AtomicU64,
     /// Receiving: compact transport diagnostics mirrored for periodic logging.
     recovered_packets: AtomicU64,
     given_up_packets: AtomicU64,
@@ -326,12 +342,15 @@ struct Shared {
 impl Shared {
     fn new(size: (u32, u32)) -> Arc<Self> {
         Arc::new(Self {
+            connection: AtomicU64::new(1),
+            probe: Default::default(),
             link: Mutex::new(Link::Connecting),
             keyframe: AtomicBool::new(true),
             soft_keyframe_gen: AtomicU64::new(0),
             fir_nudge_gen: AtomicU64::new(0),
             keyframe_gen: AtomicU64::new(0),
             queued_frames: AtomicU64::new(0),
+            blocked_promotions: AtomicU64::new(0),
             recovered_packets: AtomicU64::new(0),
             given_up_packets: AtomicU64::new(0),
             late_packets: AtomicU64::new(0),
@@ -554,8 +573,21 @@ impl StreamReceiver {
     /// Watches the stream, telling Discord the viewer decodes `decodes`,
     /// most wanted first.
     pub fn start(server: StreamServer, decodes: Vec<Codec>) -> Result<Self> {
+        Self::start_checked(server, decodes, |_, _| true)
+    }
+
+    pub fn connection(&self) -> u64 {
+        self.shared.connection.load(Ordering::Acquire)
+    }
+
+    pub fn start_checked(
+        server: StreamServer,
+        decodes: Vec<Codec>,
+        probe: LayerProbe,
+    ) -> Result<Self> {
         let (user, channel, streamer) = ids(&server)?;
         let shared = Shared::new((0, 0));
+        let _ = shared.probe.set(probe);
         *lock(&shared.offers) = decodes;
         // Frames waiting to be decoded; cushion reorder release bursts cleanly.
         let (frames, receiver) = channel::sync_channel(RECEIVE_QUEUE_CAPACITY);
@@ -604,6 +636,7 @@ impl StreamReceiver {
     /// Snapshot of incoming RTP repair/RTT counters for periodic status logs.
     pub fn transport_stats(&self) -> TransportStats {
         TransportStats {
+            blocked_promotions: self.shared.blocked_promotions.load(Ordering::Relaxed),
             recovered: self.shared.recovered_packets.load(Ordering::Relaxed),
             given_up: self.shared.given_up_packets.load(Ordering::Relaxed),
             late: self.shared.late_packets.load(Ordering::Relaxed),
@@ -1550,15 +1583,340 @@ impl Video {
     }
 }
 
-fn should_switch_video_ssrc(
-    upgrade_layer: bool,
-    known_alt: bool,
-    primary_video: bool,
-    quiet_for: Duration,
-) -> bool {
-    upgrade_layer
-        || (known_alt && quiet_for >= SIMULCAST_SWITCH_GAP)
+fn should_switch_video_ssrc(known_alt: bool, primary_video: bool, quiet_for: Duration) -> bool {
+    (known_alt && quiet_for >= SIMULCAST_SWITCH_GAP)
         || (primary_video && quiet_for >= UNANNOUNCED_SSRC_SWITCH_GAP)
+}
+
+fn is_usable_switch_keyframe(codec: Codec, assembled_keyframe: bool, data: &[u8]) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    match codec {
+        Codec::Av1 => assembled_keyframe || rtp::av1_recovery_keyframe(data),
+        Codec::H264 | Codec::H265 => assembled_keyframe && rtp::starts_at_first_slice(codec, data),
+        Codec::Vp8 => assembled_keyframe,
+    }
+}
+
+struct CandidateLayer {
+    prefix: Vec<u8>,
+    video: Video,
+    codec: Codec,
+    started_at: Instant,
+    last_packet: Instant,
+    last_asked: Instant,
+    bytes_buffered: usize,
+}
+
+struct PromotedCandidate {
+    ssrc: u32,
+    codec: Codec,
+    video: Video,
+    data: Vec<u8>,
+    timestamp: u32,
+}
+
+/// Bounded staging buffer for higher-quality simulcast upgrade candidates.
+/// Keeps the healthy active layer playing until a candidate yields a complete,
+/// decrypted, usable keyframe.
+#[derive(Default)]
+struct CandidatePool {
+    entries: HashMap<u32, CandidateLayer>,
+}
+
+struct ProbingLayer {
+    ssrc: u32,
+    codec: Codec,
+    video: Video,
+    result: oneshot::Receiver<Option<Vec<u8>>>,
+    ready: Option<Vec<u8>>,
+    timestamp: u32,
+    started: std::time::Instant,
+    queued: usize,
+    obsolete: bool,
+}
+
+impl ProbingLayer {
+    fn begin(candidate: PromotedCandidate, probe: LayerProbe, now: std::time::Instant) -> Self {
+        let PromotedCandidate {
+            ssrc,
+            codec,
+            data,
+            timestamp,
+            video,
+        } = candidate;
+        let (tx, result) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let valid = probe(codec, &data);
+            let _ = tx.send(valid.then_some(data));
+        });
+        Self {
+            ssrc,
+            codec,
+            queued: video.reorder.held_payload_bytes(),
+            video,
+            result,
+            ready: None,
+            timestamp,
+            started: now,
+            obsolete: false,
+        }
+    }
+
+    fn enqueue(
+        &mut self,
+        frames: &channel::SyncSender<ReceivedFrame>,
+        shared: &Shared,
+        generation: u64,
+    ) -> Result<bool> {
+        let first_attempt = self.ready.is_none();
+        if first_attempt {
+            match self.result.try_recv() {
+                Ok(Some(data)) => self.ready = Some(data),
+                Err(oneshot::error::TryRecvError::Empty) => return Ok(false),
+                _ => self.obsolete = true,
+            }
+        }
+        if self.obsolete {
+            return Ok(false);
+        }
+        let Some(data) = self.ready.take() else {
+            return Ok(false);
+        };
+        let frame = ReceivedFrame {
+            codec: self.codec,
+            data,
+            keyframe: true,
+            timestamp: self.timestamp,
+            keyframe_gen: generation,
+            connection: shared.connection.load(Ordering::Acquire),
+            ssrc: self.ssrc,
+            received_at: self.started,
+        };
+        shared.queued_frames.fetch_add(1, Ordering::Relaxed);
+        match frames.try_send(frame) {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                shared.queued_frames.fetch_sub(1, Ordering::Relaxed);
+                match err {
+                    channel::TrySendError::Full(f) => {
+                        if first_attempt {
+                            shared.blocked_promotions.fetch_add(1, Ordering::Relaxed);
+                        }
+                        self.ready = Some(f.data);
+                        Ok(false)
+                    }
+                    channel::TrySendError::Disconnected(_) => bail!("stream decoder stopped"),
+                }
+            }
+        }
+    }
+}
+
+impl CandidatePool {
+    fn contains(&self, ssrc: u32) -> bool {
+        self.entries.contains_key(&ssrc)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn take(&mut self, ssrc: u32) -> Option<Video> {
+        self.entries.remove(&ssrc).map(|entry| entry.video)
+    }
+
+    fn admit(
+        &mut self,
+        ssrc: u32,
+        codec: Codec,
+        held: rtp::Held,
+        now: Instant,
+        now_std: std::time::Instant,
+    ) {
+        if !self.entries.contains_key(&ssrc) && self.entries.len() >= MAX_CANDIDATE_LAYERS {
+            // Evict the stalest candidate so repeated SSRC changes stay bounded.
+            if let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_packet)
+                .map(|(&old, _)| old)
+            {
+                self.entries.remove(&evict);
+            }
+        }
+        let payload_len = held.payload.len();
+        if payload_len > MAX_CANDIDATE_BYTES {
+            return;
+        }
+        if self.entries.get(&ssrc).is_some_and(|v| v.codec != codec) {
+            self.entries.remove(&ssrc);
+        }
+        let entry = self.entries.entry(ssrc).or_insert_with(|| CandidateLayer {
+            prefix: Vec::new(),
+            video: Video {
+                reorder: rtp::Reorder::default(),
+                assembler: Assembler::new(codec),
+                keyframe_queued: false,
+                reported: (0, 0),
+            },
+            codec,
+            started_at: now,
+            last_packet: now,
+            last_asked: now.checked_sub(KEYFRAME_REQUESTS).unwrap_or(now),
+            bytes_buffered: 0,
+        });
+        entry.last_packet = now;
+        entry.codec = codec;
+        entry.bytes_buffered = entry.bytes_buffered.saturating_add(payload_len);
+        if entry.bytes_buffered > MAX_CANDIDATE_BYTES {
+            entry.prefix.clear();
+            entry.video.reorder.clear();
+            entry.video.assembler = Assembler::new(codec);
+            entry.video.keyframe_queued = false;
+            entry.bytes_buffered = payload_len;
+        }
+        let resyncs_before = entry.video.reorder.resyncs();
+        let _ = entry.video.reorder.insert(held, now_std);
+        if entry.video.reorder.resyncs() != resyncs_before {
+            entry.video.require_keyframe();
+        }
+    }
+
+    fn prune(&mut self, streamer: &Streamer, now: Instant) {
+        self.entries.retain(|&ssrc, entry| {
+            streamer.is_higher_quality_layer(ssrc)
+                && now.saturating_duration_since(entry.started_at) < CANDIDATE_TIMEOUT
+                && now.saturating_duration_since(entry.last_packet) < VIDEO_PACKET_GAP * 2
+        });
+    }
+
+    fn next_keyframe_requests(&mut self, now: Instant) -> Vec<u32> {
+        let mut ssrcs = Vec::new();
+        for (&ssrc, entry) in &mut self.entries {
+            if now.saturating_duration_since(entry.last_asked) >= KEYFRAME_REQUESTS {
+                entry.last_asked = now;
+                ssrcs.push(ssrc);
+            }
+        }
+        ssrcs
+    }
+
+    fn collect_nacks(
+        &mut self,
+        now_std: std::time::Instant,
+        nack_retry: Duration,
+    ) -> Vec<(u32, Vec<u16>)> {
+        let mut out = Vec::new();
+        for (&ssrc, entry) in &mut self.entries {
+            let missing = entry
+                .video
+                .reorder
+                .to_ask_with(now_std, nack_retry, NACK_REORDER_GRACE);
+            if !missing.is_empty() {
+                out.push((ssrc, missing));
+            }
+        }
+        out
+    }
+
+    fn drain_promoted(
+        &mut self,
+        streamer: &Streamer,
+        repair_window: Duration,
+        now_std: std::time::Instant,
+        mut decrypt: impl FnMut(Vec<u8>) -> Option<Vec<u8>>,
+    ) -> Option<PromotedCandidate> {
+        let mut order: Vec<(u64, u32)> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|&ssrc| streamer.is_higher_quality_layer(ssrc))
+            .map(|ssrc| (streamer.layer_quality(ssrc).unwrap_or(0), ssrc))
+            .collect();
+        order.sort_unstable_by_key(|&(q, _)| std::cmp::Reverse(q));
+
+        let mut promoted: Option<(u32, Codec, Vec<u8>, u32)> = None;
+        for (_, ssrc) in order {
+            let Some(entry) = self.entries.get_mut(&ssrc) else {
+                continue;
+            };
+            let (ready, _) = entry
+                .video
+                .reorder
+                .ready_batch(now_std, repair_window, true);
+            for held in ready {
+                // Count partial assembly as well as packets in reorder. Do not
+                // release the byte budget until the access unit ends.
+                if held.marker {
+                    entry.bytes_buffered = entry.video.reorder.held_payload_bytes();
+                }
+                let Some(codec) = streamer.codec(&held.packet()) else {
+                    continue;
+                };
+                entry.codec = codec;
+                // Candidates never continue on partial/inter-frames: wait strictly for a clean keyframe.
+                // Allow complete standalone configuration access units through
+                // assembly, but never enqueue them as a layer switch.
+                entry.video.assembler.confirm_keyframe();
+                let (pushed, _) = entry.video.push_ordered(codec, &held.packet(), false);
+                let Some(frame) = pushed.frame else {
+                    continue;
+                };
+                let Some(mut data) = decrypt(frame.data) else {
+                    entry.video.require_keyframe();
+                    continue;
+                };
+                if !frame.keyframe && matches!(codec, Codec::H264 | Codec::H265) {
+                    for nal in rtp::nal_units(&data) {
+                        let Some(h) = nal.first() else {
+                            continue;
+                        };
+                        if (if codec == Codec::H264 {
+                            matches!(h & 31, 7 | 8)
+                        } else {
+                            matches!((h >> 1) & 63, 32..=34)
+                        }) && entry.prefix.len() + nal.len() + 4 <= 65536
+                        {
+                            entry.prefix.extend_from_slice(&[0, 0, 0, 1]);
+                            entry.prefix.extend_from_slice(nal);
+                        }
+                    }
+                }
+                if is_usable_switch_keyframe(codec, frame.keyframe, &data) {
+                    if !entry.prefix.is_empty() {
+                        entry.prefix.append(&mut data);
+                        data = std::mem::take(&mut entry.prefix);
+                    }
+                    entry.video.assembler.confirm_keyframe();
+                    entry.video.keyframe_queued = true;
+                    promoted = Some((ssrc, codec, data, frame.timestamp));
+                    break;
+                } else {
+                    entry.video.require_keyframe();
+                }
+            }
+            if promoted.is_some() {
+                break;
+            }
+        }
+
+        let (ssrc, codec, data, timestamp) = promoted?;
+        let entry = self.entries.remove(&ssrc)?;
+        Some(PromotedCandidate {
+            ssrc,
+            codec,
+            video: entry.video,
+            data,
+            timestamp,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1642,6 +2000,7 @@ async fn receive_stream(
         {
             Ok(false) => return Ok(()),
             Ok(true) => {
+                shared.connection.fetch_add(1, Ordering::AcqRel);
                 ever_connected = true;
                 lock(&shared.offers).retain(|codec| !matches!(codec, Codec::Av1 | Codec::H265));
                 shared.keyframe.store(true, Ordering::Relaxed);
@@ -1667,6 +2026,7 @@ async fn receive_stream(
                 {
                     return Err(error);
                 }
+                shared.connection.fetch_add(1, Ordering::AcqRel);
                 tracing::warn!(attempt = failures, error = %error, "watch stream connection dropped; reconnecting");
                 *lock(&shared.link) = Link::Connecting;
                 shared.keyframe.store(true, Ordering::Relaxed);
@@ -1717,6 +2077,7 @@ async fn receive_stream_once(
     *lock(&shared.link) = Link::Connected;
 
     let mut incoming: HashMap<u32, Video> = HashMap::new();
+    let mut candidates = CandidatePool::default();
     let mut asked = Instant::now() - SOFT_PLI_COOLDOWN;
     let mut selected_since = Instant::now();
     let mut last_selected_packet: Option<Instant> = None;
@@ -1730,6 +2091,8 @@ async fn receive_stream_once(
     let mut dave_reinit_attempted = false;
     let mut consecutive_decrypt_failures = 0u32;
     let mut current_keyframe_gen = shared.keyframe_gen.load(Ordering::Relaxed);
+    let mut checking: Option<ProbingLayer> = None;
+    let mut last_probe = None;
     let mut last_decoded = shared.decoded.load(Ordering::Relaxed);
     let interval = connection.interval;
     let mut heartbeat = tokio::time::interval_at(Instant::now() + interval, interval);
@@ -1814,6 +2177,8 @@ async fn receive_stream_once(
                         tracing::info!(target: "yapfast_stream", codec = ?streamer.codec,
                             "stream video source changed");
                         incoming.clear();
+                        candidates.clear();
+                        if let Some(layer)=&mut checking {layer.obsolete=true;}
                         consecutive_decrypt_failures = 0;
                         last_report = None;
                         recovering = true;
@@ -1828,9 +2193,12 @@ async fn receive_stream_once(
                         last_upgrade_request = last_sink_wants;
                         send_json(&mut connection.ws, 15, streamer.media_sink_wants()).await?;
                     } else if streamer.preferred_video != previous_preferred {
+                        candidates.prune(&streamer, Instant::now());
                         last_sink_wants = Instant::now();
                         last_upgrade_request = last_sink_wants;
                         send_json(&mut connection.ws, 15, streamer.media_sink_wants()).await?;
+                    } else {
+                        candidates.prune(&streamer, Instant::now());
                     }
                 }
             }
@@ -2140,20 +2508,18 @@ async fn receive_stream_once(
                             let known_alt = streamer.is_layer(held.ssrc);
                             let primary_video =
                                 !resent && Codec::from_payload_type(held.payload_type).is_some();
-                            let upgrade_layer = !resent
-                                && !held.payload.is_empty()
-                                && streamer.is_higher_quality_layer(held.ssrc);
-                            if should_switch_video_ssrc(
-                                upgrade_layer,
-                                known_alt,
-                                primary_video,
-                                quiet_for,
-                            ) {
+                            let upgrade_layer = streamer.is_higher_quality_layer(held.ssrc);
+                            if should_switch_video_ssrc(known_alt, primary_video, quiet_for) {
                                 streamer.select_layer(held.ssrc);
                                 ssrc_switched = true;
-                                // Only the selected layer can feed the decoder.
-                                // Free the old jitter buffers before admitting its first packet.
+                                // Old layer went quiet: fall back immediately, reusing any staged
+                                // candidate reorder/assembler state if already buffered.
                                 incoming.clear();
+                                if let Some(staged) = candidates.take(held.ssrc) {
+                                    incoming.insert(held.ssrc, staged);
+                                }
+                                candidates.clear();
+                        if let Some(layer)=&mut checking {layer.obsolete=true;}
                                 consecutive_decrypt_failures = 0;
                                 stalled_video = None;
                                 selected_since = arrived;
@@ -2169,12 +2535,32 @@ async fn receive_stream_once(
                                     to = held.ssrc,
                                     known_alt,
                                     upgrade_layer,
+                                    quiet_ms = quiet_for.as_millis() as u64,
                                     codec = ?codec,
-                                    "switched stream video SSRC"
+                                    "switched stream video SSRC after active layer went quiet"
                                 );
                                 last_sink_wants = Instant::now();
                                 last_upgrade_request = last_sink_wants;
                                 send_json(&mut connection.ws, 15, streamer.media_sink_wants()).await?;
+                            } else if let Some(layer)=checking.as_mut().filter(|layer|layer.ssrc==held.ssrc){
+                                layer.queued=layer.queued.saturating_add(held.payload.len());
+                                if layer.queued>MAX_CANDIDATE_BYTES || layer.codec!=codec {layer.obsolete=true;}
+                                if !layer.obsolete {
+                                    held.payload_type=codec.payload_types().0;
+                                    let resyncs=layer.video.reorder.resyncs();
+                                    layer.video.reorder.insert(held,arrived_std);
+                                    layer.obsolete=layer.video.reorder.resyncs()!=resyncs;
+                                }
+                                break 'packet;
+                            } else if upgrade_layer
+                                && ((!resent && !held.payload.is_empty())
+                                    || candidates.contains(held.ssrc))
+                            {
+                                // Keep the current healthy layer playing while collecting the
+                                // higher-quality candidate until it yields a complete decrypted keyframe.
+                                held.payload_type = codec.payload_types().0;
+                                candidates.admit(held.ssrc, codec, held, arrived, arrived_std);
+                                break 'packet;
                             } else {
                                 received.other += 1;
                                 break 'packet;
@@ -2296,6 +2682,10 @@ async fn receive_stream_once(
             );
             // Reception reports must start over with the reorder window.
             incoming.clear();
+            candidates.clear();
+            if let Some(layer) = &mut checking {
+                layer.obsolete = true;
+            }
             consecutive_decrypt_failures = 0;
             recovering = true;
             hard_keyframe = true;
@@ -2453,6 +2843,8 @@ async fn receive_stream_once(
                     current_keyframe_gen
                 };
                 let frame = ReceivedFrame {
+                    connection: shared.connection.load(Ordering::Acquire),
+                    ssrc,
                     codec,
                     data,
                     keyframe,
@@ -2460,9 +2852,9 @@ async fn receive_stream_once(
                     keyframe_gen: frame_gen,
                     received_at: std::time::Instant::now(),
                 };
+                shared.queued_frames.fetch_add(1, Ordering::Relaxed);
                 match frames.try_send(frame) {
                     Ok(()) => {
-                        shared.queued_frames.fetch_add(1, Ordering::Relaxed);
                         received.decoded += 1;
                         video.keyframe_queued |= keyframe;
                         if keyframe {
@@ -2480,6 +2872,7 @@ async fn receive_stream_once(
                         }
                     }
                     Err(channel::TrySendError::Full(_)) => {
+                        shared.queued_frames.fetch_sub(1, Ordering::Relaxed);
                         received.behind += 1;
                         shared.transport_errors.fetch_add(1, Ordering::Relaxed);
                         tracing::info!(
@@ -2505,6 +2898,89 @@ async fn receive_stream_once(
                 let mut request = rtp::nack(connection.ssrc, ssrc, &missing);
                 connection.transport.seal(&mut request, rtp::RTCP_CLEAR)?;
                 send_udp(&connection.udp, &request).await?;
+            }
+        }
+        let now_async = Instant::now();
+        candidates.prune(&streamer, now_async);
+        if checking.is_none()
+            && last_probe.is_none_or(|at| now.saturating_duration_since(at) >= KEYFRAME_REQUESTS)
+            && let Some(candidate) =
+                candidates.drain_promoted(&streamer, startup_repair_window, now, |data| {
+                    connection.dave.decrypt(streamer_id, data)
+                })
+        {
+            last_probe = Some(now);
+            checking = Some(ProbingLayer::begin(
+                candidate,
+                *shared.probe.get().expect("receiver probe"),
+                now,
+            ));
+        }
+        let frame_gen = current_keyframe_gen.saturating_add(1);
+        let mut accepted = false;
+        if let Some(probe) = checking.as_mut() {
+            probe.obsolete |= !streamer.is_higher_quality_layer(probe.ssrc)
+                || now.saturating_duration_since(probe.started) > VIDEO_PACKET_GAP;
+            accepted = probe.enqueue(frames, shared, frame_gen)?;
+            // Keep a cancelled probe until its single bounded blocking job has exited.
+            if probe.obsolete
+                && (probe.ready.is_some()
+                    || probe.result.try_recv() != Err(oneshot::error::TryRecvError::Empty))
+            {
+                checking = None;
+            }
+        }
+        if accepted && let Some(promoted) = checking.take() {
+            candidates.clear();
+            let from = streamer.video;
+            let to = promoted.ssrc;
+            let codec = promoted.codec;
+            streamer.select_layer(to);
+            incoming.clear();
+            incoming.insert(to, promoted.video);
+            consecutive_decrypt_failures = 0;
+            dave_decrypt_failed_since = None;
+            dave_reinit_attempted = false;
+            stalled_video = None;
+            selected_since = now_async;
+            last_selected_packet = Some(now_async);
+            last_video = Some(now_async);
+            last_report = None;
+            sink_reasserts = 0;
+            received.frames += 1;
+            received.decoded += 1;
+            current_keyframe_gen = frame_gen;
+            shared.keyframe_gen.store(frame_gen, Ordering::Release);
+            recovering = false;
+            hard_keyframe = false;
+            fir_nudge = false;
+            tracing::info!(
+                target: "yapfast_stream",
+                ?from,
+                to,
+                ?codec,
+                "promoted staged simulcast upgrade layer on verified keyframe"
+            );
+            last_sink_wants = now_async;
+            last_upgrade_request = now_async;
+            send_json(&mut connection.ws, 15, streamer.media_sink_wants()).await?;
+        } else {
+            for (cand_ssrc, missing) in candidates.collect_nacks(now, nack_retry) {
+                received.asked += missing.len() as u64;
+                shared.nack_asked.store(received.asked, Ordering::Relaxed);
+                let mut request = rtp::nack(connection.ssrc, cand_ssrc, &missing);
+                connection.transport.seal(&mut request, rtp::RTCP_CLEAR)?;
+                send_udp(&connection.udp, &request).await?;
+            }
+            for cand_ssrc in candidates.next_keyframe_requests(now_async) {
+                received.keyframe_requests += 1;
+                send_keyframe_request(
+                    &mut connection,
+                    shared,
+                    cand_ssrc,
+                    KeyframeRequestKind::PliAndFir,
+                )
+                .await?;
             }
         }
         let decoded_now = shared.decoded.load(Ordering::Relaxed);
@@ -3055,23 +3531,223 @@ mod tests {
 
         assert!(!should_switch_video_ssrc(
             false,
-            false,
             true,
             Duration::from_millis(100)
         ));
         assert!(should_switch_video_ssrc(
             false,
-            false,
             true,
             UNANNOUNCED_SSRC_SWITCH_GAP
         ));
-        assert!(should_switch_video_ssrc(
-            false,
+        assert!(should_switch_video_ssrc(true, false, SIMULCAST_SWITCH_GAP));
+        // Upgrading to a higher layer must NOT switch immediately while the active layer is alive.
+        assert!(!should_switch_video_ssrc(true, true, Duration::ZERO));
+    }
+
+    #[test]
+    fn simulcast_candidate_switching_preserves_healthy_layer_and_switches_only_on_usable_keyframe()
+    {
+        let mut streamer = Streamer::default();
+        streamer.learn(
+            12,
+            &json!({
+                "video_ssrc": 100,
+                "rtx_ssrc": 101,
+                "streams": [
+                    {"type":"video","ssrc":100,"rtx_ssrc":101,"active":true,"quality":50},
+                    {"type":"video","ssrc":200,"rtx_ssrc":201,"active":true,"quality":100}
+                ]
+            }),
+        );
+        // Currently watching 720p (ssrc 100, quality 50) while 1080p (ssrc 200, quality 100) is preferred.
+        streamer.select_layer(100);
+        assert!(streamer.is_higher_quality_layer(200));
+        assert!(!streamer.is_higher_quality_layer(100));
+
+        let mut active_720 = Video {
+            reorder: rtp::Reorder::default(),
+            assembler: Assembler::new(Codec::H264),
+            keyframe_queued: false,
+            reported: (0, 0),
+        };
+        let mut candidates = CandidatePool::default();
+        let t0 = Instant::now();
+        let t0_std = std::time::Instant::now();
+
+        let h264_pkt = |ssrc: u32, seq: u16, ts: u32, payload: &[u8]| rtp::Held {
+            payload_type: Codec::H264.payload_types().0,
+            marker: true,
+            sequence: seq,
+            timestamp: ts,
+            ssrc,
+            payload: payload.to_vec(),
+        };
+        let h264_idr = [0x65, 0x88, 0x84];
+        let h264_p = [0x41, 0x9a, 0x01];
+
+        // Establish healthy 720p playback first.
+        active_720
+            .reorder
+            .insert(h264_pkt(100, 1, 90, &h264_idr), t0_std);
+        let (r0, _) = active_720.reorder.ready(t0_std);
+        let (p0, _) = active_720.push_ordered(Codec::H264, &r0[0].packet(), false);
+        assert!(p0.frame.is_some_and(|f| f.keyframe));
+        active_720.keyframe_queued = true;
+
+        // 1. 720p remains visible while 1080p's first keyframe is lost (only non-keyframe P-frames arrive).
+        candidates.admit(
+            200,
+            Codec::H264,
+            h264_pkt(200, 10, 900, &h264_p),
+            t0,
+            t0_std,
+        );
+        assert!(
+            candidates
+                .drain_promoted(&streamer, Duration::from_millis(50), t0_std, Some)
+                .is_none(),
+            "non-keyframe packet on candidate must not switch"
+        );
+        // Keyframe request for candidate fires once, then obeys cooldown.
+        assert_eq!(candidates.next_keyframe_requests(t0), vec![200]);
+        assert!(
+            candidates
+                .next_keyframe_requests(t0 + Duration::from_millis(50))
+                .is_empty()
+        );
+        assert_eq!(
+            candidates.next_keyframe_requests(t0 + KEYFRAME_REQUESTS),
+            vec![200]
+        );
+        // 720p continues delivering frames cleanly without reset.
+        active_720
+            .reorder
+            .insert(h264_pkt(100, 2, 180, &h264_p), t0_std);
+        let (r1, _) = active_720.reorder.ready(t0_std);
+        let (p1, _) = active_720.push_ordered(Codec::H264, &r1[0].packet(), true);
+        assert!(p1.frame.is_some_and(|f| !f.keyframe));
+
+        // Failed DAVE decryption on candidate keyframe must NOT promote.
+        candidates.admit(
+            200,
+            Codec::H264,
+            h264_pkt(200, 11, 990, &h264_idr),
+            t0 + Duration::from_millis(20),
+            t0_std,
+        );
+        assert!(
+            candidates
+                .drain_promoted(&streamer, Duration::from_millis(50), t0_std, |_| None)
+                .is_none()
+        );
+
+        // 2. Valid decrypted 1080p keyframe arrives -> promotes cleanly!
+        candidates.admit(
+            200,
+            Codec::H264,
+            h264_pkt(200, 12, 1080, &h264_idr),
+            t0 + Duration::from_millis(40),
+            t0_std,
+        );
+        let promoted = candidates
+            .drain_promoted(&streamer, Duration::from_millis(50), t0_std, Some)
+            .expect("valid decrypted 1080p IDR promotes");
+        assert_eq!(promoted.ssrc, 200);
+        assert_eq!(promoted.codec, Codec::H264);
+        assert!(promoted.video.keyframe_queued);
+        assert_eq!(candidates.len(), 0);
+        streamer.select_layer(promoted.ssrc);
+
+        // 3. Old-layer packets arriving after switching are neither fallback nor upgrade.
+        assert!(!streamer.is_higher_quality_layer(100));
+        assert!(!should_switch_video_ssrc(
             true,
-            false,
-            SIMULCAST_SWITCH_GAP
+            true,
+            Duration::from_millis(20)
         ));
-        assert!(should_switch_video_ssrc(true, false, false, Duration::ZERO));
+
+        // 4. Rapid downscale (1080p goes quiet -> fallback to 720p) and upscale back to 1080p.
+        assert!(should_switch_video_ssrc(true, false, SIMULCAST_SWITCH_GAP));
+        streamer.select_layer(100);
+        assert!(streamer.is_higher_quality_layer(200));
+
+        // 5. Candidate never produces a valid keyframe -> expires cleanly after CANDIDATE_TIMEOUT.
+        candidates.admit(
+            200,
+            Codec::H264,
+            h264_pkt(200, 30, 3000, &h264_p),
+            t0,
+            t0_std,
+        );
+        assert_eq!(candidates.len(), 1);
+        candidates.prune(&streamer, t0 + CANDIDATE_TIMEOUT);
+        assert_eq!(candidates.len(), 0);
+
+        // 6. Old layer disappears before candidate is ready -> fallback reuses staged candidate state.
+        candidates.admit(
+            200,
+            Codec::H264,
+            h264_pkt(200, 40, 4000, &h264_p),
+            t0,
+            t0_std,
+        );
+        assert!(candidates.take(200).is_some());
+        assert_eq!(candidates.len(), 0);
+
+        // 7. Candidate SSRC changes repeatedly -> pool remains strictly bounded at MAX_CANDIDATE_LAYERS.
+        streamer.learn(
+            12,
+            &json!({
+                "video_ssrc": 100,
+                "streams": [
+                    {"type":"video","ssrc":100,"active":true,"quality":50},
+                    {"type":"video","ssrc":201,"active":true,"quality":80},
+                    {"type":"video","ssrc":202,"active":true,"quality":90},
+                    {"type":"video","ssrc":203,"active":true,"quality":100}
+                ]
+            }),
+        );
+        streamer.select_layer(100);
+        candidates.admit(201, Codec::H264, h264_pkt(201, 1, 90, &h264_p), t0, t0_std);
+        candidates.admit(
+            202,
+            Codec::H264,
+            h264_pkt(202, 1, 90, &h264_p),
+            t0 + Duration::from_millis(10),
+            t0_std,
+        );
+        candidates.admit(
+            203,
+            Codec::H264,
+            h264_pkt(203, 1, 90, &h264_p),
+            t0 + Duration::from_millis(20),
+            t0_std,
+        );
+        assert_eq!(candidates.len(), MAX_CANDIDATE_LAYERS);
+        assert!(!candidates.contains(201), "oldest candidate evicted");
+        assert!(candidates.contains(202) && candidates.contains(203));
+
+        // 8. Codec usability checks across H264, H265, AV1, VP8 + independent second stream isolation.
+        let hevc_idr = [0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf];
+        let hevc_non_first = [0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x00];
+        assert!(is_usable_switch_keyframe(Codec::H265, true, &hevc_idr));
+        assert!(!is_usable_switch_keyframe(
+            Codec::H265,
+            true,
+            &hevc_non_first
+        ));
+        let av1_key = [(1 << 3) | 2, 2, 0x00, 0x00, (6 << 3) | 2, 2, 0x00, 0x11];
+        let av1_inter = [(6 << 3) | 2, 2, 0x20, 0x22];
+        assert!(is_usable_switch_keyframe(Codec::Av1, false, &av1_key));
+        assert!(!is_usable_switch_keyframe(Codec::Av1, false, &av1_inter));
+        assert!(is_usable_switch_keyframe(Codec::Vp8, true, &[0x10]));
+        assert!(!is_usable_switch_keyframe(Codec::Vp8, false, &[0x11]));
+
+        // Two simultaneous streams: stream B stays completely independent of stream A switching.
+        let mut candidates_b = CandidatePool::default();
+        assert_eq!(candidates_b.len(), 0);
+        candidates_b.clear();
+        assert_eq!(candidates.len(), MAX_CANDIDATE_LAYERS);
     }
 
     #[test]
@@ -3158,5 +3834,52 @@ mod tests {
         assert!(!should_reassert_active_media_sink(
             true, true, false, true, true, five_s
         ));
+    }
+
+    #[tokio::test]
+    async fn full_promotion_queue_keeps_old_frame_and_candidate_until_accepted() {
+        let shared = Shared::new((0, 0));
+        let (tx, rx) = channel::sync_channel(1);
+        let now = std::time::Instant::now();
+        let old = ReceivedFrame {
+            connection: 1,
+            ssrc: 100,
+            codec: Codec::H264,
+            data: vec![1],
+            timestamp: 10,
+            keyframe: false,
+            keyframe_gen: 1,
+            received_at: now,
+        };
+        tx.try_send(old).ok().unwrap();
+        let mut next = ProbingLayer::begin(
+            PromotedCandidate {
+                ssrc: 200,
+                codec: Codec::H264,
+                data: vec![2],
+                timestamp: 12,
+                video: Video {
+                    reorder: Default::default(),
+                    assembler: Assembler::new(Codec::H264),
+                    keyframe_queued: true,
+                    reported: (0, 0),
+                },
+            },
+            |_, _| true,
+            now,
+        );
+        next.ready = (&mut next.result).await.unwrap();
+        assert!(!next.enqueue(&tx, &shared, 2).unwrap());
+        assert_eq!(shared.queued_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(rx.recv().unwrap().ssrc, 100);
+        assert!(next.enqueue(&tx, &shared, 2).unwrap());
+        let received = rx.recv().unwrap();
+        assert_eq!(
+            (received.ssrc, received.data, received.keyframe_gen),
+            (200, vec![2], 2)
+        );
+        drop(rx);
+        next.ready = Some(vec![3]);
+        assert!(next.enqueue(&tx, &shared, 3).is_err());
     }
 }

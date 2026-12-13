@@ -70,6 +70,7 @@ pub mod noise;
 pub mod picture;
 #[cfg(feature = "discord")]
 pub mod playback;
+pub mod process_stats;
 pub mod push_to_talk;
 pub mod report;
 #[cfg(feature = "discord")]

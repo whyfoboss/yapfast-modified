@@ -1010,42 +1010,111 @@ fn channel_file(channel: &str) -> Option<PathBuf> {
 }
 
 /// The messages kept of a channel for this login, oldest first.
+/// Any ephemeral or Message-Logger-retained deleted entries are stripped so
+/// legacy caches cannot restore deleted content.
 pub fn messages(channel: &str) -> Vec<Message> {
+    messages_sanitized(channel).0
+}
+
+/// Like [`messages`], also reporting whether legacy deleted/ephemeral entries
+/// were stripped on restore so callers can mark the channel dirty for safe rewrite.
+pub fn messages_sanitized(channel: &str) -> (Vec<Message>, bool) {
     let Some(file) = channel_file(channel) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    let Some(messages) = read_sealed(&file, "a saved Discord channel") else {
-        return Vec::new();
+    let Some(raw): Option<Vec<Message>> = read_sealed(&file, "a saved Discord channel") else {
+        return (Vec::new(), false);
     };
     // Used now, so pruning keeps it longer.
     touch(&file);
-    messages
+    let raw_len = raw.len();
+    let kept: Vec<Message> = raw
+        .into_iter()
+        .filter(|message| !message.ephemeral && !message.deleted)
+        .collect();
+    let stripped = kept.len() != raw_len;
+    (kept, stripped)
+}
+
+#[derive(Default)]
+struct ChannelSaveGate {
+    latest_seq: u64,
+    write_lock: std::sync::Arc<Mutex<()>>,
+}
+
+fn save_gates() -> &'static Mutex<std::collections::HashMap<PathBuf, ChannelSaveGate>> {
+    static GATES: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, ChannelSaveGate>>> =
+        std::sync::OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn next_save_seq(file: &Path) -> u64 {
+    let mut gates = save_gates()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let gate = gates.entry(file.to_path_buf()).or_default();
+    gate.latest_seq = gate.latest_seq.wrapping_add(1).max(1);
+    gate.latest_seq
+}
+
+fn save_write_lock(file: &Path) -> std::sync::Arc<Mutex<()>> {
+    let mut gates = save_gates()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::sync::Arc::clone(&gates.entry(file.to_path_buf()).or_default().write_lock)
+}
+
+fn is_latest_save_seq(file: &Path, seq: u64) -> bool {
+    let gates = save_gates()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates.get(file).is_none_or(|gate| seq >= gate.latest_seq)
 }
 
 /// Captured cache destination and sealing credentials for a channel's message
 /// snapshot, resolved before spawning a blocking write so switching or removing
-/// accounts cannot redirect an in-flight save into another account's directory.
+/// accounts cannot redirect an in-flight save into another account's directory
+/// and older saves cannot overwrite newer snapshots.
 #[derive(Clone)]
 pub struct MessageSaveTarget {
     file: PathBuf,
     key: Key,
     login: String,
+    seq: u64,
 }
 
 /// Captures the current account's message cache path and sealing key for
 /// `channel` synchronously before offloading the write to a blocking thread.
 pub fn message_save_target(channel: &str) -> Option<MessageSaveTarget> {
+    let file = channel_file(channel)?;
+    let key = current_key()?;
+    let login = current_login()?;
+    let seq = next_save_seq(&file);
     Some(MessageSaveTarget {
-        file: channel_file(channel)?,
-        key: current_key()?,
-        login: current_login()?,
+        file,
+        key,
+        login,
+        seq,
     })
 }
 
 /// Writes `messages` to a previously captured [`MessageSaveTarget`] without
-/// consulting the process-wide active account/login globals.
+/// consulting the process-wide active account/login globals. Ephemeral and
+/// logger-deleted messages are always excluded, and obsolete saves whose
+/// sequence has been superseded are skipped.
 pub fn save_messages_to(target: &MessageSaveTarget, messages: Vec<Message>) {
-    let newest = &messages[messages.len().saturating_sub(CHANNEL_MESSAGES)..];
+    let write_lock = save_write_lock(&target.file);
+    let _write_guard = write_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !is_latest_save_seq(&target.file, target.seq) {
+        return;
+    }
+    let kept: Vec<Message> = messages
+        .into_iter()
+        .filter(|message| !message.ephemeral && !message.deleted)
+        .collect();
+    let newest = &kept[kept.len().saturating_sub(CHANNEL_MESSAGES)..];
     let written = write_with(&target.file, |writer| {
         let mut sealing = sealed::seal(writer, &target.key, &target.login)?;
         serde_json::to_writer(&mut sealing, &newest)?;
@@ -1881,6 +1950,7 @@ mod tests {
             // 2. Repeated ephemeral updates leave persistent_version unchanged -> zero writes.
             for step in 0..5u32 {
                 snapshot.playing = Some(Arc::new(crate::own_activity::Playing {
+                    rpc_timing: None,
                     name: format!("Game {step}"),
                     started_ms: None,
                     activity: None,
@@ -1964,6 +2034,95 @@ mod tests {
         let loaded = messages("999");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].content, "secret from account A");
+
+        set_account(None);
+        forget();
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn deleted_and_ephemeral_messages_are_excluded_from_cache_restore_and_stale_saves() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let directory = std::env::temp_dir().join(format!(
+            "yapfast-cache-logger-privacy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        keep_in(directory.join("discord-account.json"));
+
+        set_account(Some("3003"));
+        load("token-privacy", Some(KEY));
+
+        let live = Message {
+            id: "1".into(),
+            channel_id: "777".into(),
+            author_id: "3003".into(),
+            author: "alice".into(),
+            content: "normal message".into(),
+            ..Default::default()
+        };
+        let deleted = Message {
+            id: "2".into(),
+            channel_id: "777".into(),
+            author_id: "3003".into(),
+            author: "alice".into(),
+            content: "secret deleted".into(),
+            deleted: true,
+            ..Default::default()
+        };
+        let ephemeral = Message {
+            id: "3".into(),
+            channel_id: "777".into(),
+            author_id: "3003".into(),
+            author: "bot".into(),
+            content: "ephemeral answer".into(),
+            ephemeral: true,
+            ..Default::default()
+        };
+
+        // 1. New disk cache excludes deleted and ephemeral messages.
+        save_messages(
+            "777",
+            vec![live.clone(), deleted.clone(), ephemeral.clone()],
+        );
+        let (restored, stripped) = messages_sanitized("777");
+        assert!(!stripped);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, "1");
+
+        // 2. Legacy cache file containing a deleted entry is filtered on restore
+        //    and flagged for clean rewrite.
+        let file = channel_file("777").expect("channel file");
+        let legacy = vec![live.clone(), deleted.clone()];
+        write_with(&file, |writer| {
+            let mut sealing =
+                sealed::seal(writer, &current_key().unwrap(), &current_login().unwrap())?;
+            serde_json::to_writer(&mut sealing, &legacy)?;
+            sealing.finish()?;
+            Ok(())
+        })
+        .unwrap();
+        let (sanitized, was_stripped) = messages_sanitized("777");
+        assert!(was_stripped);
+        assert_eq!(sanitized.len(), 1);
+        assert_eq!(sanitized[0].id, "1");
+
+        // 3. Stale async save target cannot overwrite a newer save.
+        let stale_target = message_save_target("777").unwrap();
+        let newer_target = message_save_target("777").unwrap();
+        save_messages_to(&newer_target, vec![live.clone()]);
+        let stale_msg = Message {
+            id: "9".into(),
+            channel_id: "777".into(),
+            author_id: "3003".into(),
+            author: "alice".into(),
+            content: "pre-delete content".into(),
+            ..Default::default()
+        };
+        save_messages_to(&stale_target, vec![live.clone(), stale_msg]);
+        let after_stale = messages("777");
+        assert_eq!(after_stale.len(), 1);
+        assert_eq!(after_stale[0].id, "1");
 
         set_account(None);
         forget();

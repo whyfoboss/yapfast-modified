@@ -1893,7 +1893,12 @@ async fn download(
                 if retryable && tries < max_tries {
                     drop(turn);
                     if external_proxy {
-                        tokio::time::sleep(Duration::from_millis(1200 * u64::from(tries))).await;
+                        let delay_ms = match tries {
+                            1 => 350,
+                            2 => 800,
+                            _ => 1500,
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
                     continue;
                 } else if external_proxy && !retryable && tries == 1 {
