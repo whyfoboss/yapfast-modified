@@ -24,6 +24,13 @@ struct yapfast_hevc {
   size_t conv_size;
 };
 
+enum {
+  YAPFAST_COLOR_BT601 = 0,
+  YAPFAST_COLOR_BT709 = 1,
+  YAPFAST_COLOR_BT2020 = 2,
+  YAPFAST_COLOR_FULL_RANGE = 4,
+};
+
 struct yapfast_picture {
   int width;
   int height;
@@ -33,7 +40,36 @@ struct yapfast_picture {
   int y_stride;
   int u_stride;
   int v_stride;
+  unsigned int color;
 };
+
+static inline unsigned char round10_to_8(uint16_t sample) {
+  unsigned int rounded = ((unsigned int)sample + 2u) >> 2;
+  return (unsigned char)(rounded > 255u ? 255u : rounded);
+}
+
+static unsigned int hevc_frame_color(const AVFrame *frame, int height) {
+  unsigned int matrix;
+  switch (frame->colorspace) {
+    case AVCOL_SPC_BT709:
+      matrix = YAPFAST_COLOR_BT709;
+      break;
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:
+      matrix = YAPFAST_COLOR_BT2020;
+      break;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:
+    case AVCOL_SPC_FCC:
+      matrix = YAPFAST_COLOR_BT601;
+      break;
+    default:
+      matrix = height >= 720 ? YAPFAST_COLOR_BT709 : YAPFAST_COLOR_BT601;
+      break;
+  }
+  int full = frame->color_range == AVCOL_RANGE_JPEG || frame->format == AV_PIX_FMT_YUVJ420P;
+  return matrix | (full ? YAPFAST_COLOR_FULL_RANGE : 0u);
+}
 
 void yapfast_hevc_free(struct yapfast_hevc *decoder) {
   if (!decoder) return;
@@ -62,12 +98,11 @@ struct yapfast_hevc *yapfast_hevc_new_ex(unsigned threads, int frame_threading) 
   decoder->context->thread_type =
       use_frame ? (FF_THREAD_FRAME | FF_THREAD_SLICE) : FF_THREAD_SLICE;
   decoder->context->max_pixels = (int64_t)MAX_SIDE * MAX_SIDE;
-  /* Keep decoding complete pictures whose references went missing on RTP via
-   * nearby_reference while soft PLI fetches a clean IDR, instead of stalling.
+  /* Do not set AV_CODEC_FLAG_OUTPUT_CORRUPT: hold the last clean picture and
+   * request a fresh IDR instead of emitting missing-reference macroblocks.
    * Leave AV_CODEC_FLAG_LOW_DELAY unset when requesting FF_THREAD_FRAME because
    * FFmpeg's validate_thread_parameters() otherwise silently drops frame
    * threading back to single-core slice threading. */
-  decoder->context->flags |= AV_CODEC_FLAG_OUTPUT_CORRUPT;
   if (!use_frame) {
     decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY;
   }
@@ -103,10 +138,9 @@ static unsigned char *ensure_conv(struct yapfast_hevc *decoder, size_t needed) {
   return decoder->conv;
 }
 
-/* Exports decoder->frame into picture. Returns 1 for a clean picture, 2 for a
- * continuity-recovered picture (missing reference substituted while PLI is in
- * flight), -4 for bitstream/slice corruption, -2 for unsupported pixel format
- * or dimensions, and -3 on allocation failure. */
+/* Exports decoder->frame into picture. Returns 1 for a clean picture, -4 for
+ * bitstream/slice corruption or missing references, -2 for unsupported pixel
+ * format or dimensions, and -3 on allocation failure. */
 // Validate cropped planes against their actual owning allocation, not
 // linesize * height (the last row need not have any trailing padding).
 static int covers(const AVFrame *frame, int plane, int rows, int cols) {
@@ -124,14 +158,13 @@ AVFrame *yapfast_hevc_direct_frame(struct yapfast_hevc *decoder) {
 
 static int export_hevc_frame(struct yapfast_hevc *decoder, struct yapfast_picture *picture) {
   AVFrame *frame = decoder->frame;
-  if (frame->decode_error_flags &
-      (FF_DECODE_ERROR_INVALID_BITSTREAM | FF_DECODE_ERROR_CONCEALMENT_ACTIVE |
-       FF_DECODE_ERROR_DECODE_SLICES)) {
+  if ((frame->flags & AV_FRAME_FLAG_CORRUPT) != 0 ||
+      (frame->decode_error_flags &
+       (FF_DECODE_ERROR_INVALID_BITSTREAM | FF_DECODE_ERROR_CONCEALMENT_ACTIVE |
+        FF_DECODE_ERROR_DECODE_SLICES | FF_DECODE_ERROR_MISSING_REFERENCE))) {
     av_frame_unref(decoder->frame);
     return -4;
   }
-  int recovered = (frame->flags & AV_FRAME_FLAG_CORRUPT) != 0 ||
-                  (frame->decode_error_flags & FF_DECODE_ERROR_MISSING_REFERENCE) != 0;
   if (frame->width <= 0 || frame->height <= 0 || frame->width > MAX_SIDE ||
       frame->height > MAX_SIDE) {
     av_frame_unref(decoder->frame);
@@ -155,7 +188,8 @@ static int export_hevc_frame(struct yapfast_hevc *decoder, struct yapfast_pictur
     picture->y_stride = frame->linesize[0];
     picture->u_stride = frame->linesize[1];
     picture->v_stride = frame->linesize[2];
-    return recovered ? 2 : 1;
+    picture->color = hevc_frame_color(frame, h);
+    return 1;
   }
   if (frame->format == AV_PIX_FMT_NV12) {
     if (!frame->data[0] || !frame->data[1] ||
@@ -185,7 +219,8 @@ static int export_hevc_frame(struct yapfast_hevc *decoder, struct yapfast_pictur
     picture->y_stride = frame->linesize[0];
     picture->u_stride = cw;
     picture->v_stride = cw;
-    return recovered ? 2 : 1;
+    picture->color = hevc_frame_color(frame, h);
+    return 1;
   }
   if (frame->format == AV_PIX_FMT_YUV420P10LE) {
     if (!frame->data[0] || !frame->data[1] || !frame->data[2] ||
@@ -205,7 +240,7 @@ static int export_hevc_frame(struct yapfast_hevc *decoder, struct yapfast_pictur
       unsigned char *dst = dst_y + (size_t)row * (size_t)w;
       for (int col = 0; col < w; ++col) {
         uint16_t sample = (uint16_t)src[col * 2] | ((uint16_t)src[col * 2 + 1] << 8);
-        dst[col] = (unsigned char)(sample >> 2);
+        dst[col] = round10_to_8(sample);
       }
     }
     for (int row = 0; row < ch; ++row) {
@@ -216,8 +251,8 @@ static int export_hevc_frame(struct yapfast_hevc *decoder, struct yapfast_pictur
       for (int col = 0; col < cw; ++col) {
         uint16_t u10 = (uint16_t)su[col * 2] | ((uint16_t)su[col * 2 + 1] << 8);
         uint16_t v10 = (uint16_t)sv[col * 2] | ((uint16_t)sv[col * 2 + 1] << 8);
-        du[col] = (unsigned char)(u10 >> 2);
-        dv[col] = (unsigned char)(v10 >> 2);
+        du[col] = round10_to_8(u10);
+        dv[col] = round10_to_8(v10);
       }
     }
     picture->width = w;
@@ -228,7 +263,8 @@ static int export_hevc_frame(struct yapfast_hevc *decoder, struct yapfast_pictur
     picture->y_stride = w;
     picture->u_stride = cw;
     picture->v_stride = cw;
-    return recovered ? 2 : 1;
+    picture->color = hevc_frame_color(frame, h);
+    return 1;
   }
   av_frame_unref(decoder->frame);
   return -2;
@@ -280,7 +316,7 @@ int yapfast_hevc_decode(struct yapfast_hevc *decoder, const unsigned char *data,
       got = 1;
     } else if (received != AVERROR(EAGAIN) && received != AVERROR_EOF) {
       av_frame_unref(decoder->frame);
-      return -1;
+      return -5;
     }
     sent = avcodec_send_packet(decoder->context, decoder->packet);
   }
@@ -301,13 +337,14 @@ int yapfast_hevc_decode(struct yapfast_hevc *decoder, const unsigned char *data,
     }
   }
   int res = export_hevc_frame(decoder, picture);
-  /* Return 3 (clean) / 4 (recovered) whenever the new input packet was not
-   * accepted (either EAGAIN or a send error after draining a prior frame) so
-   * the caller publishes the drained frame without pushing rejected metadata
-   * and retries the input packet cleanly. */
+  /* Preserve `input_pending` across clean/recovered/corrupt/unsupported exports
+   * whenever the new input packet was not accepted so the caller keeps metadata
+   * queues balanced and retries clean input (e.g. a fresh IDR) instead of dropping it. */
   if (sent < 0) {
     if (res == 1) return 3;
     if (res == 2) return 4;
+    if (res == -4) return -5;
+    if (res == -2) return -6;
   }
   return res;
 }

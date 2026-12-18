@@ -98,9 +98,12 @@ component ScrollBar inherits Rectangle {
         // Puts the thumb where the pointer has moved it, and the viewport with it.
         function follow() {
             if (self.enabled && self.pressed && root.travel > 0px) {
-                root.value = -root.maximum * max(0, min(1,
+                let next = -root.maximum * max(0, min(1,
                     (self.pressed-thumb + (root.horizontal ? self.mouse-x : self.mouse-y) - self.pressed-pointer) / root.travel));
-                root.scrolled();
+                if next != root.value {
+                    root.scrolled();
+                    root.value = next;
+                }
             }
         }
 
@@ -108,12 +111,18 @@ component ScrollBar inherits Rectangle {
 
         scroll-event(event) => {
             if (root.horizontal && event.delta-x != 0) {
-                root.value = max(-root.maximum, min(0px, root.value + event.delta-x));
-                root.scrolled();
+                let next = max(-root.maximum, min(0px, root.value + event.delta-x));
+                if next != root.value {
+                    root.scrolled();
+                    root.value = next;
+                }
                 return accept;
             } else if (!root.horizontal && event.delta-y != 0) {
-                root.value = max(-root.maximum, min(0px, root.value + event.delta-y));
-                root.scrolled();
+                let next = max(-root.maximum, min(0px, root.value + event.delta-y));
+                if next != root.value {
+                    root.scrolled();
+                    root.value = next;
+                }
                 return accept;
             }
             reject

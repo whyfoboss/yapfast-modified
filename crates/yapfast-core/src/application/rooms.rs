@@ -464,7 +464,29 @@ impl Application {
         self.state.navigation = navigation;
         self.state.dm_screen = None;
         self.state.browse = None;
-        self.restore_selection()
+        let mut effects = self.restore_selection();
+        if !self.state.preview
+            && let Navigation::Server(server_id) = &self.state.navigation
+            && let Some(guild) = discord::parse_server(server_id)
+        {
+            let already_viewed = effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::Backend(Command::Open(_))
+                        | Effect::Backend(Command::Discord(
+                            DiscordCommand::ViewForum { .. } | DiscordCommand::ViewGuild { .. }
+                        ))
+                )
+            });
+            if !already_viewed {
+                effects.push(Effect::Backend(Command::Discord(
+                    DiscordCommand::ViewGuild {
+                        guild: guild.to_owned(),
+                    },
+                )));
+            }
+        }
+        effects
     }
 
     /// Goes to wherever a conversation is listed and shows it; with `chat`,
@@ -1107,6 +1129,15 @@ impl Application {
             }
         } else if voice_room {
             effects.push(Effect::Backend(Command::CloseRoom));
+            if let Some((guild, _)) = discord::parse_room(&id)
+                && guild != discord::DM_GUILD
+            {
+                effects.push(Effect::Backend(Command::Discord(
+                    DiscordCommand::ViewGuild {
+                        guild: guild.to_owned(),
+                    },
+                )));
+            }
         } else if forum && !locked {
             // Its posts show in place of messages, which it has none of.
             self.state.room_ready = true;
@@ -1130,6 +1161,15 @@ impl Application {
                     .into(),
             );
             effects.push(Effect::Backend(Command::CloseRoom));
+            if let Some((guild, _)) = discord::parse_room(&id)
+                && guild != discord::DM_GUILD
+            {
+                effects.push(Effect::Backend(Command::Discord(
+                    DiscordCommand::ViewGuild {
+                        guild: guild.to_owned(),
+                    },
+                )));
+            }
         } else {
             effects.push(Effect::Backend(Command::Open(id)));
             // An unread Discord channel that shows nothing yet opens at its

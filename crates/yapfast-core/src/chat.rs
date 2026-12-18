@@ -3254,6 +3254,12 @@ pub enum DiscordCommand {
     ViewForum {
         room: String,
     },
+    /// A Discord server is on screen without an open text channel (e.g. a voice
+    /// channel, locked channel, or empty server): subscribe to the guild and
+    /// request ephemeral channel info (such as voice channel start times).
+    ViewGuild {
+        guild: String,
+    },
     /// The first messages of a Discord forum's posts, by room id, as their
     /// cards show them, at most ten; [`Event::Posts`] follows.
     Posts {

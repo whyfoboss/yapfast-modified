@@ -36,6 +36,12 @@ pub(super) struct MemberLists {
     names: Arc<RwLock<Names>>,
     /// Servers with a channel on screen, subscribed again after reconnecting.
     viewing: HashSet<String>,
+    /// The server currently on screen (including when a voice channel, forum,
+    /// or locked channel is selected with no text member list).
+    active_guild: Option<String>,
+    /// Servers for which Opcode 43 `REQUEST_CHANNEL_INFO` has been sent during
+    /// the current gateway session.
+    channel_info_asked: HashSet<String>,
     /// The server and channel whose member list is on screen.
     listing: Option<(String, String)>,
     /// The group DM on screen, whose members Yapfast lists itself.
@@ -77,6 +83,8 @@ impl MemberLists {
             live,
             names,
             viewing: HashSet::new(),
+            active_guild: None,
+            channel_info_asked: HashSet::new(),
             listing: None,
             group: None,
             kept,
@@ -132,7 +140,8 @@ impl MemberLists {
         });
         self.subscribed.clear();
         self.subscribed_ranges.clear();
-        let active_guild = self
+        self.channel_info_asked.clear();
+        let active_list = self
             .shown
             .as_ref()
             .filter(|list| self.viewing.contains(list.guild()))
@@ -143,18 +152,52 @@ impl MemberLists {
                     list.channel().to_owned(),
                 )
             });
-        if let Some((guild, readers, channel)) = &active_guild {
+        let active_id = if let Some((guild, readers, channel)) = &active_list {
             self.subscribed.insert(guild.clone(), readers.clone());
             self.subscribed_ranges
                 .insert(guild.clone(), vec![(0, member_list::ROWS - 1)]);
             gateway.subscribe(guild, Some(channel.as_str())).await?;
-        }
-        let active_id = active_guild.as_ref().map(|(guild, _, _)| guild.as_str());
+            gateway.request_channel_info(guild).await?;
+            self.channel_info_asked.insert(guild.clone());
+            Some(guild.clone())
+        } else if let Some(guild) = self.active_guild.clone() {
+            gateway.subscribe(&guild, None).await?;
+            gateway.request_channel_info(&guild).await?;
+            self.channel_info_asked.insert(guild.clone());
+            self.viewing.insert(guild.clone());
+            Some(guild)
+        } else {
+            None
+        };
         // Subscribe only to the active server on reconnect; other previously
         // visited servers re-subscribe lazily if the user opens them again.
         self.viewing
-            .retain(|guild| Some(guild.as_str()) == active_id);
+            .retain(|guild| active_id.as_deref() == Some(guild.as_str()));
         self.stale.as_mut().reset(Instant::now() + LIST_FRESH);
+        Ok(())
+    }
+
+    pub(super) fn active_guild(&self) -> Option<&str> {
+        self.active_guild.as_deref()
+    }
+
+    /// Re-requests ephemeral channel info (voice start times & statuses) for the
+    /// active server after a gateway RESUME or once voice states arrive.
+    pub(super) async fn refresh_channel_info(
+        &mut self,
+        gateway: &mut Gateway,
+        force: bool,
+    ) -> Result<()> {
+        if force {
+            self.channel_info_asked.clear();
+        }
+        let Some(guild) = self.active_guild.clone() else {
+            return Ok(());
+        };
+        if force || self.channel_info_asked.insert(guild.clone()) {
+            self.channel_info_asked.insert(guild.clone());
+            gateway.request_channel_info(&guild).await?;
+        }
         Ok(())
     }
 
@@ -162,6 +205,10 @@ impl MemberLists {
     /// this account left or lost access to.
     pub(super) fn guild_deleted(&mut self, guild: &str) {
         self.viewing.remove(guild);
+        self.channel_info_asked.remove(guild);
+        if self.active_guild.as_deref() == Some(guild) {
+            self.active_guild = None;
+        }
         self.subscribed.remove(guild);
         self.subscribed_ranges.remove(guild);
         self.kept.retain(|list| list.guild() != guild);
@@ -190,6 +237,7 @@ impl MemberLists {
         }
         self.subscribed.clear();
         self.subscribed_ranges.clear();
+        self.channel_info_asked.clear();
     }
 
     /// Notes a channel on screen while Discord can't be told, and shows the
@@ -202,12 +250,16 @@ impl MemberLists {
         channel: Option<String>,
     ) {
         if guild == PRIVATE {
+            self.active_guild = None;
             self.group = channel;
             return;
         }
+        self.active_guild = Some(guild.clone());
         if let Some(channel) = channel {
             self.show_kept(snapshots, &guild, &channel);
             self.listing = Some((guild.clone(), channel));
+        } else {
+            self.listing = None;
         }
         self.group = None;
         self.viewing.insert(guild);
@@ -225,15 +277,21 @@ impl MemberLists {
         channel: Option<String>,
     ) -> Result<bool> {
         if guild == PRIVATE {
+            self.active_guild = None;
             self.group = channel;
             self.publish_group(tracker);
             return Ok(false);
         }
         self.group = None;
+        self.active_guild = Some(guild.clone());
         let new = self.viewing.insert(guild.clone());
+        let need_info = self.channel_info_asked.insert(guild.clone());
         let Some(channel) = channel else {
             if new {
                 gateway.subscribe(&guild, None).await?;
+            }
+            if need_info {
+                gateway.request_channel_info(&guild).await?;
             }
             return Ok(false);
         };
@@ -258,6 +316,9 @@ impl MemberLists {
         let sent = self.refresh(gateway).await;
         if new && !self.subscribed.contains_key(&guild) {
             gateway.subscribe(&guild, None).await?;
+        }
+        if need_info {
+            gateway.request_channel_info(&guild).await?;
         }
         sent.map(|()| true)
     }

@@ -49,6 +49,7 @@ impl Source {
                     u: &self.uv,
                     v: &self.uv,
                     strides: [width, width / 2, width / 2],
+                    color: Default::default(),
                 },
                 width,
                 height,
@@ -349,21 +350,17 @@ fn drive(scenario: Scenario) {
         assert_eq!(adapter.borrow().converters.borrow().count(), 0);
         return;
     }
+    // Opening voice chat on the SAME voice channel keeps the call stage side-by-side
+    // in a right-hand drawer without rendering a redundant StreamPip over the stage.
     window.invoke_show_voice_chat(true);
     assert!(window.get_voice_chat());
-    assert!(!window.get_grid_shown());
-    assert!(window.get_pip_shown());
-    source.send(105);
-    pump(100);
-    log(w, &adapter, "pip");
-    click(w, "Return to the call");
-    assert!(!window.get_voice_chat());
+    assert!(window.get_voice_drawer_open());
     assert!(window.get_grid_shown());
     assert!(!window.get_pip_shown());
-    source.send(154);
-    pump(120);
-    log(w, &adapter, "back");
-    assert!(painted(w).1 > 140);
+    source.send(105);
+    pump(100);
+    log(w, &adapter, "drawer");
+    assert!(painted(w).1 > 95);
     let other = {
         let a = adapter.borrow();
         let s = &a.app.state;
@@ -374,6 +371,23 @@ fn drive(scenario: Scenario) {
             .id
             .clone()
     };
+    // Navigating to a DIFFERENT channel hides the stage and shows StreamPip;
+    // clicking "Return to the call" returns to the call stage.
+    window.invoke_select_room(other.clone().into());
+    pump(60);
+    assert!(!window.get_grid_shown());
+    assert!(window.get_pip_shown());
+    source.send(120);
+    pump(100);
+    log(w, &adapter, "pip");
+    click(w, "Return to the call");
+    assert!(!window.get_voice_chat());
+    assert!(window.get_grid_shown());
+    assert!(!window.get_pip_shown());
+    source.send(154);
+    pump(120);
+    log(w, &adapter, "back");
+    assert!(painted(w).1 > 140);
     if matches!(scenario, Scenario::Navigation) {
         window.invoke_select_room(other.clone().into());
         source.send(142);
@@ -413,7 +427,7 @@ fn drive(scenario: Scenario) {
     pump(80);
     window.invoke_focus_tile(1);
     pump(60);
-    window.invoke_show_voice_chat(true);
+    window.invoke_select_room(other.clone().into());
     pump(80);
     log(w, &adapter, "second-pip");
     assert_eq!(w.get_pip_slot(), 1);
@@ -426,7 +440,7 @@ fn drive(scenario: Scenario) {
     click(w, "switch to grid");
     pump(60);
     assert!(w.get_voice_grid_mode());
-    window.invoke_select_room(other.into());
+    window.invoke_select_room(other.clone().into());
     pump(40);
     {
         let mut ad = adapter.borrow_mut();
@@ -464,7 +478,7 @@ fn drive(scenario: Scenario) {
     window.invoke_popout_stream("streamer".into());
     pump(60);
     assert!(w.get_popout_active());
-    w.invoke_show_voice_chat(true);
+    w.invoke_select_room(other.into());
     pump(40);
     source.send(111);
     pump(80);

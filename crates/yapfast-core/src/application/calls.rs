@@ -385,6 +385,7 @@ impl Application {
         if !self.state.can_join_voice(&id) {
             return vec![];
         }
+        self.state.silenced_calls.remove(&id);
         self.reset_call_intent();
         // What's on screen stays, as in Discord's client: the call shows in
         // the voice dock, and the DM opens from there or from its row.

@@ -3885,6 +3885,8 @@ struct Models {
     watched_streams: Rc<VecModel<WatchedStreamRow>>,
     /// Who is in the open DM's call, shown above its messages.
     call_people: Rc<VecModel<PersonRow>>,
+    /// Active + ringing group call participants shown on the floating IncomingCall card.
+    incoming_people: Rc<VecModel<PersonRow>>,
     /// The call's soundboard: headings and rows of sounds.
     soundboard_rows: Rc<VecModel<SoundRow>>,
     /// The sounds Settings offers as an entrance sound, likewise, and the
@@ -3967,6 +3969,7 @@ impl Models {
         window.set_stream_tiles(ModelRc::from(self.stream_tiles.clone()));
         window.set_watched_streams(ModelRc::from(self.watched_streams.clone()));
         window.set_call_people(ModelRc::from(self.call_people.clone()));
+        window.set_incoming_people(ModelRc::from(self.incoming_people.clone()));
         window.set_soundboard_rows(ModelRc::from(self.soundboard_rows.clone()));
         window.set_entrance_rows(ModelRc::from(self.entrance_rows.clone()));
         window.set_entrance_servers(ModelRc::from(self.entrance_servers.clone()));
@@ -4436,6 +4439,10 @@ struct Adapter {
     call_focus: Option<tiles::Focus>,
     watched: Option<String>,
     watched_streams: Vec<String>,
+    /// Watched stream user IDs that have produced at least one clean frame while
+    /// connected (cleared on stop/reconnect), so multi-second occlusion restore
+    /// avoids flashing the loading spinner while frames republish.
+    live_watched_streams: RefCell<HashSet<String>>,
     /// Runs the microphone through Discord's processing while voice settings
     /// show the voice gate's sensitivity.
     #[cfg(feature = "discord")]
@@ -5046,6 +5053,7 @@ impl Adapter {
                 call_focus: None,
                 watched: None,
                 watched_streams: Vec::new(),
+                live_watched_streams: RefCell::new(HashSet::new()),
                 #[cfg(feature = "discord")]
                 gate_meter: None,
                 #[cfg(feature = "discord")]
@@ -7845,7 +7853,7 @@ fn cleanup_orphaned_pasted_dirs(current: &std::path::Path) {
     }
 }
 
-/// The DM calls ringing this account: those it isn't in already.
+/// The DM calls ringing this account: those it isn't in already and hasn't locally silenced.
 fn ringing(
     state: &yapfast_core::application::AppState,
 ) -> impl Iterator<Item = &yapfast_core::chat::ChatRoom> {
@@ -7854,7 +7862,11 @@ fn ringing(
         .rooms
         .iter()
         .map(std::sync::Arc::as_ref)
-        .filter(|room| room.incoming && !(voice.active() && voice.room.as_ref() == Some(&room.id)))
+        .filter(|room| {
+            room.incoming
+                && !state.is_call_silenced(&room.id)
+                && !(voice.active() && voice.room.as_ref() == Some(&room.id))
+        })
 }
 
 /// Shows a DM call ringing this account in another conversation over
@@ -7863,6 +7875,7 @@ fn show_incoming(
     window: &YapfastWindow,
     state: &yapfast_core::application::AppState,
     pictures: &mut HashMap<String, slint::Image>,
+    incoming_people_model: &Rc<VecModel<PersonRow>>,
 ) {
     // The open DM's own call answers in its panel.
     let shown = ringing(state).find(|room| state.selected.as_ref() != Some(&room.id));
@@ -7886,7 +7899,53 @@ fn show_incoming(
         );
         window.set_incoming_initial(initial(&room.name));
         window.set_incoming_tint(tint(&room.id));
-        window.set_incoming_picture(cached_picture(pictures, state, room.avatar.as_deref()));
+        let main_avatar_url = room.avatar.as_deref().or_else(|| {
+            room.people
+                .iter()
+                .chain(room.ringing.iter())
+                .find_map(|p| p.avatar.as_deref().filter(|u| !u.is_empty()))
+        });
+        window.set_incoming_picture(cached_picture(pictures, state, main_avatar_url));
+        let people_rows: Vec<PersonRow> = if room.person.is_none() {
+            let mut seen = HashSet::new();
+            let mut rows = Vec::with_capacity(room.people.len() + room.ringing.len());
+            for person in &room.people {
+                if !seen.insert(person.id.as_str()) {
+                    continue;
+                }
+                rows.push(PersonRow {
+                    id: person.id.as_str().into(),
+                    name: person.name.as_str().into(),
+                    initial: initial(&person.name),
+                    tint: tint(&person.id),
+                    picture: cached_picture(pictures, state, person.avatar.as_deref()),
+                    connected: true,
+                    ringing: false,
+                    ..Default::default()
+                });
+            }
+            for person in &room.ringing {
+                if !seen.insert(person.id.as_str()) {
+                    continue;
+                }
+                rows.push(PersonRow {
+                    id: person.id.as_str().into(),
+                    name: person.name.as_str().into(),
+                    initial: initial(&person.name),
+                    tint: tint(&person.id),
+                    picture: cached_picture(pictures, state, person.avatar.as_deref()),
+                    connected: false,
+                    ringing: true,
+                    ..Default::default()
+                });
+            }
+            rows
+        } else {
+            Vec::new()
+        };
+        update_model(incoming_people_model, people_rows);
+    } else {
+        update_model(incoming_people_model, Vec::new());
     }
 }
 

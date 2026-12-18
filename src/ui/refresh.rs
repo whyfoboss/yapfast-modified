@@ -751,7 +751,7 @@ impl Adapter {
     /// Lightweight picture arrival flush: bumps `PictureStore` once for all
     /// virtualized avatars/icons, updates direct `cached_picture` targets only
     /// when active, and skips rebuilding timeline/members/sidebar unless needed.
-    fn flush_pictures(&mut self, window: &YapfastWindow) {
+    pub(super) fn flush_pictures(&mut self, window: &YapfastWindow) {
         self.sync_picture_store(window);
         let state = &self.app.state;
         let pictures_arrived = self.pictures_seen != state.picture_changes;
@@ -788,7 +788,11 @@ impl Adapter {
         if self.sticker_card.is_some() {
             self.show_sticker_card(window);
         }
-        if self.app.state.voice.active() || self.soundboard_shown.is_some() {
+        if self.app.state.voice.active()
+            || self.soundboard_shown.is_some()
+            || window.get_incoming_open()
+            || window.get_call_shown()
+        {
             self.show_voice(window);
         }
         let voice_sidebar_colors = self.layout.role_colors().voice_sidebar();
@@ -940,6 +944,7 @@ impl Adapter {
         self.show_workspace(window);
         if !workspace_exiting {
             self.show_sidebar(window);
+            self.sync_voice_occupancy_timers(window);
         }
         self.show_account(window);
         // Active search query stays when moving within the searched scope, and
@@ -1954,6 +1959,21 @@ impl Adapter {
                     } else {
                         SharedString::default()
                     },
+                    voice_timer: if room.voice {
+                        state
+                            .voice_start_times
+                            .get(&room.id)
+                            .map(|&start_ms| {
+                                super::call_timer::format_voice_occupancy(
+                                    start_ms,
+                                    super::call_timer::unix_now_ms(),
+                                )
+                            })
+                            .unwrap_or_default()
+                            .into()
+                    } else {
+                        SharedString::default()
+                    },
                     call: room.direct && !room.people.is_empty(),
                     // Discord sends the presence of friends and of those
                     // sharing a server; anyone else in a one-to-one DM shows
@@ -2089,6 +2109,7 @@ impl Adapter {
         window.set_sidebar_first_mention(first_mention);
         window.set_sidebar_last_mention(last_mention);
         update_model(&self.models.rooms, rows);
+        self.sync_voice_occupancy_timers(window);
         self.places = places;
         // What's being dragged keeps going, at its new place.
         if self.arranging.is_some() {
@@ -5799,7 +5820,11 @@ impl Adapter {
             let state = &self.app.state;
             if selection_changed || reset {
                 self.latest_due = false;
-            } else if messages_changed && !state.detached && std::mem::take(&mut self.latest_due) {
+            } else if messages_changed
+                && !state.detached
+                && (std::mem::take(&mut self.latest_due)
+                    || (at_end && window.get_jump_item().is_empty()))
+            {
                 window.invoke_scroll_to_latest();
             }
             // A sent echo can get its event id without changing the row count
@@ -6034,6 +6059,44 @@ impl Adapter {
         }
         window.set_watch_user(pip_user.unwrap_or_default().into());
         let focused_watching = pip_user.and_then(|u| voice.watching.iter().find(|w| w.user == u));
+        let voice_here =
+            voice.active() && self.app.state.selected.as_deref() == voice.room.as_deref();
+        if voice_here {
+            if let Some(watching) = focused_watching {
+                let stats_label = voice
+                    .watch_stats
+                    .get(&watching.user)
+                    .map(|s| {
+                        if self.layout.show_stream_stats {
+                            s.format_label()
+                        } else if s.height > 0 {
+                            format!("{}p · {} FPS", s.height, s.fps)
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .unwrap_or_default();
+                window.set_header_stream_id(watching.user.as_str().into());
+                window.set_header_stream_stats(stats_label.into());
+                window.set_header_stream_watching(true);
+                window.set_header_stream_live(true);
+            } else if let Some(sharing) = voice.sharing.as_ref() {
+                window.set_header_stream_id("__local__".into());
+                window.set_header_stream_stats(SharedString::default());
+                window.set_header_stream_watching(false);
+                window.set_header_stream_live(sharing.phase == voice::SharePhase::Live);
+            } else {
+                window.set_header_stream_id(SharedString::default());
+                window.set_header_stream_stats(SharedString::default());
+                window.set_header_stream_watching(false);
+                window.set_header_stream_live(false);
+            }
+        } else {
+            window.set_header_stream_id(SharedString::default());
+            window.set_header_stream_stats(SharedString::default());
+            window.set_header_stream_watching(false);
+            window.set_header_stream_live(false);
+        }
         match focused_watching {
             Some(watching) => {
                 window.set_watch_title(
@@ -6137,8 +6200,7 @@ impl Adapter {
             return;
         }
         let voice = &self.app.state.voice;
-        if self.layout.show_stream_stats
-            && voice.watching.iter().any(|w| w.user == id.as_str())
+        if voice.watching.iter().any(|w| w.user == id.as_str())
             && let Some(stats) = voice.watch_stats.get(id.as_str())
         {
             let detail = stats.format_details(super::i18n::is_ru());
@@ -6463,9 +6525,29 @@ impl Adapter {
             }
             .into(),
         );
-        let call_people: Vec<_> = present
+        let ringing_people = room.map_or(&[][..], |room| room.ringing.as_slice());
+        let mut seen_call_ids = HashSet::with_capacity(present.len() + ringing_people.len());
+        let mut call_people: Vec<_> = Vec::with_capacity(present.len() + ringing_people.len());
+        for (person, is_ringing) in present
             .iter()
-            .map(|person| PersonRow {
+            .map(|p| (p, false))
+            .chain(ringing_people.iter().map(|p| (p, true)))
+        {
+            if !seen_call_ids.insert(person.id.as_str()) {
+                continue;
+            }
+            let picture = cached_picture(&mut self.pictures, state, person.avatar.as_deref());
+            let local = state.discord_user.as_deref() == Some(person.id.as_str());
+            let tile_bg = profile::voice_person_tile_color(
+                state,
+                &mut self.pictures,
+                &person.id,
+                local,
+                person.avatar.as_deref(),
+                &picture,
+            )
+            .or(person.color);
+            call_people.push(PersonRow {
                 id: person.id.as_str().into(),
                 name: person.name.as_str().into(),
                 initial: initial(&person.name),
@@ -6476,14 +6558,15 @@ impl Adapter {
                     Default::default()
                 },
                 has_color: call_role_colors && person.color.is_some(),
-                picture: cached_picture(&mut self.pictures, state, person.avatar.as_deref()),
-                live: person.streaming,
-                connected: true,
-                tile_color: role_color(person.color),
-                has_tile_color: person.color.is_some(),
+                picture,
+                live: !is_ringing && person.streaming,
+                connected: !is_ringing,
+                ringing: is_ringing,
+                tile_color: role_color(tile_bg),
+                has_tile_color: tile_bg.is_some(),
                 ..Default::default()
-            })
-            .collect();
+            });
+        }
         let live = call_people
             .iter()
             .enumerate()
@@ -6494,7 +6577,12 @@ impl Adapter {
             window.set_invite_live(ModelRc::new(VecModel::from(live)));
         }
         update_model(&self.models.call_people, call_people);
-        show_incoming(window, state, &mut self.pictures);
+        show_incoming(
+            window,
+            state,
+            &mut self.pictures,
+            &self.models.incoming_people,
+        );
         window.set_voice_description(
             if room.is_some_and(|room| room.locked) {
                 super::i18n::tr(
@@ -6689,22 +6777,38 @@ impl Adapter {
                     .contains(&w.user)
                     .hash(&mut hasher);
             }
+            {
+                let mut live_streams = self.live_watched_streams.borrow_mut();
+                live_streams.retain(|id| {
+                    voice.watching.iter().any(|w| &w.user == id)
+                        && !voice.reconnecting_watches.contains(id)
+                });
+            }
             if voice.active() {
                 voice.participants.len().hash(&mut hasher);
+                let live_streams = self.live_watched_streams.borrow();
                 for (pos, person) in voice.participants.iter().enumerate() {
                     person.id.hash(&mut hasher);
                     person.local.hash(&mut hasher);
                     person.user.hash(&mut hasher);
                     person.color.hash(&mut hasher);
                     person.avatar.hash(&mut hasher);
+                    person
+                        .avatar
+                        .as_deref()
+                        .is_some_and(|url| state.pictures.contains_key(url))
+                        .hash(&mut hasher);
+                    state.profile_tile_colors.get(&person.id).hash(&mut hasher);
                     person.person.hash(&mut hasher);
                     person.streaming.hash(&mut hasher);
                     person.video.is_some().hash(&mut hasher);
-                    let ready = pos < stream_frames.row_count()
+                    let has_frame = pos < stream_frames.row_count()
                         && stream_frames
                             .row_data(pos)
                             .as_ref()
                             .is_some_and(|img| img.size().width > 0);
+                    let ready = !voice.reconnecting_watches.contains(&person.id)
+                        && (has_frame || live_streams.contains(&person.id));
                     ready.hash(&mut hasher);
                     if self.layout.show_stream_stats {
                         voice
@@ -6774,12 +6878,23 @@ impl Adapter {
                             let watching_pos =
                                 voice.watching.iter().position(|w| w.user == person.id);
                             let watched = watching_pos.is_some();
-                            let stream_ready = watched
-                                && pos < stream_frames.row_count()
+                            let has_frame = pos < stream_frames.row_count()
                                 && stream_frames
                                     .row_data(pos)
                                     .as_ref()
                                     .is_some_and(|img| img.size().width > 0);
+                            if has_frame
+                                && watched
+                                && !voice.reconnecting_watches.contains(&person.id)
+                            {
+                                self.live_watched_streams
+                                    .borrow_mut()
+                                    .insert(person.id.clone());
+                            }
+                            let stream_ready = watched
+                                && !voice.reconnecting_watches.contains(&person.id)
+                                && (has_frame
+                                    || self.live_watched_streams.borrow().contains(&person.id));
                             let watched_index = watching_pos.map_or(-1, |i| i as i32);
                             let unwatched_index = if watched || !person.streaming || person.local {
                                 -1
@@ -8655,11 +8770,18 @@ impl Adapter {
                 let current = window.get_search_suggestion_index();
                 if count == 0 {
                     window.set_search_suggestion_index(-1);
-                } else if current < 0 {
-                    window.set_search_suggestion_index(0);
                 } else if current >= count {
                     window.set_search_suggestion_index(count - 1);
                 }
+                let in_server = matches!(
+                    self.app.state.navigation,
+                    yapfast_core::application::Navigation::Server(_)
+                );
+                window.set_search_can_tab_complete(super::search::can_tab_complete_at(
+                    &query,
+                    super::search::caret_chars(&query, window.get_search_caret_byte()),
+                    in_server,
+                ));
                 if !missing_avatars.is_empty() {
                     let effects = self.app.dispatch(Action::LoadPictures(missing_avatars));
                     self.execute(effects);

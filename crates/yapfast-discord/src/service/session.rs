@@ -1237,6 +1237,10 @@ impl Session<'_> {
         let (me, session) = (&self.tracker.me, self.tracker.session.as_deref());
         if *event == Event::Resumed {
             self.shared.send_live(Live::GatewayResumed);
+            self.shared
+                .lists
+                .refresh_channel_info(&mut self.gateway, true)
+                .await?;
         }
         for live in live_events(
             me,
@@ -1272,6 +1276,15 @@ impl Session<'_> {
         if applied.unwrap_or_else(|| self.tracker.apply(event, data)) {
             self.publisher.changed();
             self.ask_previews();
+        }
+        if *event == Event::ReadySupplemental
+            && let Some(guild) = self.shared.lists.active_guild().map(str::to_owned)
+            && self.tracker.guild_has_unconfirmed_voice(&guild)
+        {
+            self.shared
+                .lists
+                .refresh_channel_info(&mut self.gateway, true)
+                .await?;
         }
         // Names took the change in, so what shows the member follows; and
         // this account's messages its new display name and avatar.

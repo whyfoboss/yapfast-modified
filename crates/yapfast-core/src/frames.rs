@@ -23,7 +23,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use memmap2::MmapMut;
 
-use crate::picture::I420;
+use crate::picture::{ColorInfo, I420};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TKFR");
 const HEADER: usize = 128;
@@ -69,6 +69,8 @@ struct Header {
     taken: AtomicU64,
     /// Count of fresh frames overwritten by the writer before the UI consumed them.
     overwritten: AtomicU64,
+    /// Packed [`ColorInfo`] bits for each slot (0 = BT.601 limited default).
+    colors: [AtomicU32; SLOTS as usize],
 }
 
 const _: () = assert!(size_of::<Header>() <= HEADER);
@@ -85,7 +87,10 @@ fn capacity(width: u32, height: u32, i420: bool) -> usize {
 #[cfg(windows)]
 mod win_section {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
     use anyhow::{Context, Result, ensure};
     use windows::Win32::Foundation::{
@@ -98,14 +103,20 @@ mod win_section {
         UnmapViewOfFile, VirtualAlloc, VirtualQuery,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
+        CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SYNCHRONIZATION_ACCESS_RIGHTS,
+        SetEvent, WaitForSingleObject,
     };
     use windows::core::HSTRING;
 
     pub(super) const SECTION_PREFIX: &str = "Local\\yapfast-frames-";
     static CREATED: AtomicUsize = AtomicUsize::new(0);
 
-    struct HandleGuard(HANDLE);
+    pub(super) struct HandleGuard(HANDLE);
+
+    // SAFETY: Win32 kernel event/mapping HANDLEs are process-wide and thread-safe for
+    // WaitForSingleObject/SetEvent; CloseHandle runs once on the last Drop.
+    unsafe impl Send for HandleGuard {}
+    unsafe impl Sync for HandleGuard {}
 
     impl Drop for HandleGuard {
         fn drop(&mut self) {
@@ -119,6 +130,7 @@ mod win_section {
     pub(super) struct SectionMap {
         _handle: HandleGuard,
         ready_event: Option<HandleGuard>,
+        watch_wake_event: Option<Arc<HandleGuard>>,
         view: MEMORY_MAPPED_VIEW_ADDRESS,
         len: usize,
     }
@@ -139,6 +151,29 @@ mod win_section {
 
     fn event_name(section_name: &str) -> HSTRING {
         HSTRING::from(format!("{section_name}-evt"))
+    }
+
+    fn watch_wake_event_name(section_name: &str) -> HSTRING {
+        HSTRING::from(format!("{section_name}-wake"))
+    }
+
+    pub struct WatchWakeGuard {
+        stop: Arc<AtomicBool>,
+        event: Arc<HandleGuard>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for WatchWakeGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            // SAFETY: owned event handle opened with EVENT_MODIFY_STATE.
+            unsafe {
+                let _ = SetEvent(self.event.0);
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
     }
 
     impl SectionMap {
@@ -178,7 +213,12 @@ mod win_section {
                 let ready_event = unsafe { CreateEventW(None, false, false, &evt_wide) }
                     .ok()
                     .map(HandleGuard);
-                let map = Self::map_guard(guard, ready_event, total)?;
+                let wake_wide = watch_wake_event_name(&name);
+                // SAFETY: auto-reset named event for UI -> worker visibility wakeup.
+                let watch_wake_event = unsafe { CreateEventW(None, false, false, &wake_wide) }
+                    .ok()
+                    .map(|h| Arc::new(HandleGuard(h)));
+                let map = Self::map_guard(guard, ready_event, watch_wake_event, total)?;
                 map.commit_range(0, super::HEADER)?;
                 return Ok((map, name));
             }
@@ -194,12 +234,20 @@ mod win_section {
             let ready_event = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &evt_wide) }
                 .ok()
                 .map(HandleGuard);
-            Self::map_guard(HandleGuard(handle), ready_event, 0)
+            let wake_wide = watch_wake_event_name(name);
+            // SYNCHRONIZE (0x0010_0000) | EVENT_MODIFY_STATE allows waiting and clean shutdown wake.
+            let wake_access = SYNCHRONIZATION_ACCESS_RIGHTS(EVENT_MODIFY_STATE.0 | 0x0010_0000);
+            // SAFETY: opens the paired auto-reset visibility wake event created by Frames.
+            let watch_wake_event = unsafe { OpenEventW(wake_access, false, &wake_wide) }
+                .ok()
+                .map(|h| Arc::new(HandleGuard(h)));
+            Self::map_guard(HandleGuard(handle), ready_event, watch_wake_event, 0)
         }
 
         fn map_guard(
             guard: HandleGuard,
             ready_event: Option<HandleGuard>,
+            watch_wake_event: Option<Arc<HandleGuard>>,
             requested: usize,
         ) -> Result<Self> {
             // SAFETY: maps the validated section handle into this process.
@@ -254,6 +302,7 @@ mod win_section {
             Ok(Self {
                 _handle: guard,
                 ready_event,
+                watch_wake_event,
                 view,
                 len,
             })
@@ -366,6 +415,43 @@ mod win_section {
                     let _ = SetEvent(event.0);
                 }
             }
+        }
+
+        pub(super) fn signal_watch_wake(&self) {
+            if let Some(event) = &self.watch_wake_event {
+                // SAFETY: `event.0` is an owned event handle with `EVENT_MODIFY_STATE`.
+                unsafe {
+                    let _ = SetEvent(event.0);
+                }
+            }
+        }
+
+        pub(super) fn spawn_watch_waker(
+            &self,
+            wake: impl Fn() + Send + 'static,
+        ) -> Option<WatchWakeGuard> {
+            let event = Arc::clone(self.watch_wake_event.as_ref()?);
+            let local_stop = Arc::new(AtomicBool::new(false));
+            let wait_event = Arc::clone(&event);
+            let wait_stop = Arc::clone(&local_stop);
+            let thread = std::thread::Builder::new()
+                .name("yapfast-watch-wake".into())
+                .spawn(move || {
+                    loop {
+                        // SAFETY: `wait_event.0` is owned by `Arc<HandleGuard>` with SYNCHRONIZE.
+                        let res = unsafe { WaitForSingleObject(wait_event.0, INFINITE) };
+                        if wait_stop.load(Ordering::Acquire) || res != WAIT_OBJECT_0 {
+                            break;
+                        }
+                        wake();
+                    }
+                })
+                .ok()?;
+            Some(WatchWakeGuard {
+                stop: local_stop,
+                event,
+                thread: Some(thread),
+            })
         }
 
         pub(super) fn wait_fresh(&self, timeout: std::time::Duration) -> bool {
@@ -496,6 +582,13 @@ impl Mapping {
         #[cfg(windows)]
         if let MapBacking::Section(section) = &self.map {
             section.signal_fresh();
+        }
+    }
+
+    fn signal_watch_wake(&self) {
+        #[cfg(windows)]
+        if let MapBacking::Section(section) = &self.map {
+            section.signal_watch_wake();
         }
     }
 
@@ -650,7 +743,7 @@ impl Frames {
     /// an immediate static-picture refresh from the worker.
     pub fn set_watch_visible(&self, visible: bool) {
         let demand = if visible { 0 } else { WATCH_HIDDEN };
-        let _ = self.mapping.header().flags.fetch_update(
+        let changed = self.mapping.header().flags.fetch_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |value| {
@@ -666,6 +759,9 @@ impl Frames {
                 })
             },
         );
+        if visible && changed.is_ok() {
+            self.mapping.signal_watch_wake();
+        }
     }
 
     /// Whether the UI currently reports a visible consumer for this watched stream.
@@ -706,13 +802,14 @@ impl Frames {
         &self,
         show: impl FnOnce(u32, u32, &[u8], Option<I420<'_>>) -> T,
     ) -> Option<T> {
-        self.take(|w, h, pixels| {
+        self.take_slot(|w, h, color, pixels| {
             let picture = self
                 .mapping
                 .packed()
-                .then(|| I420::from_packed(w, h, pixels));
+                .then(|| I420::from_packed_with_color(w, h, pixels, color));
             show(w, h, pixels, picture)
         })
+        .map(|(shown, _)| shown)
     }
 
     /// Re-reads the last front stream frame without waiting for a new one,
@@ -737,6 +834,7 @@ impl Frames {
         if width == 0 || height == 0 {
             return None;
         }
+        let color = ColorInfo::from_raw(header.colors[*front as usize].load(Ordering::Relaxed));
         let length = self
             .mapping
             .frame_len(width, height)
@@ -747,7 +845,7 @@ impl Frames {
         let picture = self
             .mapping
             .packed()
-            .then(|| I420::from_packed(width, height, pixels));
+            .then(|| I420::from_packed_with_color(width, height, pixels, color));
         Some(show(width, height, pixels, picture))
     }
 
@@ -820,6 +918,10 @@ impl Frames {
 
     /// As [`Self::take`], with when the frame shows in a video file.
     pub fn take_timed<T>(&self, show: impl FnOnce(u32, u32, &[u8]) -> T) -> Option<(T, u64)> {
+        self.take_slot(|width, height, _, pixels| show(width, height, pixels))
+    }
+
+    fn take_slot<T>(&self, show: impl FnOnce(u32, u32, ColorInfo, &[u8]) -> T) -> Option<(T, u64)> {
         let header = self.mapping.header();
         if self.watch_deferred() || header.middle.load(Ordering::Acquire) & FRESH == 0 {
             return None;
@@ -838,6 +940,7 @@ impl Frames {
             width.load(Ordering::Relaxed),
             height.load(Ordering::Relaxed),
         );
+        let color = ColorInfo::from_raw(header.colors[*front as usize].load(Ordering::Relaxed));
         let length = self
             .mapping
             .frame_len(width, height)
@@ -846,7 +949,7 @@ impl Frames {
         // until the UI swaps it back.
         let pixels = unsafe { std::slice::from_raw_parts(self.mapping.slot(*front), length) };
         let time = header.times[*front as usize].load(Ordering::Relaxed);
-        Some((show(width, height, pixels), time))
+        Some((show(width, height, color, pixels), time))
     }
 }
 
@@ -927,6 +1030,27 @@ impl Writer {
         false
     }
 
+    /// Whether the UI has signaled a hidden -> visible refresh that the worker has
+    /// not yet consumed.
+    pub fn watch_refresh_pending(&self) -> bool {
+        let value = self.mapping.header().flags.load(Ordering::Acquire);
+        value & WATCH_HIDDEN == 0 && value & WATCH_REFRESH != 0
+    }
+
+    /// Spawns a zero-idle-CPU Windows wait helper that invokes `wake` whenever the UI
+    /// transitions this watched stream back to visible.
+    #[cfg(windows)]
+    pub fn spawn_watch_waker(
+        &self,
+        wake: impl Fn() + Send + 'static,
+    ) -> Option<win_section::WatchWakeGuard> {
+        if let MapBacking::Section(section) = &self.mapping.map {
+            section.spawn_watch_waker(wake)
+        } else {
+            None
+        }
+    }
+
     /// Consumes a pending hidden -> visible refresh request from the UI.
     /// Returns `true` if the worker should immediately republish its latest valid picture.
     pub fn take_watch_refresh(&self) -> bool {
@@ -959,7 +1083,7 @@ impl Writer {
     ) -> Result<()> {
         picture.validate_planes().map_err(anyhow::Error::msg)?;
         let packed = self.mapping.packed();
-        self.write(width, height, |pixels| {
+        self.write_timed_colored(width, height, 0, picture.color, |pixels| {
             if packed {
                 picture.pack(pixels, width, height);
             } else {
@@ -1028,6 +1152,17 @@ impl Writer {
         time_ms: u64,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<()> {
+        self.write_timed_colored(width, height, time_ms, ColorInfo::default(), fill)
+    }
+
+    fn write_timed_colored(
+        &mut self,
+        width: u32,
+        height: u32,
+        time_ms: u64,
+        color: ColorInfo,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<()> {
         ensure!(
             width > 0 && height > 0 && self.fits(width, height),
             "video frame {width}x{height} does not fit slot capacity {}",
@@ -1071,6 +1206,7 @@ impl Writer {
         w.store(width, Ordering::Relaxed);
         h.store(height, Ordering::Relaxed);
         header.times[self.back as usize].store(time_ms, Ordering::Relaxed);
+        header.colors[self.back as usize].store(color.to_raw(), Ordering::Relaxed);
         let previous = header.middle.swap(self.back | FRESH, Ordering::AcqRel);
         if previous & FRESH != 0 {
             header.overwritten.fetch_add(1, Ordering::Relaxed);
@@ -1114,6 +1250,25 @@ mod tests {
                 .unwrap();
             assert_eq!(shown, expected);
         }
+    }
+
+    #[test]
+    fn packed_stream_frames_preserve_color_info() {
+        let (w, h) = (8, 4);
+        let bytes = vec![128u8; I420::packed_len(w, h)];
+        let source = I420::from_packed_with_color(w, h, &bytes, ColorInfo::BT709_FULL);
+        let frames = Frames::create_i420(w, h).unwrap();
+        let mut writer = Writer::open(&frames.path().unwrap()).unwrap();
+        let mut scratch = Vec::new();
+        writer.write_video(source, w, h, &mut scratch).unwrap();
+        let taken_color = frames
+            .take_stream(|_, _, _, pic| pic.unwrap().color)
+            .unwrap();
+        assert_eq!(taken_color, ColorInfo::BT709_FULL);
+        let current_color = frames
+            .current_stream(|_, _, _, pic| pic.unwrap().color)
+            .unwrap();
+        assert_eq!(current_color, ColorInfo::BT709_FULL);
     }
 
     #[test]
@@ -1459,5 +1614,42 @@ mod tests {
             .take_stream(|w, h, pixels, _| (w, h, pixels[0], *pixels.last().unwrap()))
             .unwrap();
         assert_eq!(back_4k, (3840, 2160, 0xAA, 0x55));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watch_waker_fires_immediately_on_hidden_to_visible_and_stops_cleanly() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let frames = Frames::create_i420(64, 64).unwrap();
+        let path = frames.path().unwrap();
+        let writer = Writer::open(&path).unwrap();
+        frames.unlink();
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let guard = writer
+            .spawn_watch_waker(move || {
+                wakes_cb.fetch_add(1, Ordering::Release);
+            })
+            .expect("Windows named section creates watch wake event");
+
+        frames.set_watch_visible(false);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert_eq!(wakes.load(Ordering::Acquire), 0);
+
+        frames.set_watch_visible(true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while wakes.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+        assert!(writer.watch_refresh_pending());
+        assert!(writer.take_watch_refresh());
+        assert!(!writer.watch_refresh_pending());
+
+        drop(guard);
     }
 }

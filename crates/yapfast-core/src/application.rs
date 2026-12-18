@@ -821,6 +821,12 @@ pub struct AppState {
     pub profile_tile_colors: HashMap<String, u32>,
     /// Custom voice-channel status lines by room id (`discord:<guild>:<channel>`).
     pub voice_statuses: HashMap<String, String>,
+    /// Live voice-channel occupancy start times (Unix ms) by room id.
+    pub voice_start_times: HashMap<String, u64>,
+    /// Active DM/group call message ids by room id (`discord:@me:<channel>`).
+    pub call_message_ids: HashMap<String, String>,
+    /// Incoming calls locally silenced (hidden without declining) by room id and call message id.
+    pub silenced_calls: HashMap<String, Option<String>>,
     /// Lazily resolved inline server invite cards in chat messages, by invite code.
     pub invite_cards: HashMap<String, InviteCardState>,
     pub account_status: Option<String>,
@@ -1897,6 +1903,21 @@ impl AppState {
         })
     }
 
+    /// Whether an incoming call in `room_id` was locally silenced without declining
+    /// and has not been replaced by a newer call (`message_id`).
+    pub fn is_call_silenced(&self, room_id: &str) -> bool {
+        let Some(silenced_msg) = self.silenced_calls.get(room_id) else {
+            return false;
+        };
+        match (
+            silenced_msg.as_deref(),
+            self.call_message_ids.get(room_id).map(String::as_str),
+        ) {
+            (Some(silenced), Some(current)) => silenced == current,
+            _ => true,
+        }
+    }
+
     /// The selected room shows messages: it isn't a voice room, or it's a
     /// voice channel showing its chat.
     pub fn shows_text(&self) -> bool {
@@ -2340,6 +2361,8 @@ pub enum Action {
     /// other call, without opening the conversation; or decline it.
     AcceptCall(String),
     DeclineCall(String),
+    /// Silence and hide an incoming call locally without telling Discord we declined.
+    SilenceCall(String),
     /// Send a Discord user a friend request, or accept theirs.
     Befriend(String),
     /// Show a screen of the DM list in place of the conversation.
@@ -3559,6 +3582,25 @@ fn pictures_on_screen<'a>(
         })
         .chain(
             state
+                .rooms
+                .iter()
+                .map(Arc::as_ref)
+                .filter(move |room| {
+                    room.incoming
+                        || state.selected.as_deref() == Some(room.id.as_str())
+                        || state.voice.room.as_deref() == Some(room.id.as_str())
+                })
+                .filter(|room| room.incoming || !room.people.is_empty() || !room.ringing.is_empty())
+                .flat_map(|room| {
+                    room.avatar
+                        .as_deref()
+                        .into_iter()
+                        .chain(room.people.iter().filter_map(|p| p.avatar.as_deref()))
+                        .chain(room.ringing.iter().filter_map(|p| p.avatar.as_deref()))
+                }),
+        )
+        .chain(
+            state
                 .voice
                 .participants
                 .iter()
@@ -4661,7 +4703,13 @@ impl Application {
             Action::NavigateBack => self.walk_history(true),
             Action::NavigateForward => self.walk_history(false),
             Action::AcceptCall(id) => self.accept_call(id),
+            Action::SilenceCall(room) => {
+                let message_id = self.state.call_message_ids.get(&room).cloned();
+                self.state.silenced_calls.insert(room, message_id);
+                vec![]
+            }
             Action::DeclineCall(room) => {
+                self.state.silenced_calls.remove(&room);
                 if let Some(choice) = self.state.call_members.get_mut(&room) {
                     *choice = None;
                 }

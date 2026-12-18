@@ -57,6 +57,8 @@ export struct RoomRow {
     user-limit: int,
     /// Optional status text set on a Discord voice channel.
     voice-status: string,
+    /// Continuous occupancy duration for occupied voice channels ("MM:SS" / "HH:MM:SS").
+    voice-timer: string,
     /// A DM with a call going on.
     call: bool,
     /// The server tag a one-to-one DM's person wears, and its badge's address.
@@ -684,6 +686,8 @@ export component ChannelRow inherits Rectangle {
     in property <int> user-limit;
     /// Optional voice channel status shown beneath the channel name.
     in property <string> voice-status;
+    /// Continuous occupancy duration shown right-aligned on occupied voice channels.
+    in property <string> voice-timer;
     /// Visual drop target states during voice participant dragging.
     in property <bool> voice-drop-target: false;
     in property <bool> voice-drop-hovered: false;
@@ -889,7 +893,7 @@ export component ChannelRow inherits Rectangle {
                         animate transform-scale, transform-rotation { duration: root.hovered ? Popup.hover-enter : Popup.hover-exit; easing: ease-out-back; }
                     }
                 text-column := VerticalLayout {
-                    alignment: center; spacing: 0px; horizontal-stretch: 1;
+                    alignment: center; spacing: 0px; horizontal-stretch: 1; min-width: 0px;
                     HorizontalLayout {
                         padding-left: root.hover-shift;
                         alignment: start; spacing: 4px;
@@ -986,9 +990,24 @@ export component ChannelRow inherits Rectangle {
                         }
                     }
                 }
-                if root.user-limit > 0 || root.chat: HorizontalLayout {
-                    spacing: 0px;
+                if root.voice-timer != "" || root.user-limit > 0 || root.chat: HorizontalLayout {
+                    horizontal-stretch: 0;
+                    spacing: 6px;
+                    alignment: end;
+                    if root.voice-timer != "": Text {
+                        text: root.voice-timer;
+                        color: root.voice-connected ? Theme.secondary : Theme.muted;
+                        font-family: ThemeStyle.tui-chrome ? ThemeStyle.tui-legend-font : "DM Mono";
+                        font-size: 11px;
+                        font-weight: 500;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        horizontal-stretch: 0;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: I18n.t("Voice channel active for ", "Голосовой канал активен ") + root.voice-timer;
+                    }
                     if root.user-limit > 0: Middle {
+                        horizontal-stretch: 0;
                         Rectangle {
                             height: 18px; width: limit-text.preferred-width + 10px; border-radius: ThemeStyle.tui-chrome ? 2px : 5px;
                             background: root.voice-count >= root.user-limit ? Theme.danger.with-alpha(0.18) : Theme.sunken;
@@ -1004,17 +1023,17 @@ export component ChannelRow inherits Rectangle {
                         }
                     }
                     // A voice channel's chat opens without joining it, smoothly
-                    // sliding in on hover/selection so the user-limit badge glides left.
+                    // sliding in on hover/selection so adjacent badges glide left.
                     if root.chat: chat-slot := Rectangle {
+                        horizontal-stretch: 0;
                         property <bool> shown: root.hovered || root.selected;
                         property <duration> slide-ms: Looks.better-animations && Looks.moving ? 160ms : 0ms;
-                        property <length> lead: root.user-limit > 0 ? 4px : 0px;
-                        width: self.shown ? 24px + self.lead : 0px;
+                        width: self.shown ? 24px : 0px;
                         height: parent.height;
                         clip: true;
                         animate width { duration: self.slide-ms; easing: ease-out-quart; }
                         Rectangle {
-                            x: chat-slot.shown ? chat-slot.lead : chat-slot.lead + 8px;
+                            x: chat-slot.shown ? 0px : 8px;
                             y: (parent.height - self.height) / 2;
                             width: 24px; height: 24px; border-radius: 6px;
                             opacity: chat-slot.shown ? 1 : 0;
@@ -1941,6 +1960,7 @@ export component RoomList inherits Rectangle {
                     voice-count: room.voice ? (room.id == root.voice-channel ? root.participants.length : room.people.length) : 0;
                     user-limit: room.user-limit;
                     voice-status: room.voice ? room.voice-status : "";
+                    voice-timer: room.voice ? room.voice-timer : "";
                     open-chat => { root.open-chat(room.id); }
                     picture: room.picture; picture-url: room.picture-url; discord: room.discord;
                     decoration-url: room.decoration-url; nameplate-url: room.nameplate-url;

@@ -32,6 +32,7 @@ struct yapfast_picture {
   int y_stride;
   int u_stride;
   int v_stride;
+  unsigned int color;
 };
 
 typedef void (*yapfast_camera_frame)(void *user, const struct yapfast_picture *picture);
@@ -58,7 +59,7 @@ struct Planes {
   int chroma_stride() const { return (width + 1) / 2; }
 
   yapfast_picture picture() {
-    return yapfast_picture{width, height, y(), u(), v(), width, chroma_stride(), chroma_stride()};
+    return yapfast_picture{width, height, y(), u(), v(), width, chroma_stride(), chroma_stride(), 0u};
   }
 };
 

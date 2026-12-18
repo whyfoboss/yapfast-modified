@@ -377,6 +377,9 @@ pub struct Channel {
     /// Custom status line displayed under a voice channel.
     #[serde(default)]
     pub voice_status: Option<String>,
+    /// Ephemeral voice channel session start time in Unix milliseconds, when provided.
+    #[serde(default, skip_serializing)]
+    pub voice_start_time_ms: Option<u64>,
     /// The snowflake of its newest message as last reported by Discord, or 0.
     #[serde(default)]
     pub last_message: u64,
@@ -1850,6 +1853,50 @@ pub fn parse_thread(value: &Value) -> Option<Channel> {
     Some(thread)
 }
 
+/// Defensively parses Discord's `voice_start_time` field into Unix milliseconds.
+/// Accepts Unix seconds, Unix milliseconds, numeric strings, or ISO-8601 strings;
+/// returns `None` for `null`, `0`, or unknown shapes without failing.
+pub(crate) fn parse_voice_start_time_ms(value: &Value) -> Option<u64> {
+    let normalize = |raw: u64| -> Option<u64> {
+        if raw == 0 {
+            return None;
+        }
+        if raw < 100_000_000_000 {
+            raw.checked_mul(1_000)
+        } else {
+            Some(raw)
+        }
+    };
+    if let Some(n) = value.as_u64() {
+        return normalize(n);
+    }
+    if let Some(n) = value.as_i64() {
+        return u64::try_from(n).ok().and_then(normalize);
+    }
+    if let Some(f) = value.as_f64() {
+        if f.is_finite() && f >= 1.0 && f <= (u64::MAX as f64) {
+            return normalize(f as u64);
+        }
+        return None;
+    }
+    let text = value.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return text.parse::<u64>().ok().and_then(normalize);
+    }
+    if text.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && let Ok(f) = text.parse::<f64>()
+        && f.is_finite()
+        && f >= 1.0
+        && f <= (u64::MAX as f64)
+    {
+        return normalize(f as u64);
+    }
+    crate::message::iso_ms(text).filter(|&ms| ms > 0)
+}
+
 fn parse_channel(channel: &Value) -> Option<Channel> {
     let parsed = Channel {
         channel_type: channel["type"]
@@ -1886,6 +1933,7 @@ fn parse_channel(channel: &Value) -> Option<Channel> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        voice_start_time_ms: parse_voice_start_time_ms(&channel["voice_start_time"]),
         last_message: channel["last_message_id"].as_str().map_or(0, snowflake),
         ..Default::default()
     };

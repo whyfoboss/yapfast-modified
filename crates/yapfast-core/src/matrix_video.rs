@@ -187,6 +187,7 @@ impl Watching {
                     u,
                     v,
                     strides: [stride_y, stride_u, stride_v],
+                    color: Default::default(),
                 });
             }
         });

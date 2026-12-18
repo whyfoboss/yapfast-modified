@@ -503,6 +503,7 @@ impl Camera {
                     u: &u,
                     v: &v,
                     strides: [width, width / 2, width / 2],
+                    color: Default::default(),
                 };
                 sink(&picture);
                 frame += 1;
@@ -659,6 +660,7 @@ mod tests {
                     u: &u,
                     v: &v,
                     strides: [2, 1, 1],
+                    color: Default::default(),
                 };
                 sink(&picture);
                 Ok(Camera::spawn(move |stop| {

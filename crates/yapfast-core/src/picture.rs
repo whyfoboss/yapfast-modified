@@ -4,13 +4,65 @@
 
 use std::{
     any::Any,
-    ffi::{c_int, c_uchar},
+    ffi::{c_int, c_uchar, c_uint},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
+
+/// YUV-to-RGB color matrix carried alongside planar I420 samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorMatrix {
+    #[default]
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+/// Color matrix and luma/chroma range for an [`I420`] picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColorInfo {
+    pub matrix: ColorMatrix,
+    pub full_range: bool,
+}
+
+impl ColorInfo {
+    pub const BT601_LIMITED: Self = Self {
+        matrix: ColorMatrix::Bt601,
+        full_range: false,
+    };
+    pub const BT709_LIMITED: Self = Self {
+        matrix: ColorMatrix::Bt709,
+        full_range: false,
+    };
+    pub const BT709_FULL: Self = Self {
+        matrix: ColorMatrix::Bt709,
+        full_range: true,
+    };
+
+    pub const fn from_raw(bits: u32) -> Self {
+        let matrix = match bits & 3 {
+            1 => ColorMatrix::Bt709,
+            2 => ColorMatrix::Bt2020,
+            _ => ColorMatrix::Bt601,
+        };
+        Self {
+            matrix,
+            full_range: (bits & 4) != 0,
+        }
+    }
+
+    pub const fn to_raw(self) -> u32 {
+        let matrix = match self.matrix {
+            ColorMatrix::Bt601 => 0,
+            ColorMatrix::Bt709 => 1,
+            ColorMatrix::Bt2020 => 2,
+        };
+        matrix | if self.full_range { 4 } else { 0 }
+    }
+}
 
 /// A picture's planes as native code lays them out; see `native/picture.c`.
 #[repr(C)]
@@ -23,6 +75,7 @@ pub(crate) struct RawPicture {
     pub y_stride: c_int,
     pub u_stride: c_int,
     pub v_stride: c_int,
+    pub color: c_uint,
 }
 
 unsafe extern "C" {
@@ -65,6 +118,7 @@ pub struct I420<'a> {
     pub v: &'a [u8],
     /// Bytes a row of luma, then of each chroma plane.
     pub strides: [u32; 3],
+    pub color: ColorInfo,
 }
 
 impl<'a> I420<'a> {
@@ -73,7 +127,17 @@ impl<'a> I420<'a> {
             + 2 * width.div_ceil(2) as usize * height.div_ceil(2) as usize
     }
 
+    #[cfg(test)]
     pub(crate) fn from_packed(width: u32, height: u32, pixels: &'a [u8]) -> Self {
+        Self::from_packed_with_color(width, height, pixels, ColorInfo::default())
+    }
+
+    pub(crate) fn from_packed_with_color(
+        width: u32,
+        height: u32,
+        pixels: &'a [u8],
+        color: ColorInfo,
+    ) -> Self {
         let (y, chroma) = pixels.split_at(width as usize * height as usize);
         let (u, v) = chroma.split_at(chroma.len() / 2);
         Self {
@@ -83,6 +147,7 @@ impl<'a> I420<'a> {
             u,
             v,
             strides: [width, width.div_ceil(2), width.div_ceil(2)],
+            color,
         }
     }
 
@@ -209,6 +274,7 @@ impl<'a> I420<'a> {
                     raw.u_stride as u32,
                     raw.v_stride as u32,
                 ],
+                color: ColorInfo::from_raw(raw.color),
             })
         }
     }
@@ -223,6 +289,7 @@ impl<'a> I420<'a> {
             y_stride: self.strides[0] as c_int,
             u_stride: self.strides[1] as c_int,
             v_stride: self.strides[2] as c_int,
+            color: self.color.to_raw() as c_uint,
         }
     }
 
@@ -805,6 +872,7 @@ mod tests {
             u: &u,
             v: &v,
             strides: [4, 2, 2],
+            color: ColorInfo::default(),
         };
         let (mut scratch, mut rgba) = (vec![], vec![0; 16]);
         picture.to_rgba(&mut scratch, &mut rgba, 2, 2);
@@ -817,6 +885,119 @@ mod tests {
     }
 
     #[test]
+    fn i420_to_rgba_honors_bt709_and_full_range_color_matrices() {
+        let mut scratch = Vec::new();
+        let mut convert = |y_val: u8, u_val: u8, v_val: u8, color: ColorInfo| -> [u8; 4] {
+            let y = [y_val; 16];
+            let u = [u_val; 4];
+            let v = [v_val; 4];
+            let pic = I420 {
+                width: 4,
+                height: 4,
+                y: &y,
+                u: &u,
+                v: &v,
+                strides: [4, 2, 2],
+                color,
+            };
+            let mut rgba = vec![0u8; 4 * 4 * 4];
+            pic.to_rgba(&mut scratch, &mut rgba, 4, 4);
+            [rgba[0], rgba[1], rgba[2], rgba[3]]
+        };
+
+        // BT.709 limited pure red (255, 0, 0) -> Y=63, U=102, V=240.
+        let red_709 = convert(63, 102, 240, ColorInfo::BT709_LIMITED);
+        let red_601 = convert(63, 102, 240, ColorInfo::BT601_LIMITED);
+        assert!(
+            red_709[0] >= 248 && red_709[1] <= 8 && red_709[2] <= 8 && red_709[3] == 255,
+            "expected accurate BT.709 red, got {red_709:?}"
+        );
+        assert!(
+            red_709[0] > red_601[0] + 12,
+            "BT.709 limited red ({red_709:?}) must stay distinct from BT.601 limited ({red_601:?})"
+        );
+
+        // BT.709 limited pure blue (0, 0, 255) -> Y=32, U=240, V=118.
+        // Note: libyuv x86 SIMD clamps signed 8-bit UB coeff to 127/64 (~243).
+        let blue_709 = convert(32, 240, 118, ColorInfo::BT709_LIMITED);
+        assert!(
+            blue_709[0] <= 8 && blue_709[1] <= 8 && blue_709[2] >= 240 && blue_709[3] == 255,
+            "expected accurate BT.709 blue (R/B not swapped), got {blue_709:?}"
+        );
+
+        // BT.709 limited pure green (0, 255, 0) -> Y=173, U=42, V=26.
+        // Decoding BT.709 green with BT.601 leaks red/blue and shifts tint.
+        // Note: libyuv x86 SIMD clamps signed 8-bit UB coeff to 127/64 (B~11).
+        let green_709 = convert(173, 42, 26, ColorInfo::BT709_LIMITED);
+        let green_601 = convert(173, 42, 26, ColorInfo::BT601_LIMITED);
+        assert!(
+            green_709[0] <= 6 && green_709[1] >= 248 && green_709[2] <= 12 && green_709[3] == 255,
+            "expected accurate BT.709 green, got {green_709:?}"
+        );
+        assert!(
+            green_601[0] > green_709[0] + 10,
+            "BT.601 must noticeably leak red on BT.709 green ({green_601:?} vs {green_709:?})"
+        );
+
+        // Full-range dark grey (Y=16) must stay visible in full range, not crush to black.
+        let dark_full = convert(16, 128, 128, ColorInfo::BT709_FULL);
+        let dark_limited = convert(16, 128, 128, ColorInfo::BT709_LIMITED);
+        assert!(
+            dark_full[0].abs_diff(16) <= 2 && dark_limited[0] <= 2,
+            "full range ({dark_full:?}) should preserve Y=16 while limited ({dark_limited:?}) maps it to black"
+        );
+    }
+
+    #[test]
+    fn i420_to_rgba_uses_bilinear_chroma_upsampling_and_odd_sizes() {
+        let mut scratch = Vec::new();
+        // Two chroma columns: left U=128/V=128 (neutral), right U=128/V=220 (reddish).
+        let y = vec![128u8; 4 * 4];
+        let u = [128u8; 4];
+        let v = [128u8, 220, 128, 220];
+        let pic = I420 {
+            width: 4,
+            height: 4,
+            y: &y,
+            u: &u,
+            v: &v,
+            strides: [4, 2, 2],
+            color: ColorInfo::BT709_LIMITED,
+        };
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        pic.to_rgba(&mut scratch, &mut rgba, 4, 4);
+        // Row 0 pixels: col 0..3 red channels should show an intermediate step at the chroma boundary
+        // rather than a flat [c0 == c1, c2 == c3] nearest-neighbor block.
+        let r0 = rgba[0];
+        let r1 = rgba[4];
+        let r2 = rgba[8];
+        let r3 = rgba[12];
+        assert!(
+            r1 > r0 && r2 > r1 && r3 >= r2,
+            "expected bilinear horizontal chroma interpolation across 2x2 block boundary, got R=[{r0}, {r1}, {r2}, {r3}]"
+        );
+
+        // Odd sizes (9x7 and 1x1) must convert safely without out-of-bounds reads.
+        for (w, h) in [(9u32, 7u32), (1, 1)] {
+            let y_odd = vec![126u8; (w * h) as usize];
+            let c_len = (w.div_ceil(2) * h.div_ceil(2)) as usize;
+            let uv_odd = vec![128u8; c_len];
+            let odd = I420 {
+                width: w,
+                height: h,
+                y: &y_odd,
+                u: &uv_odd,
+                v: &uv_odd,
+                strides: [w, w.div_ceil(2), w.div_ceil(2)],
+                color: ColorInfo::BT709_FULL,
+            };
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            odd.to_rgba(&mut scratch, &mut out, w, h);
+            assert!(out.chunks(4).all(|px| px[3] == 255));
+        }
+    }
+
+    #[test]
     fn scales_i420_into_reused_planes() {
         let (y, u, v) = ([180u8; 16], [128u8; 4], [128u8; 4]);
         let picture = I420 {
@@ -826,6 +1007,7 @@ mod tests {
             u: &u,
             v: &v,
             strides: [4, 2, 2],
+            color: ColorInfo::default(),
         };
         let (mut dst_y, mut dst_u, mut dst_v) = ([0u8; 4], [0u8; 1], [0u8; 1]);
         picture.scale_into(&mut dst_y, &mut dst_u, &mut dst_v, [2, 1, 1], 2, 2);
@@ -859,6 +1041,7 @@ mod tests {
             u: &u,
             v: &v,
             strides: [y_stride, uv_stride, uv_stride],
+            color: ColorInfo::default(),
         };
         let mut packed = vec![0u8; I420::packed_len(w, h)];
         picture.pack(&mut packed, w, h);
@@ -943,6 +1126,7 @@ mod tests {
             y_stride: 8,
             u_stride: 4,
             v_stride: 4,
+            color: 0,
         };
         assert_eq!(
             I420::validate_raw_planes(&valid).unwrap(),

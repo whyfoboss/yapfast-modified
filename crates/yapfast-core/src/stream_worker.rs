@@ -1312,7 +1312,10 @@ impl WatchStallMonitor {
             return None;
         }
         let stalled_for = now.saturating_duration_since(started);
-        let static_audio_only = shown && !stalled_video && errors_delta == 0;
+        // On a healthy static screen with flowing audio, tolerate an isolated single
+        // transient transport error (nudge Stage 1 once, never tear down the stream);
+        // only sustained/repeated errors (`errors_delta >= 3`) break static-audio-only.
+        let static_audio_only = shown && !stalled_video && errors_delta < 3;
         if self.stage < 1 && stalled_for >= keyframe {
             self.stage = 1;
             Some(StallAction::RequestKeyframe)
@@ -1351,12 +1354,40 @@ fn allows_soft_pli_on_decode_error(codec: Codec) -> bool {
     matches!(codec, Codec::H264 | Codec::H265)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FrameMeta {
     timestamp: u32,
     received_at: Instant,
     keyframe: bool,
     keyframe_gen: u64,
+}
+
+fn push_submitted_meta(queue: &mut VecDeque<FrameMeta>, meta: FrameMeta) {
+    while queue.len() >= MAX_SUBMITTED_META {
+        queue.pop_front();
+    }
+    queue.push_back(meta);
+}
+
+/// Keeps `submitted_meta` synchronized with FFmpeg's internal frame queue on
+/// `Decoder::decode` error paths (`CorruptFrame { input_pending }` vs accepted input).
+fn reconcile_submitted_meta_on_decode_error(
+    queue: &mut VecDeque<FrameMeta>,
+    incoming: FrameMeta,
+    is_corrupt: bool,
+    input_pending: bool,
+) -> u32 {
+    if is_corrupt {
+        if input_pending {
+            // Drained an older queued frame that failed export; `incoming` was NOT accepted.
+            queue.pop_front();
+        } else {
+            // `incoming` was accepted and one frame exited as corrupt (+1 - 1).
+            push_submitted_meta(queue, incoming);
+            queue.pop_front();
+        }
+    }
+    queue.len() as u32
 }
 
 #[derive(Default)]
@@ -1671,6 +1702,7 @@ struct HiddenI420 {
     small_since: Option<Instant>,
     width: u32,
     height: u32,
+    color: crate::picture::ColorInfo,
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
@@ -1680,6 +1712,7 @@ impl HiddenI420 {
     fn keep(&mut self, picture: &crate::decode::Picture<'_>, now: Instant) {
         self.width = picture.width;
         self.height = picture.height;
+        self.color = picture.color;
         self.direct = picture.retain();
         let need = if self.direct.is_some() {
             0
@@ -1709,6 +1742,7 @@ impl HiddenI420 {
         let ch = h.div_ceil(2) as usize;
         self.width = w;
         self.height = h;
+        self.color = pic.color;
         self.y.resize((w as usize) * (h as usize), 0);
         self.u.resize(cw * ch, 128);
         self.v.resize(cw * ch, 128);
@@ -1738,6 +1772,7 @@ impl HiddenI420 {
             u: &self.u,
             v: &self.v,
             strides: [self.width, cw, cw],
+            color: self.color,
         }
     }
 }
@@ -2004,6 +2039,22 @@ impl WatchState {
         let keyframe_gen = meta.map_or(0, |m| m.keyframe_gen);
         let rtp_timestamp = meta.map(|m| m.timestamp);
         let received_at = meta.map(|m| m.received_at);
+        let pace_started = Instant::now();
+        // Defense in depth: never overwrite the last clean picture in shared memory
+        // (or hidden cache) with a corrupt / missing-reference picture.
+        if picture.recovered {
+            self.recovered_count += 1;
+            let (send_soft_pli, send_fir_nudge) =
+                self.recovered_escalator.on_picture(pace_started, true);
+            if send_fir_nudge {
+                self.fir_nudge_count += 1;
+                receiver.request_fir_nudge_for(keyframe_gen);
+            } else if send_soft_pli {
+                self.soft_pli_count += 1;
+                receiver.request_soft_keyframe_for(keyframe_gen);
+            }
+            return;
+        }
         self.decoder_has_picture = true;
         self.decoder_needs_h264_params = false;
         self.decoder_needs_hevc_params = false;
@@ -2014,21 +2065,8 @@ impl WatchState {
         self.decoded_total = self.decoded_total.saturating_add(1);
         self.stats_decoded = self.stats_decoded.saturating_add(1);
         receiver.note_decoded();
-        let pace_started = Instant::now();
         self.last_decoded_at = Some(pace_started);
-        if picture.recovered {
-            self.recovered_count += 1;
-        }
-        let (send_soft_pli, send_fir_nudge) = self
-            .recovered_escalator
-            .on_picture(pace_started, picture.recovered);
-        if send_fir_nudge {
-            self.fir_nudge_count += 1;
-            receiver.request_fir_nudge_for(keyframe_gen);
-        } else if send_soft_pli {
-            self.soft_pli_count += 1;
-            receiver.request_soft_keyframe_for(keyframe_gen);
-        }
+        self.recovered_escalator.on_picture(pace_started, false);
 
         let (width, height) = (picture.width, picture.height);
         self.last_width = width;
@@ -3576,6 +3614,17 @@ fn watch(
         retry_hidden: None,
         scratch: Vec::new(),
     };
+    let _watch_waker = {
+        #[cfg(windows)]
+        {
+            let waker = receiver.wake_handle();
+            writer.spawn_watch_waker(move || waker.wake())
+        }
+        #[cfg(not(windows))]
+        {
+            None::<()>
+        }
+    };
     while !stop.load(Ordering::Relaxed) {
         replay.drain_reports(report);
         while let Ok(control) = sound.controls.try_recv() {
@@ -3777,6 +3826,9 @@ fn watch(
             }
             _ => {}
         }
+        if writer.watch_refresh_pending() {
+            continue;
+        }
         let rx_timeout =
             if in_flight > 0 && decoder.as_ref().is_some_and(Decoder::is_frame_threaded) {
                 Duration::from_millis(20)
@@ -3913,7 +3965,6 @@ fn watch(
             let switched_kind = last_codec.is_some_and(|prev| prev != frame.codec);
             decoder = Some(Decoder::for_stream(frame.codec)?);
             submitted_meta.clear();
-            in_flight = 0;
             state.decoder_has_picture = false;
             needs_flush = false;
             last_params = None;
@@ -3971,7 +4022,6 @@ fn watch(
                 state.flush_count += 1;
             }
             submitted_meta.clear();
-            in_flight = 0;
             needs_flush = false;
             state.pacer.reset();
         }
@@ -4013,6 +4063,7 @@ fn watch(
         };
         let mut attempts = 0u8;
         let mut decode_error = None;
+        let mut corrupt_counted = false;
         loop {
             attempts += 1;
             let decode_started = Instant::now();
@@ -4029,10 +4080,7 @@ fn watch(
                 Ok(Some(picture)) => {
                     let retry_input = picture.input_pending;
                     if !retry_input {
-                        while submitted_meta.len() >= MAX_SUBMITTED_META {
-                            submitted_meta.pop_front();
-                        }
-                        submitted_meta.push_back(incoming_meta);
+                        push_submitted_meta(&mut submitted_meta, incoming_meta);
                     }
                     let meta = submitted_meta.pop_front().or(if retry_input {
                         None
@@ -4075,6 +4123,21 @@ fn watch(
                             Err(error) => {
                                 submitted_meta.pop_front();
                                 in_flight = submitted_meta.len() as u32;
+                                if crate::decode::is_corrupt_frame(&error)
+                                    && retry_input
+                                    && frame.keyframe
+                                    && attempts < 8
+                                {
+                                    state.corrupt_count += 1;
+                                    corrupt_counted = true;
+                                    dec.flush();
+                                    state.flush_count += 1;
+                                    submitted_meta.clear();
+                                    in_flight = 0;
+                                    state.pacer.reset();
+                                    state.recovered_escalator.reset();
+                                    break;
+                                }
                                 decode_error = Some(error);
                                 break;
                             }
@@ -4090,10 +4153,7 @@ fn watch(
                 }
                 Ok(None) => {
                     eagain_count += 1;
-                    while submitted_meta.len() >= MAX_SUBMITTED_META {
-                        submitted_meta.pop_front();
-                    }
-                    submitted_meta.push_back(incoming_meta);
+                    push_submitted_meta(&mut submitted_meta, incoming_meta);
                     in_flight = submitted_meta.len() as u32;
                     // On the very first keyframe of a frame-threaded decoder, drain
                     // synchronously so the picture displays immediately (or unsupported
@@ -4139,6 +4199,24 @@ fn watch(
                     break;
                 }
                 Err(error) => {
+                    let is_corrupt = crate::decode::is_corrupt_frame(&error);
+                    let input_pending = crate::decode::corrupt_frame_input_pending(&error);
+                    in_flight = reconcile_submitted_meta_on_decode_error(
+                        &mut submitted_meta,
+                        incoming_meta,
+                        is_corrupt,
+                        input_pending,
+                    );
+                    if is_corrupt && input_pending && frame.keyframe && attempts < 8 {
+                        state.corrupt_count += 1;
+                        corrupt_counted = true;
+                        dec.flush();
+                        state.flush_count += 1;
+                        submitted_meta.clear();
+                        state.pacer.reset();
+                        state.recovered_escalator.reset();
+                        continue;
+                    }
                     decode_error = Some(error);
                     break;
                 }
@@ -4156,7 +4234,7 @@ fn watch(
         };
         if let Some(error) = decode_error {
             let is_corrupt = crate::decode::is_corrupt_frame(&error);
-            if is_corrupt {
+            if is_corrupt && !corrupt_counted {
                 state.corrupt_count += 1;
             }
             if crate::decode::is_unsupported_format(&error) {
@@ -4205,17 +4283,14 @@ fn watch(
                     "a stream frame didn't decode"
                 );
             }
-            // On isolated H264/H265 glitches during live playback, request a soft PLI
-            // without flushing or freezing playback. AV1 inherits CDF entropy tables
-            // across references, so any dav1d error immediately flushes and requests PLI+FIR.
-            if allows_soft_pli_on_decode_error(frame.codec)
+            // Only skip flushing on non-corrupt transient glitches; a corrupt or
+            // missing-reference reference slice has poisoned the DPB and must flush
+            // and wait for a clean IDR while holding the last clean picture on screen.
+            if !is_corrupt
+                && allows_soft_pli_on_decode_error(frame.codec)
                 && state.decoder_has_picture
                 && state.consecutive_failures <= 2
             {
-                if is_corrupt {
-                    submitted_meta.pop_front();
-                    in_flight = submitted_meta.len() as u32;
-                }
                 state.soft_pli_count += 1;
                 receiver.request_soft_keyframe_for(frame.keyframe_gen);
                 continue;
@@ -4367,6 +4442,7 @@ fn as_i420(picture: &I420Buffer) -> crate::picture::I420<'_> {
         u,
         v,
         strides: [y_stride, u_stride, v_stride],
+        color: crate::picture::ColorInfo::default(),
     }
 }
 
@@ -6710,7 +6786,8 @@ mod tests {
             Some(StallAction::RequestKeyframe)
         );
 
-        // Audio and an isolated transport error without video use the slower recovery.
+        // A single isolated transport error on a static screen with flowing audio nudges
+        // Stage 1 only and must NOT tear down the stream via ResetPipeline or ReconnectWatch.
         let t2 = t1 + Duration::from_secs(10);
         monitor.note_picture(t2, (50, 100, 0));
         assert_eq!(monitor.poll(t2, true, 0, (50, 110, 0)), None);
@@ -6720,24 +6797,42 @@ mod tests {
         );
         assert_eq!(
             monitor.poll(t2 + Duration::from_secs(4), true, 0, (50, 210, 1)),
-            Some(StallAction::ResetPipeline)
+            None
         );
         assert_eq!(
             monitor.poll(t2 + Duration::from_secs(10), true, 0, (50, 310, 1)),
+            None
+        );
+
+        // Sustained transport errors (`errors_delta >= 3`) without video DO escalate
+        // through RequestKeyframe -> ResetPipeline -> ReconnectWatch.
+        let t2b = t2 + Duration::from_secs(12);
+        monitor.note_picture(t2b, (50, 310, 1));
+        assert_eq!(monitor.poll(t2b, true, 0, (50, 320, 2)), None);
+        assert_eq!(
+            monitor.poll(t2b + Duration::from_millis(1500), true, 0, (50, 360, 4)),
+            Some(StallAction::RequestKeyframe)
+        );
+        assert_eq!(
+            monitor.poll(t2b + Duration::from_secs(4), true, 0, (50, 420, 4)),
+            Some(StallAction::ResetPipeline)
+        );
+        assert_eq!(
+            monitor.poll(t2b + Duration::from_secs(10), true, 0, (50, 520, 4)),
             Some(StallAction::ReconnectWatch)
         );
 
         // When Discord marks the stream as paused, no false reconnect occurs even with traffic.
-        let t3 = t2 + Duration::from_secs(20);
-        monitor.set_paused(true, (50, 310, 0));
+        let t3 = t2b + Duration::from_secs(20);
+        monitor.set_paused(true, (50, 520, 4));
         assert_eq!(
-            monitor.poll(t3 + Duration::from_secs(15), true, 3, (80, 500, 5)),
+            monitor.poll(t3 + Duration::from_secs(15), true, 3, (80, 700, 9)),
             None
         );
         // Unpausing starts with a fresh baseline and requires a full video stall before Stage 1.
-        monitor.set_paused(false, (80, 500, 5));
+        monitor.set_paused(false, (80, 700, 9));
         assert_eq!(
-            monitor.poll(t3 + Duration::from_secs(16), true, 0, (85, 510, 5)),
+            monitor.poll(t3 + Duration::from_secs(16), true, 0, (85, 710, 9)),
             None
         );
         assert_eq!(
@@ -6745,21 +6840,21 @@ mod tests {
                 t3 + Duration::from_secs(16) + Duration::from_millis(700),
                 true,
                 0,
-                (90, 520, 5)
+                (90, 720, 9)
             ),
             Some(StallAction::RequestKeyframe)
         );
 
         // Audio during a static screen must not age the timer for a new video stall.
         let t4 = t3 + Duration::from_secs(30);
-        monitor.note_picture(t4, (90, 520, 5));
-        assert_eq!(monitor.poll(t4, true, 0, (90, 530, 5)), None);
+        monitor.note_picture(t4, (90, 720, 9));
+        assert_eq!(monitor.poll(t4, true, 0, (90, 730, 9)), None);
         assert_eq!(
-            monitor.poll(t4 + Duration::from_millis(1500), true, 0, (90, 580, 5)),
+            monitor.poll(t4 + Duration::from_millis(1500), true, 0, (90, 780, 9)),
             Some(StallAction::RequestKeyframe)
         );
         assert_eq!(
-            monitor.poll(t4 + Duration::from_secs(4), true, 0, (91, 610, 5)),
+            monitor.poll(t4 + Duration::from_secs(4), true, 0, (91, 810, 9)),
             None
         );
         assert_eq!(
@@ -6767,7 +6862,7 @@ mod tests {
                 t4 + Duration::from_secs(4) + Duration::from_millis(700),
                 true,
                 0,
-                (95, 660, 6)
+                (95, 860, 10)
             ),
             Some(StallAction::RequestKeyframe)
         );
@@ -6859,6 +6954,45 @@ mod tests {
         assert!(!allows_soft_pli_on_decode_error(Codec::Av1));
         assert!(allows_soft_pli_on_decode_error(Codec::H264));
         assert!(allows_soft_pli_on_decode_error(Codec::H265));
+    }
+
+    #[test]
+    fn submitted_meta_stays_balanced_across_corrupt_and_eagain_errors() {
+        let t0 = Instant::now();
+        let meta = |ts: u32| FrameMeta {
+            timestamp: ts,
+            received_at: t0,
+            keyframe: false,
+            keyframe_gen: 1,
+        };
+        let mut queue = VecDeque::new();
+        push_submitted_meta(&mut queue, meta(10));
+        push_submitted_meta(&mut queue, meta(20));
+
+        // Corrupt frame with accepted input (`-4`): pushes incoming (30) and pops drained (10) -> [20, 30].
+        let in_flight = reconcile_submitted_meta_on_decode_error(&mut queue, meta(30), true, false);
+        assert_eq!(in_flight, 2);
+        assert_eq!(
+            queue.iter().map(|m| m.timestamp).collect::<Vec<_>>(),
+            vec![20, 30]
+        );
+
+        // Corrupt frame with `input_pending = true` (`-5`, EAGAIN): pops drained (20), does NOT push (40) -> [30].
+        let in_flight = reconcile_submitted_meta_on_decode_error(&mut queue, meta(40), true, true);
+        assert_eq!(in_flight, 1);
+        assert_eq!(
+            queue.iter().map(|m| m.timestamp).collect::<Vec<_>>(),
+            vec![30]
+        );
+
+        // Non-corrupt send failure (`-1`): leaves queue untouched -> [30].
+        let in_flight =
+            reconcile_submitted_meta_on_decode_error(&mut queue, meta(50), false, false);
+        assert_eq!(in_flight, 1);
+        assert_eq!(
+            queue.iter().map(|m| m.timestamp).collect::<Vec<_>>(),
+            vec![30]
+        );
     }
 
     #[test]
@@ -7675,6 +7809,7 @@ mod tests {
             u: &uva,
             v: &uva,
             strides: [64, 32, 32],
+            color: crate::picture::ColorInfo::default(),
         };
         let (yb, uvb) = mk_buf(210);
         let pic_b = crate::picture::I420 {
@@ -7684,6 +7819,7 @@ mod tests {
             u: &uvb,
             v: &uvb,
             strides: [64, 32, 32],
+            color: crate::picture::ColorInfo::default(),
         };
 
         let now = Instant::now();
@@ -7932,6 +8068,7 @@ mod tests {
                     u: &uv,
                     v: &uv,
                     strides: [w, w / 2, w / 2],
+                    color: crate::picture::ColorInfo::default(),
                 };
                 enc.encode_picture(&input, 0, true)
                     .unwrap()
@@ -8005,6 +8142,7 @@ mod tests {
                     u: &uv,
                     v: &uv,
                     strides: [w, w / 2, w / 2],
+                    color: crate::picture::ColorInfo::default(),
                 };
                 let packet = enc
                     .encode_picture(&pic, i as u64 * 3000, i == 0)

@@ -1072,23 +1072,43 @@ pub(super) fn voice_tile_color(
     person: &yapfast_core::voice::Participant,
     avatar: &slint::Image,
 ) -> Option<u32> {
-    if person.local
+    voice_person_tile_color(
+        state,
+        pictures,
+        &person.id,
+        person.local,
+        person.avatar.as_deref(),
+        avatar,
+    )
+}
+
+/// Resolves the participant tile background color for either a live call
+/// participant or a pre-join `CallInvite` person (`VoicePerson`).
+pub(super) fn voice_person_tile_color(
+    state: &AppState,
+    pictures: &mut HashMap<String, slint::Image>,
+    person_id: &str,
+    local: bool,
+    avatar_url: Option<&str>,
+    avatar: &slint::Image,
+) -> Option<u32> {
+    if local
         && let Some(profile) = state.account_profile.as_deref()
         && let Some(color) = profile_tile_color(state, pictures, profile)
     {
         return Some(color);
     }
     for view in [&state.profile, &state.panel_profile].into_iter().flatten() {
-        if view.profile.id == person.id
+        if view.profile.id == person_id
             && let Some(color) = profile_tile_color(state, pictures, &view.profile)
         {
             return Some(color);
         }
     }
-    if let Some(&color) = state.profile_tile_colors.get(&person.id) {
+    if let Some(&color) = state.profile_tile_colors.get(person_id) {
         return Some(color);
     }
-    avatar_color(person.avatar.as_deref(), avatar)
+    avatar_color(avatar_url, avatar)
 }
 
 /// [`dominant_color`] of the avatar at `url`, worked out once it has arrived.

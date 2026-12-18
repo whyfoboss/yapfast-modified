@@ -188,6 +188,10 @@ pub struct Conversation {
     pub muted: bool,
     /// A call is going on here. Who is in it is in [`Snapshot::voice`].
     pub call: bool,
+    /// Active call message id from `CALL_CREATE`/`CALL_UPDATE`, used to distinguish
+    /// back-to-back calls when silencing locally without declining.
+    #[serde(skip)]
+    pub call_message_id: Option<String>,
     /// Whom Discord is ringing for the call, this account perhaps among them.
     #[serde(skip)]
     pub ringing: Vec<VoiceMember>,
@@ -404,6 +408,9 @@ pub struct Snapshot {
     /// Who is in each voice channel, by channel id and then by name.
     #[serde(skip)]
     pub voice: HashMap<String, Vec<VoiceMember>>,
+    /// Live voice channel occupancy start times in Unix milliseconds, by channel id.
+    #[serde(skip)]
+    pub voice_start_times: HashMap<String, u64>,
     /// The channel whose member list is on screen, and how many people can
     /// read it.
     #[serde(skip)]

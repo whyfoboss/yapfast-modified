@@ -45,7 +45,7 @@ import { AccountSwitcherFlyout } from "yapfast/account-popover.slint";
 import { GifPicker, GifTile, PickerTab } from "gifs.slint";
 import { StickerPicker, StickerGridTile } from "stickers.slint";
 import { ActionButton, IconButton, PingToggle, DeviceToggle, Avatar, TextField, MessagesSkeleton, ContextMenu, MenuItem, MenuRow, QuickDeviceMenu, HeaderToggle, Banner, StatusText, Nameplate, AccountLook, PictureStore, Motion, VolumeSlider } from "controls.slint";
-import { PersonRow, WatchedStreamRow, StreamViewersRow, CallLink, CallLinkCard, LinkTouch, SignalIcon, VoiceDock, StreamPip, CallInvite, JoinVoice, ParticipantGrid, CallControls, DmCallControls, IncomingCall, SwitchDialog, InputLevel, ShareMenu, ShareScreen, StreamPreviewCard, VolumeMenu, Soundboard, SoundRow } from "voice.slint";
+import { PersonRow, WatchedStreamRow, StreamViewersRow, LivePill, ViewerStack, CallLink, CallLinkCard, LinkTouch, SignalIcon, VoiceDock, StreamPip, CallInvite, JoinVoice, ParticipantGrid, CallControls, DmCallControls, IncomingCall, SwitchDialog, InputLevel, ShareMenu, ShareScreen, StreamPreviewCard, VolumeMenu, Soundboard, SoundRow } from "voice.slint";
 import { ServerRow, RoomRow, StatusDot, ServerRail, ServerHeader, RoomList } from "rail.slint";
 import { StagedFile, StagedTile, Composer, MentionRow, MentionList, EmojiSuggestions, RequestBar, CompressionPromptBar, CompressionProgressBar } from "composer.slint";
 import { EmojiCell, EmojiRow, EmojiTile, EmojiSection, RailSection, EmojiCard, EmojiCardView, MessageStickerCard, MessageStickerCardView, MessageRow, ServerInviteCard, InviteCards, ReactionToggle, EmojiButton, EmojiPicker, MessageHover, MessageMenu, MessageGallery, MessageStickers, FileCard, MessageContent, EmbedView, BotTag, NoConversation, ConversationStart, HistoryEdge, UnreadBar, PresentBar, ImageViewer, VideoViewer, VideoPlayer, AttachmentErrors, Polls } from "messages.slint";
@@ -852,6 +852,9 @@ export component YapfastWindow inherits Window {
     in property <bool> call-encrypted;
     /// A voice room shows its call, rather than its chat.
     property <bool> voice-panel: root.voice-room && !root.voice-chat;
+    /// Voice channel text chat open as a right-hand side drawer beside the voice stage.
+    property <bool> voice-drawer-shown: root.voice-room && root.voice-chat && !root.search-open && !root.history-open && !root.aside-docked;
+    out property <bool> voice-drawer-open: root.voice-drawer-shown;
     in property <bool> composer-enabled;
     /// Adding to a message's reactions, or taking one's own back; and adding
     /// any reaction. A Discord channel decides these apart from sending.
@@ -1125,7 +1128,7 @@ export component YapfastWindow inherits Window {
     }
     out property <bool> bar-reactions-shown:
         (root.aside-docked && !root.new-thread-open && root.thread-bar-reactions-shown)
-        || (root.room-selected && !root.room-forum && !root.voice-panel && !root.friends-open && !root.requests-open
+        || (root.room-selected && !root.room-forum && (!root.voice-room || root.voice-drawer-shown) && !root.friends-open && !root.requests-open
             && root.new-reactions-enabled
             && (root.shows-bar-reactions(root.active-item)
                 || root.shows-bar-reactions(root.menu-item) || root.shows-bar-reactions(root.react-item)));
@@ -1378,7 +1381,7 @@ export component YapfastWindow inherits Window {
     callback choose-entrance-sound(string);
     /// The call's grid of tiles is on screen, in its conversation or over
     /// the whole window.
-    out property <bool> grid-shown: root.stage-full-active || (root.voice-here && (root.voice-panel || root.call-shown));
+    out property <bool> grid-shown: root.stage-full-active || (root.voice-here && (root.voice-room || root.call-shown));
     /// The streams of those who film too, in tiles of their own, as indexes of
     /// `participants`; see ParticipantGrid.
     in property <[int]> stream-tiles;
@@ -1655,6 +1658,7 @@ export component YapfastWindow inherits Window {
     in-out property <bool> search-dropdown-open: false;
     in property <[SearchFilterItem]> search-filter-suggestions;
     in-out property <int> search-suggestion-index: -1;
+    in property <bool> search-can-tab-complete: false;
     callback search-input-edited(string);
     callback choose-search-suggestion(int);
     in-out property <int> search-caret-byte: -1;
@@ -1716,6 +1720,12 @@ export component YapfastWindow inherits Window {
     in property <[int]> invite-live;
     in property <bool> any-camera;
     in property <string> stage-stream;
+    in property <string> header-stream-id;
+    in property <string> header-stream-stats;
+    in property <bool> header-stream-watching;
+    in property <bool> header-stream-live;
+    property <length> inspector-anchor-x;
+    property <length> inspector-anchor-y;
     in property <string> inspector-id;
     in property <string> inspector-text;
     callback inspect-stream(string);
@@ -1724,6 +1734,8 @@ export component YapfastWindow inherits Window {
     in property <bool> call-incoming;
     /// Join a DM call ringing this account, by the DM's id, or decline it.
     callback answer-call(string, bool);
+    /// Locally hide and mute an incoming call without sending Decline to Discord.
+    callback silence-call(string);
     /// Whether the active voice stage uses the redesigned DM/Group call presentation.
     in property <bool> dm-call-mode: false;
     /// Display name of the currently focused or watched streamer in DM/Group calls.
@@ -1740,6 +1752,7 @@ export component YapfastWindow inherits Window {
     in property <string> incoming-initial;
     in property <color> incoming-tint;
     in property <image> incoming-picture;
+    in property <[PersonRow]> incoming-people;
     /// The settings show over the window, one section at a time: 0 account, 1 voice and
     /// audio, 2 messages, 3 notifications, 4 Discord, 5 sounds, 8 game activity.
     in-out property <bool> settings-open;
@@ -2437,10 +2450,12 @@ export component YapfastWindow inherits Window {
     property <bool> device-menu-below: false;
     private property <length> tui-legend-inset: ThemeStyle.tui-chrome ? 8px : 0px;
     property <bool> island-panels: ThemeStyle.panel-gap > 0px || ThemeStyle.panel-radius > 0px;
+    property <bool> composer-shown: (!root.voice-room || root.voice-drawer-shown) && !root.room-forum && root.room-selected;
+    property <bool> spotify-composer-docked: root.composer-shown && !root.voice-drawer-shown;
     property <length> spotify-footer: ThemeStyle.spotify-dock
         ? max(
             (ThemeStyle.footer-height > 0px ? ThemeStyle.footer-height : 104px) * clamp(root.composer-reveal, 0.0, 1.0),
-            composer-wrap.height
+            root.spotify-composer-docked ? composer-wrap.height : 0px
           )
         : 0px;
     property <length> spotify-footer-reserve: ThemeStyle.spotify-dock
@@ -2448,11 +2463,10 @@ export component YapfastWindow inherits Window {
             + ThemeStyle.panel-gap * clamp(root.composer-reveal, 0.0, 1.0)
             + ThemeStyle.window-pad * (1.0 - clamp(root.composer-reveal, 0.0, 1.0))
         : 0px;
-    property <bool> composer-shown: !root.voice-panel && !root.room-forum && root.room-selected;
     property <duration> footer-motion: ThemeStyle.spotify-dock
         ? AnimConfig.enter(180ms, max(1, AnimConfig.sidebar-style))
         : AnimConfig.enter(180ms, AnimConfig.sidebar-style);
-    property <float> composer-reveal: root.composer-shown ? 1.0 : 0.0;
+    property <float> composer-reveal: (ThemeStyle.spotify-dock ? root.spotify-composer-docked : root.composer-shown) ? 1.0 : 0.0;
     property <float> voice-dock-reveal: root.voice-visible ? 1.0 : 0.0;
     animate composer-reveal, voice-dock-reveal {
         duration: root.footer-motion;
@@ -2513,9 +2527,9 @@ export component YapfastWindow inherits Window {
         return true;
     }
     public function blur-search-jump() { root.blur-jump-tick += 1; }
-    // The channel has no composer here: a call, a forum, a message request, the
-    // friends list, the friend requests or Browse Channels.
-    property <bool> composer-missing: !root.room-selected || root.voice-panel || root.room-forum
+    // The channel has no composer here: a voice stage with chat closed, a forum,
+    // a message request, the friends list, the friend requests or Browse Channels.
+    property <bool> composer-missing: !root.room-selected || (root.voice-room && !root.voice-drawer-shown) || root.room-forum
         || root.room-request || root.friends-open || root.requests-open || root.browse-open;
     // Typing goes to the composer used last, as in Discord: the panel's from
     // when it opens, until the channel's takes the keyboard.
@@ -2549,14 +2563,17 @@ export component YapfastWindow inherits Window {
             return true;
         }
         if !root.workspace || root.composer-covered { return false; }
+        if root.inspector-id != "" { root.inspect-stream(""); return true; }
         if root.history-open { root.close-edit-history(); return true; }
         if root.search-open { root.close-search(); return true; }
         if root.compose-label != "" { root.cancel-compose(); return true; }
-        if !root.aside-docked { return false; }
-        if root.new-thread-open { root.request-close-new-thread(); return true; }
-        if root.aside-compose-label == "" { return false; }
-        root.aside-cancel-compose();
-        return true;
+        if root.aside-docked {
+            if root.new-thread-open { root.request-close-new-thread(); return true; }
+            if root.aside-compose-label != "" { root.aside-cancel-compose(); return true; }
+            return false;
+        }
+        if root.voice-drawer-shown { root.show-voice-chat(false); return true; }
+        return false;
     }
     // The menu is open on a message of the thread beside, whose composer
     // its Reply and Edit focus.
@@ -2592,14 +2609,14 @@ export component YapfastWindow inherits Window {
         && root.bottom-index == root.messages.length - 1
         && root.latest-row-visible
         && root.latest-row-item == root.messages[root.messages.length - 1].item;
-    property <bool> reading-latest: root.room-selected && !root.requests-open && !root.friends-open
+    property <bool> reading-latest: root.room-selected && (!root.voice-room || root.voice-drawer-shown) && !root.requests-open && !root.friends-open
         && root.window-focused
         && !root.detached
         && (
             (root.jump-target == "" && (root.follow-latest || root.latest-in-view))
             || (root.jump-target != "" && root.jump-placed && !root.jump-settling && root.latest-in-view)
             || (root.jump-target != "" && root.jump-placed
-                && root.timeline-position <= min(0px, root.timeline-viewport - root.timeline-content) + 0.5px)
+                && root.timeline-position <= min(0px, root.timeline-viewport - root.timeline-content) + 2px)
         );
     changed reading-latest => { root.reading-changed(self.reading-latest); }
     public function reading() -> bool { return root.reading-latest; }
@@ -2800,6 +2817,7 @@ export component YapfastWindow inherits Window {
     out property <bool> following-latest: root.follow-latest;
     property <length> timeline-position: timeline.content-y;
     property <length> last-timeline-position;
+    property <int> timeline-wheel-dir: 0;
     property <length> timeline-content: timeline.content-height;
     // The composer grows for a reply or edit, which shortens the list.
     property <length> timeline-viewport: timeline.height;
@@ -2846,7 +2864,7 @@ export component YapfastWindow inherits Window {
     }
     // Keep following when the reader scrolls back to the latest messages.
     function follow-at-end() {
-        if !root.hold-history && root.jump-target == "" && !root.detached && timeline.content-y <= min(0px, timeline.height - timeline.content-height) + 0.5px { root.follow-latest = true; }
+        if !root.hold-history && root.jump-target == "" && !root.detached && timeline.content-y <= min(0px, timeline.height - timeline.content-height) + 2px { root.follow-latest = true; }
     }
     changed detached => { if self.detached { root.follow-latest = false; } }
     changed timeline-content => {
@@ -2895,7 +2913,7 @@ export component YapfastWindow inherits Window {
     out property <bool> unread-below: root.unread-index >= 0 && root.bottom-index >= 0 && root.unread-index > root.bottom-index;
     // Earlier messages load as the timeline nears its top, a page at a time,
     // until the first message. After a failure they wait for Retry.
-    property <bool> wants-earlier: !Motion.surface-paused && root.room-ready && !root.preview && !root.busy && !root.voice-panel
+    property <bool> wants-earlier: !Motion.surface-paused && root.room-ready && !root.preview && !root.busy && (!root.voice-room || root.voice-drawer-shown)
         && root.messages.length > 0 && !root.loading-history && !root.history-start && !root.history-failed
         && !root.jump-settling && !root.jump-animating && root.jump-hold == JumpHoldPhase.idle
         && -timeline.content-y < timeline.height;
@@ -2955,6 +2973,7 @@ export component YapfastWindow inherits Window {
     // Room for the docked panes, including the gutter in floating layouts.
     property <length> roster-gutter: root.island-panels ? ThemeStyle.panel-gap : 0px;
     property <length> docked-width: (root.search-open || root.history-open) ? 420px : root.aside-docked ? root.aside-shown
+        : root.voice-drawer-shown ? 360px
         : (root.members-docked ? ClientStyle.members-width + root.roster-gutter : 0px) + (root.profile-docked ? 300px : 0px);
     // The pin and add buttons open their popovers under themselves.
     property <length> popover-x;
@@ -4755,6 +4774,13 @@ export component YapfastWindow inherits Window {
                 workspace-canvas := Rectangle {
                     width: parent.width;
                     height: parent.height;
+                    property <length> voice-drawer-w: root.voice-drawer-shown
+                        ? clamp(self.width * 0.42, min(280px, self.width * 0.48), 400px)
+                        : 0px;
+                    property <length> voice-stage-right-reserve: root.voice-drawer-shown
+                        ? (self.voice-drawer-w + (root.island-panels ? ThemeStyle.panel-gap : 0px))
+                        : (right-dock.width > 0px ? (right-dock.width + (root.island-panels && !ThemeStyle.full-width-header ? ThemeStyle.panel-gap : 0px)) : 0px);
+                    property <length> voice-stage-w: max(0px, self.width - self.voice-stage-right-reserve);
                 if ThemeStyle.full-width-header: Rectangle {
                     y: 0px; x: 0px; width: parent.width;
                     height: max(0px, parent.height - root.spotify-footer-reserve);
@@ -4766,7 +4792,9 @@ export component YapfastWindow inherits Window {
                     x: self.inset-x;
                     y: self.inset-x + root.tui-legend-inset;
                     z: ThemeStyle.tui-chrome ? 0 : 2;
-                    width: ThemeStyle.full-width-header || !root.island-panels ? parent.width : max(0px, chat-column.width - 2 * self.inset-x);
+                    width: ThemeStyle.full-width-header || !root.island-panels
+                        ? parent.width
+                        : max(0px, (root.voice-room ? workspace-canvas.voice-stage-w : chat-column.width) - 2 * self.inset-x);
                     height: root.effective-header-height - self.y;
                     background: ThemeStyle.full-width-header ? Theme.raised
                         : ThemeStyle.night-chrome || ThemeStyle.tui-chrome ? Theme.chat
@@ -4827,18 +4855,21 @@ export component YapfastWindow inherits Window {
                                 : root.room-selected || root.requests-open || root.friends-open || root.browse-open ? Theme.text : Theme.secondary;
                             font-family: ThemeStyle.font-family;
                             font-size: ThemeStyle.tui-chrome ? 15.5px : 16px; font-weight: ThemeStyle.tui-chrome ? 500 : 700; overflow: elide; vertical-alignment: center;
+                            min-width: root.voice-room ? 48px : 0px;
                             opacity: Popup.fade ? root.chat-transition-opacity : 1.0;
                             // The name gives way to what follows it, and fills the bar when nothing does.
                             horizontal-stretch: (root.room-has-activity && root.room-direct) || root.friends-open || root.has-topic || root.voice-room ? 0 : 1;
                         }
                         if root.voice-room && root.room-selected && !root.voice-status-editing: Middle {
                             horizontal-stretch: 1;
-                            HorizontalLayout {
-                                alignment: start;
-                                spacing: 6px;
+                            min-width: 0px;
+                            Rectangle {
+                                min-width: 0px; height: 24px; clip: true;
                                 Rectangle {
+                                    x: 0px; y: 0px;
+                                    visible: parent.width >= 44px;
                                     height: 24px;
-                                    width: min(260px, vs-row.preferred-width);
+                                    width: min(parent.width, 260px, vs-row.preferred-width);
                                     border-radius: 12px;
                                     background: vs-touch.has-hover ? Theme.hover : (root.room-voice-status != "" ? Theme.raised : transparent);
                                     vs-row := HorizontalLayout {
@@ -4975,11 +5006,73 @@ export component YapfastWindow inherits Window {
                                 clicked => { root.befriend(root.dm-person); }
                             }
                         }
+                        // Active Go Live stream HUD moved out of the video frame into the top header bar.
+                        if root.voice-here && root.header-stream-id != "": Middle {
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Middle {
+                                    ViewerStack {
+                                        header-style: true;
+                                        viewers: root.header-stream-id == "__local__" ? root.share-viewers : root.watch-viewers;
+                                        names: root.header-stream-id == "__local__" ? root.share-viewer-names : root.watch-viewer-names;
+                                    }
+                                }
+                                if root.header-stream-stats != "": Middle {
+                                    header-stats-pill := Rectangle {
+                                        height: 26px;
+                                        width: min(300px, header-stats-row.preferred-width);
+                                        border-radius: ThemeStyle.tui-chrome ? 2px : 6px;
+                                        background: root.inspector-id == root.header-stream-id
+                                            ? Theme.accent.with-alpha(0.22)
+                                            : header-stats-touch.has-hover ? Theme.hover : Theme.raised;
+                                        border-width: 1px;
+                                        border-color: root.inspector-id == root.header-stream-id ? Theme.accent : Theme.line;
+                                        accessible-role: button;
+                                        accessible-label: I18n.t("Stream info", "Инфо стрима");
+                                        accessible-action-default => {
+                                            root.inspector-anchor-x = self.absolute-position.x + self.width;
+                                            root.inspector-anchor-y = self.absolute-position.y + self.height;
+                                            root.inspect-stream(root.inspector-id == root.header-stream-id ? "" : root.header-stream-id);
+                                        }
+                                        header-stats-row := HorizontalLayout {
+                                            padding-left: 8px; padding-right: 8px; spacing: 4px;
+                                            Text {
+                                                text: root.header-stream-stats;
+                                                color: Theme.text;
+                                                font-size: 11px; font-weight: 600;
+                                                vertical-alignment: center; overflow: elide;
+                                            }
+                                        }
+                                        header-stats-touch := TouchArea {
+                                            mouse-cursor: MouseCursor.pointer;
+                                            clicked => {
+                                                root.inspector-anchor-x = header-stats-pill.absolute-position.x + header-stats-pill.width;
+                                                root.inspector-anchor-y = header-stats-pill.absolute-position.y + header-stats-pill.height;
+                                                root.inspect-stream(root.inspector-id == root.header-stream-id ? "" : root.header-stream-id);
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.header-stream-live: Middle {
+                                    LivePill { }
+                                }
+                                if root.header-stream-watching && !(root.voice-grid-mode && root.watched-stream-count >= 2): Middle {
+                                    IconButton {
+                                        icon: @image-url("icons/x.svg");
+                                        label: I18n.t("Stop watching", "Прекратить просмотр");
+                                        size: 26px; glyph: 14px; radius: 13px; tip-side: 2;
+                                        tint: Theme.secondary;
+                                        clicked => { root.stop-watching(root.header-stream-id); }
+                                    }
+                                }
+                            }
+                        }
                         if root.has-voice-chat: Middle {
                             IconButton {
-                                icon: root.voice-chat ? @image-url("icons/volume-2.svg") : @image-url("icons/message-square-text.svg");
-                                label: root.voice-chat ? I18n.t("Show voice channel", "Показать голосовой канал") : I18n.t("Open chat", "Открыть чат");
-                                tip-side: 2;
+                                icon: @image-url("icons/message-square-text.svg");
+                                label: root.voice-chat ? I18n.t("Close chat", "Закрыть чат") : I18n.t("Open chat", "Открыть чат");
+                                size: 32px; glyph: 20px; tip-side: 2;
+                                tint: root.voice-chat ? (ThemeStyle.accent-headings ? Theme.accent : Theme.text) : (ThemeStyle.accent-headings ? Theme.link : Theme.secondary);
                                 clicked => { root.show-voice-chat(!root.voice-chat); }
                             }
                         }
@@ -5104,7 +5197,7 @@ export component YapfastWindow inherits Window {
                                 }
                             }
                         }
-                        if root.translator-plugin && root.room-parent == "" && root.room-selected && !root.voice-panel && !root.room-forum && !root.room-locked: Middle {
+                        if root.translator-plugin && root.room-parent == "" && root.room-selected && (!root.voice-room || root.voice-drawer-shown) && !root.room-forum && !root.room-locked: Middle {
                             IconButton {
                                 icon: @image-url("icons/ellipsis.svg");
                                 label: root.chat-export-plugin
@@ -5134,6 +5227,7 @@ export component YapfastWindow inherits Window {
                                 dropdown-open <=> root.search-dropdown-open;
                                 selected-suggestion <=> root.search-suggestion-index;
                                 suggestion-count: root.search-filter-suggestions.length;
+                                can-tab-complete: root.search-can-tab-complete;
                                 caret-byte <=> root.search-caret-byte;
                                 suggestion-caret: root.search-suggestion-caret;
                                 suggestion-edit: root.search-suggestion-edit;
@@ -5296,31 +5390,192 @@ export component YapfastWindow inherits Window {
                     if ThemeStyle.night-chrome: Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.sidebar; }
                     if ThemeStyle.show-dividers && !ThemeStyle.separate-chat-header && !ThemeStyle.full-width-header: Rectangle { y: parent.height - 1px; height: 1px; background: ClientStyle.enabled ? Theme.outline-chat : Theme.edge; }
                 }
-                if root.inset-composer && composer-wrap.visible: Rectangle {
+                if root.voice-room: voice-stage-pane := Rectangle {
+                    x: 0px;
+                    y: ThemeStyle.full-width-header ? root.effective-header-height
+                        : ThemeStyle.separate-chat-header ? root.effective-header-height + ThemeStyle.panel-gap : 0px;
+                    width: workspace-canvas.voice-stage-w;
+                    height: max(0px, parent.height - self.y - (ThemeStyle.spotify-dock ? root.spotify-footer-reserve : 0px));
+                    background: Theme.stage;
+                    border-radius: root.island-panels ? ThemeStyle.panel-radius : 0px;
+                    border-top-left-radius: ThemeStyle.full-width-header ? 0px : self.border-radius;
+                    border-top-right-radius: self.border-top-left-radius;
+                    border-bottom-right-radius: ThemeStyle.full-width-header && (right-dock.width > 0px || root.voice-drawer-shown) ? 0px : self.border-radius;
+                    border-width: root.island-panels ? (ThemeStyle.panel-border-width > 0px ? ThemeStyle.panel-border-width : !ThemeStyle.flat-surfaces ? ThemeStyle.border-width : 0px) : 0px;
+                    border-color: Theme.outline;
+                    clip: true;
+                    VerticalLayout {
+                        padding: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
+                        padding-top: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width + root.tui-legend-inset : 0px;
+                        spacing: 0px;
+                        if !ThemeStyle.full-width-header && !ThemeStyle.separate-chat-header: Rectangle {
+                            height: root.effective-header-height;
+                            vertical-stretch: 0;
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            clip: true;
+                            background: Theme.stage;
+                            if !root.voice-here: JoinVoice {
+                                room-name: root.room-name; voice-description: root.voice-description; preview: root.preview;
+                                call-encrypted: root.call-encrypted; voice-active: root.voice-active; can-join: root.can-join;
+                                join-voice => { root.join-voice(); }
+                            }
+                            if root.voice-here && !root.stage-full-active: stage-hover := TouchArea {
+                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                scroll-event(event) => { !stage-grid.interactive ? accept : reject }
+                                stage-grid := ParticipantGrid {
+                                    dm-call-mode: false;
+                                    header-owns-stream-hud: true;
+                                    x: 0px; y: 0px;
+                                    width: parent.width;
+                                    height: max(0px, parent.height - server-controls.height);
+                                    stage-hovered: stage-hover.has-hover || server-controls.hovered || root.soundboard-open;
+                                    controls-height: server-controls.height;
+                                    participants: root.participants; frames: root.participant-frames;
+                                    stream-frames: root.stream-frames;
+                                    camera-starting: root.camera-starting; sharing: root.sharing; share-live: root.share-live;
+                                    instant-replay-enabled: root.instant-replay-plugin;
+                                    share-status: root.share-status; share-frame: root.share-frame;
+                                    share-viewers: root.share-viewers; share-viewer-names: root.share-viewer-names;
+                                    stream-tiles: root.stream-tiles; has-active-streams: root.has-active-streams;
+                                    inspector-id: root.inspector-id; inspector-text: root.inspector-text;
+                                    inspect(id) => { root.inspect-stream(id); }
+                                    watched-stream-count: root.watched-stream-count;
+                                    focused-active: root.focused-active;
+                                    watch-user: root.watch-user; watch-frame: root.watch-frame;
+                                    watch-status: root.watch-status; watch-viewers: root.watch-viewers; watch-viewer-names: root.watch-viewer-names; watch-stream-viewers: root.watch-stream-viewers;
+                                    focused: root.call-focus;
+                                    single-watched-slot: root.single-watched-slot;
+                                    voice-channel: root.voice-channel;
+                                    grid-mode: root.voice-grid-mode;
+                                    compact <=> root.compact-call;
+                                    focus-tile(slot) => { root.focus-tile(slot); }
+                                    full-screen(on) => {
+                                        if on {
+                                            if root.call-focus < 0 && root.single-watched-slot >= 0 {
+                                                root.focus-tile(root.single-watched-slot);
+                                            }
+                                            if root.voice-active && (root.call-focus >= 0 || root.single-watched-slot >= 0) {
+                                                root.stage-full = true;
+                                            }
+                                        } else {
+                                            root.stage-full = false;
+                                        }
+                                    }
+                                    watch-stream(id) => { root.watch-stream(id); }
+                                    add-stream(id) => { root.add-stream(id); }
+                                    show-voice-person(room, id) => { root.show-voice-person(room, id); }
+                                    stop-watching(id) => { root.stop-watching(id); }
+                                    popout-stream(id) => { root.popout-stream(id); }
+                                    save-stream-clip(id) => { root.save-stream-clip(id); }
+                                    set-layout-mode(mode) => {
+                                        root.voice-grid-mode = !mode;
+                                        root.set-layout-mode(mode);
+                                    }
+                                    open-volume(person, x, y) => { root.open-voice-menu(root.voice-channel, person, x, y); }
+                                    tiles(columns, width, height, gap, top, scrolled, shown, focused, focus-width, focus-height) => {
+                                        root.call-tiles(columns, width, height, gap, top, scrolled, shown, focused, focus-width, focus-height);
+                                    }
+                                }
+                                if root.voice-error != "": HorizontalLayout {
+                                    x: 0px; y: 8px; width: parent.width; height: self.preferred-height;
+                                    alignment: center; padding-left: 16px; padding-right: 16px;
+                                    Rectangle {
+                                        border-radius: 8px;
+                                        background: Theme.raised;
+                                        border-width: 1px;
+                                        border-color: Theme.danger.with-alpha(0.55);
+                                        HorizontalLayout {
+                                            padding-left: 12px; padding-right: 8px; padding-top: 6px; padding-bottom: 6px; spacing: 8px;
+                                            Middle {
+                                                Image {
+                                                    source: @image-url("icons/triangle-alert.svg");
+                                                    width: 15px; height: 15px; image-fit: contain;
+                                                    colorize: Theme.alert-red;
+                                                }
+                                            }
+                                            Text {
+                                                text: root.voice-error; color: Theme.text; font-size: 13px; font-weight: 500;
+                                                vertical-alignment: center; wrap: word-wrap;
+                                            }
+                                            Middle {
+                                                IconButton {
+                                                    size: 24px; glyph: 13px; radius: 6px;
+                                                    icon: @image-url("icons/x.svg");
+                                                    label: I18n.t("Dismiss", "Скрыть");
+                                                    clicked => { root.dismiss-voice-error(); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                server-controls := CallControls {
+                                    x: 0px; y: max(0px, parent.height - self.height) + self.lift;
+                                    width: parent.width;
+                                    shown-overlay: stage-hover.has-hover || input-menu.is-open || output-menu.is-open
+                                        || share-menu.is-open || soundboard-volume-menu.is-open || root.soundboard-open
+                                        || watch-stop-menu.is-open || context-menu.is-open || voice-menu.is-open || root.inspector-id != "";
+                                    muted: root.muted; deafened: root.deafened;
+                                    server-muted: root.server-muted; server-deafened: root.server-deafened;
+                                    show-fake-deafen: root.show-fake-deafen; fake-deafened: root.fake-deafened;
+                                    voice-ready: root.voice-ready; voice-leaving: root.voice-leaving;
+                                    can-share: root.can-share; sharing: root.sharing;
+                                    watching: root.watching || root.watched-streams.length > 0;
+                                    can-film: root.can-film; camera-on: root.camera-on; camera-starting: root.camera-starting;
+                                    can-soundboard: root.can-soundboard;
+                                    toggle-camera => { root.toggle-camera(); }
+                                    toggle-mute => { root.toggle-mute(); }
+                                    toggle-fake-deafen => { root.toggle-fake-deafen(); }
+                                    toggle-deafen => { root.toggle-deafen(); }
+                                    toggle-share => { root.toggle-share(); }
+                                    stop-watching(id) => { root.stop-watching(id); }
+                                    open-watch-menu(x, y) => { root.open-watch-menu(x, y); }
+                                    open-share-menu(x, y) => { root.open-share-menu(x, y); }
+                                    open-soundboard(x, y) => { root.open-soundboard(x, y); }
+                                    open-soundboard-volume(x, y) => { root.open-soundboard-volume(x, y); }
+                                    leave-voice => { root.leave-voice(); }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.inset-composer && composer-wrap.visible && (!root.voice-room || root.voice-drawer-shown): Rectangle {
                     x: chat-column.x; y: chat-column.y;
                     width: chat-column.width; height: chat-column.height;
                     border-radius: ThemeStyle.panel-radius;
                     background: Theme.chat;
                 }
                 chat-column := VerticalLayout {
-                    x: 0px;
-                    y: ThemeStyle.full-width-header ? root.effective-header-height
-                        : ThemeStyle.separate-chat-header ? root.effective-header-height + ThemeStyle.panel-gap : 0px;
-                    width: root.island-panels
-                        ? max(0px, parent.width - right-dock.width - (right-dock.width > 0px && !ThemeStyle.full-width-header ? ThemeStyle.panel-gap : 0px))
-                        : parent.width;
-                    height: max(0px, parent.height - self.y);
+                    visible: !root.voice-room || root.voice-drawer-shown;
+                    x: root.voice-drawer-shown ? max(0px, parent.width - workspace-canvas.voice-drawer-w) : 0px;
+                    y: root.voice-drawer-shown
+                        ? right-dock.y
+                        : (ThemeStyle.full-width-header ? root.effective-header-height
+                            : ThemeStyle.separate-chat-header ? root.effective-header-height + ThemeStyle.panel-gap : 0px);
+                    width: root.voice-drawer-shown
+                        ? workspace-canvas.voice-drawer-w
+                        : (root.island-panels
+                            ? max(0px, parent.width - right-dock.width - (right-dock.width > 0px && !ThemeStyle.full-width-header ? ThemeStyle.panel-gap : 0px))
+                            : parent.width);
+                    height: root.voice-drawer-shown
+                        ? right-dock.height
+                        : max(0px, parent.height - self.y);
                     spacing: 0px;
                 chat-surface := Rectangle {
                     vertical-stretch: 1;
                     background: Theme.chat;
                     border-radius: root.island-panels ? ThemeStyle.panel-radius : 0px;
-                    border-top-left-radius: ThemeStyle.full-width-header ? 0px : self.border-radius;
+                    border-top-left-radius: !root.voice-drawer-shown && ThemeStyle.full-width-header ? 0px : self.border-radius;
                     border-top-right-radius: self.border-top-left-radius;
-                    border-bottom-right-radius: ThemeStyle.full-width-header && right-dock.width > 0px ? 0px : self.border-radius;
+                    border-bottom-right-radius: !root.voice-drawer-shown && ThemeStyle.full-width-header && right-dock.width > 0px ? 0px : self.border-radius;
                     border-width: root.island-panels ? (ThemeStyle.panel-border-width > 0px ? ThemeStyle.panel-border-width : !ThemeStyle.flat-surfaces ? ThemeStyle.border-width : 0px) : 0px;
                     border-color: Theme.outline;
-                    clip: root.island-panels;
+                    clip: root.island-panels || root.voice-drawer-shown;
+                    if root.voice-drawer-shown && !root.island-panels: Rectangle {
+                        x: 0px; y: 0px; width: 1px; height: parent.height; z: 6;
+                        background: Theme.edge;
+                    }
                     if ThemeStyle.fluent-elevation && root.island-panels: Rectangle {
                         y: 0px; width: parent.width; height: 1px; z: 6;
                         background: Theme.overlay.with-alpha(0.08);
@@ -5329,9 +5584,34 @@ export component YapfastWindow inherits Window {
                         padding: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width : 0px;
                         padding-top: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width + root.tui-legend-inset : 0px;
                         spacing: 0px;
-                if !ThemeStyle.full-width-header && !ThemeStyle.separate-chat-header: Rectangle {
+                if !root.voice-drawer-shown && !ThemeStyle.full-width-header && !ThemeStyle.separate-chat-header: Rectangle {
                     height: root.effective-header-height;
                     vertical-stretch: 0;
+                }
+                if root.voice-drawer-shown: Rectangle {
+                    height: 44px;
+                    vertical-stretch: 0;
+                    background: Theme.chat;
+                    HorizontalLayout {
+                        padding-left: 14px; padding-right: 10px; spacing: 8px;
+                        Middle { Image { source: @image-url("icons/message-square-text.svg"); width: 18px; height: 18px; colorize: Theme.muted; } }
+                        Text {
+                            text: root.room-name;
+                            accessible-label: root.room-name;
+                            color: Theme.text; font-size: 15px; font-weight: 700;
+                            vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                        }
+                        Middle {
+                            IconButton {
+                                icon: @image-url("icons/x.svg");
+                                label: I18n.t("Close chat", "Закрыть чат");
+                                size: 28px; glyph: 18px; tip-side: 2;
+                                tint: Theme.secondary;
+                                clicked => { root.show-voice-chat(false); }
+                            }
+                        }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
                 }
                 chat-body-island := Rectangle {
                     vertical-stretch: 1;
@@ -5456,9 +5736,8 @@ export component YapfastWindow inherits Window {
                             }
                         }
                         }
-                        // Voice channel: a stage of participants, or an invitation to join.
-                        // A DM's call shows the same above its messages with deep native resizing.
-                        if root.voice-panel || root.call-shown: dm-call-area := Rectangle {
+                        // A DM's call shows above its messages with deep native resizing.
+                        if !root.voice-room && root.call-shown: dm-call-area := Rectangle {
                             property <length> free-space: max(0px, chat-canvas.height - chat-banners.preferred-height);
                             property <length> history-reserve: 3 * (1.5 * root.message-font-size + 11px);
                             property <length> dm-avail-h: max(0px, self.free-space - min(self.history-reserve, max(0px, self.free-space - 140px)));
@@ -5466,34 +5745,28 @@ export component YapfastWindow inherits Window {
                             property <length> dm-max-h: max(self.dm-min-h, self.dm-avail-h);
                             property <length> dm-clamped-h: clamp(root.dm-call-height, self.dm-min-h, self.dm-max-h);
                             property <length> dm-invite-default-h: min(self.dm-max-h, max(self.dm-min-h, 260px));
-                            vertical-stretch: root.voice-panel ? 1 : (!root.voice-here || root.dm-call-height > 0px ? 0 : (root.call-focus >= 0 || root.has-active-streams ? 1.8 : 0.45));
-                            min-height: root.voice-panel ? 0px
-                                : root.dm-call-height > 0px ? self.dm-clamped-h
+                            vertical-stretch: !root.voice-here || root.dm-call-height > 0px ? 0 : (root.call-focus >= 0 || root.has-active-streams ? 1.8 : 0.45);
+                            min-height: root.dm-call-height > 0px ? self.dm-clamped-h
                                 : root.voice-here ? self.dm-min-h
                                 : self.dm-invite-default-h;
-                            max-height: root.voice-panel ? 100000px
-                                : root.dm-call-height > 0px ? self.dm-clamped-h
+                            max-height: root.dm-call-height > 0px ? self.dm-clamped-h
                                 : root.voice-here ? self.dm-max-h
                                 : self.dm-invite-default-h;
                             // The seam extends a few pixels into history. Keep it ahead of
                             // the history Flickable during hit testing on both sides.
                             z: 1;
-                            background: root.voice-panel ? Theme.stage : #000000;
-                            if !root.voice-here && !root.voice-panel: CallInvite {
+                            background: #000000;
+                            if !root.voice-here: CallInvite {
                                 x: 0px; y: 0px; width: parent.width; height: parent.height;
                                 call-people: root.call-people; live-people: root.invite-live; call-note: root.call-note; call-incoming: root.call-incoming;
                                 call-room: root.call-room; can-join: root.can-join; can-film: root.can-film;
                                 answer-call(room, accept) => { root.answer-call(room, accept); }
+                                silence-call(room) => { root.silence-call(room); }
                                 join-with-camera(room) => { root.join-with-camera(room); }
                                 watch-call-stream(room, user) => { root.watch-call-stream(room, user); }
                             }
-                            if !root.voice-here && root.voice-panel: JoinVoice {
-                                room-name: root.room-name; voice-description: root.voice-description; preview: root.preview;
-                                call-encrypted: root.call-encrypted; voice-active: root.voice-active; can-join: root.can-join;
-                                join-voice => { root.join-voice(); }
-                            }
                             // Active DM/Group call: clean full-stage surface + floating 3-group overlay controls (no bottom strip).
-                            if root.voice-here && !root.voice-panel: Rectangle {
+                            if root.voice-here: Rectangle {
                                 x: 0px; y: 0px; width: parent.width; height: parent.height;
                                 background: #000000; clip: true;
                                 if !root.stage-full-active: dm-stage-hover := TouchArea {
@@ -5501,6 +5774,7 @@ export component YapfastWindow inherits Window {
                                     scroll-event(event) => { !dm-stage-grid.interactive ? accept : reject }
                                     dm-stage-grid := ParticipantGrid {
                                         dm-call-mode: true; any-camera: root.any-camera;
+                                        header-owns-stream-hud: true;
                                         banner-inset: root.voice-error != "" ? dm-problem.height + 8px : 0px;
                                         width: parent.width; height: parent.height;
                                         stage-hovered: dm-stage-hover.has-hover || dm-controls.hovered || root.soundboard-open;
@@ -5512,8 +5786,8 @@ export component YapfastWindow inherits Window {
                                         share-status: root.share-status; share-frame: root.share-frame;
                                         share-viewers: root.share-viewers; share-viewer-names: root.share-viewer-names;
                                         stream-tiles: root.stream-tiles; has-active-streams: root.has-active-streams;
-                inspector-id: root.inspector-id; inspector-text: root.inspector-text;
-                inspect(id) => { root.inspect-stream(id); }
+                                        inspector-id: root.inspector-id; inspector-text: root.inspector-text;
+                                        inspect(id) => { root.inspect-stream(id); }
                                         watched-stream-count: root.watched-stream-count;
                                         focused-active: root.focused-active;
                                         watch-user: root.watch-user; watch-frame: root.watch-frame;
@@ -5570,7 +5844,8 @@ export component YapfastWindow inherits Window {
                                         x: 0px; y: max(0px, parent.height - self.height) + self.lift;
                                         width: parent.width;
                                         shown-overlay: dm-stage-hover.has-hover || input-menu.is-open || output-menu.is-open
-                                            || share-menu.is-open || soundboard-volume-menu.is-open || root.soundboard-open || context-menu.is-open || root.inspector-id != "";
+                                            || share-menu.is-open || soundboard-volume-menu.is-open || root.soundboard-open
+                                            || watch-stop-menu.is-open || context-menu.is-open || voice-menu.is-open || root.inspector-id != "";
                                         voice-only: dm-stage-grid.dm-voice-only;
                                         has-media: !dm-stage-grid.dm-voice-only;
                                         grid-mode: root.voice-grid-mode;
@@ -5615,118 +5890,8 @@ export component YapfastWindow inherits Window {
                                     }
                                 }
                             }
-                            // Server voice channel: preserve existing dedicated CallControls bar and strip layout.
-                            if root.voice-here && root.voice-panel: VerticalLayout {
-                                spacing: 0px;
-                                if !root.stage-full-active: stage-hover := TouchArea {
-                                  vertical-stretch: 1;
-                                  scroll-event(event) => { !stage-grid.interactive ? accept : reject }
-                                  stage-grid := ParticipantGrid {
-                                    dm-call-mode: false;
-                                    width: parent.width; height: parent.height;
-                                    stage-hovered: stage-hover.has-hover;
-                                    participants: root.participants; frames: root.participant-frames;
-                                    stream-frames: root.stream-frames;
-                                    camera-starting: root.camera-starting; sharing: root.sharing; share-live: root.share-live;
-                                    instant-replay-enabled: root.instant-replay-plugin;
-                                    share-status: root.share-status; share-frame: root.share-frame;
-                                    share-viewers: root.share-viewers; share-viewer-names: root.share-viewer-names;
-                                    stream-tiles: root.stream-tiles; has-active-streams: root.has-active-streams;
-                inspector-id: root.inspector-id; inspector-text: root.inspector-text;
-                inspect(id) => { root.inspect-stream(id); }
-                                    watched-stream-count: root.watched-stream-count;
-                                    focused-active: root.focused-active;
-                                    watch-user: root.watch-user; watch-frame: root.watch-frame;
-                                    watch-status: root.watch-status; watch-viewers: root.watch-viewers; watch-viewer-names: root.watch-viewer-names; watch-stream-viewers: root.watch-stream-viewers;
-                                    focused: root.call-focus;
-                                    single-watched-slot: root.single-watched-slot;
-                                    voice-channel: root.voice-channel;
-                                    grid-mode: root.voice-grid-mode;
-                                    compact <=> root.compact-call;
-                                    focus-tile(slot) => { root.focus-tile(slot); }
-                                    full-screen(on) => {
-                                        if on {
-                                            if root.call-focus < 0 && root.single-watched-slot >= 0 {
-                                                root.focus-tile(root.single-watched-slot);
-                                            }
-                                            if root.voice-active && (root.call-focus >= 0 || root.single-watched-slot >= 0) {
-                                                root.stage-full = true;
-                                            }
-                                        } else {
-                                            root.stage-full = false;
-                                        }
-                                    }
-                                    watch-stream(id) => { root.watch-stream(id); }
-                                    add-stream(id) => { root.add-stream(id); }
-                                    show-voice-person(room, id) => { root.show-voice-person(room, id); }
-                                    stop-watching(id) => { root.stop-watching(id); }
-                                    popout-stream(id) => { root.popout-stream(id); }
-                                    save-stream-clip(id) => { root.save-stream-clip(id); }
-                                    set-layout-mode(mode) => {
-                                        root.voice-grid-mode = !mode;
-                                        root.set-layout-mode(mode);
-                                    }
-                                    open-volume(person, x, y) => { root.open-voice-menu(root.voice-channel, person, x, y); }
-                                    tiles(columns, width, height, gap, top, scrolled, shown, focused, focus-width, focus-height) => {
-                                        root.call-tiles(columns, width, height, gap, top, scrolled, shown, focused, focus-width, focus-height);
-                                    }
-                                  }
-                                }
-                                if root.voice-error != "" && !root.stage-full-active: HorizontalLayout {
-                                    alignment: center; padding-left: 16px; padding-right: 16px; padding-top: 6px;
-                                    Rectangle {
-                                        border-radius: 8px;
-                                        background: Theme.raised;
-                                        border-width: 1px;
-                                        border-color: Theme.danger.with-alpha(0.55);
-                                        HorizontalLayout {
-                                            padding-left: 12px; padding-right: 8px; padding-top: 6px; padding-bottom: 6px; spacing: 8px;
-                                            Middle {
-                                                Image {
-                                                    source: @image-url("icons/triangle-alert.svg");
-                                                    width: 15px; height: 15px; image-fit: contain;
-                                                    colorize: Theme.alert-red;
-                                                }
-                                            }
-                                            Text {
-                                                text: root.voice-error; color: Theme.text; font-size: 13px; font-weight: 500;
-                                                vertical-alignment: center; wrap: word-wrap;
-                                            }
-                                            Middle {
-                                                IconButton {
-                                                    size: 24px; glyph: 13px; radius: 6px;
-                                                    icon: @image-url("icons/x.svg");
-                                                    label: I18n.t("Dismiss", "Скрыть");
-                                                    clicked => { root.dismiss-voice-error(); }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                CallControls {
-                                    muted: root.muted; deafened: root.deafened;
-                                    server-muted: root.server-muted; server-deafened: root.server-deafened;
-                                    show-fake-deafen: root.show-fake-deafen; fake-deafened: root.fake-deafened;
-                                    voice-ready: root.voice-ready; voice-leaving: root.voice-leaving;
-                                    can-share: root.can-share; sharing: root.sharing;
-                                    watching: root.watching || root.watched-streams.length > 0;
-                                    can-film: root.can-film; camera-on: root.camera-on; camera-starting: root.camera-starting;
-                                    can-soundboard: root.can-soundboard;
-                                    toggle-camera => { root.toggle-camera(); }
-                                    toggle-mute => { root.toggle-mute(); }
-                                    toggle-fake-deafen => { root.toggle-fake-deafen(); }
-                                    toggle-deafen => { root.toggle-deafen(); }
-                                    toggle-share => { root.toggle-share(); }
-                                    stop-watching(id) => { root.stop-watching(id); }
-                                    open-watch-menu(x, y) => { root.open-watch-menu(x, y); }
-                                    open-share-menu(x, y) => { root.open-share-menu(x, y); }
-                                    open-soundboard(x, y) => { root.open-soundboard(x, y); }
-                                    open-soundboard-volume(x, y) => { root.open-soundboard-volume(x, y); }
-                                    leave-voice => { root.leave-voice(); }
-                                }
-                            }
                             // Full-width native resize handle (active DM/Group call AND CallInvite) with stable window-coord drag anchor.
-                            if !root.voice-panel: dm-resize-bar := Rectangle {
+                            dm-resize-bar := Rectangle {
                                 x: 0px; y: parent.height - self.height / 2;
                                 width: parent.width; height: 12px; z: 20;
                                 Rectangle {
@@ -5758,7 +5923,7 @@ export component YapfastWindow inherits Window {
                             }
                         }
                         // A forum's posts, in place of its messages.
-                        if root.room-forum && !root.voice-panel: ForumPanel {
+                        if root.room-forum && !root.voice-room: ForumPanel {
                             vertical-stretch: 1;
                             rows: root.post-rows; note: root.posts-note; empty: root.posts-empty;
                             filter-tags: root.forum-filter-tags;
@@ -5795,10 +5960,10 @@ export component YapfastWindow inherits Window {
                         }
                         // Text conversation.
                         Rectangle {
-                            visible: !root.voice-panel && !root.room-forum;
+                            visible: (!root.voice-room || root.voice-drawer-shown) && !root.room-forum;
                             min-height: 0px;
-                            max-height: root.voice-panel || root.room-forum ? 0px : 100000px;
-                            vertical-stretch: root.voice-panel || root.room-forum ? 0 : 1;
+                            max-height: (root.voice-room && !root.voice-drawer-shown) || root.room-forum ? 0px : 100000px;
+                            vertical-stretch: (root.voice-room && !root.voice-drawer-shown) || root.room-forum ? 0 : 1;
                             // Up and Down step through messages; R replies, E edits, Delete deletes,
                             // C copies, F forwards, + reacts, Enter opens the menu, Escape returns
                             // to the composer.
@@ -5856,7 +6021,11 @@ export component YapfastWindow inherits Window {
                                             root.hold-history = false;
                                             timeline-hover.clear();
                                             root.cancel-jump();
-                                            root.follow-latest = false;
+                                            let at-bottom = !root.detached && timeline.content-y <= min(0px, timeline.height - timeline.content-height) + 2px;
+                                            if !(root.timeline-wheel-dir < 0 && at-bottom) && timeline.content-height > timeline.height + 2px {
+                                                root.follow-latest = false;
+                                            }
+                                            root.timeline-wheel-dir = 0;
                                             if root.wants-earlier && !earlier-timer.running { earlier-timer.running = true; }
                                             if root.wants-later && !later-timer.running { later-timer.running = true; }
                                         }
@@ -6030,6 +6199,12 @@ export component YapfastWindow inherits Window {
                                             // The pointer area wraps the row, so hovering selectable text still counts.
                                             row-pointer := TouchArea {
                                                 y: parent.top; height: parent.height - parent.top;
+                                                scroll-event(event) => {
+                                                    if event.delta-y != 0px {
+                                                        root.timeline-wheel-dir = event.delta-y > 0px ? 1 : -1;
+                                                    }
+                                                    return reject;
+                                                }
                                                 // The notice and dividers above the message aren't it: the pointer
                                                 // over them doesn't call up its bar.
                                                 property <bool> on-body: self.mouse-y >= parent.body - parent.top && self.mouse-y < self.height - parent.tail;
@@ -6402,7 +6577,7 @@ export component YapfastWindow inherits Window {
                             // last message leaves under it, so the timeline doesn't move.
                             // Its text lines up with the messages' (16px, a 40px avatar
                             // and 16px in), and it breathes gently while they type.
-                            if root.typing != "" && root.room-selected && !root.voice-panel: Rectangle {
+                            if root.typing != "" && root.room-selected && (!root.voice-room || root.voice-drawer-shown): Rectangle {
                                 x: 72px - 4px; y: parent.height - self.height;
                                 width: min(parent.width - 72px - 12px, typing-text.preferred-width + 12px); height: 20px;
                                 background: Theme.chat;
@@ -6414,7 +6589,7 @@ export component YapfastWindow inherits Window {
                                 }
                             }
                             // Under the avatars, three dots rise and brighten in turn.
-                            if root.typing != "" && root.room-selected && !root.voice-panel: Rectangle {
+                            if root.typing != "" && root.room-selected && (!root.voice-room || root.voice-drawer-shown): Rectangle {
                                 x: 36px - self.width / 2; y: parent.height - self.height;
                                 width: 32px; height: 20px;
                                 background: Theme.chat;
@@ -6476,39 +6651,42 @@ export component YapfastWindow inherits Window {
                         height: parent.height;
                     }
                     }
-                    if !root.island-panels && right-dock.width > 0px: Rectangle {
+                    if !root.island-panels && !root.voice-drawer-shown && right-dock.width > 0px: Rectangle {
                         width: right-dock.width;
                     }
                 }
                 }
                 }
                 }
-                if composer-wrap.visible && (ThemeStyle.spotify-dock || (root.island-panels && !root.inset-composer)) && ThemeStyle.panel-gap > 0px: Rectangle {
+                if composer-wrap.visible && !root.voice-drawer-shown && (ThemeStyle.spotify-dock || (root.island-panels && !root.inset-composer)) && ThemeStyle.panel-gap > 0px: Rectangle {
                     height: ThemeStyle.panel-gap * clamp(root.composer-reveal, 0.0, 1.0);
                 }
                 // Composer: docked flush at the bottom beside dock-card or framed inside chat-column.
                 composer-wrap := Rectangle {
+                    property <bool> drawer-inline: root.voice-drawer-shown;
+                    property <bool> spotify-bar: ThemeStyle.spotify-dock && !self.drawer-inline;
                     visible: root.composer-shown || root.composer-reveal > 0.0;
                     vertical-stretch: 0;
-                    property <length> natural-height: ThemeStyle.spotify-dock
+                    property <length> natural-height: self.spotify-bar
                         ? max(ThemeStyle.footer-height > 0px ? ThemeStyle.footer-height : 104px, composer-col.preferred-height)
                         : max(composer-col.min-height, composer-col.preferred-height);
-                    height: self.natural-height * clamp(root.composer-reveal, 0.0, 1.0);
-                    clip: root.composer-reveal < 1.0;
-                    background: ThemeStyle.spotify-dock ? Theme.edge
+                    height: self.drawer-inline ? self.natural-height : self.natural-height * clamp(root.composer-reveal, 0.0, 1.0);
+                    clip: !self.drawer-inline && root.composer-reveal < 1.0;
+                    background: self.spotify-bar ? Theme.edge
                         : ThemeStyle.night-chrome ? Theme.field
-                        : root.island-panels ? transparent : Theme.chat;
+                        : root.island-panels && !self.drawer-inline ? transparent : Theme.chat;
                     composer-col := VerticalLayout {
                         width: parent.width; height: composer-wrap.natural-height;
-                        y: ThemeStyle.spotify-dock ? 0px : AnimConfig.sidebar-style == 1 ? composer-wrap.height - self.height : 0px;
-                        property <length> gutter: root.inset-composer ? 10px : root.island-panels ? 0px
+                        y: composer-wrap.spotify-bar || composer-wrap.drawer-inline ? 0px : AnimConfig.sidebar-style == 1 ? composer-wrap.height - self.height : 0px;
+                        property <length> gutter: composer-wrap.drawer-inline ? 10px
+                            : root.inset-composer ? 10px : root.island-panels ? 0px
                             : ThemeStyle.composer-style == 3 ? 0px
                             : ThemeStyle.composer-style == 1 || ThemeStyle.composer-style == 2 ? max(12px, ClientStyle.composer-gutter)
                             : ClientStyle.composer-gutter;
-                        alignment: ThemeStyle.spotify-dock ? center : LayoutAlignment.stretch;
-                        padding-left: ThemeStyle.spotify-dock ? 16px : self.gutter;
-                        padding-right: ThemeStyle.spotify-dock ? 16px : self.gutter + (root.island-panels ? 0px : right-dock.width);
-                         padding-top: root.inset-composer ? 4px : 0px; padding-bottom: root.inset-composer ? 8px : 0px;
+                        alignment: composer-wrap.spotify-bar ? center : LayoutAlignment.stretch;
+                        padding-left: composer-wrap.spotify-bar ? 16px : self.gutter;
+                        padding-right: composer-wrap.spotify-bar ? 16px : self.gutter + (root.island-panels || composer-wrap.drawer-inline ? 0px : right-dock.width);
+                         padding-top: root.inset-composer || composer-wrap.drawer-inline ? 4px : 0px; padding-bottom: root.inset-composer || composer-wrap.drawer-inline ? 8px : 0px;
                         spacing: 0px; vertical-stretch: 0;
                         if root.room-request: RequestBar {
                             request-title: root.request-title;
@@ -6907,7 +7085,7 @@ export component YapfastWindow inherits Window {
                         }
                     }
                 }
-                if ThemeStyle.spotify-dock: Rectangle {
+                if ThemeStyle.spotify-dock && !root.voice-drawer-shown: Rectangle {
                     height: max(0px, root.spotify-footer - composer-wrap.height + ThemeStyle.window-pad * (1.0 - clamp(root.composer-reveal, 0.0, 1.0)));
                     background: composer-wrap.visible && root.composer-reveal > 0.0 ? Theme.edge : transparent;
                     vertical-stretch: 0;
@@ -7174,11 +7352,16 @@ export component YapfastWindow inherits Window {
                     x: chat-header-bar.x + 10px; y: 0px;
                     label: root.room-direct ? "dm" : "channel";
                 }
-                if ThemeStyle.tui-chrome: TuiLegend {
+                if ThemeStyle.tui-chrome && root.voice-room: TuiLegend {
+                    x: 10px;
+                    y: max(0px, (ThemeStyle.full-width-header ? root.effective-header-height : ThemeStyle.separate-chat-header ? root.effective-header-height + ThemeStyle.panel-gap : 0px) - root.tui-legend-inset);
+                    label: "voice";
+                }
+                if ThemeStyle.tui-chrome && (!root.voice-room || root.voice-drawer-shown): TuiLegend {
                     x: chat-column.x + 10px; y: max(0px, chat-column.y - root.tui-legend-inset);
                     label: "chat";
                 }
-                if ThemeStyle.tui-chrome && composer-wrap.visible && root.composer-reveal >= 1.0: TuiLegend {
+                if ThemeStyle.tui-chrome && composer-wrap.visible && (!root.voice-room || root.voice-drawer-shown) && (root.voice-drawer-shown || root.composer-reveal >= 1.0): TuiLegend {
                     x: chat-column.x + 10px;
                     y: max(0px, chat-column.y + composer-wrap.y + (composer-box.visible ? max(0px, composer-box.y - (root.compose-label != "" ? 36px : 0px)) : 0px) - root.tui-legend-inset);
                     ink: composer-box.legend-ink;
@@ -7269,7 +7452,7 @@ export component YapfastWindow inherits Window {
     // The stream being watched, this account's own or a camera, in a corner
     // while the call is off screen; see StreamPip. It starts at the top right
     // of the conversation and stays in the corner it's dragged nearest.
-    property <bool> call-on-screen: root.voice-here && (root.voice-panel || root.call-shown);
+    property <bool> call-on-screen: root.voice-here && (root.voice-room || root.call-shown);
     property <bool> pip-left;
     property <bool> pip-bottom;
     if root.pip-shown: StreamPip {
@@ -7385,7 +7568,51 @@ export component YapfastWindow inherits Window {
         width: max(0px, min(300px, root.width - 24px)); small: root.height < 340px;
         incoming-room: root.incoming-room; incoming-name: root.incoming-name; incoming-detail: root.incoming-detail;
         incoming-initial: root.incoming-initial; incoming-tint: root.incoming-tint; incoming-picture: root.incoming-picture;
+        incoming-people: root.incoming-people;
         answer-call(room, accept) => { root.answer-call(room, accept); }
+        silence-call(room) => { root.silence-call(room); }
+    }
+
+    // Stream diagnostics popover rendered in window overlay layer so chat-header-bar never clips it.
+    if root.inspector-id != "" && root.inspector-text != "" && !root.stage-full-active && !(root.voice-grid-mode && root.watched-stream-count >= 2): Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        TouchArea {
+            clicked => { root.inspect-stream(""); }
+        }
+        Rectangle {
+            width: min(360px, max(200px, root.width - 16px));
+            height: diag-pop-col.preferred-height;
+            x: clamp(root.inspector-anchor-x > 0px ? root.inspector-anchor-x - self.width : root.width - self.width - 16px, 8px, max(8px, root.width - self.width - 8px));
+            y: clamp(root.inspector-anchor-y > 0px ? root.inspector-anchor-y + 6px : root.effective-header-height + 8px, 8px, max(8px, root.height - self.height - 8px));
+            border-radius: ThemeStyle.tui-chrome ? 4px : 10px;
+            background: Theme.raised;
+            border-width: 1px; border-color: Theme.edge;
+            drop-shadow-blur: 18px; drop-shadow-color: #00000080; drop-shadow-offset-y: 6px;
+            TouchArea { }
+            diag-pop-col := VerticalLayout {
+                padding: 12px; spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: I18n.t("Stream diagnostics", "Диагностика стрима");
+                        color: Theme.text; font-size: 13px; font-weight: 700;
+                        vertical-alignment: center; horizontal-stretch: 1;
+                    }
+                    IconButton {
+                        icon: @image-url("icons/x.svg");
+                        label: I18n.t("Close", "Закрыть");
+                        size: 22px; glyph: 12px; radius: 6px;
+                        tint: Theme.secondary;
+                        clicked => { root.inspect-stream(""); }
+                    }
+                }
+                Text {
+                    text: root.inspector-text;
+                    color: Theme.secondary; font-size: 12px; font-weight: 500;
+                    wrap: word-wrap;
+                }
+            }
+        }
     }
 
     property <bool> switching: root.switch-prompt != "";

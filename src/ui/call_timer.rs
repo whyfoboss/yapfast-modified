@@ -1,11 +1,31 @@
 //! How long the call has lasted, under its status in the voice dock. Its
 //! one timer runs only during a call, ticking once a second.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use slint::{ComponentHandle, Timer, TimerMode};
+use slint::{ComponentHandle, Model, Timer, TimerMode};
 
 use super::{Adapter, YapfastWindow};
+
+/// Formats a voice channel's continuous occupancy duration as tabular
+/// `MM:SS` under 1 hour (`00:05`, `12:34`) or `HH:MM:SS` at >= 1 hour (`49:48:09`).
+pub(super) fn format_voice_occupancy(start_ms: u64, now_ms: u64) -> String {
+    let seconds = now_ms.saturating_sub(start_ms) / 1_000;
+    let hours = seconds / 3_600;
+    let minutes = (seconds / 60) % 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes:02}:{secs:02}")
+    }
+}
+
+pub(super) fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+}
 
 /// How long a solo participant stays alone in a DM call before auto-leaving.
 pub(super) const SOLO_DM_LEAVE: Duration = Duration::from_secs(180);
@@ -15,6 +35,8 @@ pub(super) const SOLO_DM_LEAVE: Duration = Duration::from_secs(180);
 pub(super) struct CallTimer {
     since: Option<(String, Instant)>,
     timer: Timer,
+    /// Single 1s ticker updating occupied voice channel lifetime timers in place.
+    occupancy_timer: Timer,
     /// Room id of the solo DM call currently armed for auto-leave.
     pub(super) solo_dm_room: Option<String>,
     solo_dm_timer: Timer,
@@ -25,6 +47,12 @@ impl CallTimer {
     /// intact so elapsed call duration stays exact when the window wakes.
     pub(super) fn pause(&mut self) {
         self.timer.stop();
+        self.occupancy_timer.stop();
+    }
+
+    #[cfg(test)]
+    pub(super) fn occupancy_running(&self) -> bool {
+        self.occupancy_timer.running()
     }
 
     /// Resumes ticking after leaving low-memory visibility mode and syncs the
@@ -89,6 +117,71 @@ impl Adapter {
                     window.set_voice_time(elapsed(started.elapsed()).into());
                 }
             });
+    }
+
+    /// Updates visible sidebar voice channel occupancy timers in place (without
+    /// rebuilding `models.rooms` or churning `PersonRow` models) and runs a single
+    /// 1 s timer strictly while >=1 visible voice channel is occupied and active.
+    pub(super) fn sync_voice_occupancy_timers(&mut self, window: &YapfastWindow) {
+        let now_ms = unix_now_ms();
+        let any_active = self.update_voice_occupancy_cells(now_ms);
+        if !any_active || super::SURFACE_PAUSED.get() {
+            self.call_timer.occupancy_timer.stop();
+            return;
+        }
+        if self.call_timer.occupancy_timer.running() {
+            return;
+        }
+        let weak_adapter = self.weak.clone();
+        let weak_window = window.as_weak();
+        self.call_timer.occupancy_timer.start(
+            TimerMode::Repeated,
+            Duration::from_secs(1),
+            move || {
+                if super::SURFACE_PAUSED.get() {
+                    return;
+                }
+                let (Some(adapter), Some(_window)) =
+                    (weak_adapter.upgrade(), weak_window.upgrade())
+                else {
+                    return;
+                };
+                if let Ok(guard) = adapter.try_borrow_mut() {
+                    let active = guard.update_voice_occupancy_cells(unix_now_ms());
+                    if !active {
+                        guard.call_timer.occupancy_timer.stop();
+                    }
+                }
+            },
+        );
+    }
+
+    fn update_voice_occupancy_cells(&self, now_ms: u64) -> bool {
+        let state = &self.app.state;
+        let count = self.models.rooms.row_count();
+        let mut any_active = false;
+        for index in 0..count {
+            let Some(mut row) = self.models.rooms.row_data(index) else {
+                continue;
+            };
+            if !row.voice {
+                continue;
+            }
+            let start_ms = (!row.hidden)
+                .then(|| state.voice_start_times.get(row.id.as_str()).copied())
+                .flatten();
+            let text = if let Some(start_ms) = start_ms {
+                any_active = true;
+                format_voice_occupancy(start_ms, now_ms)
+            } else {
+                String::new()
+            };
+            if row.voice_timer.as_str() != text.as_str() {
+                row.voice_timer = text.into();
+                self.models.rooms.set_row_data(index, row);
+            }
+        }
+        any_active
     }
 
     /// Arms a 3-minute auto-leave timer strictly while connected alone in a DM call;

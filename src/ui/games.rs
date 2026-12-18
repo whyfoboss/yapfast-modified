@@ -2184,6 +2184,38 @@ fn dock_accepts_only_music_sessions_with_matching_identity() {
     let paused = smtc.to_media_track().unwrap();
     assert!(!paused.is_playing);
     assert_eq!(player_source(&paused, None), Some("SoundCloud"));
+
+    // New native Rust SoundCloud client (`soundcloud-native.exe` / `soundcloud-native-ui.exe`)
+    // must appear in the theme media player both while playing and while paused without RPC.
+    for app_id in [
+        "soundcloud-native.exe",
+        r"C:\soundcloud-native\target\release\soundcloud-native.exe",
+        "soundcloud-native-ui.exe",
+    ] {
+        let mut native = MediaSessionState::new();
+        native.on_session_changed(app_id.into());
+        native.on_media_properties_changed(
+            "Night Drive".into(),
+            "Synth Artist".into(),
+            "SoundCloud".into(),
+        );
+        native.playback_type = PlaybackType::Music;
+        native.is_playing = true;
+        let playing = native.to_media_track().unwrap();
+        assert!(playing.is_playing);
+        assert_eq!(player_source(&playing, None), Some("SoundCloud"));
+        assert!(
+            playing
+                .source
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("SoundCloud"))
+        );
+
+        native.is_playing = false;
+        let native_paused = native.to_media_track().unwrap();
+        assert!(!native_paused.is_playing);
+        assert_eq!(player_source(&native_paused, None), Some("SoundCloud"));
+    }
 }
 
 #[cfg(feature = "discord")]

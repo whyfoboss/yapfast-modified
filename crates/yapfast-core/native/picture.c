@@ -21,6 +21,13 @@ static void copy_plane(const unsigned char *src, int src_stride,
   }
 }
 
+enum {
+  YAPFAST_COLOR_BT601 = 0,
+  YAPFAST_COLOR_BT709 = 1,
+  YAPFAST_COLOR_BT2020 = 2,
+  YAPFAST_COLOR_FULL_RANGE = 4,
+};
+
 /* The same layout as decode.c's. */
 struct yapfast_picture {
   int width;
@@ -31,7 +38,20 @@ struct yapfast_picture {
   int y_stride;
   int u_stride;
   int v_stride;
+  unsigned int color;
 };
+
+static const struct YuvConstants *select_yvu_matrix(unsigned int color) {
+  int full = (color & YAPFAST_COLOR_FULL_RANGE) != 0;
+  switch (color & 3u) {
+    case YAPFAST_COLOR_BT709:
+      return full ? &kYvuF709Constants : &kYvuH709Constants;
+    case YAPFAST_COLOR_BT2020:
+      return full ? &kYvuV2020Constants : &kYvu2020Constants;
+    default:
+      return full ? &kYvuJPEGConstants : &kYvuI601Constants;
+  }
+}
 
 /* Packed I420 keeps the decoder's samples intact across the process boundary. */
 void yapfast_i420_pack(const struct yapfast_picture *picture, unsigned char *out,
@@ -101,6 +121,10 @@ void yapfast_i420_to_rgba(const struct yapfast_picture *picture, unsigned char *
     u_stride = chroma;
     v_stride = chroma;
   }
-  /* libyuv's ABGR is R, G, B, A in memory. */
-  I420ToABGR(y, y_stride, u, u_stride, v, v_stride, rgba, stride, width, height);
+  const struct YuvConstants *matrix = select_yvu_matrix(picture->color);
+  /* libyuv's ABGR is R, G, B, A in memory: ARGB with U and V swapped and
+   * matching kYvu* matrix; bilinear 4:2:0 chroma filtering avoids blocky
+   * color fringing on 720p stream text. */
+  I420ToARGBMatrixFilter(y, y_stride, v, v_stride, u, u_stride, rgba, stride, matrix, width, height,
+                         kFilterBilinear);
 }

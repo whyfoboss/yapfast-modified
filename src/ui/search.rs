@@ -1097,6 +1097,27 @@ pub(super) fn compute_search_suggestions_at(
     }
 }
 
+/// Returns `true` only when the token at `caret_chars` is actively completing a
+/// search filter operator or filter value (e.g. `fr`, `from:al`, `has:im`), so
+/// `Tab` autocompletes filters without ever clobbering arbitrary plain search words.
+pub(super) fn can_tab_complete_at(query: &str, caret_chars: usize, in_server: bool) -> bool {
+    let Some((start, end)) = active_token_span(query, caret_chars) else {
+        return false;
+    };
+    let active = &query[start..end];
+    if active.is_empty() {
+        return false;
+    }
+    if active.contains(':') {
+        return true;
+    }
+    let lower = active.to_lowercase();
+    categories()
+        .iter()
+        .filter(|(cat, _)| in_server || *cat != "in:")
+        .any(|(cat, _)| cat.starts_with(&lower))
+}
+
 /// Applies a selected search suggestion at `caret_chars`, replacing only the active
 /// token span while preserving surrounding query text and unrelated filters.
 /// Returns `(updated_query, new_caret_chars)`.
@@ -1112,6 +1133,22 @@ pub(super) fn apply_search_suggestion_at(
         let prefix = &current_query[..start];
         let suffix = &current_query[end..];
         let active = &current_query[start..end];
+        // Clicking a category helper (e.g. `from:`, `has:`) while on an unrelated
+        // plain search word preserves that word and appends ` from:` instead of erasing it.
+        if kind == 0 && !active.is_empty() && !active.contains(':') {
+            let active_lower = active.to_lowercase();
+            let tok_lower = token.to_ascii_lowercase();
+            if !tok_lower.starts_with(&active_lower) {
+                let mut out = String::with_capacity(current_query.len() + 1 + token.len());
+                out.push_str(&current_query[..end]);
+                out.push(' ');
+                out.push_str(token);
+                let new_caret_byte = out.len();
+                out.push_str(suffix);
+                let next = out[..new_caret_byte].chars().count();
+                return (out, next);
+            }
+        }
         let inserted = if kind == 1
             && let Some((raw_key, _)) = active.split_once(':')
             && let Some(canon) = canonical_key(raw_key)

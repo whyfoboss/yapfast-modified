@@ -573,7 +573,6 @@ impl Adapter {
     pub(super) fn refresh_visibility(&mut self, window: &YapfastWindow) {
         let focused = Self::live_focused(window);
         let hidden = self.visibility.hidden_now(window, focused);
-        self.sync_stream_visibility(window, hidden.is_some());
 
         match evaluate_transition(self.visibility.phase, hidden.is_some()) {
             Transition::StartDebounce | Transition::None => {
@@ -619,7 +618,6 @@ impl Adapter {
     pub(super) fn finish_visibility_debounce(&mut self, window: &YapfastWindow) {
         let focused = Self::live_focused(window);
         let hidden = self.visibility.hidden_now(window, focused);
-        self.sync_stream_visibility(window, hidden.is_some());
         match evaluate_debounce_expiry(self.visibility.phase, hidden.is_some()) {
             Transition::EnterLowMemory => {
                 if let Some(reason) = hidden
@@ -708,6 +706,7 @@ impl Adapter {
         self.visibility.debouncing = None;
         self.visibility.phase = Phase::LowMemory;
         super::SURFACE_PAUSED.set(true);
+        self.sync_stream_visibility(window, true);
         super::show_motion(window);
 
         self.animations.purge_decoded();
@@ -777,6 +776,7 @@ impl Adapter {
         self.visibility.debouncing = None;
         self.visibility.phase = Phase::Active;
         super::SURFACE_PAUSED.set(false);
+        self.sync_stream_visibility(window, false);
         super::show_motion(window);
         if !was_low_memory {
             return;
@@ -786,8 +786,13 @@ impl Adapter {
             self.visibility.purge_settle.stop();
             self.visibility.memory_release = None;
         }
+        // Wake hidden watched streams immediately (signaling the Windows wake event
+        // so stream_worker republishes cached static frames in <1 ms) and refill any
+        // already-available SHM frames synchronously before refresh/redraw.
+        self.wake_and_refill_watched_streams(window);
         self.sync_monitor(window, false);
         self.call_timer.resume(window);
+        self.sync_voice_occupancy_timers(window);
         super::games::sync_media_player(self, window);
         super::pictures::refresh_avatar_sources(&self.app.state);
         self.app.state.picture_changes += 1;
@@ -828,6 +833,46 @@ impl Adapter {
         });
         window.window().request_redraw();
         tracing::info!("restored active visibility mode");
+    }
+
+    /// Signals every active watched stream's SHM visibility flag immediately on
+    /// restore and repopulates any non-deferred latest frame synchronously so
+    /// multi-second occlusion returns straight to video without a spinner flash.
+    fn wake_and_refill_watched_streams(&self, window: &YapfastWindow) {
+        use slint::Model;
+        let voice = &self.app.state.voice;
+        if !voice.active() || voice.watching.is_empty() {
+            return;
+        }
+        let watch_user = window.get_watch_user();
+        let stream_frames = &self.models.stream_frames;
+        let mut rgba_scratch = Vec::new();
+        for watching in &voice.watching {
+            let Some(frames) = watching.frames.as_ref() else {
+                continue;
+            };
+            frames.set_watch_visible(true);
+            let mut filled: Option<slint::Image> = None;
+            frames.current_stream(|w, h, pixels, pic| {
+                let mut pool = super::callbacks::FramePool::new();
+                let (img, _) = pool.fill(w, h, pixels, pic, None, &mut rgba_scratch);
+                filled = Some(img);
+                Some(())
+            });
+            if let Some(img) = filled {
+                if let Some(pos) = voice
+                    .participants
+                    .iter()
+                    .position(|p| p.id == watching.user)
+                    && pos < stream_frames.row_count()
+                {
+                    stream_frames.set_row_data(pos, img.clone());
+                }
+                if watch_user.as_str() == watching.user.as_str() {
+                    window.set_watch_frame(img);
+                }
+            }
+        }
     }
 }
 

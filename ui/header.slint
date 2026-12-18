@@ -103,6 +103,7 @@ export component HeaderSearch inherits Rectangle {
     in-out property <bool> dropdown-open: false;
     in-out property <int> selected-suggestion: -1;
     in property <int> suggestion-count: 0;
+    in property <bool> can-tab-complete: false;
     in-out property <int> caret-byte: -1;
     in property <int> suggestion-caret: -1;
     in property <int> suggestion-edit;
@@ -182,16 +183,30 @@ export component HeaderSearch inherits Rectangle {
             key-pressed(event) => {
                 if root.dropdown-open && root.suggestion-count > 0 {
                     if event.text == Key.DownArrow {
-                        root.selected-suggestion = mod(root.selected-suggestion + 1, root.suggestion-count);
+                        root.selected-suggestion = root.selected-suggestion < 0
+                            ? 0
+                            : mod(root.selected-suggestion + 1, root.suggestion-count);
                         return accept;
                     }
                     if event.text == Key.UpArrow {
-                        root.selected-suggestion = mod(root.selected-suggestion - 1 + root.suggestion-count, root.suggestion-count);
+                        root.selected-suggestion = root.selected-suggestion <= 0
+                            ? root.suggestion-count - 1
+                            : root.selected-suggestion - 1;
                         return accept;
                     }
-                    if event.text == Key.Tab || event.text == Key.Return {
+                    if event.text == Key.Return {
                         if root.selected-suggestion >= 0 && root.selected-suggestion < root.suggestion-count {
                             root.choose-suggestion(root.selected-suggestion);
+                            return accept;
+                        }
+                    }
+                    if event.text == Key.Tab {
+                        if root.selected-suggestion >= 0 && root.selected-suggestion < root.suggestion-count {
+                            root.choose-suggestion(root.selected-suggestion);
+                            return accept;
+                        }
+                        if root.can-tab-complete {
+                            root.choose-suggestion(0);
                             return accept;
                         }
                     }

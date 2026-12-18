@@ -3691,6 +3691,21 @@ function gatewayMessage(ws: Socket, text: string) {
         send(ws, 0, { guild_id: id, soundboard_sounds: id === GUILD ? serverSounds : [] }, "SOUNDBOARD_SOUNDS");
       }
       break;
+    case 43: {
+      // Request channel info (status, voice_start_time) -> CHANNEL_INFO.
+      const guildId = String(d.guild_id ?? "");
+      const channels: Array<{ id: string; status: string | null; voice_start_time: number | null }> = [];
+      for (const [channelId, startedSec] of voiceStartTimes) {
+        const occupiedInGuild = [...voice.values()].some(
+          (state) => state.guild === guildId && state.channel === channelId,
+        );
+        if (occupiedInGuild) {
+          channels.push({ id: channelId, status: null, voice_start_time: startedSec });
+        }
+      }
+      send(ws, 0, { guild_id: guildId, channels }, "CHANNEL_INFO");
+      break;
+    }
     case 37: {
       // Guild subscriptions: messages are sent anyway; a channel's member
       // list is sent when asked for. The list subscribed to before stops,
@@ -3775,15 +3790,41 @@ function announce(user: string) {
 
 /** Tells everyone `user` moved in voice from `before`: leaving a server's
  * channel or a DM call, joining one, or changing their state in it. */
+const voiceStartTimes = new Map<string, number>();
+
+function syncVoiceStartTime(guild: string | null, channel: string) {
+  if (!guild) return;
+  const occupied = [...voice.values()].some((state) => state.guild === guild && state.channel === channel);
+  if (occupied) {
+    if (!voiceStartTimes.has(channel)) {
+      const startedSec = Math.floor(Date.now() / 1000);
+      voiceStartTimes.set(channel, startedSec);
+      dispatch("VOICE_CHANNEL_START_TIME_UPDATE", {
+        id: channel,
+        guild_id: guild,
+        voice_start_time: startedSec,
+      });
+    }
+  } else if (voiceStartTimes.delete(channel)) {
+    dispatch("VOICE_CHANNEL_START_TIME_UPDATE", {
+      id: channel,
+      guild_id: guild,
+      voice_start_time: null,
+    });
+  }
+}
+
 function moved(user: string, before: VoiceState | undefined, origin: string) {
   const now = voice.get(user);
   if (before && (before.guild !== now?.guild || before.channel !== now?.channel)) {
     const wire = wireVoiceState(user, undefined, before.guild);
     dispatch("VOICE_STATE_UPDATE", before.guild ? { ...wire, member: memberIn(before.guild, userById.get(user)!) } : wire);
+    syncVoiceStartTime(before.guild, before.channel);
     if (!before.guild) leftCall(before.channel, origin);
   }
   if (!now) return;
   announce(user);
+  syncVoiceStartTime(now.guild, now.channel);
   if (!now.guild && before?.channel !== now.channel) joinedCall(now.channel, user, origin);
 }
 

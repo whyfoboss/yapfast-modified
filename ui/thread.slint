@@ -153,6 +153,7 @@ export component ThreadPanel inherits Rectangle {
     public function scroll-to-latest() {
         root.follow-latest = true;
         thread-list.content-y = min(0px, thread-list.height - thread-list.content-height);
+        root.last-list-position = thread-list.content-y;
     }
     property <bool> is-editing: root.compose-label == I18n.t("Editing your message", "Редактирование сообщения");
     background: Theme.chat;
@@ -163,12 +164,19 @@ export component ThreadPanel inherits Rectangle {
     // The newest message stays in view as rows come, until scrolled away from,
     // as in the timeline. Earlier pages hold the rows in view where they were.
     property <bool> follow-latest: true;
+    out property <bool> following-latest: root.follow-latest;
     property <length> list-position: thread-list.content-y;
+    property <length> last-list-position;
+    property <int> list-wheel-dir: 0;
     property <length> list-content: thread-list.content-height;
     property <length> list-viewport: thread-list.height;
     changed list-position => {
         thread-hover.clear();
-        if thread-list.content-y <= min(0px, thread-list.height - thread-list.content-height) + 0.5px { root.follow-latest = true; }
+        if thread-list.content-y < root.last-list-position
+            && thread-list.content-y <= min(0px, thread-list.height - thread-list.content-height) + 2px {
+            root.follow-latest = true;
+        }
+        root.last-list-position = thread-list.content-y;
     }
     changed list-viewport => { if root.follow-latest { root.scroll-to-latest(); } }
     changed list-content => { if root.follow-latest { root.scroll-to-latest(); } }
@@ -217,7 +225,11 @@ export component ThreadPanel inherits Rectangle {
                 width: parent.width; height: parent.height;
                 scrolled => {
                     thread-hover.clear();
-                    root.follow-latest = false;
+                    let at-bottom = thread-list.content-y <= min(0px, thread-list.height - thread-list.content-height) + 2px;
+                    if !(root.list-wheel-dir < 0 && at-bottom) && thread-list.content-height > thread-list.height + 2px {
+                        root.follow-latest = false;
+                    }
+                    root.list-wheel-dir = 0;
                     if root.wants-earlier && !thread-earlier-timer.running { thread-earlier-timer.running = true; }
                 }
                 for message[index] in root.messages: message-row := Rectangle {
@@ -276,6 +288,12 @@ export component ThreadPanel inherits Rectangle {
                         Rectangle { x: 0px; width: 2px; background: Theme.accent; }
                     }
                     row-pointer := TouchArea {
+                        scroll-event(event) => {
+                            if event.delta-y != 0px {
+                                root.list-wheel-dir = event.delta-y > 0px ? 1 : -1;
+                            }
+                            return reject;
+                        }
                         property <bool> on-body: self.mouse-y >= parent.body && self.mouse-y < self.height - parent.tail;
                         function update-hover() {
                             if self.has-hover && self.on-body && !message.deleted { parent.hover-row(false); }

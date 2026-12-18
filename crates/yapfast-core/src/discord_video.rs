@@ -1001,6 +1001,7 @@ mod tests {
                 u: &uv,
                 v: &uv,
                 strides: [640, 320, 320],
+                color: Default::default(),
             };
             enc.encode_picture(&pic, 0, true)
                 .unwrap()
@@ -1242,6 +1243,7 @@ mod tests {
             u: &uv,
             v: &uv,
             strides: [width, width / 2, width / 2],
+            color: Default::default(),
         };
         let pic2 = I420 {
             width,
@@ -1250,6 +1252,7 @@ mod tests {
             u: &uv,
             v: &uv,
             strides: [width, width / 2, width / 2],
+            color: Default::default(),
         };
         let idr = encoder
             .encode_picture(&pic1, 0, true)

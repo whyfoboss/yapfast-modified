@@ -55,6 +55,7 @@ fn run_stream_scenario(label: &str, width: u32, height: u32, count: u32) {
         u: &u,
         v: &v,
         strides: [width, width.div_ceil(2), width.div_ceil(2)],
+        color: Default::default(),
     };
     let mut write_scratch = Vec::new();
     let mut read_scratch = Vec::new();
@@ -123,6 +124,7 @@ fn media_performance_suite() {
             u: &u4,
             v: &v4,
             strides: [3840, 1920, 1920],
+            color: Default::default(),
         };
         let (y7, u7, v7) = make_i420(1280, 720, 99);
         let pic720 = I420 {
@@ -132,6 +134,7 @@ fn media_performance_suite() {
             u: &u7,
             v: &v7,
             strides: [1280, 640, 640],
+            color: Default::default(),
         };
         let mut scratch = Vec::new();
         for _ in 0..6 {
@@ -176,6 +179,7 @@ fn media_performance_suite() {
             u: &u,
             v: &v,
             strides: [1920, 960, 960],
+            color: Default::default(),
         };
         let mut scratch = Vec::new();
         for _ in 0..30 {
@@ -201,6 +205,7 @@ fn media_performance_suite() {
             u: &u,
             v: &v,
             strides: [1280, 640, 640],
+            color: Default::default(),
         };
         let mut scratch = Vec::new();
         for _ in 0..50 {
@@ -237,6 +242,7 @@ fn media_performance_suite() {
             u: &u,
             v: &v,
             strides: [w, w / 2, w / 2],
+            color: Default::default(),
         };
 
         let t0 = Instant::now();
@@ -328,6 +334,7 @@ fn parallel_playback() {
                 u: &u,
                 v: &v,
                 strides: [width, width / 2, width / 2],
+                color: Default::default(),
             };
             packets.push(
                 encoder

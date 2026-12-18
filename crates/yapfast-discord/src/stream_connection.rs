@@ -7,7 +7,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc as channel,
     },
@@ -553,10 +553,143 @@ pub struct SentSoFar {
     pub resent: u64,
 }
 
+struct FrameQueueState {
+    frames: VecDeque<ReceivedFrame>,
+    capacity: usize,
+    woken: bool,
+    sender_closed: bool,
+    receiver_closed: bool,
+}
+
+struct FrameQueue {
+    state: Mutex<FrameQueueState>,
+    ready: Condvar,
+}
+
+/// Wakes [`StreamReceiver::next`] immediately without sending a video frame
+/// (used when a hidden watched stream returns to visible and has a cached frame to republish).
+#[derive(Clone)]
+pub struct FrameWaker {
+    queue: Arc<FrameQueue>,
+}
+
+impl FrameWaker {
+    pub fn wake(&self) {
+        let mut guard = lock(&self.queue.state);
+        guard.woken = true;
+        self.queue.ready.notify_one();
+    }
+}
+
+struct FrameSender {
+    queue: Arc<FrameQueue>,
+}
+
+impl FrameSender {
+    fn try_send(
+        &self,
+        frame: ReceivedFrame,
+    ) -> std::result::Result<(), channel::TrySendError<ReceivedFrame>> {
+        let mut guard = lock(&self.queue.state);
+        if guard.receiver_closed {
+            return Err(channel::TrySendError::Disconnected(frame));
+        }
+        if guard.frames.len() >= guard.capacity {
+            return Err(channel::TrySendError::Full(frame));
+        }
+        guard.frames.push_back(frame);
+        self.queue.ready.notify_one();
+        Ok(())
+    }
+}
+
+impl Drop for FrameSender {
+    fn drop(&mut self) {
+        let mut guard = lock(&self.queue.state);
+        guard.sender_closed = true;
+        self.queue.ready.notify_all();
+    }
+}
+
+struct FrameReceiver {
+    queue: Arc<FrameQueue>,
+}
+
+impl FrameReceiver {
+    fn recv_timeout(&self, wait: Duration) -> Option<ReceivedFrame> {
+        let mut guard = lock(&self.queue.state);
+        if let Some(frame) = guard.frames.pop_front() {
+            guard.woken = false;
+            return Some(frame);
+        }
+        if guard.woken {
+            guard.woken = false;
+            return None;
+        }
+        if guard.sender_closed || wait.is_zero() {
+            return None;
+        }
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+            let (next_guard, timeout) = self
+                .queue
+                .ready
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+            if let Some(frame) = guard.frames.pop_front() {
+                guard.woken = false;
+                return Some(frame);
+            }
+            if guard.woken {
+                guard.woken = false;
+                return None;
+            }
+            if guard.sender_closed || timeout.timed_out() {
+                return None;
+            }
+        }
+    }
+
+    fn waker(&self) -> FrameWaker {
+        FrameWaker {
+            queue: Arc::clone(&self.queue),
+        }
+    }
+}
+
+impl Drop for FrameReceiver {
+    fn drop(&mut self) {
+        let mut guard = lock(&self.queue.state);
+        guard.receiver_closed = true;
+        self.queue.ready.notify_all();
+    }
+}
+
+fn frame_channel(capacity: usize) -> (FrameSender, FrameReceiver) {
+    let queue = Arc::new(FrameQueue {
+        state: Mutex::new(FrameQueueState {
+            frames: VecDeque::with_capacity(capacity),
+            capacity,
+            woken: false,
+            sender_closed: false,
+            receiver_closed: false,
+        }),
+        ready: Condvar::new(),
+    });
+    (
+        FrameSender {
+            queue: Arc::clone(&queue),
+        },
+        FrameReceiver { queue },
+    )
+}
+
 /// Receives someone's stream on a thread of its own; dropping it ends the
 /// connection.
 pub struct StreamReceiver {
-    frames: channel::Receiver<ReceivedFrame>,
+    frames: FrameReceiver,
     sounds: Option<channel::Receiver<ReceivedSound>>,
     shared: Arc<Shared>,
     _stop: oneshot::Sender<()>,
@@ -590,7 +723,7 @@ impl StreamReceiver {
         let _ = shared.probe.set(probe);
         *lock(&shared.offers) = decodes;
         // Frames waiting to be decoded; cushion reorder release bursts cleanly.
-        let (frames, receiver) = channel::sync_channel(RECEIVE_QUEUE_CAPACITY);
+        let (frames, receiver) = frame_channel(RECEIVE_QUEUE_CAPACITY);
         // Opus frames waiting to be played: 640 ms.
         let (sounds, heard) = channel::sync_channel(32);
         let (stop, stopped) = oneshot::channel();
@@ -616,9 +749,14 @@ impl StreamReceiver {
         })
     }
 
+    /// Returns a waker that unblocks [`Self::next`] early without queuing a frame.
+    pub fn wake_handle(&self) -> FrameWaker {
+        self.frames.waker()
+    }
+
     /// The next whole frame, waiting at most `wait`.
     pub fn next(&self, wait: Duration) -> Option<ReceivedFrame> {
-        let frame = self.frames.recv_timeout(wait).ok()?;
+        let frame = self.frames.recv_timeout(wait)?;
         let _ = self
             .shared
             .queued_frames
@@ -1583,9 +1721,15 @@ impl Video {
     }
 }
 
-fn should_switch_video_ssrc(known_alt: bool, primary_video: bool, quiet_for: Duration) -> bool {
-    (known_alt && quiet_for >= SIMULCAST_SWITCH_GAP)
-        || (primary_video && quiet_for >= UNANNOUNCED_SSRC_SWITCH_GAP)
+fn should_switch_video_ssrc(
+    known_alt: bool,
+    primary_video: bool,
+    has_payload: bool,
+    quiet_for: Duration,
+) -> bool {
+    has_payload
+        && ((known_alt && quiet_for >= SIMULCAST_SWITCH_GAP)
+            || (primary_video && quiet_for >= UNANNOUNCED_SSRC_SWITCH_GAP))
 }
 
 fn is_usable_switch_keyframe(codec: Codec, assembled_keyframe: bool, data: &[u8]) -> bool {
@@ -1664,12 +1808,7 @@ impl ProbingLayer {
         }
     }
 
-    fn enqueue(
-        &mut self,
-        frames: &channel::SyncSender<ReceivedFrame>,
-        shared: &Shared,
-        generation: u64,
-    ) -> Result<bool> {
+    fn enqueue(&mut self, frames: &FrameSender, shared: &Shared, generation: u64) -> Result<bool> {
         let first_attempt = self.ready.is_none();
         if first_attempt {
             match self.result.try_recv() {
@@ -1977,10 +2116,7 @@ async fn receive_stream(
     streamer_id: u64,
     shared: &Shared,
     // Where whole video frames and the sound's Opus frames go.
-    (frames, sounds): (
-        channel::SyncSender<ReceivedFrame>,
-        channel::SyncSender<ReceivedSound>,
-    ),
+    (frames, sounds): (FrameSender, channel::SyncSender<ReceivedSound>),
     mut stopped: oneshot::Receiver<()>,
 ) -> Result<()> {
     let mut failures = 0u32;
@@ -2047,10 +2183,7 @@ async fn receive_stream_once(
     channel: u64,
     streamer_id: u64,
     shared: &Shared,
-    (frames, sounds): (
-        &channel::SyncSender<ReceivedFrame>,
-        &channel::SyncSender<ReceivedSound>,
-    ),
+    (frames, sounds): (&FrameSender, &channel::SyncSender<ReceivedSound>),
     stopped: &mut oneshot::Receiver<()>,
 ) -> Result<bool> {
     let mut connection = tokio::select! {
@@ -2229,7 +2362,7 @@ async fn receive_stream_once(
                     false,
                     media_active,
                     decoded_picture,
-                    recovering,
+                    hard_keyframe,
                     last_video.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)),
                     last_sink_wants.elapsed(),
                 ) {
@@ -2506,10 +2639,17 @@ async fn receive_stream_once(
                         {
                             let quiet_for = last_selected_packet.unwrap_or(selected_since).elapsed();
                             let known_alt = streamer.is_layer(held.ssrc);
-                            let primary_video =
-                                !resent && Codec::from_payload_type(held.payload_type).is_some();
+                            let has_payload = !held.payload.is_empty();
+                            let primary_video = !resent
+                                && has_payload
+                                && Codec::from_payload_type(held.payload_type).is_some();
                             let upgrade_layer = streamer.is_higher_quality_layer(held.ssrc);
-                            if should_switch_video_ssrc(known_alt, primary_video, quiet_for) {
+                            if should_switch_video_ssrc(
+                                known_alt,
+                                primary_video,
+                                has_payload,
+                                quiet_for,
+                            ) {
                                 streamer.select_layer(held.ssrc);
                                 ssrc_switched = true;
                                 // Old layer went quiet: fall back immediately, reusing any staged
@@ -2742,14 +2882,15 @@ async fn receive_stream_once(
                 shared
                     .transport_errors
                     .fetch_add(skipped, Ordering::Relaxed);
-                if streamer.codec == Some(Codec::Av1) {
-                    video.require_keyframe();
-                    recovering = true;
-                    if !hard_keyframe && asked.elapsed() >= Duration::from_millis(120) {
-                        asked = Instant::now() - KEYFRAME_REQUESTS;
-                    }
-                    hard_keyframe = true;
+                // Gate post-loss inter-frames on a clean recovery keyframe across all
+                // codecs (H264, H265, VP8, AV1) so missing references never poison the
+                // decoder DPB or overwrite the last clean picture with solid-color blocks.
+                video.require_keyframe();
+                recovering = true;
+                if !hard_keyframe && asked.elapsed() >= Duration::from_millis(120) {
+                    asked = Instant::now() - KEYFRAME_REQUESTS;
                 }
+                hard_keyframe = true;
                 tracing::info!(
                     target: "yapfast_stream",
                     skipped,
@@ -2766,23 +2907,18 @@ async fn receive_stream_once(
                 let Some(codec) = streamer.codec(&held.packet()) else {
                     continue;
                 };
-                // AV1 inter-frames inherit adaptive CDF entropy tables from
-                // `primary_ref_frame`, so feeding post-loss inter-frames into
-                // dav1d produces multi-second full-screen noise rather than
-                // localized macroblock artifacts. Gate AV1 on a clean recovery
-                // keyframe with immediate PLI+FIR while keeping H264/H265 live.
-                let continue_now = decoded_picture && video.keyframe_queued && codec != Codec::Av1;
+                // Never feed post-loss inter-frames without a clean keyframe: H264/H265
+                // missing references, VP8 golden/altref gaps, and AV1 CDF desync all
+                // smear the picture until an intact keyframe restores decoder state.
+                let continue_now = false;
                 let (pushed, changed) = video.push_ordered(codec, &held.packet(), continue_now);
-                if codec == Codec::Av1 && (changed || pushed.lost) {
+                if changed || pushed.lost {
                     video.require_keyframe();
                     recovering = true;
                     if !hard_keyframe && asked.elapsed() >= Duration::from_millis(120) {
                         asked = Instant::now() - KEYFRAME_REQUESTS;
                     }
                     hard_keyframe = true;
-                } else {
-                    recovering |= changed || pushed.lost;
-                    hard_keyframe |= changed || (pushed.lost && video.assembler.is_waiting());
                 }
                 let Some(frame) = pushed.frame else { continue };
                 received.frames += 1;
@@ -2821,12 +2957,13 @@ async fn receive_stream_once(
                 consecutive_decrypt_failures = 0;
                 dave_decrypt_failed_since = None;
                 dave_reinit_attempted = false;
-                if pushed.lost
-                    && !frame.keyframe
+                if (pushed.lost || frame.keyframe)
                     && matches!(codec, Codec::H264 | Codec::H265)
                     && !rtp::starts_at_first_slice(codec, &data)
                 {
+                    video.require_keyframe();
                     recovering = true;
+                    hard_keyframe = true;
                     continue;
                 }
                 let checking_av1_keyframe =
@@ -3532,16 +3669,36 @@ mod tests {
         assert!(!should_switch_video_ssrc(
             false,
             true,
+            true,
             Duration::from_millis(100)
         ));
         assert!(should_switch_video_ssrc(
             false,
             true,
+            true,
             UNANNOUNCED_SSRC_SWITCH_GAP
         ));
-        assert!(should_switch_video_ssrc(true, false, SIMULCAST_SWITCH_GAP));
+        assert!(should_switch_video_ssrc(
+            true,
+            false,
+            true,
+            SIMULCAST_SWITCH_GAP
+        ));
         // Upgrading to a higher layer must NOT switch immediately while the active layer is alive.
-        assert!(!should_switch_video_ssrc(true, true, Duration::ZERO));
+        assert!(!should_switch_video_ssrc(true, true, true, Duration::ZERO));
+        // Empty RTP padding packets on an alternate SSRC must NEVER switch away from a healthy layer.
+        assert!(!should_switch_video_ssrc(
+            true,
+            true,
+            false,
+            Duration::from_secs(5)
+        ));
+        assert!(!should_switch_video_ssrc(
+            false,
+            true,
+            false,
+            Duration::from_secs(5)
+        ));
     }
 
     #[test]
@@ -3663,11 +3820,17 @@ mod tests {
         assert!(!should_switch_video_ssrc(
             true,
             true,
+            true,
             Duration::from_millis(20)
         ));
 
         // 4. Rapid downscale (1080p goes quiet -> fallback to 720p) and upscale back to 1080p.
-        assert!(should_switch_video_ssrc(true, false, SIMULCAST_SWITCH_GAP));
+        assert!(should_switch_video_ssrc(
+            true,
+            false,
+            true,
+            SIMULCAST_SWITCH_GAP
+        ));
         streamer.select_layer(100);
         assert!(streamer.is_higher_quality_layer(200));
 
@@ -3836,10 +3999,66 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn vp8_gates_post_loss_inter_frames_and_multislice_idr_requires_first_slice() {
+        // 1. VP8 post-loss inter-frames must be gated behind a clean keyframe.
+        let mut vp8 = Video {
+            reorder: rtp::Reorder::default(),
+            assembler: Assembler::new(Codec::Vp8),
+            keyframe_queued: false,
+            reported: (0, 0),
+        };
+        let mut pktz = Packetizer::new(22, Codec::Vp8);
+        // Byte 0 bit 0 == 0 is a VP8 keyframe; bit 0 == 1 is an inter-frame.
+        let vp8_key = [0x10u8, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00];
+        let vp8_inter = [0x11u8, 0x02, 0x03, 0x04];
+        let p0 = pktz.packets(&vp8_key, 90, true);
+        let (first, _) = vp8.push_ordered(Codec::Vp8, &rtp::parse(&p0[0]).unwrap(), false);
+        assert!(first.frame.is_some_and(|f| f.keyframe));
+        vp8.assembler.confirm_keyframe();
+        vp8.keyframe_queued = true;
+
+        // Drop one inter-frame (gap in sequence numbers), then push another inter-frame with continue_now=false.
+        let _dropped = pktz.packets(&vp8_inter, 180, false);
+        let p2 = pktz.packets(&vp8_inter, 270, false);
+        let (after_loss, _) = vp8.push_ordered(Codec::Vp8, &rtp::parse(&p2[0]).unwrap(), false);
+        assert!(after_loss.lost);
+        assert!(
+            after_loss.frame.is_none(),
+            "VP8 post-loss inter-frame must not be emitted before a clean keyframe"
+        );
+        assert!(vp8.assembler.is_waiting());
+
+        // Clean VP8 keyframe resumes immediately.
+        let p3 = pktz.packets(&vp8_key, 360, true);
+        let (resumed, _) = vp8.push_ordered(Codec::Vp8, &rtp::parse(&p3[0]).unwrap(), false);
+        assert!(resumed.frame.is_some_and(|f| f.keyframe));
+        vp8.assembler.confirm_keyframe();
+        assert!(!vp8.assembler.is_waiting());
+
+        // 2. Truncated multi-slice H264/H265 IDRs (first_mb_in_slice > 0 / first_slice_segment_in_pic_flag == 0)
+        // must fail starts_at_first_slice even when frame.keyframe == true.
+        let truncated_h264_idr = [0, 0, 0, 1, 0x65, 0x00, 0x44];
+        let complete_h264_idr = [0, 0, 0, 1, 0x65, 0x88, 0x44];
+        assert!(!rtp::starts_at_first_slice(
+            Codec::H264,
+            &truncated_h264_idr
+        ));
+        assert!(rtp::starts_at_first_slice(Codec::H264, &complete_h264_idr));
+
+        let truncated_h265_idr = [0, 0, 0, 1, 19 << 1, 1, 0x00, 0x44];
+        let complete_h265_idr = [0, 0, 0, 1, 19 << 1, 1, 0x80, 0x44];
+        assert!(!rtp::starts_at_first_slice(
+            Codec::H265,
+            &truncated_h265_idr
+        ));
+        assert!(rtp::starts_at_first_slice(Codec::H265, &complete_h265_idr));
+    }
+
     #[tokio::test]
     async fn full_promotion_queue_keeps_old_frame_and_candidate_until_accepted() {
         let shared = Shared::new((0, 0));
-        let (tx, rx) = channel::sync_channel(1);
+        let (tx, rx) = frame_channel(1);
         let now = std::time::Instant::now();
         let old = ReceivedFrame {
             connection: 1,
@@ -3871,9 +4090,12 @@ mod tests {
         next.ready = (&mut next.result).await.unwrap();
         assert!(!next.enqueue(&tx, &shared, 2).unwrap());
         assert_eq!(shared.queued_frames.load(Ordering::Relaxed), 0);
-        assert_eq!(rx.recv().unwrap().ssrc, 100);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(50)).unwrap().ssrc,
+            100
+        );
         assert!(next.enqueue(&tx, &shared, 2).unwrap());
-        let received = rx.recv().unwrap();
+        let received = rx.recv_timeout(Duration::from_millis(50)).unwrap();
         assert_eq!(
             (received.ssrc, received.data, received.keyframe_gen),
             (200, vec![2], 2)
@@ -3881,5 +4103,23 @@ mod tests {
         drop(rx);
         next.ready = Some(vec![3]);
         assert!(next.enqueue(&tx, &shared, 3).is_err());
+    }
+
+    #[test]
+    fn frame_waker_unblocks_waiting_receiver_immediately() {
+        let (_tx, rx) = frame_channel(4);
+        let waker = rx.waker();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            waker.wake();
+        });
+        let started = std::time::Instant::now();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "frame waker must unblock recv_timeout immediately, took {:?}",
+            started.elapsed()
+        );
+        thread.join().unwrap();
     }
 }

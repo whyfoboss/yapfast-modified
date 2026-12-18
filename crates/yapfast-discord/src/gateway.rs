@@ -58,6 +58,7 @@ const STREAM_WATCH: u64 = 20;
 const STREAM_SET_PAUSED: u64 = 22;
 const REQUEST_SOUNDBOARD_SOUNDS: u64 = 31;
 const GUILD_SUBSCRIPTIONS_BULK: u64 = 37;
+const REQUEST_CHANNEL_INFO: u64 = 43;
 
 /// Discord closed the gateway, with its close code.
 #[derive(Debug)]
@@ -555,6 +556,24 @@ impl Gateway {
     pub async fn request_soundboard_sounds(&mut self, guild_ids: &[String]) -> Result<()> {
         self.send(REQUEST_SOUNDBOARD_SOUNDS, json!({"guild_ids": guild_ids}))
             .await
+    }
+
+    /// Asks Discord for ephemeral channel info (voice status and `voice_start_time`)
+    /// for `guild_id`, answered by a `CHANNEL_INFO` dispatch.
+    pub async fn request_channel_info(&mut self, guild_id: &str) -> Result<()> {
+        tracing::debug!(
+            target: "yapfast_discord",
+            guild_id,
+            "sending REQUEST_CHANNEL_INFO (op 43)"
+        );
+        self.send(
+            REQUEST_CHANNEL_INFO,
+            json!({
+                "guild_id": guild_id,
+                "fields": ["status", "voice_start_time"],
+            }),
+        )
+        .await
     }
 
     /// Whether Discord asked Yapfast to wait before asking about `guild_id`'s
@@ -1857,6 +1876,15 @@ mod tests {
         // Commands go on the new connection.
         gateway.subscribe("guild", None).await.unwrap();
         assert_eq!(peer.command().await["op"], GUILD_SUBSCRIPTIONS_BULK);
+
+        gateway.request_channel_info("guild").await.unwrap();
+        let info_req = peer.command().await;
+        assert_eq!(info_req["op"], REQUEST_CHANNEL_INFO);
+        assert_eq!(info_req["d"]["guild_id"], "guild");
+        assert_eq!(
+            info_req["d"]["fields"],
+            json!(["status", "voice_start_time"])
+        );
 
         // Discord's RECONNECT resumes too.
         peer.send(json!({"op": RECONNECT})).await;

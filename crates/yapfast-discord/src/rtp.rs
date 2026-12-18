@@ -1464,7 +1464,7 @@ pub(crate) fn starts_at_first_slice(codec: Codec, frame: &[u8]) -> bool {
                 };
                 let kind = (header >> 1) & 0x3f;
                 if kind <= 31 {
-                    return (16..=21).contains(&kind) || nal.get(2).is_some_and(|&b| b & 0x80 != 0);
+                    return nal.get(2).is_some_and(|&b| b & 0x80 != 0);
                 }
             }
             false
@@ -1476,7 +1476,7 @@ pub(crate) fn starts_at_first_slice(codec: Codec, frame: &[u8]) -> bool {
                 };
                 let kind = header & 0x1f;
                 if (1..=5).contains(&kind) {
-                    return kind == 5 || nal.get(1).is_some_and(|&b| b & 0x80 != 0);
+                    return nal.get(1).is_some_and(|&b| b & 0x80 != 0);
                 }
             }
             false
@@ -3287,13 +3287,19 @@ mod tests {
         ));
         assert!(!starts_clean_live_picture(Codec::H265, &fu_cont_p));
 
-        // After decryption, plaintext first_slice_segment_in_pic_flag separates first vs trailing slice.
+        // After decryption, plaintext first_slice_segment_in_pic_flag separates first vs trailing slice,
+        // including for multi-slice IDR frames whose leading slice was dropped.
         let first_slice_annexb = [0, 0, 0, 1, 1 << 1, 1, 0x80, 0x11];
         let trailing_slice_annexb = [0, 0, 0, 1, 1 << 1, 1, 0x00, 0x22];
-        let idr_annexb = [0, 0, 0, 1, 19 << 1, 1, 0x00, 0x33];
+        let idr_first_slice_annexb = [0, 0, 0, 1, 19 << 1, 1, 0x80, 0x33];
+        let idr_trailing_slice_annexb = [0, 0, 0, 1, 19 << 1, 1, 0x00, 0x33];
         assert!(starts_at_first_slice(Codec::H265, &first_slice_annexb));
         assert!(!starts_at_first_slice(Codec::H265, &trailing_slice_annexb));
-        assert!(starts_at_first_slice(Codec::H265, &idr_annexb));
+        assert!(starts_at_first_slice(Codec::H265, &idr_first_slice_annexb));
+        assert!(!starts_at_first_slice(
+            Codec::H265,
+            &idr_trailing_slice_annexb
+        ));
     }
 
     #[test]
@@ -3313,13 +3319,19 @@ mod tests {
         assert!(!starts_clean_live_picture(Codec::H264, &fu_cont_p));
         assert!(!starts_clean_live_picture(Codec::H264, &[0x41]));
 
-        // After decryption, plaintext first_mb_in_slice separates first vs trailing slice.
+        // After decryption, plaintext first_mb_in_slice separates first vs trailing slice,
+        // including for multi-slice IDR frames whose leading slice was dropped.
         let first_slice_annexb = [0, 0, 0, 1, 0x41, 0x9a, 0x11];
         let trailing_slice_annexb = [0, 0, 0, 1, 0x41, 0x00, 0x22];
-        let idr_annexb = [0, 0, 0, 1, 0x65, 0x00, 0x33];
+        let idr_first_slice_annexb = [0, 0, 0, 1, 0x65, 0x88, 0x33];
+        let idr_trailing_slice_annexb = [0, 0, 0, 1, 0x65, 0x00, 0x33];
         assert!(starts_at_first_slice(Codec::H264, &first_slice_annexb));
         assert!(!starts_at_first_slice(Codec::H264, &trailing_slice_annexb));
-        assert!(starts_at_first_slice(Codec::H264, &idr_annexb));
+        assert!(starts_at_first_slice(Codec::H264, &idr_first_slice_annexb));
+        assert!(!starts_at_first_slice(
+            Codec::H264,
+            &idr_trailing_slice_annexb
+        ));
 
         // AV1 zero-alloc sequence header check matches OBU_SEQUENCE_HEADER with/without TD.
         assert!(av1_has_sequence_header(&[

@@ -21,6 +21,13 @@ struct yapfast_av1 {
   size_t conv_size;
 };
 
+enum {
+  YAPFAST_COLOR_BT601 = 0,
+  YAPFAST_COLOR_BT709 = 1,
+  YAPFAST_COLOR_BT2020 = 2,
+  YAPFAST_COLOR_FULL_RANGE = 4,
+};
+
 struct yapfast_picture {
   int width;
   int height;
@@ -30,7 +37,38 @@ struct yapfast_picture {
   int y_stride;
   int u_stride;
   int v_stride;
+  unsigned int color;
 };
+
+static inline unsigned char round10_to_8(uint16_t sample) {
+  unsigned int rounded = ((unsigned int)sample + 2u) >> 2;
+  return (unsigned char)(rounded > 255u ? 255u : rounded);
+}
+
+static unsigned int av1_picture_color(const Dav1dPicture *p, int height) {
+  unsigned int matrix = height >= 720 ? YAPFAST_COLOR_BT709 : YAPFAST_COLOR_BT601;
+  int full = 0;
+  if (p->seq_hdr) {
+    switch (p->seq_hdr->mtrx) {
+      case DAV1D_MC_BT709:
+        matrix = YAPFAST_COLOR_BT709;
+        break;
+      case DAV1D_MC_BT2020_NCL:
+      case DAV1D_MC_BT2020_CL:
+        matrix = YAPFAST_COLOR_BT2020;
+        break;
+      case DAV1D_MC_BT601:
+      case DAV1D_MC_BT470BG:
+      case DAV1D_MC_FCC:
+        matrix = YAPFAST_COLOR_BT601;
+        break;
+      default:
+        break;
+    }
+    full = p->seq_hdr->color_range != 0;
+  }
+  return matrix | (full ? YAPFAST_COLOR_FULL_RANGE : 0u);
+}
 
 void yapfast_av1_free(struct yapfast_av1 *decoder) {
   if (!decoder) return;
@@ -89,6 +127,7 @@ static int export_av1_picture(struct yapfast_av1 *decoder, struct yapfast_pictur
     picture->y_stride = (int)p->stride[0];
     picture->u_stride = (int)p->stride[1];
     picture->v_stride = (int)p->stride[1];
+    picture->color = av1_picture_color(p, h);
     return 1;
   }
   if (p->p.bpc == 10) {
@@ -110,7 +149,7 @@ static int export_av1_picture(struct yapfast_av1 *decoder, struct yapfast_pictur
       unsigned char *dst = dst_y + (size_t)row * (size_t)w;
       for (int col = 0; col < w; ++col) {
         uint16_t sample = (uint16_t)src[col * 2] | ((uint16_t)src[col * 2 + 1] << 8);
-        dst[col] = (unsigned char)(sample >> 2);
+        dst[col] = round10_to_8(sample);
       }
     }
     for (int row = 0; row < ch; ++row) {
@@ -121,8 +160,8 @@ static int export_av1_picture(struct yapfast_av1 *decoder, struct yapfast_pictur
       for (int col = 0; col < cw; ++col) {
         uint16_t u10 = (uint16_t)su[col * 2] | ((uint16_t)su[col * 2 + 1] << 8);
         uint16_t v10 = (uint16_t)sv[col * 2] | ((uint16_t)sv[col * 2 + 1] << 8);
-        du[col] = (unsigned char)(u10 >> 2);
-        dv[col] = (unsigned char)(v10 >> 2);
+        du[col] = round10_to_8(u10);
+        dv[col] = round10_to_8(v10);
       }
     }
     picture->width = w;
@@ -133,6 +172,7 @@ static int export_av1_picture(struct yapfast_av1 *decoder, struct yapfast_pictur
     picture->y_stride = w;
     picture->u_stride = cw;
     picture->v_stride = cw;
+    picture->color = av1_picture_color(p, h);
     return 1;
   }
   return -2;

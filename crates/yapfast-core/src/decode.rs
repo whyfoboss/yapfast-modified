@@ -8,7 +8,7 @@ use std::ffi::{c_int, c_uchar, c_uint};
 use anyhow::{Result, bail};
 use yapfast_discord::rtp::Codec;
 
-use crate::picture::RawPicture;
+use crate::picture::{ColorInfo, RawPicture};
 
 #[repr(C)]
 struct Raw {
@@ -106,6 +106,7 @@ impl std::error::Error for UnsupportedFormat {}
 #[derive(Debug)]
 pub struct CorruptFrame {
     codec: Codec,
+    input_pending: bool,
 }
 
 impl std::fmt::Display for CorruptFrame {
@@ -126,6 +127,14 @@ pub fn is_unsupported_format(error: &anyhow::Error) -> bool {
 /// reference-damaged picture rather than showing artifacts.
 pub fn is_corrupt_frame(error: &anyhow::Error) -> bool {
     error.downcast_ref::<CorruptFrame>().is_some()
+}
+
+/// Whether a discarded corrupt picture was drained while the newly submitted
+/// input packet was still pending (`EAGAIN` / not yet accepted by FFmpeg).
+pub fn corrupt_frame_input_pending(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CorruptFrame>()
+        .is_some_and(|err| err.input_pending)
 }
 /// The codecs a viewer tells Discord it decodes, most wanted first: AV1
 /// everywhere, H265 only where FFmpeg's HEVC decoder is built in, on Linux
@@ -167,6 +176,7 @@ pub struct Picture<'a> {
     u: &'a [u8],
     v: &'a [u8],
     strides: [u32; 3],
+    pub color: ColorInfo,
 }
 
 impl Decoder {
@@ -313,10 +323,17 @@ impl Decoder {
 
     fn finish_picture(&self, decoded: c_int, raw: RawPicture) -> Result<Option<Picture<'_>>> {
         match decoded {
-            -4 => bail!(CorruptFrame { codec: self.codec }),
-            -2 => bail!(UnsupportedFormat {
+            -4 => bail!(CorruptFrame {
                 codec: self.codec,
-                code: decoded,
+                input_pending: false,
+            }),
+            -5 => bail!(CorruptFrame {
+                codec: self.codec,
+                input_pending: true,
+            }),
+            -2 | -6 => bail!(UnsupportedFormat {
+                codec: self.codec,
+                code: -2,
             }),
             ..0 => bail!("could not decode a {:?} frame ({decoded})", self.codec),
             0 => Ok(None),
@@ -347,6 +364,7 @@ impl Decoder {
                         raw.u_stride as u32,
                         raw.v_stride as u32,
                     ],
+                    color: ColorInfo::from_raw(raw.color),
                 }))
             }
         }
@@ -363,6 +381,7 @@ fn empty_raw_picture() -> RawPicture {
         y_stride: 0,
         u_stride: 0,
         v_stride: 0,
+        color: 0,
     }
 }
 
@@ -420,6 +439,7 @@ impl Picture<'_> {
             u: self.u,
             v: self.v,
             strides: self.strides,
+            color: self.color,
         }
     }
 
@@ -1263,62 +1283,82 @@ mod tests {
         );
 
         // Drop frame 6 (simulate unrepaired single-frame packet loss) and feed frames 7..11:
-        // continuity reference reuse must keep producing pictures without freezing.
-        let before_loss = produced;
-        let mut max_luma_spread = 0u8;
-        let record_spread = |pic: &Picture<'_>, spread: &mut u8| {
-            let mut min_y = u8::MAX;
-            let mut max_y = 0u8;
-            for row in 0..pic.height as usize {
-                let start = row * pic.strides[0] as usize;
-                for &v in &pic.y[start..start + pic.width as usize] {
-                    min_y = min_y.min(v);
-                    max_y = max_y.max(v);
-                }
-            }
-            *spread = (*spread).max(max_y.saturating_sub(min_y));
-        };
+        // missing-reference frames must NEVER be emitted as corrupt/smeared pictures;
+        // after flushing, a fresh clean IDR must immediately resume clean output.
         for unit in &units[7..11] {
-            let mut attempts = 0;
-            loop {
-                attempts += 1;
-                match decoder.decode(unit) {
-                    Ok(Some(pic)) => {
-                        let retry = pic.input_pending;
-                        assert_eq!((pic.width, pic.height), (320, 180));
-                        record_spread(&pic, &mut max_luma_spread);
-                        produced += 1;
-                        while let Ok(Some(extra)) = decoder.receive() {
-                            assert_eq!((extra.width, extra.height), (320, 180));
-                            record_spread(&extra, &mut max_luma_spread);
-                            produced += 1;
-                        }
-                        if retry && attempts < 8 {
-                            continue;
-                        }
-                        break;
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        panic!("expected continuity decode across 1 dropped frame: {err:#}")
-                    }
+            match decoder.decode(unit) {
+                Ok(Some(pic)) => {
+                    assert!(
+                        !pic.recovered,
+                        "missing-reference HEVC frame must never be emitted as recovered/corrupt"
+                    );
                 }
+                Ok(None) | Err(_) => {}
+            }
+            while let Ok(Some(extra)) = decoder.receive() {
+                assert!(
+                    !extra.recovered,
+                    "drained missing-reference HEVC frame must never be emitted as recovered/corrupt"
+                );
             }
         }
-        while let Ok(Some(pic)) = decoder.receive_sync() {
+        decoder.flush();
+        let mut recovered_idr = 0usize;
+        if let Some(pic) = decoder.decode(units[0]).unwrap() {
             assert_eq!((pic.width, pic.height), (320, 180));
-            record_spread(&pic, &mut max_luma_spread);
-            produced += 1;
+            assert!(!pic.recovered);
+            recovered_idr += 1;
+        } else {
+            while let Some(pic) = decoder.receive_sync().unwrap() {
+                assert_eq!((pic.width, pic.height), (320, 180));
+                assert!(!pic.recovered);
+                recovered_idr += 1;
+            }
         }
-        assert!(
-            max_luma_spread > 16,
-            "frame-threaded HEVC continuity recovery must reuse nearby_reference instead of flat gray (spread={max_luma_spread})"
+        assert_eq!(
+            recovered_idr, 1,
+            "fresh clean HEVC IDR after flush must decode cleanly immediately"
         );
-        assert!(
-            produced >= before_loss + 3,
-            "frame-threaded HEVC must continue producing pictures across single-frame loss (got {} after loss)",
-            produced - before_loss
-        );
+    }
+
+    #[test]
+    fn h264_missing_reference_does_not_emit_corrupt_picture_and_resumes_on_clean_idr() {
+        let raw = fixture("stream-h264.h264");
+        let mut delimiters = vec![0usize];
+        for at in 1..raw.len().saturating_sub(5) {
+            if raw[at..at + 5] == [0, 0, 0, 1, 9] {
+                delimiters.push(at);
+            }
+        }
+        delimiters.push(raw.len());
+        let units: Vec<&[u8]> = delimiters
+            .windows(2)
+            .map(|pair| &raw[pair[0]..pair[1]])
+            .collect();
+        assert!(units.len() >= 8);
+
+        let mut h264 = Decoder::new(Codec::H264).unwrap();
+        let first = h264.decode(units[0]).unwrap().expect("clean H264 IDR");
+        assert!(!first.recovered);
+        assert_eq!((first.width, first.height), (320, 180));
+
+        // Flush DPB and feed a P-frame with missing reference: must not emit a corrupt picture.
+        h264.flush();
+        for unit in &units[1..4] {
+            match h264.decode(unit) {
+                Ok(Some(pic)) => panic!(
+                    "missing-reference H264 P-frame must not emit a picture (recovered={})",
+                    pic.recovered
+                ),
+                Ok(None) | Err(_) => {}
+            }
+        }
+
+        // Clean IDR immediately restores output.
+        h264.flush();
+        let clean = h264.decode(units[0]).unwrap().expect("clean H264 IDR");
+        assert!(!clean.recovered);
+        assert_eq!((clean.width, clean.height), (320, 180));
     }
 
     #[cfg(hevcdec)]

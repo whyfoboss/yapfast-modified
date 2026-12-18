@@ -49,6 +49,7 @@ fn assert_video_continues(server: &StreamServer, codec: &str) {
     let mut previous = None::<Instant>;
     let mut largest_gap = Duration::ZERO;
     let mut pictures_during_loss = std::collections::HashSet::new();
+    let mut pictures_after_recovery = std::collections::HashSet::new();
     let mut stats_reports = 0;
     while started.elapsed() < Duration::from_secs(5) {
         if let Some(samples) = frames.take_stream(|_, _, pixels, _| {
@@ -64,6 +65,8 @@ fn assert_video_continues(server: &StreamServer, codec: &str) {
             }
             if (Duration::from_millis(2230)..Duration::from_secs(3)).contains(&started.elapsed()) {
                 pictures_during_loss.insert(samples);
+            } else if started.elapsed() >= Duration::from_millis(3400) {
+                pictures_after_recovery.insert(samples);
             }
         }
         while let Ok(report) = reports.try_recv() {
@@ -83,20 +86,21 @@ fn assert_video_continues(server: &StreamServer, codec: &str) {
         std::thread::sleep(Duration::from_millis(10));
     }
     eprintln!(
-        "{codec} gap_ms={} moving_during_loss={} reports={stats_reports}",
+        "{codec} gap_ms={} during_loss={} after_recovery={} reports={stats_reports}",
         largest_gap.as_millis(),
-        pictures_during_loss.len()
+        pictures_during_loss.len(),
+        pictures_after_recovery.len()
     );
     assert!(stats_reports >= 3);
-    let (min_distinct, max_gap_ms) = if codec == "H265" { (8, 450) } else { (2, 650) };
-    assert!(
-        pictures_during_loss.len() >= min_distinct,
-        "{codec} produced {} distinct pictures during loss, largest gap {largest_gap:?}",
-        pictures_during_loss.len()
+    assert_eq!(
+        pictures_during_loss.len(),
+        0,
+        "{codec} must hold the last clean picture during missing-IDR packet loss instead of publishing corrupt frames"
     );
     assert!(
-        (Duration::from_millis(80)..Duration::from_millis(max_gap_ms)).contains(&largest_gap),
-        "{codec} gap after packet loss: {largest_gap:?}"
+        pictures_after_recovery.len() >= 8,
+        "{codec} must resume moving video cleanly once a recovery IDR arrives ({} distinct frames)",
+        pictures_after_recovery.len()
     );
 }
 

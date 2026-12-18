@@ -1086,6 +1086,17 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     {
         let state = adapter.clone();
         let weak = window.as_weak();
+        window.on_silence_call(move |room| {
+            if let Some(window) = weak.upgrade() {
+                state
+                    .borrow_mut()
+                    .action(&window, Action::SilenceCall(room.into()));
+            }
+        });
+    }
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
         window.on_join_with_camera(move |room| {
             if let Some(window) = weak.upgrade()
                 && window.get_call_shown()
@@ -3020,11 +3031,15 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                         .models
                         .search_filter_suggestions
                         .set_vec(suggestions);
-                    if adapter.models.search_filter_suggestions.row_count() > 0 {
-                        window.set_search_suggestion_index(0);
-                    } else {
-                        window.set_search_suggestion_index(-1);
-                    }
+                    // Never auto-highlight row 0 on typing so Enter submits plain queries.
+                    window.set_search_suggestion_index(-1);
+                    let in_server = matches!(
+                        adapter.app.state.navigation,
+                        yapfast_core::application::Navigation::Server(_)
+                    );
+                    window.set_search_can_tab_complete(super::search::can_tab_complete_at(
+                        &text, caret, in_server,
+                    ));
                     let remote = super::search::active_person_filter_query_at(&text, caret)
                         .filter(|(_, q)| !q.is_empty())
                         .map(|(_, q)| q.to_owned());
@@ -3126,11 +3141,14 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                             .models
                             .search_filter_suggestions
                             .set_vec(next_suggestions);
-                        if adapter.models.search_filter_suggestions.row_count() > 0 {
-                            window.set_search_suggestion_index(0);
-                        } else {
-                            window.set_search_suggestion_index(-1);
-                        }
+                        window.set_search_suggestion_index(-1);
+                        let in_server = matches!(
+                            adapter.app.state.navigation,
+                            yapfast_core::application::Navigation::Server(_)
+                        );
+                        window.set_search_can_tab_complete(super::search::can_tab_complete_at(
+                            &new_query, next, in_server,
+                        ));
                         window.set_search_dropdown_open(
                             !new_query.ends_with(' ')
                                 && adapter.models.search_filter_suggestions.row_count() > 0,
@@ -6347,20 +6365,8 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                             let existing = watch_converters.get(&person.id);
                             let replaced_source = existing.is_some_and(|c| !c.same_frames(frames));
                             if existing.is_none() || replaced_source {
-                                if replaced_source {
-                                    if can_store
-                                        && stream_frames
-                                            .row_data(index)
-                                            .is_some_and(|img| img.size().width > 0)
-                                    {
-                                        stream_frames.set_row_data(index, slint::Image::default());
-                                    }
-                                    if is_watch_frame_user
-                                        && window.get_watch_frame().size().width > 0
-                                    {
-                                        window.set_watch_frame(slint::Image::default());
-                                    }
-                                }
+                                // Keep the last clean frame visible across transient source replacement
+                                // instead of blanking to a 0x0 black rectangle before the next IDR arrives.
                                 watch_converters.insert(
                                     person.id.clone(),
                                     AsyncStreamConverter::start(
@@ -6469,6 +6475,10 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                                     }
                                 });
                             }
+                            adapter
+                                .live_watched_streams
+                                .borrow_mut()
+                                .insert(person.id.clone());
                             if can_store
                                 && let Some(mut row) = adapter.models.participants.row_data(index)
                                 && !row.stream_ready
@@ -7919,7 +7929,7 @@ fn fill_stream_frame(
 const FRAME_POOL_SLOTS: usize = 5;
 
 #[derive(Default)]
-struct FramePool {
+pub(super) struct FramePool {
     slots: [Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>; FRAME_POOL_SLOTS],
     next: usize,
     last_target: Option<(u32, u32)>,
@@ -7928,7 +7938,7 @@ struct FramePool {
 }
 
 impl FramePool {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::default()
     }
 
@@ -8002,7 +8012,7 @@ impl FramePool {
         (out, scaled)
     }
 
-    fn fill(
+    pub(super) fn fill(
         &mut self,
         width: u32,
         height: u32,
@@ -8559,6 +8569,7 @@ mod tests {
             u,
             v,
             strides: [w, w / 2, w / 2],
+            color: Default::default(),
         };
 
         let (full_img, full_scaled) = pool.fill(w, h, &packed, Some(pic), None, &mut scratch);

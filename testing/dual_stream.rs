@@ -90,6 +90,7 @@ pub fn moving_tracks() -> tempfile::TempDir {
                 u: &uv,
                 v: &uv,
                 strides: [width, width / 2, width / 2],
+                color: Default::default(),
             };
             let packet = enc.encode_picture(&pic, 0, true).unwrap().unwrap();
             std::fs::write(

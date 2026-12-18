@@ -111,6 +111,18 @@ struct VoiceEntry {
     video: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VoiceStartTime {
+    started_ms: u64,
+    authoritative: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ActiveCall {
+    ringing: Vec<String>,
+    message_id: Option<String>,
+}
+
 /// The account's servers and voice channels, kept current from gateway events.
 pub(super) struct Tracker {
     pub(super) me: String,
@@ -134,8 +146,10 @@ pub(super) struct Tracker {
     /// Where each user is in voice, by server and user id; DM and group DM
     /// calls go under [`PRIVATE`].
     voice: HashMap<(String, String), VoiceEntry>,
-    /// The calls in DMs and group DMs, by channel id, with whom each rings.
-    calls: HashMap<String, Vec<String>>,
+    /// Live voice channel occupancy start times by Discord channel id.
+    voice_start_times: HashMap<String, VoiceStartTime>,
+    /// The calls in DMs and group DMs, by channel id, with whom each rings and its message id.
+    calls: HashMap<String, ActiveCall>,
     /// This account's roles, by server id.
     my_roles: HashMap<String, Vec<String>>,
     /// Servers where this account still has `pending: true` membership screening.
@@ -225,6 +239,7 @@ impl Tracker {
             kept: Kept::default(),
             names,
             voice: HashMap::new(),
+            voice_start_times: HashMap::new(),
             calls: HashMap::new(),
             my_roles: HashMap::new(),
             my_pending: HashSet::new(),
@@ -268,6 +283,19 @@ impl Tracker {
             tracker.put_private(channel);
         }
         tracker.learn_members(&ready["guilds"], &ready["merged_members"]);
+        for server in &tracker.servers {
+            for channel in &server.voice_channels {
+                if let Some(started_ms) = channel.voice_start_time_ms {
+                    tracker.voice_start_times.insert(
+                        channel.id.clone(),
+                        VoiceStartTime {
+                            started_ms,
+                            authoritative: true,
+                        },
+                    );
+                }
+            }
+        }
         tracker.servers.shrink_to_fit();
         tracker.private.shrink_to_fit();
         tracker.friends.shrink_to_fit();
@@ -376,17 +404,76 @@ impl Tracker {
 
     /// Applies one dispatched event; returns whether anything visible changed.
     pub(super) fn apply(&mut self, event: &Event, data: &Value) -> bool {
+        self.apply_at(event, data, now_ms())
+    }
+
+    fn apply_at(&mut self, event: &Event, data: &Value, at_ms: u64) -> bool {
         let unreads = self.unreads.apply(event, data, &self.me, &self.my_roles);
         if unreads {
             self.mark_persistent();
         }
-        self.apply_servers(event, data) || unreads
+        self.apply_servers(event, data, at_ms) || unreads
     }
 
-    fn apply_servers(&mut self, event: &Event, data: &Value) -> bool {
+    pub(super) fn guild_has_unconfirmed_voice(&self, guild: &str) -> bool {
+        self.voice.iter().any(|((g, _), entry)| {
+            g == guild
+                && !self
+                    .voice_start_times
+                    .get(&entry.channel)
+                    .is_some_and(|t| t.authoritative)
+        })
+    }
+
+    fn occupied_voice_channels(&self) -> HashSet<String> {
+        self.voice
+            .values()
+            .map(|entry| entry.channel.clone())
+            .collect()
+    }
+
+    fn sync_voice_start_times(&mut self, previous_occupied: &HashSet<String>, at_ms: u64) {
+        let current_occupied = self.occupied_voice_channels();
+        for channel in previous_occupied {
+            if !current_occupied.contains(channel) {
+                self.voice_start_times.remove(channel);
+            }
+        }
+        for channel in current_occupied {
+            self.voice_start_times
+                .entry(channel)
+                .or_insert(VoiceStartTime {
+                    started_ms: at_ms,
+                    authoritative: false,
+                });
+        }
+    }
+
+    fn apply_authoritative_voice_start_time(&mut self, channel: &str, value: &Value) -> bool {
+        if value.is_null() {
+            return self.voice_start_times.remove(channel).is_some();
+        }
+        let Some(started_ms) = ready::parse_voice_start_time_ms(value) else {
+            return false;
+        };
+        let next = VoiceStartTime {
+            started_ms,
+            authoritative: true,
+        };
+        match self.voice_start_times.get(channel).copied() {
+            Some(existing) if existing == next => false,
+            _ => {
+                self.voice_start_times.insert(channel.to_owned(), next);
+                true
+            }
+        }
+    }
+
+    fn apply_servers(&mut self, event: &Event, data: &Value, at_ms: u64) -> bool {
         match event {
             Event::ReadySupplemental => {
                 let mut persistent = false;
+                let prev_occupied = self.occupied_voice_channels();
                 // The DMs left out of READY to make it smaller.
                 for channel in data["lazy_private_channels"]
                     .as_array()
@@ -427,6 +514,7 @@ impl Tracker {
                         self.voice_state(id, state);
                     }
                 }
+                self.sync_voice_start_times(&prev_occupied, at_ms);
                 self.learn_members(&data["guilds"], &data["merged_members"]);
                 if persistent {
                     self.mark_persistent();
@@ -434,6 +522,7 @@ impl Tracker {
                 true
             }
             Event::VoiceStateUpdate => {
+                let prev_occupied = self.occupied_voice_channels();
                 match data["guild_id"].as_str() {
                     Some(guild) => {
                         self.learn_member(guild, &data["member"]);
@@ -442,6 +531,7 @@ impl Tracker {
                     // In a DM or group DM call.
                     None => self.voice_state(PRIVATE, data),
                 }
+                self.sync_voice_start_times(&prev_occupied, at_ms);
                 true
             }
             // Calls in DMs and group DMs. Discord sends one for each call
@@ -450,25 +540,44 @@ impl Tracker {
                 let Some(channel) = data["channel_id"].as_str() else {
                     return false;
                 };
+                let prev_occupied = self.occupied_voice_channels();
                 let ringing = data["ringing"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(|user| user.as_str().map(str::to_owned))
                     .collect();
-                self.calls.insert(channel.to_owned(), ringing);
+                let message_id = data["message_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        (*event == Event::CallUpdate)
+                            .then(|| self.calls.get(channel).and_then(|c| c.message_id.clone()))
+                            .flatten()
+                    });
+                self.calls.insert(
+                    channel.to_owned(),
+                    ActiveCall {
+                        ringing,
+                        message_id,
+                    },
+                );
                 for state in data["voice_states"].as_array().into_iter().flatten() {
                     self.voice_state(PRIVATE, state);
                 }
+                self.sync_voice_start_times(&prev_occupied, at_ms);
                 true
             }
             Event::CallDelete => {
                 let Some(channel) = data["channel_id"].as_str() else {
                     return false;
                 };
+                let prev_occupied = self.occupied_voice_channels();
                 self.calls.remove(channel);
                 self.voice
                     .retain(|(guild, _), entry| guild != PRIVATE || entry.channel != channel);
+                self.sync_voice_start_times(&prev_occupied, at_ms);
                 true
             }
             Event::GuildCreate => {
@@ -484,12 +593,25 @@ impl Tracker {
                     self.mark_persistent();
                     return true;
                 }
+                let prev_occupied = self.occupied_voice_channels();
+                for channel in &server.voice_channels {
+                    if let Some(started_ms) = channel.voice_start_time_ms {
+                        self.voice_start_times.insert(
+                            channel.id.clone(),
+                            VoiceStartTime {
+                                started_ms,
+                                authoritative: true,
+                            },
+                        );
+                    }
+                }
                 if let Some(states) = data["voice_states"].as_array() {
                     self.voice.retain(|(guild, _), _| guild != &server.id);
                     for state in states {
                         self.voice_state(&server.id, state);
                     }
                 }
+                self.sync_voice_start_times(&prev_occupied, at_ms);
                 for member in data["members"].as_array().into_iter().flatten() {
                     self.learn_member(&server.id, member);
                 }
@@ -672,8 +794,10 @@ impl Tracker {
                         server.unavailable = true;
                     }
                 } else {
+                    let prev_occupied = self.occupied_voice_channels();
                     self.servers.retain(|server| server.id != id);
                     self.voice.retain(|(guild, _), _| guild != id);
+                    self.sync_voice_start_times(&prev_occupied, at_ms);
                     self.my_roles.remove(id);
                     self.my_pending.remove(id);
                 }
@@ -771,11 +895,82 @@ impl Tracker {
                 }
                 changed
             }
+            Event::VoiceChannelStartTimeUpdate => {
+                let Some(id) = data["id"].as_str().or_else(|| data["channel_id"].as_str()) else {
+                    return false;
+                };
+                let Some(start_val) = data.get("voice_start_time") else {
+                    return false;
+                };
+                let changed = self.apply_authoritative_voice_start_time(id, start_val);
+                tracing::debug!(
+                    target: "yapfast_discord",
+                    channel_id = id,
+                    has_value = !start_val.is_null(),
+                    changed,
+                    "VOICE_CHANNEL_START_TIME_UPDATE applied"
+                );
+                changed
+            }
+            Event::ChannelInfo => {
+                let guild = data["guild_id"].as_str();
+                let mut changed = false;
+                let mut persistent = false;
+                let mut start_times_applied = 0usize;
+                let entries = data["channels"]
+                    .as_array()
+                    .or_else(|| data["channel_info"].as_array());
+                for entry in entries.into_iter().flatten() {
+                    let Some(id) = entry["id"]
+                        .as_str()
+                        .or_else(|| entry["channel_id"].as_str())
+                    else {
+                        continue;
+                    };
+                    if let Some(status_val) = entry.get("status")
+                        && let Some(guild) = guild
+                        && let Some(server) = self.server_mut(guild)
+                    {
+                        let status = status_val
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        if server.set_voice_channel_status(id, status) {
+                            changed = true;
+                            persistent = true;
+                        }
+                    }
+                    if let Some(start_val) = entry.get("voice_start_time") {
+                        if !start_val.is_null() {
+                            start_times_applied += 1;
+                        }
+                        changed |= self.apply_authoritative_voice_start_time(id, start_val);
+                    }
+                }
+                tracing::debug!(
+                    target: "yapfast_discord",
+                    guild_id = guild.unwrap_or(""),
+                    channels = entries.map_or(0, Vec::len),
+                    start_times = start_times_applied,
+                    changed,
+                    "CHANNEL_INFO applied"
+                );
+                if persistent {
+                    self.mark_persistent();
+                }
+                changed
+            }
             Event::ChannelCreate | Event::ChannelUpdate | Event::ChannelDelete => {
                 let (Some(guild), Some(id)) = (data["guild_id"].as_str(), data["id"].as_str())
                 else {
                     return false;
                 };
+                if *event == Event::ChannelDelete {
+                    self.voice_start_times.remove(id);
+                } else if let Some(start_val) = data.get("voice_start_time") {
+                    self.apply_authoritative_voice_start_time(id, start_val);
+                }
                 let Some(server) = self.server_mut(guild) else {
                     return false;
                 };
@@ -1013,6 +1208,7 @@ impl Tracker {
                 let Some(guild) = data["guild_id"].as_str() else {
                     return false;
                 };
+                let prev_occupied = self.occupied_voice_channels();
                 let members = data["members"]
                     .as_array()
                     .or_else(|| data["updated_members"].as_array());
@@ -1037,6 +1233,7 @@ impl Tracker {
                         self.voice.remove(&(guild.to_owned(), user.to_owned()));
                     }
                 }
+                self.sync_voice_start_times(&prev_occupied, at_ms);
                 true
             }
             Event::GuildMembersChunk => {
@@ -1802,10 +1999,13 @@ impl Tracker {
             )
                 .hash(&mut hasher);
         }
-        let ringing = self.calls.get(&private.id);
-        ringing.is_some().hash(&mut hasher);
+        let active_call = self.calls.get(&private.id);
+        active_call.is_some().hash(&mut hasher);
+        active_call
+            .and_then(|c| c.message_id.as_deref())
+            .hash(&mut hasher);
         (self.unreads.last_message(&private.id) == 0).hash(&mut hasher);
-        for user in ringing.into_iter().flatten() {
+        for user in active_call.into_iter().flat_map(|c| &c.ringing) {
             (user, names.user_name(user), names.avatar_hash(user)).hash(&mut hasher);
         }
         if private.request {
@@ -1837,16 +2037,16 @@ impl Tracker {
                 .first()
                 .map(|user| names.avatar(None, user))
         };
-        let call = self.calls.contains_key(&private.id);
+        let active_call = self.calls.get(&private.id);
+        let call = active_call.is_some();
+        let call_message_id = active_call.and_then(|c| c.message_id.clone());
         let known = (!private.group)
             .then(|| private.recipients.first())
             .flatten()
             .and_then(|user| self.presences.get(user));
-        let ringing = self
-            .calls
-            .get(&private.id)
+        let ringing = active_call
             .into_iter()
-            .flatten()
+            .flat_map(|c| &c.ringing)
             .map(|user| VoiceMember {
                 user_id: user.clone(),
                 name: name(user).to_owned(),
@@ -1910,6 +2110,7 @@ impl Tracker {
             last_read,
             muted,
             call,
+            call_message_id,
             ringing,
             presence: known.map(|known| known.presence),
             activity: known.and_then(|known| known.activity.clone()),
@@ -2107,6 +2308,12 @@ impl Tracker {
         let mut kept = std::mem::take(&mut self.kept);
         let people = self.people(&names, &mut kept);
         self.kept = kept;
+        let voice_start_times = self
+            .voice_start_times
+            .iter()
+            .filter(|(channel, _)| voice.contains_key(*channel))
+            .map(|(channel, entry)| (channel.clone(), entry.started_ms))
+            .collect();
         Snapshot {
             status: Status::Online,
             gateway_session: self.session.clone(),
@@ -2139,6 +2346,7 @@ impl Tracker {
             presence_preview: Default::default(),
             friend_requests: people.friend_requests,
             voice,
+            voice_start_times,
             listed: None,
             listed_online: None,
             viewing: self.viewing.iter().chain(&self.beside).cloned().collect(),
@@ -4011,5 +4219,156 @@ mod tests {
             &json!({"guild_id": "10", "voice_states": []}),
         );
         assert!(!tracker.snapshot().voice.contains_key("11"));
+    }
+
+    #[test]
+    fn voice_channel_start_time_lifecycle_authoritative_override_and_outage_preservation() {
+        let mut tracker = Tracker::from_ready(
+            "1".into(),
+            &json!({
+                "session_id": "here",
+                "user": {"id": "1"},
+                "guilds": [{"id": "10", "properties": {"name": "G"}, "channels": [
+                    {"id": "11", "name": "Lounge", "type": 2, "position": 0},
+                    {"id": "12", "name": "Other", "type": 2, "position": 1}
+                ]}]
+            }),
+            Default::default(),
+        );
+        assert!(tracker.snapshot().voice_start_times.is_empty());
+
+        // 0 -> 1 seeds local start time immediately at t = 1_700_000_000_000.
+        let t0 = 1_700_000_000_000u64;
+        tracker.apply_at(
+            &Event::VoiceStateUpdate,
+            &json!({"guild_id": "10", "user_id": "2", "channel_id": "11", "session_id": "s2"}),
+            t0,
+        );
+        assert_eq!(tracker.snapshot().voice_start_times.get("11"), Some(&t0));
+
+        // 1 -> 2 -> 1 keeps original start time without resetting.
+        tracker.apply_at(
+            &Event::VoiceStateUpdate,
+            &json!({"guild_id": "10", "user_id": "3", "channel_id": "11", "session_id": "s3"}),
+            t0 + 15_000,
+        );
+        tracker.apply_at(
+            &Event::VoiceStateUpdate,
+            &json!({"guild_id": "10", "user_id": "2", "channel_id": null, "session_id": "s2"}),
+            t0 + 30_000,
+        );
+        assert_eq!(tracker.snapshot().voice_start_times.get("11"), Some(&t0));
+
+        // Authoritative CHANNEL_INFO (Unix seconds) overrides local seed with true age.
+        let auth_sec = 1_699_820_000u64;
+        assert!(tracker.apply_at(
+            &Event::ChannelInfo,
+            &json!({
+                "guild_id": "10",
+                "channels": [
+                    {"id": "11", "status": "Gaming", "voice_start_time": auth_sec},
+                    {"id": "12", "voice_start_time": "not-a-timestamp"}
+                ]
+            }),
+            t0 + 35_000,
+        ));
+        let snap = tracker.snapshot();
+        assert_eq!(snap.voice_start_times.get("11"), Some(&(auth_sec * 1_000)));
+        assert!(!snap.voice_start_times.contains_key("12"));
+
+        // Transient GUILD_DELETE { unavailable: true } preserves voice and start time.
+        tracker.apply_at(
+            &Event::GuildDelete,
+            &json!({"id": "10", "unavailable": true}),
+            t0 + 40_000,
+        );
+        assert_eq!(
+            tracker.snapshot().voice_start_times.get("11"),
+            Some(&(auth_sec * 1_000))
+        );
+
+        // VOICE_CHANNEL_START_TIME_UPDATE accepts ISO-8601 and `null` clears immediately.
+        assert!(tracker.apply_at(
+            &Event::VoiceChannelStartTimeUpdate,
+            &json!({"channel_id": "11", "voice_start_time": "2026-10-06T14:05:00Z"}),
+            t0 + 45_000,
+        ));
+        assert_eq!(
+            tracker.snapshot().voice_start_times.get("11"),
+            Some(&1_791_295_500_000)
+        );
+        assert!(tracker.apply_at(
+            &Event::VoiceChannelStartTimeUpdate,
+            &json!({"id": "11", "voice_start_time": null}),
+            t0 + 46_000,
+        ));
+        assert!(!tracker.snapshot().voice_start_times.contains_key("11"));
+
+        // 1 -> 0 clears, and subsequent 0 -> 1 restarts fresh at the new timestamp.
+        tracker.apply_at(
+            &Event::VoiceStateUpdate,
+            &json!({"guild_id": "10", "user_id": "3", "channel_id": null, "session_id": "s3"}),
+            t0 + 50_000,
+        );
+        assert!(!tracker.snapshot().voice_start_times.contains_key("11"));
+        let t_restart = t0 + 90_000;
+        tracker.apply_at(
+            &Event::VoiceStateUpdate,
+            &json!({"guild_id": "10", "user_id": "4", "channel_id": "11", "session_id": "s4"}),
+            t_restart,
+        );
+        assert_eq!(
+            tracker.snapshot().voice_start_times.get("11"),
+            Some(&t_restart)
+        );
+    }
+
+    #[test]
+    fn call_events_track_message_id_across_partial_updates_and_clear_on_delete() {
+        let mut tracker = Tracker::from_ready(
+            "1".into(),
+            &json!({
+                "session_id": "here",
+                "user": {"id": "1"},
+                "private_channels": [{"id": "dm1", "type": 1, "recipients": [{"id": "2", "username": "bob"}]}]
+            }),
+            Default::default(),
+        );
+        tracker.apply(
+            &Event::CallCreate,
+            &json!({"channel_id": "dm1", "message_id": "m100", "ringing": ["1"]}),
+        );
+        let conv = tracker.snapshot().conversations[0].clone();
+        assert!(conv.call);
+        assert_eq!(conv.call_message_id.as_deref(), Some("m100"));
+
+        // Partial CALL_UPDATE omitting message_id keeps m100.
+        tracker.apply(
+            &Event::CallUpdate,
+            &json!({"channel_id": "dm1", "ringing": ["1", "3"]}),
+        );
+        assert_eq!(
+            tracker.snapshot().conversations[0]
+                .call_message_id
+                .as_deref(),
+            Some("m100")
+        );
+
+        // Back-to-back call with new message_id updates cleanly.
+        tracker.apply(
+            &Event::CallCreate,
+            &json!({"channel_id": "dm1", "message_id": "m200", "ringing": ["1"]}),
+        );
+        assert_eq!(
+            tracker.snapshot().conversations[0]
+                .call_message_id
+                .as_deref(),
+            Some("m200")
+        );
+
+        tracker.apply(&Event::CallDelete, &json!({"channel_id": "dm1"}));
+        let conv = tracker.snapshot().conversations[0].clone();
+        assert!(!conv.call);
+        assert_eq!(conv.call_message_id, None);
     }
 }

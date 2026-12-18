@@ -12047,7 +12047,7 @@ fn call_tiles_remove_only_the_active_call_control_outlines() {
                     == Some(label)
                     && let Some(face) = item.visit_descendants(|child| {
                         let size = child.geometry().width();
-                        if matches!(size as i32, 28 | 32 | 52)
+                        if matches!(size as i32, 28 | 32 | 46)
                             && let Some(rect) = child.clone().downcast::<BasicBorderRectangle>()
                         {
                             let border = BasicBorderRectangle::FIELD_OFFSETS
@@ -12067,17 +12067,17 @@ fn call_tiles_remove_only_the_active_call_control_outlines() {
         );
         found
     };
-    assert!(borders("Fake Deafen").contains(&(52, 1.0)));
-    assert!(borders("Turn on camera").contains(&(52, 1.0)));
-    assert!(borders("Share your screen").contains(&(52, 1.0)));
+    assert!(borders("Fake Deafen").contains(&(46, 1.0)));
+    assert!(borders("Turn on camera").contains(&(46, 1.0)));
+    assert!(borders("Share your screen").contains(&(46, 1.0)));
     window.set_fake_deafened(true);
     window.set_camera_on(true);
     window.set_sharing(true);
     let active_fake = borders("Disable Fake Deafen");
     assert!(active_fake.contains(&(28, 0.0)), "{active_fake:?}");
-    assert!(active_fake.contains(&(52, 0.0)), "{active_fake:?}");
-    assert!(borders("Turn off camera").contains(&(52, 0.0)));
-    assert!(borders("Stop sharing").contains(&(52, 0.0)));
+    assert!(active_fake.contains(&(46, 0.0)), "{active_fake:?}");
+    assert!(borders("Turn off camera").contains(&(46, 0.0)));
+    assert!(borders("Stop sharing").contains(&(46, 0.0)));
 
     let fake_deafen = find_accessible_item(&window, "Disable Fake Deafen").unwrap();
     let focus = fake_deafen
@@ -15804,7 +15804,7 @@ fn task5_search_dropdown_ui_interaction() {
         .borrow_mut()
         .action(&window, Action::SelectRoom("discord:10:11".into()));
 
-    // Trigger edited callback
+    // Trigger edited callback — must NOT auto-select row 0 so Enter submits plain queries.
     window.invoke_search_input_edited("has:".into());
     assert!(
         adapter
@@ -15814,7 +15814,8 @@ fn task5_search_dropdown_ui_interaction() {
             .row_count()
             > 0
     );
-    assert_eq!(window.get_search_suggestion_index(), 0);
+    assert_eq!(window.get_search_suggestion_index(), -1);
+    assert!(window.get_search_can_tab_complete());
 
     // Choose the first suggestion
     window.invoke_choose_search_suggestion(0);
@@ -21552,14 +21553,9 @@ fn ctrl_f_focuses_search_respects_guards_and_scope_label_switch() {
     assert_eq!(window.get_search_results().row_count(), 1);
 
     // Returning to the searched server restores the search query into the header
-    {
-        let mut ad = adapter.borrow_mut();
-        ad.action(
-            &window,
-            Action::Navigate(Navigation::Server("discord:10".into())),
-        );
-        ad.action(&window, Action::SelectRoom("discord:10:11".into()));
-    }
+    adapter
+        .borrow_mut()
+        .action(&window, Action::SelectRoom("discord:10:11".into()));
     assert!(!window.get_search_scope_differs());
     assert_eq!(window.get_search_text(), "alpha");
 
@@ -21937,7 +21933,7 @@ fn group_dm_participant_suggestions_strict_scope_dedup_and_user_id_bindings() {
         let hit = (0..suggestions.row_count())
             .find(|i| suggestions.row_data(*i).unwrap().user_id == "902")
             .unwrap();
-        for _ in 0..hit {
+        for _ in 0..=hit {
             key(Key::DownArrow);
         }
         key(Key::Return);
@@ -28466,9 +28462,23 @@ fn call_controls_split_stop_watching_button_and_dropdown_menu() {
     });
     settle(&window);
 
+    // At rest without hovering the voice stage, auto-hidden CallControls stay hidden.
+    assert!(
+        !find_accessible_item(&window, "Прекратить просмотр").is_some_and(|item| item.is_visible()),
+        "CallControls must stay hidden until the voice stage is hovered"
+    );
+
+    // Hover over the voice stage to reveal CallControls cleanly.
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(720.0, 360.0),
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(240));
+    settle(&window);
+
     // Clicking the main monitor-X half stops the currently focused stream ("").
     let main_stop =
         find_accessible_item(&window, "Прекратить просмотр").expect("main stop-watching button");
+    assert!(main_stop.is_visible());
     let main_center = main_stop.map_to_window(main_stop.geometry().center());
     for event in [
         WindowEvent::PointerMoved {
@@ -29529,6 +29539,7 @@ fn own_screen_preview_stays_native_resolution_when_watching_another_stream() {
         u: &uv,
         v: &uv,
         strides: [w, w / 2, w / 2],
+        color: Default::default(),
     };
     let mut scratch = Vec::new();
     share_writer.write_video(pic, w, h, &mut scratch).unwrap();
@@ -33069,8 +33080,10 @@ fn stage4_share_motion_local_labels_and_pending_waves() {
             if child.is_visible() && item_text_is(child, name) {
                 let g = child.geometry();
                 let pos = child.map_to_window(g.origin);
-                // The left voice dock has its own, legitimate name and live indicator.
-                if pos.x >= rect("Изменить раскладку").0 - 12. {
+                // The left voice dock and top channel header bar have their own legitimate badges.
+                if pos.x >= rect("Изменить раскладку").0 - 12.
+                    && pos.y >= window.get_chat_header_bottom()
+                {
                     positions.push((pos.x, pos.y, g.width(), g.height()));
                 }
             }
@@ -33120,8 +33133,10 @@ fn stage4_share_motion_local_labels_and_pending_waves() {
         assert!(c == region(bounds), "reduced motion");
         enable();
     };
-    let (px, py, pw, ph) = rect("peer");
-    waves((px - 6., py - 6., pw + 12., ph + 12.));
+    let peer_row = window.get_participants().row_data(1).unwrap();
+    let peer_label = format!("peer, {}", peer_row.status);
+    let (px, py, pw, ph) = rect(&peer_label);
+    waves((px - 2., py - 2., pw + 4., ph + 4.));
     hover(15., 40.);
     {
         let mut ad = adapter.borrow_mut();
@@ -33520,11 +33535,11 @@ fn stage4_dm_call_geometry_matrix_and_layouts() {
     for height in [210., 340., 540., 210.] {
         window.set_dm_call_height(height);
         settle(&window);
-        let (x, y, w, h) = tile_rect("Alice");
+        let (x, y, w, h) = tile_rect("Alice, Speaking");
         assert!(w > 0.0 && h > 0.0);
         let center = y + h / 2.;
         let (first_height, first_center) = *baseline.get_or_insert((height, center));
-        eprintln!("LAYOUT voice height={height} center={center} diameter={w}");
+        eprintln!("LAYOUT voice height={height} center={center} tile={w}x{h}");
         assert!((center - first_center - (height - first_height) / 2.).abs() <= 2.);
         if height == 540. {
             click(x + w / 2., center);
@@ -34300,4 +34315,1184 @@ fn stage5_account_bookmarks_isolation_and_resource_monitor_lifecycle() {
     adapter.borrow_mut().stop_resource_monitor(Some(&window));
     assert!(!adapter.borrow().resource_monitor_timer.running());
     assert!(!window.get_resource_monitor_open());
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn voice_channel_occupancy_timer_ticks_pauses_and_clears_without_rebuilding_rows() {
+    let (window, adapter, _dir) = discord_server_window();
+    assert_eq!(super::call_timer::format_voice_occupancy(0, 5_000), "00:05");
+    assert_eq!(
+        super::call_timer::format_voice_occupancy(0, (12 * 60 + 34) * 1_000),
+        "12:34"
+    );
+    assert_eq!(
+        super::call_timer::format_voice_occupancy(0, (49 * 3600 + 48 * 60 + 9) * 1_000),
+        "49:48:09"
+    );
+
+    let voice_room_id = {
+        let ad = adapter.borrow();
+        ad.app
+            .state
+            .rooms
+            .iter()
+            .find(|r| r.voice)
+            .expect("fixture has voice channel")
+            .id
+            .clone()
+    };
+    let server_id = {
+        let ad = adapter.borrow();
+        ad.app.state.servers[0].id.clone()
+    };
+    super::SURFACE_PAUSED.set(false);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.navigation = Navigation::Server(server_id);
+        let start_ms = super::call_timer::unix_now_ms().saturating_sub(125_000);
+        ad.app
+            .state
+            .voice_start_times
+            .insert(voice_room_id.clone(), start_ms);
+        ad.refresh(&window);
+    }
+    let find_timer = || -> String {
+        let rooms = window.get_rooms();
+        for i in 0..rooms.row_count() {
+            let row = rooms.row_data(i).unwrap();
+            if row.id.as_str() == voice_room_id {
+                return row.voice_timer.to_string();
+            }
+        }
+        String::new()
+    };
+    let initial = find_timer();
+    assert!(
+        initial.starts_with("02:0"),
+        "expected ~02:05 timer on occupied voice channel, got {initial:?}"
+    );
+    assert!(adapter.borrow().call_timer.occupancy_running());
+
+    // Pausing surface stops the 1s occupancy timer immediately.
+    super::SURFACE_PAUSED.set(true);
+    adapter.borrow_mut().call_timer.pause();
+    assert!(!adapter.borrow().call_timer.occupancy_running());
+
+    // Restoring surface resumes it, and clearing occupancy clears the cell and stops the timer.
+    super::SURFACE_PAUSED.set(false);
+    adapter.borrow_mut().sync_voice_occupancy_timers(&window);
+    assert!(adapter.borrow().call_timer.occupancy_running());
+
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice_start_times.remove(&voice_room_id);
+        ad.sync_voice_occupancy_timers(&window);
+    }
+    assert_eq!(find_timer(), "");
+    assert!(!adapter.borrow().call_timer.occupancy_running());
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn voice_call_controls_auto_hide_on_both_server_and_voice_only_dm_calls() {
+    use slint::platform::WindowEvent;
+    use yapfast_core::{
+        chat::ChatRoom,
+        network::Network,
+        voice::{Participant, Phase},
+    };
+    let (window, adapter, _dir) = discord_server_window();
+    window.global::<I18n>().set_ru(false);
+    window.global::<Looks>().set_better_animations(false);
+    window.global::<Motion>().set_playing(true);
+    window.global::<Motion>().set_surface_paused(false);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+
+    // 1) Server voice channel: hidden at rest, revealed on stage hover, hidden on leave.
+    let voice_id = adapter
+        .borrow()
+        .app
+        .state
+        .rooms
+        .iter()
+        .find(|r| r.voice)
+        .unwrap()
+        .id
+        .clone();
+    let server_id = adapter.borrow().app.state.servers[0].id.clone();
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.account = Some("1".into());
+        ad.app.state.navigation = Navigation::Server(server_id);
+        ad.app.state.selected = Some(voice_id.clone());
+        ad.app.state.voice.room = Some(voice_id);
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.participants = vec![Participant {
+            id: "me".into(),
+            user: "Me".into(),
+            person: "me".into(),
+            local: true,
+            connected: true,
+            streaming: false,
+            video: None,
+            muted: false,
+            deafened: false,
+            speaking: false,
+            problem: None,
+            avatar: None,
+            color: None,
+            server_muted: false,
+            server_deafened: false,
+        }];
+        ad.refresh(&window);
+    }
+    // Helper locating the stage CallControls / DmCallControls "Leave voice" button
+    // (to the right of the left sidebar's VoiceDock, which also has a "Leave voice" button).
+    let stage_leave_visible = || -> bool {
+        use i_slint_core::{
+            accessibility::AccessibleStringProperty, item_tree::ItemRc, window::WindowInner,
+        };
+        use std::ops::ControlFlow;
+        let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+        root.visit_descendants(|item| {
+            if item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .is_some_and(|s| s == "Leave voice")
+            {
+                let x = item.map_to_window(item.geometry().origin).x;
+                if x > 312.0 {
+                    return ControlFlow::Break(item.is_visible());
+                }
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap_or(false)
+    };
+    settle(&window);
+    assert!(
+        !stage_leave_visible(),
+        "server CallControls must be hidden when pointer is outside stage"
+    );
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(720., 360.),
+    });
+    settle(&window);
+    assert!(
+        stage_leave_visible(),
+        "hovering server voice stage must reveal CallControls"
+    );
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(20., 20.),
+    });
+    settle(&window);
+    assert!(
+        !stage_leave_visible(),
+        "leaving server voice stage must hide CallControls"
+    );
+
+    // 2) Voice-only DM call: also auto-hides until hovered (no permanent force-reveal).
+    let dm_id = "discord:@me:dm-autohide".to_owned();
+    {
+        let mut ad = adapter.borrow_mut();
+        let template = (*ad.app.state.rooms[0]).clone();
+        ad.app.state.rooms.push(Arc::new(ChatRoom {
+            id: dm_id.clone(),
+            network: Network::Discord,
+            capabilities: Network::Discord.capabilities(),
+            name: "Alice".into(),
+            direct: true,
+            voice: false,
+            ..template
+        }));
+        ad.app.state.navigation = Navigation::DirectMessages;
+        ad.app.state.selected = Some(dm_id.clone());
+        ad.app.state.voice.room = Some(dm_id);
+        ad.refresh(&window);
+    }
+    window.set_dm_call_height(320.);
+    settle(&window);
+    assert!(
+        !stage_leave_visible(),
+        "voice-only DM call controls must hide at rest"
+    );
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(720., 180.),
+    });
+    settle(&window);
+    assert!(
+        stage_leave_visible(),
+        "hovering voice-only DM call stage must reveal DmCallControls"
+    );
+    window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn stream_header_hud_and_voice_chat_side_drawer_stay_side_by_side() {
+    use yapfast_core::voice::{Participant, Phase, WatchStats, Watching};
+    let (window, adapter, _dir) = discord_server_window();
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(800., 600.));
+    let voice_id = adapter
+        .borrow()
+        .app
+        .state
+        .rooms
+        .iter()
+        .find(|r| r.voice)
+        .unwrap()
+        .id
+        .clone();
+    let server_id = adapter.borrow().app.state.servers[0].id.clone();
+
+    // Unjoined voice channel: opening voice chat shows side drawer alongside JoinVoice.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.account = Some("1".into());
+        ad.app.state.navigation = Navigation::Server(server_id.clone());
+        ad.action(&window, Action::OpenChat(voice_id.clone()));
+        ad.app.state.room_ready = true;
+        ad.refresh(&window);
+    }
+    settle(&window);
+    assert!(window.get_voice_room());
+    assert!(window.get_voice_chat());
+    assert!(window.get_voice_drawer_open());
+    assert!(!window.get_pip_shown());
+    assert!(
+        window.invoke_type_into_composer(),
+        "typing directly into the open voice chat drawer must focus the composer"
+    );
+    assert!(
+        window.invoke_escape_composing(),
+        "Escape must close the voice chat drawer cleanly"
+    );
+    assert!(!window.get_voice_chat());
+
+    // Connected & watching a stream: header carries stream telemetry/LIVE/stop; drawer stays side-by-side without PiP.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.room = Some(voice_id.clone());
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.participants = vec![Participant {
+            id: "u2".into(),
+            user: "Bob".into(),
+            person: "u2".into(),
+            local: false,
+            connected: true,
+            streaming: true,
+            video: None,
+            muted: false,
+            deafened: false,
+            speaking: false,
+            problem: None,
+            avatar: None,
+            color: None,
+            server_muted: false,
+            server_deafened: false,
+        }];
+        ad.app.state.voice.watching = vec![Watching {
+            user: "u2".into(),
+            name: "Bob".into(),
+            opening: false,
+            frames: None,
+            viewers: vec!["me".into()],
+        }];
+        ad.app.state.voice.watch_stats.insert(
+            "u2".into(),
+            WatchStats {
+                codec: "H265".into(),
+                width: 1280,
+                height: 720,
+                fps: 60,
+                kbps: 2500,
+                ..Default::default()
+            },
+        );
+        ad.action(&window, Action::ShowVoiceChat(true));
+    }
+    settle(&window);
+    assert_eq!(window.get_header_stream_id().as_str(), "u2");
+    assert_eq!(
+        window.get_header_stream_stats().as_str(),
+        "720p · 60 FPS",
+        "concise quality pill shows even when verbose show_stream_stats is off"
+    );
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.layout.show_stream_stats = true;
+        ad.show_voice(&window);
+    }
+    assert!(window.get_header_stream_stats().contains("H265"));
+    assert!(window.get_header_stream_watching());
+    assert!(window.get_header_stream_live());
+    assert!(window.get_grid_shown());
+    assert!(window.get_voice_drawer_open());
+    assert!(!window.get_pip_shown());
+
+    // Clicking / toggling stream inspector opens window-layer diagnostics and Escape closes it without closing drawer or leaving voice.
+    window.invoke_inspect_stream("u2".into());
+    assert_eq!(window.get_inspector_id().as_str(), "u2");
+    assert!(!window.get_inspector_text().is_empty());
+    assert!(window.invoke_escape_composing());
+    assert_eq!(window.get_inspector_id().as_str(), "");
+    assert!(window.get_voice_chat());
+    assert!(window.get_voice_active());
+
+    // Close voice chat drawer, hover the voice stage, and verify CallControls sit strictly below participant strip tiles (zero overlap).
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.action(&window, Action::ShowVoiceChat(false));
+    }
+    window.global::<I18n>().set_ru(false);
+    window.global::<Looks>().set_better_animations(false);
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    settle(&window);
+    window
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(720., 360.),
+        });
+    settle(&window);
+    let bob_tile = find_accessible_item(&window, "Bob, Listening").expect("participant strip tile");
+    let bob_pos = bob_tile.map_to_window(bob_tile.geometry().origin);
+    let bob_bottom = bob_pos.y + bob_tile.geometry().height();
+    let stop_top = {
+        use i_slint_core::{
+            accessibility::AccessibleStringProperty, item_tree::ItemRc, window::WindowInner,
+        };
+        use std::ops::ControlFlow;
+        let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+        root.visit_descendants(|item| {
+            if item.is_visible()
+                && item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .is_some_and(|s| s == "Stop watching")
+            {
+                let pos = item.map_to_window(item.geometry().origin);
+                if pos.x > 312.0 && pos.y > 100.0 {
+                    return ControlFlow::Break(pos.y);
+                }
+            }
+            ControlFlow::Continue(())
+        })
+        .expect("visible CallControls stop button in voice stage")
+    };
+    assert!(
+        stop_top >= bob_bottom - 0.5,
+        "server CallControls (top={stop_top}) must sit below participant strip tiles (bottom={bob_bottom}) without overlapping"
+    );
+    window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn visibility_brief_occlusion_preserves_stream_and_long_occlusion_resumes_without_spinner() {
+    use yapfast_core::{
+        frames::{Frames, Writer},
+        picture::I420,
+        voice::{Participant, Phase, Watching},
+    };
+    let (window, adapter, _dir) = discord_server_window();
+    let voice_id = adapter
+        .borrow()
+        .app
+        .state
+        .rooms
+        .iter()
+        .find(|r| r.voice)
+        .unwrap()
+        .id
+        .clone();
+    let server_id = adapter.borrow().app.state.servers[0].id.clone();
+
+    let make_frames = |luma: u8| {
+        let frames = Arc::new(Frames::create_i420(64, 64).unwrap());
+        let mut writer = Writer::open(&frames.path().unwrap()).unwrap();
+        let y = vec![luma; 64 * 64];
+        let uv = vec![128u8; 32 * 32];
+        writer
+            .write_video(
+                I420 {
+                    width: 64,
+                    height: 64,
+                    y: &y,
+                    u: &uv,
+                    v: &uv,
+                    strides: [64, 32, 32],
+                    color: Default::default(),
+                },
+                64,
+                64,
+                &mut Vec::new(),
+            )
+            .unwrap();
+        frames
+    };
+    let frames1 = make_frames(120);
+    let frames2 = make_frames(180);
+
+    super::FOCUSED.set(true);
+    super::SURFACE_PAUSED.set(false);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.account = Some("1".into());
+        ad.app.state.navigation = Navigation::Server(server_id);
+        ad.app.state.selected = Some(voice_id.clone());
+        ad.app.state.voice.room = Some(voice_id);
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.participants = vec![Participant {
+            id: "streamer".into(),
+            user: "Streamer".into(),
+            person: "streamer".into(),
+            local: false,
+            connected: true,
+            streaming: true,
+            video: None,
+            muted: false,
+            deafened: false,
+            speaking: false,
+            problem: None,
+            avatar: None,
+            color: None,
+            server_muted: false,
+            server_deafened: false,
+        }];
+        ad.app.state.voice.watching = vec![Watching {
+            user: "streamer".into(),
+            name: "Streamer".into(),
+            opening: false,
+            frames: Some(frames1.clone()),
+            viewers: vec![],
+        }];
+        ad.refresh(&window);
+    }
+    window.invoke_stream_tick();
+    assert_eq!(window.get_watch_frame().size().width, 64);
+    assert!(window.get_participants().row_data(0).unwrap().stream_ready);
+
+    // 1) Brief fullscreen screenshot overlay (< OCCLUSION_DEBOUNCE): stream must NOT hide or clear!
+    super::FOCUSED.set(false);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.visibility
+            .set_test_hidden(Some(super::visibility::Hidden::Occluded));
+        ad.refresh_visibility(&window);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1_000));
+    assert!(!window.get_stream_surface_hidden());
+    assert_eq!(window.get_watch_frame().size().width, 64);
+    assert!(window.get_participants().row_data(0).unwrap().stream_ready);
+
+    super::FOCUSED.set(true);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.visibility.set_test_hidden(None);
+        ad.refresh_visibility(&window);
+    }
+    assert!(!window.get_stream_surface_hidden());
+    assert_eq!(window.get_watch_frame().size().width, 64);
+
+    // 2) Multi-second overlay (> OCCLUSION_DEBOUNCE): low-memory engages, restore refills without spinner flash.
+    super::FOCUSED.set(false);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.visibility
+            .set_test_hidden(Some(super::visibility::Hidden::Occluded));
+        ad.refresh_visibility(&window);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(2_500));
+    assert!(super::SURFACE_PAUSED.get());
+    assert!(window.get_stream_surface_hidden());
+    assert_eq!(window.get_watch_frame().size().width, 0);
+
+    // Unocclude: even with a deferred refresh, stream_ready stays true (no spinner) and frame refills immediately.
+    super::FOCUSED.set(true);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.notice = Some("background".into());
+        ad.defer_hidden_update(&window);
+        ad.visibility.set_test_hidden(None);
+        ad.refresh_visibility(&window);
+    }
+    assert!(!window.get_stream_surface_hidden());
+    assert!(
+        window.get_participants().row_data(0).unwrap().stream_ready,
+        "returning from multi-second occlusion must not drop stream_ready into loading spinner"
+    );
+    assert_eq!(window.get_watch_frame().size().width, 64);
+
+    // 3) Replaced source (`Frames` swap on reconnect): must hold clean frame instead of blanking to 0x0 black.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.watching[0].frames = Some(frames2);
+        ad.show_voice(&window);
+    }
+    window.invoke_stream_tick();
+    assert_eq!(
+        window.get_watch_frame().size().width,
+        64,
+        "replaced_source must never leave a 0x0 dead black watch frame"
+    );
+    super::SURFACE_PAUSED.set(false);
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn incoming_call_avatars_silent_dismiss_group_ringing_and_colored_dm_tiles() {
+    use yapfast_core::{
+        chat::{ChatRoom, Picture, Pixels, VoicePerson},
+        network::Network,
+        voice::{Participant, Phase},
+    };
+    let (window, adapter, _dir) = discord_server_window();
+    let dm_id = "discord:@me:grp-call-6".to_owned();
+    let server_id = adapter.borrow().app.state.servers[0].id.clone();
+
+    // Solid vibrant orange 4x4 RGBA picture for avatar color extraction & painting checks.
+    let make_pic = |r: u8, g: u8, b: u8| {
+        let mut pixels = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            pixels.extend_from_slice(&[r, g, b, 255]);
+        }
+        Arc::new(Picture {
+            width: 4,
+            height: 4,
+            rgba: Pixels::new(4, 4, pixels),
+            animation: None,
+        })
+    };
+
+    // Start on an unrelated Server while an incoming group call arrives.
+    {
+        let mut ad = adapter.borrow_mut();
+        let template = (*ad.app.state.rooms[0]).clone();
+        ad.app.state.navigation = Navigation::Server(server_id);
+        ad.app.state.selected = Some(ad.app.state.rooms[0].id.clone());
+        ad.app.state.rooms.push(Arc::new(ChatRoom {
+            id: dm_id.clone(),
+            network: Network::Discord,
+            capabilities: Network::Discord.capabilities(),
+            name: "Squad".into(),
+            direct: true,
+            person: None,
+            voice: false,
+            incoming: true,
+            avatar: Some("https://cdn.example/group6.png".into()),
+            people: vec![VoicePerson {
+                id: "u2".into(),
+                name: "Bob".into(),
+                avatar: Some("https://cdn.example/bob6.png".into()),
+                ..Default::default()
+            }],
+            ringing: vec![VoicePerson {
+                id: "u3".into(),
+                name: "Carol".into(),
+                avatar: Some("https://cdn.example/carol6.png".into()),
+                ..Default::default()
+            }],
+            ..template
+        }));
+        ad.refresh(&window);
+    }
+    assert!(window.get_incoming_open());
+    assert_eq!(window.get_incoming_people().row_count(), 2);
+    assert!(!window.get_incoming_people().row_data(0).unwrap().ringing);
+    assert!(window.get_incoming_people().row_data(1).unwrap().ringing);
+
+    // Pictures arrive later -> flush_pictures must paint IncomingCall avatar even while !voice.active().
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.pictures.insert(
+            "https://cdn.example/group6.png".into(),
+            make_pic(200, 90, 30),
+        );
+        ad.app.state.pictures.insert(
+            "https://cdn.example/bob6.png".into(),
+            make_pic(40, 140, 220),
+        );
+        ad.app.state.pictures.insert(
+            "https://cdn.example/carol6.png".into(),
+            make_pic(180, 50, 160),
+        );
+        ad.app.state.picture_changes += 1;
+        ad.flush_pictures(&window);
+    }
+    assert_eq!(window.get_incoming_picture().size().width, 4);
+    assert_eq!(
+        window
+            .get_incoming_people()
+            .row_data(0)
+            .unwrap()
+            .picture
+            .size()
+            .width,
+        4
+    );
+    assert_eq!(
+        window
+            .get_incoming_people()
+            .row_data(1)
+            .unwrap()
+            .picture
+            .size()
+            .width,
+        4
+    );
+
+    // Silent dismiss hides IncomingCall without declining or clearing the call.
+    window.invoke_silence_call(dm_id.clone().into());
+    assert!(!window.get_incoming_open());
+    assert!(adapter.borrow().app.state.is_call_silenced(&dm_id));
+
+    // Opening the DM shows CallInvite with both connected + ringing people and colored avatar tiles.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.navigation = Navigation::DirectMessages;
+        ad.app.state.selected = Some(dm_id.clone());
+        ad.refresh(&window);
+    }
+    assert!(window.get_call_shown());
+    assert_eq!(window.get_call_people().row_count(), 2);
+    let bob_row = window.get_call_people().row_data(0).unwrap();
+    let carol_row = window.get_call_people().row_data(1).unwrap();
+    assert!(!bob_row.ringing && bob_row.has_tile_color);
+    assert!(carol_row.ringing && carol_row.has_tile_color);
+
+    // Carol declines (`CALL_UPDATE` drops her from ringing) -> removed immediately from call_people.
+    {
+        let mut ad = adapter.borrow_mut();
+        let room = ad
+            .app
+            .state
+            .rooms
+            .iter_mut()
+            .find(|r| r.id == dm_id)
+            .unwrap();
+        Arc::make_mut(room).ringing.clear();
+        ad.show_voice(&window);
+    }
+    assert_eq!(window.get_call_people().row_count(), 1);
+
+    // Active voice-only DM call participant also gets avatar-derived tile_color updated via flush_pictures.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.room = Some(dm_id);
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.participants = vec![Participant {
+            id: "u4".into(),
+            user: "Dana".into(),
+            person: "u4".into(),
+            local: false,
+            connected: true,
+            streaming: false,
+            video: None,
+            muted: false,
+            deafened: false,
+            speaking: false,
+            problem: None,
+            avatar: Some("https://cdn.example/dana6.png".into()),
+            color: None,
+            server_muted: false,
+            server_deafened: false,
+        }];
+        ad.show_voice(&window);
+    }
+    assert!(
+        !window
+            .get_participants()
+            .row_data(0)
+            .unwrap()
+            .has_tile_color
+    );
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.pictures.insert(
+            "https://cdn.example/dana6.png".into(),
+            make_pic(60, 180, 90),
+        );
+        ad.app.state.picture_changes += 1;
+        ad.flush_pictures(&window);
+    }
+    let dana = window.get_participants().row_data(0).unwrap();
+    assert!(
+        dana.has_tile_color,
+        "DM voice-only participant tile must gain color after avatar arrives"
+    );
+    assert_eq!(dana.picture.size().width, 4);
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn task5_search_enter_submits_plain_text_arrows_navigate_and_category_preserves_word() {
+    use slint::platform::{Key, WindowEvent};
+    let (window, adapter, _dir) = discord_server_window();
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.account = Some("1".into());
+        ad.action(
+            &window,
+            Action::Navigate(Navigation::Server("discord:10".into())),
+        );
+        ad.action(&window, Action::SelectRoom("discord:10:11".into()));
+    }
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    settle(&window);
+
+    let submitted: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let submitted_cb = submitted.clone();
+    window.on_search(move |q| {
+        submitted_cb.borrow_mut().push(q.to_string());
+    });
+
+    // Clicking a category helper while on a plain word preserves the word instead of deleting it.
+    let (preserved, caret) =
+        super::search::apply_search_suggestion_at("привет", 6, 0, "from:", "from:");
+    assert_eq!(preserved, "привет from:");
+    assert_eq!(caret, "привет from:".chars().count());
+    let (completed, _) = super::search::apply_search_suggestion_at("fr", 2, 0, "from:", "from:");
+    assert_eq!(completed, "from:");
+
+    // Plain Cyrillic & English text: edited leaves selected_suggestion == -1 and can_tab_complete == false.
+    assert!(window.invoke_focus_search());
+    settle(&window);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+    settle(&window);
+    assert!(
+        window.get_header_search_focused(),
+        "header search input must hold focus"
+    );
+    let send_key = |k: Key| {
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+        settle(&window);
+    };
+    for query in ["привет", "hello", "from:alice привет"] {
+        window.set_search_text(query.into());
+        window.set_search_caret_byte(query.len() as i32);
+        window.set_search_dropdown_open(true);
+        window.invoke_search_input_edited(query.into());
+        assert_eq!(window.get_search_suggestion_index(), -1);
+        if !query.contains(':') {
+            assert!(!window.get_search_can_tab_complete());
+        }
+        send_key(Key::Return);
+        assert_eq!(
+            submitted.borrow().last().map(String::as_str),
+            Some(query),
+            "Enter must submit {query:?} verbatim instead of substituting from:"
+        );
+        assert_eq!(window.get_search_text().as_str(), query);
+    }
+
+    // Async found_members refresh must NEVER flip selected_suggestion from -1 to 0.
+    window.set_search_text("from:al".into());
+    window.set_search_caret_byte(7);
+    window.set_search_dropdown_open(true);
+    window.invoke_search_input_edited("from:al".into());
+    assert_eq!(window.get_search_suggestion_index(), -1);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app
+            .state
+            .found_members
+            .push(yapfast_core::chat::ChatMember {
+                id: "99".into(),
+                bot: false,
+                name: "Alice".into(),
+                username: Some("alice".into()),
+                role: yapfast_core::chat::Role::Member,
+                avatar: None,
+                decoration: None,
+                nameplate: None,
+                style: None,
+                group: None,
+                group_icon: None,
+                role_icon: None,
+                presence: None,
+                color: None,
+                color_gradient: None,
+                activity: None,
+                activities: Default::default(),
+                roles: Arc::from([]),
+                timed_out_until: None,
+                tag: None,
+                boosting_since: None,
+            });
+        ad.refresh(&window);
+    }
+    assert_eq!(
+        window.get_search_suggestion_index(),
+        -1,
+        "async member refresh must preserve -1"
+    );
+
+    // UpArrow from -1 wraps to last item; DownArrow from -1 selects index 0; Enter applies and resets to -1.
+    let count = window.get_search_filter_suggestions().row_count() as i32;
+    assert!(count > 0);
+    send_key(Key::UpArrow);
+    assert_eq!(window.get_search_suggestion_index(), count - 1);
+    window.set_search_suggestion_index(-1);
+    send_key(Key::DownArrow);
+    assert_eq!(window.get_search_suggestion_index(), 0);
+    send_key(Key::Return);
+    assert_eq!(window.get_search_suggestion_index(), -1);
+    window.hide().unwrap();
+}
+
+#[test]
+fn chat_auto_scroll_pins_at_bottom_survives_wheel_down_and_respects_scroll_up() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = classic_window();
+    window.set_workspace(true);
+    window.set_room_selected(true);
+    window.set_room_ready(true);
+    let make_row = |index: usize, tall: bool| MessageRow {
+        id: format!("m{index}").into(),
+        item: format!("i{index}").into(),
+        author: "Bob".into(),
+        body: if tall {
+            format!(
+                "Tall message {index}\nLine 2 with extra text that wraps across the timeline\nLine 3\nLine 4"
+            )
+            .into()
+        } else {
+            format!("Message {index}").into()
+        },
+        first: true,
+        ..Default::default()
+    };
+    let model = Rc::new(VecModel::from(
+        (0..80).map(|i| make_row(i, i % 3 == 0)).collect::<Vec<_>>(),
+    ));
+    window.set_messages(ModelRc::from(model.clone()));
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    let settle_tl = || {
+        for _ in 0..8 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+            slint::platform::update_timers_and_animations();
+            let _ = window.invoke_timeline_extent();
+        }
+    };
+    settle_tl();
+    window.invoke_scroll_to_latest();
+    settle_tl();
+    assert!(window.invoke_timeline_at_end());
+    assert!(window.invoke_timeline_below() <= 2.0);
+
+    // 1) Wheeling DOWN while already at the bottom must keep follow-latest == true!
+    window
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(700., 380.),
+            delta_x: 0.,
+            delta_y: -80.,
+        });
+    settle_tl();
+    assert!(
+        window.invoke_timeline_at_end(),
+        "wheeling down while already at the bottom must keep follow-latest enabled"
+    );
+
+    // 2) Appending short & tall incoming messages keeps the newest row pinned in view.
+    model.push(make_row(80, false));
+    model.push(make_row(81, true));
+    settle_tl();
+    assert!(window.invoke_timeline_at_end());
+    assert!(
+        window.invoke_timeline_below() <= 2.0,
+        "incoming messages must stay pinned at bottom, below={}",
+        window.invoke_timeline_below()
+    );
+
+    // 3) Wheeling UP from the bottom disables follow-latest, and new messages must NOT pull viewport down.
+    for _ in 0..4 {
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(700., 380.),
+                delta_x: 0.,
+                delta_y: 60.,
+            });
+        settle_tl();
+    }
+    assert!(!window.invoke_timeline_at_end());
+    let below_before = window.invoke_timeline_below();
+    assert!(below_before > 20.0);
+    model.push(make_row(82, true));
+    settle_tl();
+    assert!(!window.invoke_timeline_at_end());
+    assert!(
+        window.invoke_timeline_below() > below_before,
+        "scrolled-up viewport must not jump down when a new message arrives"
+    );
+
+    // 4) Scrolling back down to the bottom re-enables follow-latest.
+    for _ in 0..20 {
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(700., 380.),
+                delta_x: 0.,
+                delta_y: -120.,
+            });
+        settle_tl();
+    }
+    assert!(
+        window.invoke_timeline_at_end(),
+        "scrolling back down to the bottom must re-enable follow-latest (below={})",
+        window.invoke_timeline_below()
+    );
+    window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+#[test]
+fn voice_dock_live_pill_and_strip_tile_sizes_and_call_controls() {
+    use i_slint_core::{
+        accessibility::AccessibleStringProperty, item_tree::ItemRc, lengths::LogicalPoint,
+        window::WindowInner,
+    };
+    use slint::platform::WindowEvent;
+    use std::ops::ControlFlow;
+    use yapfast_core::voice::{Participant, Phase, Watching};
+
+    let (window, adapter, _dir) = discord_server_window();
+    window.global::<I18n>().set_ru(true);
+    window.global::<Looks>().set_better_animations(false);
+    window.global::<Motion>().set_playing(true);
+    window.global::<Motion>().set_surface_paused(false);
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1366., 768.));
+
+    let voice_id = adapter
+        .borrow()
+        .app
+        .state
+        .rooms
+        .iter()
+        .find(|r| r.voice)
+        .unwrap()
+        .id
+        .clone();
+    let server_id = adapter.borrow().app.state.servers[0].id.clone();
+
+    let names = [
+        "ключицы",
+        "i9nto",
+        "nemoiosif",
+        "вафельница",
+        "дырявчик",
+        "ормулиантолог",
+    ];
+    let participants: Vec<Participant> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| Participant {
+            id: format!("u{i}"),
+            user: (*name).into(),
+            person: format!("u{i}"),
+            local: i == 0,
+            connected: true,
+            streaming: i == 4,
+            video: None,
+            muted: i % 2 == 0,
+            deafened: false,
+            speaking: false,
+            problem: None,
+            avatar: None,
+            color: None,
+            server_muted: false,
+            server_deafened: false,
+        })
+        .collect();
+
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.account = Some("1".into());
+        ad.app.state.navigation = Navigation::Server(server_id);
+        ad.app.state.selected = Some(voice_id.clone());
+        ad.app.state.voice.room = Some(voice_id);
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.participants = participants;
+        ad.app.state.voice.watching = vec![Watching {
+            user: "u4".into(),
+            name: "дырявчик".into(),
+            opening: false,
+            frames: None,
+            viewers: vec!["u0".into()],
+        }];
+        ad.app.state.voice.sharing = Some(yapfast_core::voice::Sharing {
+            phase: yapfast_core::voice::SharePhase::Live,
+            frames: Arc::new(yapfast_core::frames::Frames::create_i420(16, 16).unwrap()),
+            viewers: vec![],
+        });
+        ad.refresh(&window);
+    }
+    settle(&window);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(500));
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(820., 380.),
+    });
+    settle(&window);
+
+    // 1) VoiceDock: "В ЭФИРЕ" LivePill must sit cleanly to the right of "Ваш экран" with no overlap.
+    let root = ItemRc::new_root(WindowInner::from_pub(window.window()).component());
+    let mut your_screen_box: Option<(f32, f32, f32, f32)> = None;
+    let mut dock_live_box: Option<(f32, f32, f32, f32)> = None;
+    let mut all_text_hits = Vec::new();
+    root.visit_descendants(|item| {
+        if !item.is_visible() {
+            return ControlFlow::<()>::Continue(());
+        }
+        let pos = item.map_to_window(LogicalPoint::default());
+        let g = item.geometry();
+        if item_text_is(item, "Ваш экран") {
+            all_text_hits.push(("Ваш экран", pos.x, pos.y, g.width(), g.height()));
+            if pos.x < 320.0 && pos.y > 400.0 {
+                your_screen_box = Some((pos.x, pos.y, g.width(), g.height()));
+            }
+        } else if item_text_is(item, "В ЭФИРЕ") {
+            all_text_hits.push(("В ЭФИРЕ", pos.x, pos.y, g.width(), g.height()));
+            if pos.x < 320.0 && pos.y > 400.0 {
+                dock_live_box = Some((pos.x, pos.y, g.width(), g.height()));
+            }
+        } else if item_text_is(item, "Голос подключён") {
+            all_text_hits.push(("Голос подключён", pos.x, pos.y, g.width(), g.height()));
+        }
+        ControlFlow::Continue(())
+    });
+    let (tx, ty, tw, th) = your_screen_box.unwrap_or_else(|| {
+        panic!(
+            "VoiceDock 'Ваш экран' text missing; voice_visible={} voice_active={} sharing={} share_live={} hits={all_text_hits:?}",
+            window.get_voice_visible(),
+            window.get_voice_active(),
+            window.get_sharing(),
+            window.get_share_live(),
+        )
+    });
+    let (lx, ly, _lw, lh) = dock_live_box.unwrap_or_else(|| {
+        panic!(
+            "VoiceDock 'В ЭФИРЕ' LivePill text missing; voice_visible={} voice_active={} sharing={} share_live={} hits={all_text_hits:?}",
+            window.get_voice_visible(),
+            window.get_voice_active(),
+            window.get_sharing(),
+            window.get_share_live(),
+        )
+    });
+    assert!(
+        lx >= tx + tw,
+        "VoiceDock LivePill ({lx}) must not overlap 'Ваш экран' ({tx}..{})",
+        tx + tw
+    );
+    assert!(
+        ((ly + lh / 2.0) - (ty + th / 2.0)).abs() <= 4.0,
+        "VoiceDock LivePill vertical center ({}) should align with 'Ваш экран' ({})",
+        ly + lh / 2.0,
+        ty + th / 2.0
+    );
+
+    // 2) Participant strip tiles: identical integer pixel widths, heights, and uniform gaps.
+    let mut strip_tiles: Vec<(f32, f32, f32, f32)> = Vec::new();
+    root.visit_descendants(|item| {
+        if !item.is_visible() {
+            return ControlFlow::<()>::Continue(());
+        }
+        if let Some(label) = item.accessible_string_property(AccessibleStringProperty::Label) {
+            if names.iter().any(|n| label.starts_with(n)) {
+                let pos = item.map_to_window(LogicalPoint::default());
+                let g = item.geometry();
+                if pos.x > 300.0 && g.width() > 40.0 && g.height() > 40.0 && g.height() <= 100.0 {
+                    strip_tiles.push((pos.x, pos.y, g.width(), g.height()));
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    strip_tiles.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(
+        strip_tiles.len(),
+        names.len(),
+        "expected all {} participant strip tiles, found {:?}",
+        names.len(),
+        strip_tiles
+    );
+    let first = strip_tiles[0];
+    for (idx, tile) in strip_tiles.iter().enumerate() {
+        assert_eq!(
+            tile.2.fract(),
+            0.0,
+            "tile {idx} width must be integer: {tile:?}"
+        );
+        assert_eq!(
+            tile.3.fract(),
+            0.0,
+            "tile {idx} height must be integer: {tile:?}"
+        );
+        assert_eq!(
+            (tile.2, tile.3),
+            (first.2, first.3),
+            "tile {idx} size ({}, {}) differs from tile 0 ({}, {})",
+            tile.2,
+            tile.3,
+            first.2,
+            first.3
+        );
+        if idx > 0 {
+            let gap = tile.0 - (strip_tiles[idx - 1].0 + strip_tiles[idx - 1].2);
+            assert!(
+                (gap - 8.0).abs() < 0.01,
+                "inter-tile gap at {idx} must be exact 8px, got {gap}"
+            );
+        }
+    }
+
+    // 3) CallControls buttons enlarged to 46px and positioned strictly below strip tiles.
+    let strip_bottom = first.1 + first.3;
+    let mut call_btn: Option<(f32, f32)> = None;
+    root.visit_descendants(|item| {
+        if !item.is_visible() {
+            return ControlFlow::<()>::Continue(());
+        }
+        if matches!(
+            item.accessible_string_property(AccessibleStringProperty::Label)
+                .as_deref(),
+            Some("Выключить микрофон" | "Включить микрофон")
+        ) {
+            let pos = item.map_to_window(LogicalPoint::default());
+            let g = item.geometry();
+            if pos.x > 300.0 && g.width() >= 40.0 {
+                call_btn = Some((g.width(), pos.y));
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    let (btn_w, btn_y) = call_btn.expect("visible CallControls mute button");
+    assert_eq!(btn_w as i32, 46, "CallControls button width should be 46px");
+    assert!(
+        btn_y >= strip_bottom,
+        "CallControls ({btn_y}) must stay strictly below participant strip tiles ({strip_bottom})"
+    );
+    window.hide().unwrap();
 }

@@ -28,6 +28,13 @@ struct yapfast_decoder {
   size_t conv_size;
 };
 
+enum {
+  YAPFAST_COLOR_BT601 = 0,
+  YAPFAST_COLOR_BT709 = 1,
+  YAPFAST_COLOR_BT2020 = 2,
+  YAPFAST_COLOR_FULL_RANGE = 4,
+};
+
 struct yapfast_picture {
   int width;
   int height;
@@ -37,7 +44,36 @@ struct yapfast_picture {
   int y_stride;
   int u_stride;
   int v_stride;
+  unsigned int color;
 };
+
+static inline unsigned char round10_to_8(uint16_t sample) {
+  unsigned int rounded = ((unsigned int)sample + 2u) >> 2;
+  return (unsigned char)(rounded > 255u ? 255u : rounded);
+}
+
+static unsigned int h264_frame_color(const AVFrame *frame, int height) {
+  unsigned int matrix;
+  switch (frame->colorspace) {
+    case AVCOL_SPC_BT709:
+      matrix = YAPFAST_COLOR_BT709;
+      break;
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:
+      matrix = YAPFAST_COLOR_BT2020;
+      break;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:
+    case AVCOL_SPC_FCC:
+      matrix = YAPFAST_COLOR_BT601;
+      break;
+    default:
+      matrix = height >= 720 ? YAPFAST_COLOR_BT709 : YAPFAST_COLOR_BT601;
+      break;
+  }
+  int full = frame->color_range == AVCOL_RANGE_JPEG || frame->format == AV_PIX_FMT_YUVJ420P;
+  return matrix | (full ? YAPFAST_COLOR_FULL_RANGE : 0u);
+}
 
 void yapfast_decoder_free(struct yapfast_decoder *decoder) {
   if (!decoder) return;
@@ -80,10 +116,9 @@ struct yapfast_decoder *yapfast_decoder_new(int codec, unsigned threads) {
   decoder->context->thread_count = (int)threads;
   decoder->context->thread_type = FF_THREAD_SLICE;
   decoder->context->max_pixels = (int64_t)MAX_SIDE * MAX_SIDE;
-  /* Show each frame as soon as it's decoded, allowing intact P-frames whose
-   * reference went missing on RTP to keep flowing while soft PLI fetches an IDR;
-   * genuinely damaged slices are still rejected via decode_error_flags below. */
-  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_OUTPUT_CORRUPT;
+  /* Low-delay decoding without AV_CODEC_FLAG_OUTPUT_CORRUPT so frames with
+   * missing references are never exported as smeared/solid-color macroblocks. */
+  decoder->context->flags |= AV_CODEC_FLAG_LOW_DELAY;
   if (avcodec_open2(decoder->context, h264, NULL) < 0) {
     yapfast_decoder_free(decoder);
     return NULL;
@@ -126,14 +161,13 @@ AVFrame *yapfast_decoder_direct_frame(struct yapfast_decoder *decoder) {
 
 static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_picture *picture) {
   AVFrame *frame = decoder->frame;
-  if (frame->decode_error_flags &
-      (FF_DECODE_ERROR_INVALID_BITSTREAM | FF_DECODE_ERROR_CONCEALMENT_ACTIVE |
-       FF_DECODE_ERROR_DECODE_SLICES)) {
+  if ((frame->flags & AV_FRAME_FLAG_CORRUPT) != 0 ||
+      (frame->decode_error_flags &
+       (FF_DECODE_ERROR_INVALID_BITSTREAM | FF_DECODE_ERROR_CONCEALMENT_ACTIVE |
+        FF_DECODE_ERROR_DECODE_SLICES | FF_DECODE_ERROR_MISSING_REFERENCE))) {
     av_frame_unref(decoder->frame);
     return -4;
   }
-  int recovered = (frame->flags & AV_FRAME_FLAG_CORRUPT) != 0 ||
-                  (frame->decode_error_flags & FF_DECODE_ERROR_MISSING_REFERENCE) != 0;
   if (frame->width <= 0 || frame->height <= 0 || frame->width > MAX_SIDE ||
       frame->height > MAX_SIDE) {
     av_frame_unref(decoder->frame);
@@ -157,7 +191,8 @@ static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_pic
     picture->y_stride = frame->linesize[0];
     picture->u_stride = frame->linesize[1];
     picture->v_stride = frame->linesize[2];
-    return recovered ? 2 : 1;
+    picture->color = h264_frame_color(frame, h);
+    return 1;
   }
   if (frame->format == AV_PIX_FMT_NV12) {
     if (!frame->data[0] || !frame->data[1] ||
@@ -187,7 +222,8 @@ static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_pic
     picture->y_stride = frame->linesize[0];
     picture->u_stride = cw;
     picture->v_stride = cw;
-    return recovered ? 2 : 1;
+    picture->color = h264_frame_color(frame, h);
+    return 1;
   }
   if (frame->format == AV_PIX_FMT_YUV420P10LE) {
     if (!frame->data[0] || !frame->data[1] || !frame->data[2] ||
@@ -207,7 +243,7 @@ static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_pic
       unsigned char *dst = dst_y + (size_t)row * (size_t)w;
       for (int col = 0; col < w; ++col) {
         uint16_t sample = (uint16_t)src[col * 2] | ((uint16_t)src[col * 2 + 1] << 8);
-        dst[col] = (unsigned char)(sample >> 2);
+        dst[col] = round10_to_8(sample);
       }
     }
     for (int row = 0; row < ch; ++row) {
@@ -218,8 +254,8 @@ static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_pic
       for (int col = 0; col < cw; ++col) {
         uint16_t u10 = (uint16_t)su[col * 2] | ((uint16_t)su[col * 2 + 1] << 8);
         uint16_t v10 = (uint16_t)sv[col * 2] | ((uint16_t)sv[col * 2 + 1] << 8);
-        du[col] = (unsigned char)(u10 >> 2);
-        dv[col] = (unsigned char)(v10 >> 2);
+        du[col] = round10_to_8(u10);
+        dv[col] = round10_to_8(v10);
       }
     }
     picture->width = w;
@@ -230,7 +266,8 @@ static int export_h264_frame(struct yapfast_decoder *decoder, struct yapfast_pic
     picture->y_stride = w;
     picture->u_stride = cw;
     picture->v_stride = cw;
-    return recovered ? 2 : 1;
+    picture->color = h264_frame_color(frame, h);
+    return 1;
   }
   av_frame_unref(decoder->frame);
   return -2;
@@ -287,6 +324,17 @@ int yapfast_decoder_decode(struct yapfast_decoder *decoder, const unsigned char 
     picture->y_stride = image->stride[VPX_PLANE_Y];
     picture->u_stride = image->stride[VPX_PLANE_U];
     picture->v_stride = image->stride[VPX_PLANE_V];
+    unsigned int matrix;
+    if (image->cs == VPX_CS_BT_709) {
+      matrix = YAPFAST_COLOR_BT709;
+    } else if (image->cs == VPX_CS_BT_2020) {
+      matrix = YAPFAST_COLOR_BT2020;
+    } else if (image->cs == VPX_CS_BT_601 || image->cs == VPX_CS_SMPTE_170) {
+      matrix = YAPFAST_COLOR_BT601;
+    } else {
+      matrix = (int)image->d_h >= 720 ? YAPFAST_COLOR_BT709 : YAPFAST_COLOR_BT601;
+    }
+    picture->color = matrix | (image->range == VPX_CR_FULL_RANGE ? YAPFAST_COLOR_FULL_RANGE : 0u);
     return 1;
   }
   /* The previous picture is valid only until this call. */
@@ -311,7 +359,7 @@ int yapfast_decoder_decode(struct yapfast_decoder *decoder, const unsigned char 
       got = 1;
     } else if (received != AVERROR(EAGAIN) && received != AVERROR_EOF) {
       av_frame_unref(decoder->frame);
-      return -1;
+      return -5;
     }
     sent = avcodec_send_packet(decoder->context, decoder->packet);
   }
@@ -335,6 +383,8 @@ int yapfast_decoder_decode(struct yapfast_decoder *decoder, const unsigned char 
   if (sent < 0) {
     if (res == 1) return 3;
     if (res == 2) return 4;
+    if (res == -4) return -5;
+    if (res == -2) return -6;
   }
   return res;
 }

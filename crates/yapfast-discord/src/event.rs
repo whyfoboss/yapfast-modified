@@ -119,6 +119,10 @@ events! {
     VoiceServerUpdate = "VOICE_SERVER_UPDATE",
     /// The custom status line shown under a voice channel.
     VoiceChannelStatusUpdate = "VOICE_CHANNEL_STATUS_UPDATE",
+    /// Authoritative voice channel session start time changed (or cleared with null).
+    VoiceChannelStartTimeUpdate = "VOICE_CHANNEL_START_TIME_UPDATE",
+    /// Ephemeral channel metadata (status, voice_start_time) returned for Opcode 43.
+    ChannelInfo = "CHANNEL_INFO",
     /// Calls in DMs and group DMs.
     CallCreate = "CALL_CREATE",
     CallUpdate = "CALL_UPDATE",

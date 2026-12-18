@@ -185,11 +185,18 @@ pub fn clean_source_name(raw_id: &str) -> String {
     let package = app
         .split_once('!')
         .and_then(|(family, _)| family.rsplit_once('_'));
-    let name = match package.map_or(app, |(name, _)| name) {
+    let candidate = package.map_or_else(
+        || app.split_once('!').map_or(app, |(head, _)| head),
+        |(name, _)| name,
+    );
+    let candidate = candidate.strip_suffix(".exe").unwrap_or(candidate);
+    let name = match candidate {
         "spotify" | "spotifyab.spotifymusic" => "Spotify",
         "soundcloud"
         | "soundcloud-rs"
         | "soundcloud-desktop"
+        | "soundcloud-native"
+        | "soundcloud-native-ui"
         | "com.richardhbtz.soundcloud-rpc" => "SoundCloud",
         "apple music" | "applemusic" | "appleinc.applemusicwin" => "Apple Music",
         "cider" | "cidercollective.cider" => "Cider",
@@ -490,12 +497,25 @@ pub fn is_trusted_music_source(source: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
+pub(crate) fn is_soundcloud_family(id: &str) -> bool {
+    matches!(clean_source_name(id).as_str(), "SoundCloud" | "WebView2")
+}
+
+#[cfg(any(windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SessionCandidate {
     pub raw_id: String,
     pub active: bool,
     pub playback_type: PlaybackType,
     pub reported: bool,
+    pub from_webview: bool,
+}
+
+#[cfg(any(windows, test))]
+impl SessionCandidate {
+    pub(crate) fn is_webview(&self) -> bool {
+        self.from_webview || clean_source_name(&self.raw_id) == "WebView2"
+    }
 }
 
 /// Picks the preferred SMTC session index from `GetSessions()`.
@@ -839,12 +859,22 @@ pub(crate) fn pick_preferred_session_with_pref(
         .filter(|(_, c)| c.active && c.playback_type != PlaybackType::Video)
         .max_by_key(|(idx, c)| {
             let source = clean_source_name(&c.raw_id);
-            let matches_pref = pref.is_some_and(|p| {
-                source.eq_ignore_ascii_case(p)
-                    || (p.eq_ignore_ascii_case("SoundCloud") && source == "WebView2")
-            });
-            // User-preferred active player outranks auto; otherwise proven music player outranks ambiguous sessions.
-            let rank = if matches_pref {
+            let is_webview = c.is_webview();
+            let shadowed_by_direct = is_webview
+                && candidates.iter().any(|other| {
+                    other.active
+                        && other.playback_type != PlaybackType::Video
+                        && !other.is_webview()
+                        && clean_source_name(&other.raw_id).eq_ignore_ascii_case(&source)
+                });
+            let matches_pref_exact = pref.is_some_and(|p| source.eq_ignore_ascii_case(p));
+            let matches_pref_webview =
+                pref.is_some_and(|p| p.eq_ignore_ascii_case("SoundCloud") && source == "WebView2");
+            // User-preferred active player outranks auto; direct native sessions beat
+            // WebView2 fallbacks for the same source (e.g. `soundcloud-native` vs `sc-drm-worker`).
+            let rank = if matches_pref_exact {
+                4
+            } else if matches_pref_webview {
                 3
             } else if is_trusted_music_source(&source) {
                 2
@@ -853,9 +883,38 @@ pub(crate) fn pick_preferred_session_with_pref(
             } else {
                 0
             };
-            (rank, c.reported, std::cmp::Reverse(*idx))
+            (
+                rank,
+                !shadowed_by_direct,
+                c.reported,
+                std::cmp::Reverse(*idx),
+            )
         })
         .map(|(idx, _)| idx)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn apply_webview_host_resolution(
+    candidates: &mut [SessionCandidate],
+    idx: usize,
+    host: String,
+) -> bool {
+    let has_direct_same_source = candidates.iter().enumerate().any(|(i, c)| {
+        i != idx
+            && c.active
+            && c.playback_type != PlaybackType::Video
+            && !c.is_webview()
+            && clean_source_name(&c.raw_id).eq_ignore_ascii_case(&host)
+    });
+    if has_direct_same_source {
+        return false;
+    }
+    if let Some(candidate) = candidates.get_mut(idx) {
+        candidate.raw_id = host;
+        candidate.from_webview = true;
+        return true;
+    }
+    false
 }
 
 #[cfg(any(windows, test))]
@@ -867,12 +926,27 @@ fn is_webview2_exe(name: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
+fn is_native_smtc_or_drm_worker(name: &str) -> bool {
+    let base = name.rsplit(['\\', '/']).next().unwrap_or(name).trim();
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    stem.eq_ignore_ascii_case("sc-drm-worker")
+        || stem.eq_ignore_ascii_case("soundcloud-native")
+        || stem.eq_ignore_ascii_case("soundcloud-native-ui")
+}
+
+#[cfg(any(windows, test))]
 fn root_webview_music_host(processes: &[(u32, u32, String)], start_pid: u32) -> Option<String> {
     let find = |pid: u32| processes.iter().find(|(p, _, _)| *p == pid);
     let mut pid = start_pid;
     for _ in 0..16 {
         let (_, ppid, name) = find(pid)?;
         if !is_webview2_exe(name) {
+            if is_native_smtc_or_drm_worker(name) {
+                return None;
+            }
             let source = clean_source_name(name);
             return is_trusted_music_source(&source).then_some(source);
         }
@@ -2094,11 +2168,13 @@ pub mod winrt {
                                     .and_then(|i| i.PlaybackType().ok()?.Value().ok()),
                             );
                             let is_reported = reported.as_ref() == Some(session);
+                            let from_webview = clean_source_name(&raw_id) == "WebView2";
                             SessionCandidate {
                                 raw_id,
                                 active,
                                 playback_type,
                                 reported: is_reported,
+                                from_webview,
                             }
                         })
                         .collect();
@@ -2116,7 +2192,7 @@ pub mod winrt {
                             false,
                             resolve_webview_music_host,
                         ) {
-                            candidates[idx].raw_id = host;
+                            apply_webview_host_resolution(&mut candidates, idx, host);
                         }
                     } else {
                         webview_host_cache.clear();
@@ -2153,9 +2229,6 @@ pub mod winrt {
                         }
                     }
                     deadlines.soundcloud_gap = None;
-                    let is_soundcloud_family = |id: &str| {
-                        matches!(clean_source_name(id).as_str(), "SoundCloud" | "WebView2")
-                    };
                     if current.as_ref() == subscription.as_ref().map(|sub| &sub.session) {
                         // Update resolved source label (e.g. `msedgewebview2.exe` <-> `SoundCloud`)
                         // in place without tearing down the live session or resetting its timeline.
@@ -2828,12 +2901,14 @@ mod tests {
                 active: true,
                 playback_type: PlaybackType::Music,
                 reported: true,
+                from_webview: false,
             },
             SessionCandidate {
                 raw_id: "msedgewebview2.exe".into(),
                 active: true,
                 playback_type: PlaybackType::Music,
                 reported: false,
+                from_webview: true,
             },
         ];
         assert_eq!(pick_preferred_session(&candidates), Some(1));
@@ -3596,12 +3671,14 @@ mod tests {
                 active: true,
                 playback_type: PlaybackType::Music,
                 reported: true,
+                from_webview: false,
             },
             SessionCandidate {
                 raw_id: "AppleMusic.exe".into(),
                 active: true,
                 playback_type: PlaybackType::Music,
                 reported: false,
+                from_webview: false,
             },
         ];
         // Auto chooses reported trusted session (Spotify).
@@ -4017,5 +4094,121 @@ mod tests {
             panic!("late cover must apply even after retries exhausted");
         };
         assert_eq!(pic_b.rgba[0], 2);
+    }
+
+    #[test]
+    fn soundcloud_native_is_trusted_and_beats_drm_worker_webview2() {
+        for raw in [
+            "soundcloud-native.exe",
+            "SoundCloud-Native.EXE",
+            r"C:\soundcloud-native\target\release\soundcloud-native.exe",
+            "soundcloud-native!App",
+            "soundcloud-native-ui.exe",
+        ] {
+            assert_eq!(clean_source_name(raw), "SoundCloud", "raw={raw}");
+            assert!(is_trusted_music_source(&clean_source_name(raw)));
+            assert!(is_soundcloud_family(raw));
+        }
+
+        // MediaSessionState marks soundcloud-native as trusted (no RPC required) even when paused.
+        let mut state = MediaSessionState::new();
+        state.on_session_changed(
+            r"C:\soundcloud-native\target\release\soundcloud-native.exe".into(),
+        );
+        state.playback_type = PlaybackType::Music;
+        state.on_media_properties_changed("Track".into(), "Artist".into(), "SoundCloud".into());
+        state.on_playback_info_changed(false);
+        let track = state
+            .to_media_track()
+            .expect("paused native track stays visible");
+        assert_eq!(track.source.as_deref(), Some("SoundCloud"));
+        assert!(!track.requires_music_rpc);
+        assert!(!track.is_playing);
+
+        // Hidden DRM worker WebView2 tree must not resolve to SoundCloud.
+        let drm_processes = vec![
+            (100, 1, "explorer.exe".into()),
+            (500, 100, "soundcloud-native.exe".into()),
+            (510, 500, "sc-drm-worker.exe".into()),
+            (511, 510, "msedgewebview2.exe".into()),
+        ];
+        assert_eq!(
+            resolve_webview_host_from_processes(&drm_processes, &[511]),
+            None
+        );
+        // Even if WebView2 were spawned directly by soundcloud-native, native SMTC owns the session.
+        let direct_webview_processes = vec![
+            (500, 100, "soundcloud-native.exe".into()),
+            (501, 500, "msedgewebview2.exe".into()),
+        ];
+        assert_eq!(
+            resolve_webview_host_from_processes(&direct_webview_processes, &[501]),
+            None
+        );
+
+        // Native soundcloud-native.exe must beat concurrent msedgewebview2.exe (even when WebView2 is
+        // CurrentSession / `reported = true`, both in auto mode and when SoundCloud is preferred).
+        let mut candidates = vec![
+            SessionCandidate {
+                raw_id: "msedgewebview2.exe".into(),
+                active: true,
+                playback_type: PlaybackType::Music,
+                reported: true,
+                from_webview: true,
+            },
+            SessionCandidate {
+                raw_id: r"C:\soundcloud-native\target\release\soundcloud-native.exe".into(),
+                active: true,
+                playback_type: PlaybackType::Music,
+                reported: false,
+                from_webview: false,
+            },
+        ];
+        // Promotion of WebView2 to SoundCloud is skipped while a direct SoundCloud session is active.
+        assert!(!apply_webview_host_resolution(
+            &mut candidates,
+            0,
+            "SoundCloud".into()
+        ));
+        assert_eq!(pick_preferred_session_with_pref(&candidates, None), Some(1));
+        assert_eq!(
+            pick_preferred_session_with_pref(&candidates, Some("SoundCloud")),
+            Some(1)
+        );
+
+        // Even if a WebView2 session was already resolved to SoundCloud, direct native still wins.
+        candidates[0].raw_id = "SoundCloud".into();
+        candidates[0].from_webview = true;
+        assert_eq!(pick_preferred_session_with_pref(&candidates, None), Some(1));
+        assert_eq!(
+            pick_preferred_session_with_pref(&candidates, Some("SoundCloud")),
+            Some(1)
+        );
+
+        // Legacy soundcloud-rs.exe (WebView2-only, no native SoundCloud session) still resolves & wins.
+        let mut legacy = vec![
+            SessionCandidate {
+                raw_id: "308046B0AF4A39CB".into(),
+                active: true,
+                playback_type: PlaybackType::Music,
+                reported: true,
+                from_webview: false,
+            },
+            SessionCandidate {
+                raw_id: "msedgewebview2.exe".into(),
+                active: true,
+                playback_type: PlaybackType::Music,
+                reported: false,
+                from_webview: true,
+            },
+        ];
+        assert!(apply_webview_host_resolution(
+            &mut legacy,
+            1,
+            "SoundCloud".into()
+        ));
+        assert_eq!(legacy[1].raw_id, "SoundCloud");
+        assert!(legacy[1].from_webview);
+        assert_eq!(pick_preferred_session_with_pref(&legacy, None), Some(1));
     }
 }

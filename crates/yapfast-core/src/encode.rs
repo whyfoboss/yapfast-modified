@@ -851,6 +851,7 @@ mod tests {
             u: &good_u,
             v: &good_v,
             strides: [64, 32, 32],
+            color: Default::default(),
         };
         assert!(encoder.encode_picture(&short_y, 0, true).is_err());
 
@@ -861,6 +862,7 @@ mod tests {
             u: &good_u[..32 * 17],
             v: &good_v,
             strides: [64, 32, 32],
+            color: Default::default(),
         };
         assert!(encoder.encode_picture(&short_u, 0, true).is_err());
 
@@ -871,6 +873,7 @@ mod tests {
             u: &good_u,
             v: &good_v,
             strides: [32, 32, 32],
+            color: Default::default(),
         };
         assert!(encoder.encode_picture(&bad_stride, 0, true).is_err());
     }

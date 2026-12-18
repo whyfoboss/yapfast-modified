@@ -503,8 +503,20 @@ impl Application {
     ) -> Vec<Effect> {
         let was_online = self.state.discord_online;
         self.state.discord_online = snapshot.status == yapfast_discord::service::Status::Online;
+        let mut extra_effects = Vec::new();
         if self.state.discord_online && !was_online {
             tracing::debug!(target: "yapfast_startup", "online account reached application state");
+            if !self.state.preview
+                && let Navigation::Server(server_id) = &self.state.navigation
+                && let Some(guild) = discord::parse_server(server_id)
+                && !self.state.shows_text()
+            {
+                extra_effects.push(Effect::Backend(Command::Discord(
+                    DiscordCommand::ViewGuild {
+                        guild: guild.to_owned(),
+                    },
+                )));
+            }
         }
         // Without Matrix, the account is Discord's.
         #[cfg(not(feature = "matrix"))]
@@ -517,7 +529,6 @@ impl Application {
                 Status::Offline(reason) => reason.clone(),
             });
         }
-        let mut extra_effects = Vec::new();
         if self.state.discord_user != snapshot.user_id {
             self.invalidate_logger(true, Vec::new());
             self.set_translation_consent(false);
@@ -594,17 +605,37 @@ impl Application {
         self.state.discord_ignored = snapshot.ignored.clone();
         self.state.discord_names = Some(snapshot.names.clone());
         let mut voice_statuses = HashMap::new();
+        let mut voice_start_times = HashMap::new();
         for server in &snapshot.servers {
             for channel in &server.voice_channels {
+                let rid = crate::discord::room_id(&server.id, &channel.id);
                 if let Some(status) = channel.voice_status.as_ref() {
-                    voice_statuses.insert(
-                        crate::discord::room_id(&server.id, &channel.id),
-                        status.clone(),
-                    );
+                    voice_statuses.insert(rid.clone(), status.clone());
+                }
+                if let Some(&started_ms) = snapshot.voice_start_times.get(&channel.id)
+                    && snapshot
+                        .voice
+                        .get(&channel.id)
+                        .is_some_and(|m| !m.is_empty())
+                {
+                    voice_start_times.insert(rid, started_ms);
                 }
             }
         }
         self.state.voice_statuses = voice_statuses;
+        self.state.voice_start_times = voice_start_times;
+        let mut call_message_ids = HashMap::new();
+        for dm in &snapshot.conversations {
+            if dm.call
+                && let Some(message_id) = dm.call_message_id.as_ref()
+            {
+                call_message_ids.insert(
+                    crate::discord::room_id(crate::discord::DM_GUILD, &dm.id),
+                    message_id.clone(),
+                );
+            }
+        }
+        self.state.call_message_ids = call_message_ids;
         if changed(|a, b| Arc::ptr_eq(&a.friend_list, &b.friend_list)) {
             self.state.friends = snapshot
                 .friend_list
@@ -734,6 +765,25 @@ impl Application {
         });
         self.discord = Some(snapshot);
         let mut effects = self.list_discord();
+        // Automatically clear silenced calls once the call ends, stops ringing us,
+        // or is replaced by a back-to-back call with a new `message_id`.
+        self.state.silenced_calls.retain(|room_id, silenced_msg| {
+            let still_incoming = self
+                .state
+                .rooms
+                .iter()
+                .any(|room| room.id == *room_id && room.incoming);
+            if !still_incoming {
+                return false;
+            }
+            match (
+                silenced_msg.as_deref(),
+                self.state.call_message_ids.get(room_id).map(String::as_str),
+            ) {
+                (Some(silenced), Some(current)) => silenced == current,
+                _ => true,
+            }
+        });
         effects.extend(extra_effects);
         self.refresh_browse();
         effects.extend(self.follow_server_settings());
@@ -846,6 +896,9 @@ impl Application {
         self.state.profile_tile_colors.clear();
         self.state.profile_effects.clear();
         self.state.voice_statuses.clear();
+        self.state.voice_start_times.clear();
+        self.state.call_message_ids.clear();
+        self.state.silenced_calls.clear();
         self.state.places_used = Default::default();
         self.state.discord_emojis = Default::default();
         self.state.app_commands = Default::default();
@@ -1145,6 +1198,13 @@ mod tests {
         app.state
             .voice_statuses
             .insert("v1".into(), "chilling".into());
+        app.state
+            .voice_start_times
+            .insert("v1".into(), 1_700_000_000_000);
+        app.state.call_message_ids.insert("dm1".into(), "m1".into());
+        app.state
+            .silenced_calls
+            .insert("dm1".into(), Some("m1".into()));
         app.state.profile_tile_colors.insert("u1".into(), 0x123456);
         app.state.locked_roles.push("role1".into());
         app.visible_messages.push("m1".into());
@@ -1198,6 +1258,9 @@ mod tests {
         assert!(!app.state.stickers.open);
         assert!(app.state.typing_colors.is_empty());
         assert!(app.state.voice_statuses.is_empty());
+        assert!(app.state.voice_start_times.is_empty());
+        assert!(app.state.call_message_ids.is_empty());
+        assert!(app.state.silenced_calls.is_empty());
         assert!(app.state.profile_tile_colors.is_empty());
         assert!(app.state.locked_roles.is_empty());
         assert!(app.state.translations.is_empty());
@@ -1285,5 +1348,150 @@ mod tests {
             effect,
             Effect::Backend(Command::Discord(DiscordCommand::Note { user })) if user == "100"
         )));
+    }
+
+    #[test]
+    fn silence_call_sends_no_decline_survives_updates_and_resets_on_new_call() {
+        use yapfast_discord::service::{Conversation, Snapshot, Status, VoiceMember};
+        let mut app = Application::default();
+        app.state.discord_linked = true;
+        app.state.discord_online = true;
+        let room_id = crate::discord::room_id(crate::discord::DM_GUILD, "grp1");
+        let make_snap = |msg_id: Option<&str>, ringing_me: bool, extra_ringing: bool| {
+            let member = |user_id: &str, name: &str, avatar: &str| VoiceMember {
+                user_id: user_id.into(),
+                name: name.into(),
+                avatar: avatar.into(),
+                color: None,
+                muted: false,
+                deafened: false,
+                server_muted: false,
+                server_deafened: false,
+                streaming: false,
+                video: false,
+                elsewhere: false,
+            };
+            let mut ringing = Vec::new();
+            if ringing_me {
+                ringing.push(member("me", "Me", "https://cdn.example/me.png"));
+            }
+            if extra_ringing {
+                ringing.push(member("u3", "Carol", "https://cdn.example/carol.png"));
+            }
+            let mut voice = HashMap::new();
+            voice.insert(
+                "grp1".into(),
+                vec![member("u2", "Bob", "https://cdn.example/bob.png")],
+            );
+            Arc::new(Snapshot {
+                status: Status::Online,
+                user_id: Some("me".into()),
+                conversations: vec![Arc::new(Conversation {
+                    id: "grp1".into(),
+                    name: "Squad".into(),
+                    avatar: Some("https://cdn.example/group.png".into()),
+                    group: true,
+                    people: 3,
+                    call: true,
+                    call_message_id: msg_id.map(str::to_owned),
+                    ringing,
+                    ..Default::default()
+                })],
+                voice,
+                ..Default::default()
+            })
+        };
+
+        // Start viewing an unrelated server; incoming group call arrives -> requests all avatars!
+        app.state.navigation = Navigation::Server(crate::discord::server_id("999"));
+        let effects = app.apply(Event::Discord(make_snap(Some("call-1"), true, true)));
+        let requested: Vec<String> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Backend(Command::Discord(DiscordCommand::Pictures(urls))) => Some(urls),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect();
+        assert!(
+            requested
+                .iter()
+                .any(|u| u == "https://cdn.example/group.png")
+        );
+        assert!(requested.iter().any(|u| u == "https://cdn.example/bob.png"));
+        assert!(
+            requested
+                .iter()
+                .any(|u| u == "https://cdn.example/carol.png")
+        );
+        assert!(!app.state.is_call_silenced(&room_id));
+
+        // Silence call -> sends ZERO backend commands (no DeclineCall / stop-ringing)!
+        let silence_effects = app.dispatch(Action::SilenceCall(room_id.clone()));
+        assert!(
+            silence_effects.is_empty(),
+            "silence must send zero decline commands"
+        );
+        assert!(app.state.is_call_silenced(&room_id));
+
+        // Subsequent CALL_UPDATE (Carol declined, same call-1) keeps call silenced.
+        let _ = app.apply(Event::Discord(make_snap(Some("call-1"), true, false)));
+        assert!(app.state.is_call_silenced(&room_id));
+
+        // Back-to-back new call (call-2) automatically clears silenced state so it rings again!
+        let _ = app.apply(Event::Discord(make_snap(Some("call-2"), true, true)));
+        assert!(!app.state.is_call_silenced(&room_id));
+
+        // Re-silence, then call stops ringing us (CALL_DELETE / ringing_me = false) -> clears.
+        assert!(
+            app.dispatch(Action::SilenceCall(room_id.clone()))
+                .is_empty()
+        );
+        assert!(app.state.is_call_silenced(&room_id));
+        let _ = app.apply(Event::Discord(make_snap(Some("call-2"), false, false)));
+        assert!(!app.state.is_call_silenced(&room_id));
+    }
+
+    #[test]
+    fn viewing_server_with_voice_channel_emits_view_guild_for_channel_info() {
+        use yapfast_discord::{
+            marked::{MarkedServer, ServerMarks},
+            ready,
+            service::{Snapshot, Status},
+        };
+
+        let mut app = Application::default();
+        let server = ready::server(&serde_json::json!({
+            "id": "555",
+            "owner_id": "99",
+            "properties": {"name": "Voice Guild"},
+            "roles": [{"id": "555", "name": "@everyone", "position": 0, "permissions": "1049600"}],
+            "channels": [
+                {"id": "556", "type": 2, "name": "Lounge", "position": 0}
+            ]
+        }))
+        .unwrap();
+        let snap = Arc::new(Snapshot {
+            status: Status::Online,
+            user_id: Some("1".into()),
+            servers: vec![MarkedServer {
+                server: Arc::new(server),
+                marks: Arc::new(ServerMarks::default()),
+            }],
+            ..Default::default()
+        });
+        let _ = app.apply(Event::Discord(snap));
+        let effects = app.dispatch(Action::Navigate(Navigation::Server(
+            crate::discord::server_id("555"),
+        )));
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::Backend(Command::Discord(DiscordCommand::ViewGuild { guild }))
+                    if guild == "555"
+            )),
+            "navigating to a server with a voice channel selected must emit ViewGuild so Op 43 REQUEST_CHANNEL_INFO runs"
+        );
     }
 }
