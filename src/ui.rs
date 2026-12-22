@@ -73,6 +73,7 @@ mod server_settings;
 mod settings_search;
 mod shell;
 mod stickers;
+mod tabs;
 mod theme;
 mod theme_pkg;
 mod tiles;
@@ -232,6 +233,7 @@ pub fn run(
 ) -> Result<Exit> {
     let (plan, placement, system_title_bar, active_proxy, mut instance, startup_layout) = {
         let mut layout = Layout::read(&root);
+        apply_network_bypass(&layout);
         let active_proxy = apply_startup_network(&layout);
         let _ = apply_network_prime(&layout);
         let instance = if preview {
@@ -375,6 +377,7 @@ pub fn run(
         let mut guard = adapter.borrow_mut();
         guard.active_proxy = active_proxy;
         sync_proxy_restart_flag(&window, &guard.layout, &guard.active_proxy);
+        sync_network_connectivity_ui(&window, &guard.layout, &guard.active_proxy, false);
     }
     bind_callbacks(&window, &adapter);
     watch_window(&window, &adapter);
@@ -451,6 +454,8 @@ pub fn run(
     adapter.overlay.hide();
     adapter.tray = None;
     adapter.stop_backend();
+    #[cfg(feature = "discord")]
+    yapfast_core::yapfast_discord::net::shutdown_connectivity();
     // A window made late, as from the tray after starting in it, failed on the GPU.
     if result.is_ok()
         && let Some(reason) = late_gpu_failure
@@ -529,6 +534,208 @@ pub(super) fn autostart_hint(available: bool) -> SharedString {
 
 const DEFAULT_PRIME_PACKETS: &str = "00, 01";
 const DEFAULT_PRIME_DELAY_MS: u32 = 50;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DiscordBypassSetting {
+    #[default]
+    AutoTurkey,
+    Off,
+}
+
+impl DiscordBypassSetting {
+    fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Off,
+            _ => Self::AutoTurkey,
+        }
+    }
+
+    fn to_index(self) -> i32 {
+        match self {
+            Self::AutoTurkey => 0,
+            Self::Off => 1,
+        }
+    }
+
+    #[cfg(feature = "discord")]
+    fn to_mode(self) -> yapfast_core::yapfast_discord::connectivity::BypassMode {
+        match self {
+            Self::AutoTurkey => yapfast_core::yapfast_discord::connectivity::BypassMode::AutoTurkey,
+            Self::Off => yapfast_core::yapfast_discord::connectivity::BypassMode::Off,
+        }
+    }
+}
+
+fn apply_network_bypass(layout: &Layout) {
+    #[cfg(feature = "discord")]
+    {
+        yapfast_core::yapfast_discord::net::set_bypass_mode(layout.discord_bypass.to_mode());
+    }
+    #[cfg(not(feature = "discord"))]
+    {
+        let _ = layout;
+    }
+}
+
+fn sync_network_connectivity_ui(
+    window: &YapfastWindow,
+    layout: &Layout,
+    active_proxy: &str,
+    reconnect_needed: bool,
+) {
+    window.set_discord_bypass_mode(layout.discord_bypass.to_index());
+    window.set_discord_bypass_reconnect_needed(reconnect_needed);
+
+    #[cfg(feature = "discord")]
+    {
+        use yapfast_core::yapfast_discord::connectivity::{
+            BypassKind, BypassMode, FailureStage, Stage, StageStatus,
+        };
+
+        let snap = yapfast_core::yapfast_discord::net::connectivity_snapshot();
+        let mut notes = Vec::new();
+        if !active_proxy.trim().is_empty() {
+            notes.push(i18n::tr(
+                "Manual proxy takes precedence for Discord HTTPS, Gateway WebSockets, and media/CDN. If the manual proxy fails, automatic bypass will not silently bypass it. Voice & Go Live UDP stays direct (not proxied).",
+                "Ручной прокси имеет приоритет для Discord HTTPS, Gateway WebSocket и медиа/CDN. При ошибке ручного прокси автообход не обходит его молча. Голосовой и видео UDP-трафик идёт напрямую (без прокси).",
+            ));
+        }
+        if layout.voice_udp_prime {
+            notes.push(i18n::tr(
+                "Custom UDP priming packets and delay are enabled and take precedence over automatic UDP recovery.",
+                "Включены ручные настройки UDP priming — они имеют приоритет над автоматическим восстановлением UDP.",
+            ));
+        }
+        if reconnect_needed {
+            notes.push(i18n::tr(
+                "Mode changed. Click Reconnect to apply it to the active Discord session (or rejoin an active call/stream).",
+                "Режим изменён. Нажмите «Переподключиться», чтобы применить его к активной сессии Discord (для текущего звонка или стрима — переподключитесь к каналу).",
+            ));
+        }
+        window.set_discord_bypass_override_note(notes.join(" ").into());
+
+        let fmt_failure = |stage: FailureStage| -> &'static str {
+            match stage {
+                FailureStage::Dns => i18n::tr("DNS resolution failed", "сбой DNS"),
+                FailureStage::Tcp => i18n::tr("TCP unreachable", "TCP недоступен"),
+                FailureStage::TlsHandshake => {
+                    i18n::tr("TLS handshake blocked/stalled", "сбой TLS handshake")
+                }
+                FailureStage::Certificate => {
+                    i18n::tr("TLS certificate rejected", "сертификат TLS отклонён")
+                }
+                FailureStage::UdpDiscovery => {
+                    i18n::tr("UDP address discovery failed", "сбой UDP discovery")
+                }
+                FailureStage::ManualProxy => {
+                    i18n::tr("manual proxy failed", "ошибка ручного прокси")
+                }
+                FailureStage::Cancelled => i18n::tr("cancelled", "отменено"),
+            }
+        };
+
+        let fmt_bypass = |kind: BypassKind| -> &'static str {
+            match kind {
+                BypassKind::Doh => i18n::tr("DoH", "DoH"),
+                BypassKind::TlsFragment => i18n::tr("TLS split", "фрагментация TLS"),
+                BypassKind::DohAndTlsFragment => {
+                    i18n::tr("DoH + TLS split", "DoH + фрагментация TLS")
+                }
+                BypassKind::AutoUdpPrime => i18n::tr("auto UDP priming", "авто UDP priming"),
+                BypassKind::ManualUdpPrime => i18n::tr("manual UDP priming", "ручной UDP priming"),
+            }
+        };
+
+        let fmt_stage = |status: StageStatus| -> String {
+            match status {
+                StageStatus::Untested => i18n::tr("Not tested", "Не проверялось").to_owned(),
+                StageStatus::Direct => i18n::tr(
+                    "Direct (bypass not needed)",
+                    "Напрямую (обход не потребовался)",
+                )
+                .to_owned(),
+                StageStatus::BypassUsed(kind) => format!(
+                    "{} ({})",
+                    i18n::tr("Bypass used", "Использован обход"),
+                    fmt_bypass(kind)
+                ),
+                StageStatus::ManualProxy => {
+                    i18n::tr("Via manual proxy", "Через ручной прокси").to_owned()
+                }
+                StageStatus::Failed(reason) => {
+                    format!("{}: {}", i18n::tr("Failed", "Ошибка"), fmt_failure(reason))
+                }
+            }
+        };
+
+        let mode_line = match snap.mode {
+            BypassMode::AutoTurkey => i18n::tr("Mode: Auto", "Режим: Авто"),
+            BypassMode::Off => i18n::tr("Mode: Off", "Режим: Выкл."),
+        };
+
+        let media_note = if snap.voice_media_outbound || snap.voice_media_inbound {
+            format!(
+                " [{}]",
+                match (snap.voice_media_outbound, snap.voice_media_inbound) {
+                    (true, true) => i18n::tr("media in+out ok", "медиа вход+выход ОК"),
+                    (true, false) => i18n::tr("media out ok", "медиа выход ОК"),
+                    (false, true) => i18n::tr("media in ok", "медиа вход ОК"),
+                    (false, false) => "",
+                }
+            )
+        } else {
+            String::new()
+        };
+
+        let mut lines = vec![
+            mode_line.to_owned(),
+            format!("{}: {}", i18n::tr("DNS", "DNS"), fmt_stage(snap.dns)),
+            format!("{}: {}", i18n::tr("API", "API"), fmt_stage(snap.api)),
+            format!(
+                "{}: {}",
+                i18n::tr("Gateway", "Gateway"),
+                fmt_stage(snap.gateway)
+            ),
+            format!(
+                "{}: {}",
+                i18n::tr("CDN / Media", "CDN / Медиа"),
+                fmt_stage(snap.cdn)
+            ),
+            format!(
+                "{}: {}{}",
+                i18n::tr("Voice / Go Live", "Голос / Go Live"),
+                fmt_stage(snap.voice_stream),
+                media_note
+            ),
+        ];
+
+        if let Some((stage, reason)) = snap.first_failure {
+            let stage_name = match stage {
+                Stage::Dns => i18n::tr("DNS", "DNS"),
+                Stage::Api => i18n::tr("API", "API"),
+                Stage::Gateway => i18n::tr("Gateway", "Gateway"),
+                Stage::Cdn => i18n::tr("CDN / Media", "CDN / Медиа"),
+                Stage::VoiceStream => i18n::tr("Voice / Go Live", "Голос / Go Live"),
+            };
+            lines.push(format!(
+                "{}: {} ({})",
+                i18n::tr("First failing stage", "Первый этап с ошибкой"),
+                stage_name,
+                fmt_failure(reason)
+            ));
+        }
+
+        window.set_discord_bypass_has_failure(snap.first_failure.is_some());
+        window.set_discord_bypass_status_text(lines.join("\n").into());
+    }
+    #[cfg(not(feature = "discord"))]
+    {
+        window.set_discord_bypass_override_note(SharedString::default());
+        window.set_discord_bypass_has_failure(false);
+        window.set_discord_bypass_status_text(SharedString::default());
+    }
+}
 
 fn apply_startup_network(layout: &Layout) -> String {
     let raw = layout.network_proxy.as_deref().unwrap_or("").trim();
@@ -1210,6 +1417,102 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                     && let PhysicalKey::Code(code) = key.physical_key
                     && let Some(window) = weak.upgrade()
                 {
+                    if window.get_tabs_plugin()
+                        && window.get_workspace()
+                        && !window.get_switcher_open()
+                        && !window.get_settings_open()
+                        && !window.get_shortcuts_open()
+                        && !window.get_modal_open()
+                        && window.get_leaving_link().is_empty()
+                        && window.get_keybind_recording() < 0
+                        && !window.get_talk_recording()
+                    {
+                        let mods = keys.modifiers();
+                        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.meta;
+                        let ctrl_shift = mods.control && mods.shift && !mods.alt && !mods.meta;
+                        let handled = match (code, ctrl_only, ctrl_shift) {
+                            (KeyCode::KeyT, true, false) => Some(0i32),
+                            (KeyCode::KeyW, true, false) => Some(1),
+                            (KeyCode::KeyT, false, true) => Some(2),
+                            (KeyCode::Tab, true, false) => Some(3),
+                            (KeyCode::Tab, false, true) => Some(4),
+                            (KeyCode::PageUp, false, true) => Some(5),
+                            (KeyCode::PageDown, false, true) => Some(6),
+                            (KeyCode::Digit1, true, false) => Some(10),
+                            (KeyCode::Digit2, true, false) => Some(11),
+                            (KeyCode::Digit3, true, false) => Some(12),
+                            (KeyCode::Digit4, true, false) => Some(13),
+                            (KeyCode::Digit5, true, false) => Some(14),
+                            (KeyCode::Digit6, true, false) => Some(15),
+                            (KeyCode::Digit7, true, false) => Some(16),
+                            (KeyCode::Digit8, true, false) => Some(17),
+                            (KeyCode::Digit9, true, false) => Some(18),
+                            _ => None,
+                        };
+                        if let Some(op) = handled {
+                            if !key.repeat {
+                                let (adapter, weak) = (adapter.clone(), weak.clone());
+                                slint::Timer::single_shot(Duration::ZERO, move || {
+                                    let (Some(adapter), Some(window)) =
+                                        (adapter.upgrade(), weak.upgrade())
+                                    else {
+                                        return;
+                                    };
+                                    let mut ad = adapter.borrow_mut();
+                                    match op {
+                                        0 => {
+                                            if ad.layout.tabs_plugin {
+                                                ad.open_new_friends_tab(&window);
+                                            }
+                                        }
+                                        1 => {
+                                            let active = window.get_active_tab_index();
+                                            if active >= 0 {
+                                                ad.close_tab(&window, active as usize);
+                                            }
+                                        }
+                                        2 => ad.reopen_closed_tab(&window),
+                                        3 => ad.cycle_tab(&window, true),
+                                        4 => ad.cycle_tab(&window, false),
+                                        5 => {
+                                            let cur = window.get_active_tab_index();
+                                            if cur > 0 {
+                                                let _ = ad
+                                                    .tabs
+                                                    .reorder(cur as usize, (cur - 1) as usize);
+                                                ad.push_tabs(&window);
+                                            }
+                                        }
+                                        6 => {
+                                            let cur = window.get_active_tab_index();
+                                            let total = window.get_open_tabs().row_count() as i32;
+                                            if cur >= 0 && cur + 1 < total {
+                                                let _ = ad
+                                                    .tabs
+                                                    .reorder(cur as usize, (cur + 1) as usize);
+                                                ad.push_tabs(&window);
+                                            }
+                                        }
+                                        10..=18 => {
+                                            let total = window.get_open_tabs().row_count();
+                                            if total > 0 {
+                                                let idx = if op == 18 {
+                                                    total - 1
+                                                } else {
+                                                    (op - 10) as usize
+                                                };
+                                                if idx < total {
+                                                    ad.activate_tab(&window, idx);
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                });
+                            }
+                            return EventResult::PreventDefault;
+                        }
+                    }
                     let ctx = crate::shortcuts::ShortcutContext {
                         workspace: window.get_workspace(),
                         settings_open: window.get_settings_open(),
@@ -2127,6 +2430,12 @@ struct Layout {
     /// Keep showing music activity while playback is paused (`None` / `Some(true)` = on).
     #[serde(default)]
     pub keep_music_while_paused: Option<bool>,
+    /// Opt-in compact music player dock on themes without a built-in player.
+    #[serde(default)]
+    pub compact_music_dock: bool,
+    /// Collapsed state of the compact music player dock across theme changes.
+    #[serde(default)]
+    pub media_dock_collapsed: bool,
     /// Messages from people this account blocked don't show at all.
     hide_blocked: bool,
     /// Hide friends' server voice channel activity from the DM list and Friends screen.
@@ -2321,6 +2630,9 @@ struct Layout {
     /// Built-in Stream Clips (30s Instant Replay) plugin toggle (off by default -> 0 extra RAM).
     #[serde(default)]
     instant_replay_plugin: bool,
+    /// Experimental browser-style Tabs plugin toggle (off by default).
+    #[serde(default)]
+    tabs_plugin: bool,
     /// Built-in Message Translator plugin toggle (off by default).
     #[serde(default)]
     translator_plugin: bool,
@@ -2386,6 +2698,9 @@ struct Layout {
     /// When autostart is enabled, start Yapfast minimized to the tray (`--minimized`).
     #[serde(default)]
     start_minimized: bool,
+    /// Built-in process-scoped Discord block bypass mode (`auto_turkey` by default, or `off`).
+    #[serde(default)]
+    discord_bypass: DiscordBypassSetting,
     /// Send UDP priming packets (Drover) before voice/stream IP discovery.
     #[serde(default)]
     voice_udp_prime: bool,
@@ -3645,6 +3960,7 @@ impl Layout {
         window.set_extended_volume_plugin(self.extended_volume_plugin);
         window.set_fake_deafen_plugin(self.fake_deafen_plugin.unwrap_or(false));
         window.set_instant_replay_plugin(self.instant_replay_plugin);
+        window.set_tabs_plugin(self.tabs_plugin);
         window.set_translator_plugin(self.translator_plugin);
         window.set_translator_consented(self.translator_external_consent);
         window.set_chat_export_plugin(self.chat_export_plugin);
@@ -3653,6 +3969,10 @@ impl Layout {
             self.preferred_music_player.as_deref(),
         ));
         window.set_keep_music_while_paused(self.keep_music_while_paused.unwrap_or(true));
+        window.set_compact_music_dock(self.compact_music_dock);
+        window
+            .global::<yapfast_ui::MediaPlayer>()
+            .set_collapsed(self.media_dock_collapsed);
         window.set_auto_update(self.auto_update);
         window.set_read_all_notifications_button(self.read_all_notifications_button);
         window.set_notifications(self.notifications.unwrap_or(true));
@@ -3676,6 +3996,8 @@ impl Layout {
         if autostart::mode() == autostart::Mode::Off {
             window.set_start_minimized(self.start_minimized);
         }
+        apply_network_bypass(self);
+        window.set_discord_bypass_mode(self.discord_bypass.to_index());
         window.set_voice_udp_prime(self.voice_udp_prime);
         window.set_voice_udp_prime_packets(
             self.voice_udp_prime_packets
@@ -3909,6 +4231,7 @@ struct Models {
     staged: Rc<VecModel<StagedFile>>,
     aside_staged: Rc<VecModel<StagedFile>>,
     settings_search_hits: Rc<VecModel<SettingsSearchHit>>,
+    open_tabs: Rc<VecModel<TabRow>>,
 }
 
 impl Models {
@@ -3983,6 +4306,7 @@ impl Models {
         window.set_staged(ModelRc::from(self.staged.clone()));
         window.set_aside_staged(ModelRc::from(self.aside_staged.clone()));
         window.set_settings_search_hits(ModelRc::from(self.settings_search_hits.clone()));
+        window.set_open_tabs(ModelRc::from(self.open_tabs.clone()));
     }
 }
 
@@ -4174,6 +4498,18 @@ struct StreamPreviewTarget {
 #[cfg(all(test, feature = "discord"))]
 type TestTranslation = (String, tokio::sync::oneshot::Sender<String>);
 
+/// Maximum number of per-room scroll positions retained in memory.
+const MAX_SAVED_SCROLLS: usize = 128;
+
+#[derive(Clone, Debug, PartialEq)]
+struct SavedScroll {
+    item: SharedString,
+    /// Offset of the top visible row's start relative to the viewport top (<= 0).
+    offset: f32,
+    /// Bottom visible row item when leaving, used for initial bottom-aligned seek.
+    bottom: Option<SharedString>,
+}
+
 struct Adapter {
     // Cancel the UI event receiver before releasing the actor and runtime.
     events: Option<slint::JoinHandle<()>>,
@@ -4355,6 +4691,12 @@ struct Adapter {
     /// `AppState::unread_jump` when the timeline last brought the first
     /// unread message to its top.
     unread_jumped: u64,
+    /// Room whose timeline is currently mounted in the window, plus bounded
+    /// per-room scroll anchors preserved across DM/group/server switches.
+    scroll_room: Option<String>,
+    saved_scrolls: HashMap<String, SavedScroll>,
+    saved_scroll_order: std::collections::VecDeque<String>,
+    pending_scroll_restore: Option<String>,
     /// The newest messages are on their way in place of a window of older
     /// ones, and show at the end the moment they come. Following the
     /// window's end until then would load earlier pages as they go in.
@@ -4413,6 +4755,8 @@ struct Adapter {
     monitor: monitor::Monitor,
     /// Target stream user ID waiting in the 4/4 stream replacement dialog.
     pending_stream_limit_target: Option<voice::StreamRequest>,
+    /// Lightweight session-only state for the experimental Tabs plugin.
+    tabs: tabs::TabManager,
     /// Room ID waiting for one-time external Google Translate auto-translate consent.
     translation_session: Option<(String, u64)>,
     #[cfg(all(test, feature = "discord"))]
@@ -4469,6 +4813,19 @@ struct Adapter {
     drag_over: bool,
     /// Latest consumed Instant Replay clip notice id from `voice::State`.
     clip_notice_id: u64,
+    /// Latest Instant Replay clip notice id already routed to the stream popout.
+    popout_clip_notice_id: u64,
+    /// Single nearest-deadline timer that marks inactive tabs dormant after idle timeout.
+    tab_idle_timer: slint::Timer,
+    tab_idle_deadline: Option<std::time::Instant>,
+    /// Bumped whenever `models.participants` changes membership, name, or avatar picture.
+    participants_model_epoch: u64,
+    #[cfg(test)]
+    pub(super) clip_dir_override: Option<PathBuf>,
+    #[cfg(test)]
+    pub(super) revealed_clip_paths: Vec<PathBuf>,
+    #[cfg(test)]
+    pub(super) capture_commands: Option<Vec<Command>>,
     /// Transient local notice (e.g. saved clip or auto-compression summary).
     local_notice: Option<String>,
     local_notice_action: Option<(String, PathBuf)>,
@@ -4524,8 +4881,15 @@ struct Adapter {
     participants_structural_sig: u64,
     /// Cached video/stream stage signature so speaking ticks do not wake stream ticks.
     stage_video_sig: u64,
+    /// Cached signatures for stage stream lists and viewer strips so speaking ticks skip rebuilds.
+    stage_models_sig: u64,
+    share_viewers_sig: u64,
+    focused_watch_viewers_sig: u64,
+    per_stream_viewers_sig: u64,
     /// Cached device-list signatures for microphones, speakers, and cameras.
     voice_devices_sig: [u64; 3],
+    /// Tracks `Arc<Picture>` pointers rendered in `models.participants` so same-size avatar swaps refresh.
+    voice_avatar_ptrs: HashMap<String, usize>,
     converters: RefCell<callbacks::Converters>,
     camera_reclaim: slint::Timer,
     camera_feeds: Vec<Option<yapfast_core::picture::Feed>>,
@@ -5003,6 +5367,10 @@ impl Adapter {
                 pictures_seen: 0,
                 jumped: None,
                 unread_jumped: 0,
+                scroll_room: None,
+                saved_scrolls: HashMap::new(),
+                saved_scroll_order: std::collections::VecDeque::new(),
+                pending_scroll_restore: None,
                 latest_due: false,
                 revealed: HashSet::new(),
                 clock_minute: 0,
@@ -5038,6 +5406,7 @@ impl Adapter {
                 resource_monitor_timer: slint::Timer::default(),
                 monitor: Default::default(),
                 pending_stream_limit_target: None,
+                tabs: tabs::TabManager::default(),
                 translation_session: None,
                 #[cfg(all(test, feature = "discord"))]
                 test_translator: None,
@@ -5067,6 +5436,16 @@ impl Adapter {
                 paste_in_flight: 0,
                 drag_over: false,
                 clip_notice_id: 0,
+                popout_clip_notice_id: 0,
+                tab_idle_timer: slint::Timer::default(),
+                tab_idle_deadline: None,
+                participants_model_epoch: 0,
+                #[cfg(test)]
+                clip_dir_override: None,
+                #[cfg(test)]
+                revealed_clip_paths: Vec::new(),
+                #[cfg(test)]
+                capture_commands: None,
                 local_notice: None,
                 local_notice_action: None,
                 local_notice_timer: slint::Timer::default(),
@@ -5101,7 +5480,12 @@ impl Adapter {
                 available_fonts: Vec::new(),
                 participants_structural_sig: 0,
                 stage_video_sig: 0,
+                stage_models_sig: 0,
+                share_viewers_sig: 0,
+                focused_watch_viewers_sig: 0,
+                per_stream_viewers_sig: 0,
                 voice_devices_sig: [0; 3],
+                voice_avatar_ptrs: HashMap::new(),
                 converters: Default::default(),
                 camera_feeds: Vec::new(),
                 camera_reclaim: Default::default(),
@@ -5449,6 +5833,7 @@ impl Adapter {
         }
         self.updater.apply(window);
         sync_proxy_restart_flag(window, &self.layout, &self.active_proxy);
+        sync_network_connectivity_ui(window, &self.layout, &self.active_proxy, false);
         self.watch_keybinds(window);
         self.show_protocol(window);
         // The theme being edited goes unsaved with the old window, and rows
@@ -5731,12 +6116,12 @@ impl Adapter {
     }
 
     fn sync_notice(&self, window: &YapfastWindow) {
-        let app_notice = self.app.state.notice.as_deref();
-        let notice = app_notice
-            .or(self.local_notice.as_deref())
+        let local = self.local_notice.as_deref();
+        let notice = local
+            .or(self.app.state.notice.as_deref())
             .unwrap_or_default();
         window.set_notice(notice.into());
-        let action = if app_notice.is_none() {
+        let action = if local.is_some() {
             self.local_notice_action
                 .as_ref()
                 .map(|(label, _)| label.as_str())
@@ -6213,6 +6598,7 @@ impl Adapter {
         {
             self.published_music = None;
             self.published_custom_activity = None;
+            yapfast_core::yapfast_discord::net::reset_connectivity_session();
         }
     }
 
@@ -6387,6 +6773,11 @@ impl Adapter {
                 Effect::OwnStreamSound(sound) => self.play(sound),
                 Effect::Backend(Command::Typing { .. }) if self.layout.dont_show_typing() => {}
                 Effect::Backend(command) => {
+                    #[cfg(test)]
+                    if let Some(buf) = self.capture_commands.as_mut() {
+                        buf.push(command);
+                        continue;
+                    }
                     let result = match &self.backend {
                         Some(backend) => backend.send(command),
                         None => Err(command),
@@ -7426,6 +7817,7 @@ impl Adapter {
         self.sync_solo_dm_leave(window);
         self.show_taskbar_badge(window);
         self.popout.sync_call(window, &self.app.state.voice);
+        self.sync_popout_clip_notices();
         let overlay_active = (self.layout.voice_overlay_enabled
             && self.app.state.voice.active()
             && !self.overlay_game_pids.is_empty())
@@ -7484,6 +7876,7 @@ impl Adapter {
                 }
                 self.converters.get_mut().detach(voice, &self.popout);
             }
+            self.sync_popout_clip_notices();
         }
         if maybe_prune_pasted {
             self.prune_pasted_files();
@@ -8617,23 +9010,23 @@ impl Adapter {
 }
 
 pub(super) fn music_player_index(pref: Option<&str>) -> i32 {
-    match pref.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("soundcloud") => 1,
-        Some("spotify") => 2,
-        Some("apple" | "apple music") => 3,
-        Some("youtube" | "youtube music") => 4,
-        Some("yandex" | "yandex music") => 5,
+    match pref.and_then(yapfast_core::activity::windows_smtc::normalize_preferred_player) {
+        Some("SoundCloud") => 1,
+        Some("Spotify") => 2,
+        Some("Apple Music") => 3,
+        Some("YouTube Music") => 4,
+        Some("Yandex Music") => 5,
         _ => 0,
     }
 }
 
 pub(super) fn music_player_from_index(idx: i32) -> Option<String> {
     match idx {
-        1 => Some("soundcloud".to_owned()),
-        2 => Some("spotify".to_owned()),
-        3 => Some("apple".to_owned()),
-        4 => Some("youtube".to_owned()),
-        5 => Some("yandex".to_owned()),
+        1 => Some("SoundCloud".to_owned()),
+        2 => Some("Spotify".to_owned()),
+        3 => Some("Apple Music".to_owned()),
+        4 => Some("YouTube Music".to_owned()),
+        5 => Some("Yandex Music".to_owned()),
         _ => None,
     }
 }

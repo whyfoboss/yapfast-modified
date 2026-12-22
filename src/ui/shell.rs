@@ -438,6 +438,9 @@ impl Adapter {
     /// The window closed: what only it used stops with it. The models stay, so
     /// the next window shows them without building them again.
     pub(super) fn detach(&mut self, window: &YapfastWindow) {
+        self.save_scroll_snapshot(window);
+        self.scroll_room = None;
+        self.pending_scroll_restore = None;
         self.flush_layout();
         self.visibility.stop_timers();
         self.stop_resource_monitor(Some(window));

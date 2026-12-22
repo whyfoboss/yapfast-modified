@@ -403,6 +403,8 @@ struct Media {
     reported: Reported,
     twcc: rtp::TwccFeedback,
     twcc_media: u32,
+    outbound_media_confirmed: bool,
+    inbound_media_confirmed: bool,
 }
 
 impl Media {
@@ -425,6 +427,8 @@ impl Media {
             reported: Reported::default(),
             twcc: rtp::TwccFeedback::new(std::time::Instant::now()),
             twcc_media: 0,
+            outbound_media_confirmed: false,
+            inbound_media_confirmed: false,
         })
     }
 
@@ -770,6 +774,10 @@ impl Media {
         let clear = rtp::rtp_clear_len(&packet).unwrap_or(packet.len());
         connection.transport.seal(&mut packet, clear)?;
         send_udp(&connection.udp, &packet).await?;
+        if !self.outbound_media_confirmed {
+            self.outbound_media_confirmed = true;
+            crate::connectivity::note_media_flow(true, false);
+        }
         Ok(())
     }
 
@@ -819,6 +827,10 @@ impl Media {
         let Some(packet) = rtp::parse(&plain) else {
             return Ok(false);
         };
+        if !self.inbound_media_confirmed {
+            self.inbound_media_confirmed = true;
+            crate::connectivity::note_media_flow(false, true);
+        }
         let arrived = Instant::now();
         self.record_transport(&plain, packet.ssrc, arrived.into_std());
         if packet.payload_type != rtp::OPUS {

@@ -139,6 +139,43 @@ through `rustls-platform-verifier`, so a reverse proxy whose CA is in the
 system's store works. The WebSockets share one TLS setup,
 `yapfast_discord::websocket`.
 
+### Built-in Discord connectivity (`Settings → Advanced → Network`)
+
+Yapfast includes a driverless, process-scoped **Discord block bypass** mode
+(enabled as **Auto** by default, before sign-in, and switchable to
+**Off** in Settings → Advanced → Network). Auto responds to connection
+failures without looking up the user's country. Existing `auto_turkey` and
+`off` settings remain compatible.
+
+- **Scope:** Applies only to verified Discord domains (`discord.com`,
+  `discordapp.com`, `discordapp.net`, `discord.gg`, `discord.media`,
+  `discordcdn.com`, and their subdomains on port 443) inside Yapfast and its
+  Go Live `--stream-worker` child process. Unrelated web traffic, updates,
+  themes, translation, Matrix, localhost, and private endpoints stay untouched.
+- **Healthy direct path first:** Unrestricted networks connect directly without
+  DoH queries, TLS record fragmentation, or UDP priming.
+- **TLS recovery:** If a handshake stalls or resets, HTTPS and WebSocket
+  connections retry on the responding IP with the ClientHello split across
+  the server name, then with an extra record boundary after the handshake
+  type. Each attempt leaves time for the next one within the original deadline.
+  The successful strategy is cached per hostname and transport. Certificate
+  checks and HTTP/2 connection reuse stay enabled.
+- **Encrypted DNS:** If system addresses fail, Yapfast tries Cloudflare
+  (`1.1.1.1`) and Google Public DNS (`8.8.8.8`) over validated HTTPS. If both
+  fail, the secondary addresses (`1.0.0.1` and `8.8.4.4`) use the extra split.
+  The same TLS recovery is available for Discord addresses returned by DoH.
+- **Voice and Go Live:** If direct UDP address discovery fails, Yapfast
+  retries with automatic Drover UDP priming on a fresh socket.
+- **Privacy & overrides:** Only eligible Discord hostnames are sent to DoH
+  resolvers when system DNS fails or returns unusable/poisoned results; no
+  tokens, cookies, URLs, or account identifiers are sent. An explicitly
+  configured manual proxy takes precedence for HTTPS/WebSocket/CDN traffic (and
+  is never silently bypassed on failure); custom UDP priming controls take
+  precedence for calls and Go Live.
+- **Limits:** Process-only userspace techniques cannot bypass networks that
+  block destination IPs outright or drop all UDP voice/stream traffic. No
+  universal coverage is guaranteed across every ISP.
+
 The remote login gateway (`wss://remote-auth-gateway.discord.gg/?v=2`, with
 Discord's web origin) works as Discord's own login page does,
 `yapfast_discord::remote_auth`:

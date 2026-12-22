@@ -438,7 +438,7 @@ const DOWNLOADS: usize = 8;
 impl Api {
     pub fn new(token: String) -> Result<Self> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let http = crate::net::with_proxy(Client::builder())
+        let http = crate::net::with_discord_transport(Client::builder())
             .user_agent(client::user_agent())
             .cookie_provider(crate::cookies::jar())
             .connect_timeout(std::time::Duration::from_secs(15))
@@ -2955,10 +2955,28 @@ impl Api {
 
     /// Sends a request for a file as [`Self::get_file`] does.
     async fn send_file(&self, request: RequestBuilder) -> Result<Response> {
-        let response = tokio::time::timeout(self.stall, request.send())
+        let (client, request) = request.build_split();
+        let request = request.context("could not build file request")?;
+        let retry_clone = request.try_clone();
+        let req_url = request.url().clone();
+        let response = match tokio::time::timeout(self.stall, client.execute(request))
             .await
             .map_err(|_| Stalled)?
-            .context("could not reach Discord")?;
+        {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(retry) = retry_clone
+                    && crate::connectivity::maybe_recover_https_cert_via_doh(&req_url, &error).await
+                {
+                    tokio::time::timeout(self.stall, client.execute(retry))
+                        .await
+                        .map_err(|_| Stalled)?
+                        .context("could not reach Discord")?
+                } else {
+                    return Err(error).context("could not reach Discord");
+                }
+            }
+        };
         if !response.status().is_success() {
             return Err(Refused(response.status()).into());
         }
@@ -3019,11 +3037,28 @@ impl Api {
                 );
             }
             let again = if retried { None } else { request.try_clone() };
+            let connect_retry = request.try_clone();
+            let req_url = request.url().clone();
             let authorization = request.headers().get(header::AUTHORIZATION).cloned();
-            let response = client
-                .execute(request)
-                .await
-                .context("Can't reach Discord.")?;
+            let response = match client.execute(request).await {
+                Ok(response) => response,
+                Err(error) => {
+                    // Only recover when TLS handshake failed BEFORE any HTTP bytes
+                    // left the client and DoH resolves to a different IP (e.g.
+                    // system DNS poisoned to a block-page IP with wrong cert).
+                    if let Some(retry) = connect_retry
+                        && crate::connectivity::maybe_recover_https_cert_via_doh(&req_url, &error)
+                            .await
+                    {
+                        client
+                            .execute(retry)
+                            .await
+                            .context("Can't reach Discord.")?
+                    } else {
+                        return Err(error).context("Can't reach Discord.");
+                    }
+                }
+            };
             let status = response.status();
             let linked = !self.token().is_empty();
             if linked {

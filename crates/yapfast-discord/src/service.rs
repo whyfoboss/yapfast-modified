@@ -750,6 +750,7 @@ impl std::fmt::Debug for VoiceServer {
 
 enum Request {
     Relogin(String),
+    Reconnect,
     AccountUser(Value),
     /// A thread about to open, from its channel object, for the tracker to
     /// know and list: in place of the channel on screen, or beside it.
@@ -1009,6 +1010,11 @@ fn keep_note(notes: &Notes, user: &str, note: &str) {
 }
 
 impl Discord {
+    /// Triggers an immediate gateway reconnect (e.g. after network bypass changes or retry).
+    pub fn reconnect(&self) {
+        let _ = self.requests.send(Request::Reconnect);
+    }
+
     /// Connects on the current Tokio runtime and keeps reconnecting until
     /// Discord rejects the token.
     pub fn start(token: String) -> Result<Self> {

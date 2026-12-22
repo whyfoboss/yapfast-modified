@@ -582,6 +582,13 @@ const ENTRIES: &[SettingEntry] = &[
         discord_only: false,
     },
     SettingEntry {
+        key: "advanced.discord-bypass",
+        section: 6,
+        en: "Discord block bypass",
+        ru: "Обход блокировок Discord",
+        discord_only: true,
+    },
+    SettingEntry {
         key: "advanced.udp-prime",
         section: 6,
         en: "Send packets before joining a call",
@@ -742,6 +749,13 @@ const ENTRIES: &[SettingEntry] = &[
         section: 8,
         en: "Show elapsed time",
         ru: "Показывать прошедшее время",
+        discord_only: false,
+    },
+    SettingEntry {
+        key: "music.compact-dock",
+        section: 8,
+        en: "Show compact music player in all themes",
+        ru: "Компактный музыкальный плеер во всех темах",
         discord_only: false,
     },
     // 9 — Plugins
@@ -925,6 +939,13 @@ const ENTRIES: &[SettingEntry] = &[
         section: 9,
         en: "Stream Clips (Instant Replay)",
         ru: "Клипы стримов (Instant Replay)",
+        discord_only: false,
+    },
+    SettingEntry {
+        key: "plugins.tabs",
+        section: 9,
+        en: "Tabs (experimental)",
+        ru: "Вкладки (экспериментально)",
         discord_only: false,
     },
     SettingEntry {

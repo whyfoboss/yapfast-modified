@@ -194,6 +194,15 @@ export global MediaPlayer {
     in-out property <bool> shuffle: false;
     /// 0 = off, 1 = repeat all/playlist, 2 = repeat current track.
     in-out property <int> repeat-mode: 0;
+    in-out property <bool> can-play-pause: false;
+    in-out property <bool> can-play: false;
+    in-out property <bool> can-pause: false;
+    in-out property <bool> can-previous: false;
+    in-out property <bool> can-next: false;
+    in-out property <bool> can-seek: false;
+    in-out property <bool> can-shuffle: false;
+    in-out property <bool> can-repeat: false;
+    in-out property <bool> collapsed: false;
     in-out property <int> duration-ms: 0;
     in-out property <int> position-ms: 0;
     in-out property <string> elapsed-text: "0:00";
@@ -205,6 +214,7 @@ export global MediaPlayer {
     callback next();
     callback toggle-shuffle();
     callback cycle-repeat();
+    callback toggle-collapsed();
     in-out property <int> track-generation;
     pure callback format-position(int) -> string;
     callback seek(float);

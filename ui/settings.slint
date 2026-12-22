@@ -1660,8 +1660,8 @@ component UiThemeTile inherits Rectangle {
     clip: true;
     preferred-height: 208px;
     border-radius: 10px;
-    border-width: root.current || focus.has-focus ? 2px : 1px;
-    border-color: root.current || focus.has-focus ? Theme.accent : ThemeStyle.accent-headings && pointer.has-hover ? Theme.accent : pointer.has-hover ? Theme.faint : Theme.line;
+    border-width: root.current || focus.has-focus || (ThemeStyle.tui-chrome && pointer.has-hover) ? 2px : 1px;
+    border-color: root.current || focus.has-focus || (ThemeStyle.tui-chrome && pointer.has-hover) ? Theme.accent : pointer.has-hover ? Theme.faint : Theme.line;
     background: pointer.has-hover ? Theme.hover : transparent;
     animate background, border-color { duration: Theme.quick; }
     preview := Rectangle {
@@ -1844,9 +1844,11 @@ component UiThemeTile inherits Rectangle {
     }
     Rectangle {
         x: 10px; y: parent.height - 40px; width: parent.width - 20px; height: 30px;
-        border-radius: 6px; border-width: 1px;
-        border-color: focus.has-focus || pointer.has-hover || (!root.marketplace && root.current) ? Theme.accent : Theme.line;
-        background: pointer.pressed || root.reviewing || (!root.marketplace && root.current) ? Theme.active : Theme.raised;
+        border-radius: ThemeStyle.tui-chrome ? 2px : 6px;
+        border-width: ThemeStyle.tui-chrome ? 2px : (focus.has-focus || (!root.marketplace && root.current) ? 1px : 0px);
+        border-color: focus.has-focus || (!root.marketplace && root.current) || (ThemeStyle.tui-chrome && pointer.has-hover) ? Theme.accent : ThemeStyle.tui-chrome ? Theme.outline : Theme.line;
+        background: pointer.pressed || root.reviewing || (!root.marketplace && root.current) ? Theme.active : pointer.has-hover ? Theme.button-default-hover : Theme.raised;
+        animate background, border-color { duration: Theme.quick; }
         Text {
             text: root.marketplace
                 ? (root.reviewing ? I18n.t("Reviewing", "Открыто") : I18n.t("Review & Try", "Обзор и тест"))
@@ -1879,8 +1881,8 @@ component ThemeTile inherits Rectangle {
     callback choose();
     callback edit();
     border-radius: 10px;
-    border-width: root.current || focus.has-focus ? 2px : 1px;
-    border-color: root.current || focus.has-focus ? Theme.accent : ThemeStyle.accent-headings && pointer.has-hover ? Theme.accent : pointer.has-hover ? Theme.faint : Theme.line;
+    border-width: root.current || focus.has-focus || (ThemeStyle.tui-chrome && pointer.has-hover) ? 2px : 1px;
+    border-color: root.current || focus.has-focus || (ThemeStyle.tui-chrome && pointer.has-hover) ? Theme.accent : pointer.has-hover ? Theme.faint : Theme.line;
     background: pointer.has-hover ? Theme.hover : transparent;
     animate background, border-color { duration: Theme.quick; }
     preview := Rectangle {
@@ -2259,7 +2261,9 @@ export component AppearanceSettings inherits VerticalLayout {
             accessible-label: tab.title;
             HorizontalLayout {
                 padding-left: 8px; padding-right: 8px; spacing: 6px; alignment: center;
-                Image { source: tab.icon; width: 14px; height: 14px; image-fit: contain; colorize: tui-tab.active ? Theme.text : Theme.secondary; }
+                Middle {
+                    Image { source: tab.icon; width: 14px; height: 14px; image-fit: contain; colorize: tui-tab.active ? Theme.text : Theme.secondary; }
+                }
                 Text {
                     text: tab.title; font-size: 13px; overflow: elide;
                     vertical-alignment: center;
@@ -3303,6 +3307,11 @@ export component AdvancedSettings inherits VerticalLayout {
     in-out property <bool> discord-links;
     in property <bool> discord-links-available;
     in property <bool> discord-build;
+    in-out property <int> discord-bypass-mode: 0;
+    in property <string> discord-bypass-override-note;
+    in property <string> discord-bypass-status-text;
+    in property <bool> discord-bypass-has-failure;
+    in property <bool> discord-bypass-reconnect-needed;
     in-out property <bool> voice-udp-prime;
     in-out property <string> voice-udp-prime-packets: "00, 01";
     in-out property <string> voice-udp-prime-first-packet;
@@ -3315,6 +3324,9 @@ export component AdvancedSettings inherits VerticalLayout {
     in property <string> resource-monitor-text;
     callback resource-monitor-toggled(bool);
     callback preferences-changed;
+    callback discord-bypass-changed(int);
+    callback discord-bypass-refresh;
+    callback discord-bypass-retry;
     callback network-prime-changed;
     callback network-proxy-changed;
     callback restart;
@@ -3423,6 +3435,67 @@ export component AdvancedSettings inherits VerticalLayout {
                 "For regions where Discord or voice calls are blocked or throttled.",
                 "Для сетей и регионов, где Discord или голосовые звонки заблокированы или замедлены."
             );
+        }
+        SettingsAnchor {
+            key: "advanced.discord-bypass";
+            VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: I18n.t("Discord block bypass", "Обход блокировок Discord");
+                    color: Theme.text; font-size: 15px; font-weight: 500;
+                }
+                Choices {
+                    label: I18n.t("Discord block bypass", "Обход блокировок Discord");
+                    options: I18n.ru ? ["Авто", "Выкл."] : ["Auto", "Off"];
+                    current <=> root.discord-bypass-mode;
+                    chosen(index) => { root.discord-bypass-changed(index); }
+                }
+                Label {
+                    text: I18n.t(
+                        "Built-in process-only fallback for Discord domains when direct access fails: uses encrypted DNS-over-HTTPS (Cloudflare 1.1.1.1 / 1.0.0.1, fallback Google Public DNS 8.8.8.8 / 8.8.4.4), TLS ClientHello record fragmentation, and automatic UDP priming for calls and Go Live. Unrestricted networks stay direct. Only eligible Discord hostnames are sent to DNS resolvers (no tokens, cookies, or URLs). Cannot bypass blocked destination IPs or completely blocked UDP.",
+                        "Встроенный обход только внутри процесса Yapfast для доменов Discord при сбое прямого подключения: шифрованный DNS-over-HTTPS (Cloudflare 1.1.1.1 / 1.0.0.1, резерв Google Public DNS 8.8.8.8 / 8.8.4.4), фрагментация TLS ClientHello и авто-priming UDP для звонков и Go Live. В свободных сетях трафик идёт напрямую. В DNS передаются только имена доменов Discord (без токенов, cookie и URL). Не поможет при блокировке IP назначения или всего UDP."
+                    );
+                }
+                if root.discord-bypass-override-note != "": Label {
+                    text: root.discord-bypass-override-note;
+                    font-size: 12px; color: Theme.loud;
+                }
+                Rectangle {
+                    border-radius: ThemeStyle.card-radius;
+                    background: Theme.sunken;
+                    border-width: 1px;
+                    border-color: root.discord-bypass-has-failure ? Theme.danger-text : Theme.line;
+                    VerticalLayout {
+                        padding: 12px; spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: I18n.t("Connection status", "Статус подключения");
+                                color: Theme.secondary; font-size: 12px; font-weight: 600;
+                                vertical-alignment: center; horizontal-stretch: 1;
+                            }
+                            ActionButton {
+                                text: I18n.t("Refresh", "Обновить");
+                                icon: @image-url("icons/refresh-cw.svg");
+                                ghost: true; small: true;
+                                clicked => { root.discord-bypass-refresh(); }
+                            }
+                            ActionButton {
+                                text: I18n.t("Reconnect", "Переподключиться");
+                                icon: @image-url("icons/refresh-cw.svg");
+                                primary: root.discord-bypass-has-failure || root.discord-bypass-reconnect-needed;
+                                ghost: !(root.discord-bypass-has-failure || root.discord-bypass-reconnect-needed);
+                                small: true;
+                                clicked => { root.discord-bypass-retry(); }
+                            }
+                        }
+                        Text {
+                            text: root.discord-bypass-status-text;
+                            color: Theme.text; font-size: 12px; wrap: word-wrap;
+                        }
+                    }
+                }
+            }
         }
         SettingsSwitch {
             search-key: "advanced.udp-prime";
@@ -3657,12 +3730,14 @@ export component GameActivitySettings inherits VerticalLayout {
     in property <[string]> music-player-options: ["Auto", "SoundCloud", "Spotify", "Apple Music", "YouTube Music", "Yandex Music"];
     in-out property <int> preferred-music-player-index: 0;
     in-out property <bool> keep-music-while-paused: true;
+    in-out property <bool> compact-music-dock: false;
     in property <string> music-source-badge;
     in property <string> music-missing-hint;
     in property <string> music-transition-diag;
     in-out property <bool> music-diag-open: false;
     callback preferred-music-player-chosen(int);
     callback keep-music-while-paused-toggled(bool);
+    callback compact-music-dock-toggled(bool);
     callback refresh-music-diagnostics;
 
     in property <bool> custom-activity-plugin;
@@ -3776,6 +3851,17 @@ export component GameActivitySettings inherits VerticalLayout {
             );
             checked <=> root.keep-music-while-paused;
             toggled(on) => { root.keep-music-while-paused-toggled(on); }
+        }
+        SettingsSwitch {
+            search-key: "music.compact-dock";
+            text: I18n.t("Show compact music player in all themes", "Компактный музыкальный плеер во всех темах");
+            description: I18n.t(
+                "Opt in to the compact media dock on themes without a built-in player (Default, Dark+, DiscordNight).",
+                "Включить компактный плеер в темах без встроенного плеера (Default, Dark+, DiscordNight)."
+            );
+            checked: root.compact-music-dock;
+            controlled: true;
+            toggled(on) => { root.compact-music-dock-toggled(on); }
         }
         if root.music-missing-hint != "": Label {
             text: root.music-missing-hint;
@@ -4304,6 +4390,8 @@ export component PluginsSettings inherits VerticalLayout {
     callback fake-deafen-plugin-toggled(bool);
     in property <bool> instant-replay-plugin;
     callback instant-replay-plugin-toggled(bool);
+    in property <bool> tabs-plugin;
+    callback tabs-plugin-toggled(bool);
     in property <bool> translator-plugin;
     callback translator-plugin-toggled(bool);
     in property <[string]> translate-languages;
@@ -5301,6 +5389,16 @@ export component PluginsSettings inherits VerticalLayout {
         checked: root.instant-replay-plugin;
         controlled: true;
         toggled(on) => { root.instant-replay-plugin-toggled(on); }
+    }
+
+    // 11b. Tabs (experimental)
+    SettingsSwitch {
+        search-key: "plugins.tabs";
+        text: I18n.t("Tabs (experimental)", "Вкладки (экспериментально)");
+        description: I18n.t("Add a compact browser-style tab strip for switching between servers, channels, threads and DMs with per-tab history and preserved drafts. Off by default; disabling restores the standard layout.", "Добавляет компактную панель вкладок для переключения между серверами, каналами, ветками и ЛС с отдельной историей и сохранением черновиков. По умолчанию выключено.");
+        checked: root.tabs-plugin;
+        controlled: true;
+        toggled(on) => { root.tabs-plugin-toggled(on); }
     }
 
     // 12. Message Translator

@@ -281,6 +281,196 @@ fn remove_emulation_prevention(data: &[u8]) -> Vec<u8> {
     out
 }
 
+fn extract_av1_seq_header_obu(data: &[u8]) -> Option<&[u8]> {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let header = data[pos];
+        if header & 0x80 != 0 {
+            return None;
+        }
+        let obu_type = (header >> 3) & 0x0f;
+        let has_extension = header & 0x04 != 0;
+        let has_size = header & 0x02 != 0;
+        let start = pos;
+        pos += 1;
+        if has_extension {
+            pos = pos.checked_add(1)?;
+        }
+        if !has_size {
+            return (obu_type == 1 && start < data.len()).then_some(&data[start..]);
+        }
+        let mut size = 0usize;
+        let mut shift = 0u32;
+        let mut done = false;
+        while pos < data.len() && shift <= 28 {
+            let b = data[pos];
+            pos += 1;
+            size |= usize::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                done = true;
+                break;
+            }
+            shift += 7;
+        }
+        if !done {
+            return None;
+        }
+        let end = pos.checked_add(size)?;
+        if end > data.len() {
+            return None;
+        }
+        if obu_type == 1 {
+            return Some(&data[start..end]);
+        }
+        pos = end;
+    }
+    None
+}
+
+fn build_av1c(data: &[u8]) -> Option<Vec<u8>> {
+    let seq_obu = extract_av1_seq_header_obu(data)?;
+    // Parse minimal AV1 sequence header profile/level/bit-depth fields for av1C.
+    let header = seq_obu[0];
+    let mut off = 1usize;
+    if header & 0x04 != 0 {
+        off += 1;
+    }
+    if header & 0x02 != 0 {
+        while off < seq_obu.len() {
+            let b = seq_obu[off];
+            off += 1;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+    }
+    let payload = seq_obu.get(off..)?;
+    if payload.len() < 3 {
+        return None;
+    }
+    let seq_profile = (payload[0] >> 5) & 0x07;
+    let still_picture = (payload[0] >> 4) & 0x01;
+    let reduced_still = (payload[0] >> 3) & 0x01;
+    let (seq_level_idx_0, seq_tier_0) = if reduced_still != 0 {
+        (((payload[0] & 0x07) << 2) | ((payload[1] >> 6) & 0x03), 0u8)
+    } else {
+        let timing_info = (payload[0] >> 2) & 0x01;
+        if timing_info != 0 {
+            // Too variable for a tiny fixed offset; emit safe Main profile defaults with raw seq_obu.
+            (8u8, 0u8)
+        } else {
+            let initial_display_delay = (payload[0] >> 1) & 0x01;
+            let op_cnt = ((payload[0] & 0x01) << 4) | ((payload[1] >> 4) & 0x0f);
+            let _ = (initial_display_delay, op_cnt);
+            // Fallback level 4.0 (idx 8) / tier 0 if multi-op or complex header; decoder reads seq_obu too.
+            (8u8, 0u8)
+        }
+    };
+    let _ = still_picture;
+    let mut out = Vec::with_capacity(4 + seq_obu.len());
+    out.push(0x81); // marker(1)=1 | version(7)=1
+    out.push((seq_profile << 5) | (seq_level_idx_0 & 0x1f));
+    out.push((seq_tier_0 << 7) | 0x0C); // high_bitdepth=0, twelve_bit=0, monochrome=0, chroma_subsampling_x=1, y=1
+    out.push(0x00);
+    out.extend_from_slice(seq_obu);
+    Some(out)
+}
+
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, bit_pos: 0 }
+    }
+
+    fn read_bits(&mut self, count: usize) -> Option<u32> {
+        if count > 32 {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..count {
+            let byte = *self.bytes.get(self.bit_pos / 8)?;
+            let shift = 7 - (self.bit_pos % 8);
+            val = (val << 1) | u32::from((byte >> shift) & 1);
+            self.bit_pos += 1;
+        }
+        Some(val)
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut zeros = 0usize;
+        while self.read_bits(1)? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(zeros)?;
+        ((1u32 << zeros) - 1).checked_add(suffix)
+    }
+}
+
+fn parse_hevc_sps_color(rbsp: &[u8]) -> Option<(u8, u8, u8)> {
+    // rbsp[0]: sps_video_parameter_set_id(4) | sps_max_sub_layers_minus1(3) | sps_temporal_id_nesting_flag(1)
+    let mut r = BitReader::new(rbsp);
+    let _vps_id = r.read_bits(4)?;
+    let max_sub_layers_minus1 = r.read_bits(3)?;
+    let _nesting = r.read_bits(1)?;
+    // profile_tier_level(1, max_sub_layers_minus1)
+    r.read_bits(2)?; // general_profile_space
+    r.read_bits(1)?; // general_tier_flag
+    r.read_bits(5)?; // general_profile_idc
+    r.read_bits(32)?; // general_profile_compatibility_flags
+    r.read_bits(32)?; // constraint_indicator_flags high
+    r.read_bits(16)?; // constraint_indicator_flags low
+    r.read_bits(8)?; // general_level_idc
+    let mut sub_profile = [false; 8];
+    let mut sub_level = [false; 8];
+    for i in 0..(max_sub_layers_minus1 as usize).min(7) {
+        sub_profile[i] = r.read_bits(1)? != 0;
+        sub_level[i] = r.read_bits(1)? != 0;
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            r.read_bits(2)?;
+        }
+    }
+    for i in 0..(max_sub_layers_minus1 as usize).min(7) {
+        if sub_profile[i] {
+            r.read_bits(32)?;
+            r.read_bits(32)?;
+            r.read_bits(24)?;
+        }
+        if sub_level[i] {
+            r.read_bits(8)?;
+        }
+    }
+    let _sps_id = r.read_ue()?;
+    let chroma_format_idc = r.read_ue()?.min(3) as u8;
+    if chroma_format_idc == 3 {
+        let _separate_colour_plane = r.read_bits(1)?;
+    }
+    let _pic_width = r.read_ue()?;
+    let _pic_height = r.read_ue()?;
+    let conformance_window = r.read_bits(1)?;
+    if conformance_window != 0 {
+        let _ = (r.read_ue()?, r.read_ue()?, r.read_ue()?, r.read_ue()?);
+    }
+    let bit_depth_luma_minus8 = r.read_ue()?.min(7) as u8;
+    let bit_depth_chroma_minus8 = r.read_ue()?.min(7) as u8;
+    Some((
+        chroma_format_idc,
+        bit_depth_luma_minus8,
+        bit_depth_chroma_minus8,
+    ))
+}
+
 fn build_hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         vps.len() <= usize::from(u16::MAX)
@@ -288,7 +478,7 @@ fn build_hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<Vec<u8>> {
             && pps.len() <= usize::from(u16::MAX),
         "HEVC parameter set exceeds 64 KiB"
     );
-    // Extract profile_tier_level(1, max_sub_layers_minus1) from SPS RBSP (starts at byte 3).
+    // Extract profile_tier_level(1, max_sub_layers_minus1) and chroma/bit-depth from SPS RBSP.
     let rbsp = if sps.len() > 2 {
         remove_emulation_prevention(&sps[2..])
     } else {
@@ -305,6 +495,8 @@ fn build_hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<Vec<u8>> {
         // Safe Main profile Level 4.1 fallback.
         (1u8, [0x60, 0, 0, 0], [0x90, 0, 0, 0, 0, 0], 123u8)
     };
+    let (chroma_format_idc, bit_depth_luma_minus8, bit_depth_chroma_minus8) =
+        parse_hevc_sps_color(&rbsp).unwrap_or((1, 0, 0));
     let mut out = Vec::with_capacity(23 + 3 * 5 + vps.len() + sps.len() + pps.len());
     out.push(1); // configurationVersion
     out.push(ptl_head); // general_profile_space(2) | tier(1) | profile_idc(5)
@@ -313,9 +505,9 @@ fn build_hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<Vec<u8>> {
     out.push(level);
     out.extend_from_slice(&[0xF0, 0x00]); // min_spatial_segmentation_idc = 0
     out.push(0xFC); // parallelismType = 0
-    out.push(0xFD); // chromaFormat = 1 (4:2:0)
-    out.push(0xF8); // bitDepthLumaMinus8 = 0
-    out.push(0xF8); // bitDepthChromaMinus8 = 0
+    out.push(0xFC | (chroma_format_idc & 0x03)); // chromaFormat
+    out.push(0xF8 | (bit_depth_luma_minus8 & 0x07)); // bitDepthLumaMinus8
+    out.push(0xF8 | (bit_depth_chroma_minus8 & 0x07)); // bitDepthChromaMinus8
     out.extend_from_slice(&[0x00, 0x00]); // avgFrameRate = 0
     out.push(0x0F); // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3
     out.push(3); // numOfArrays (VPS, SPS, PPS)
@@ -490,7 +682,7 @@ pub fn mux_mp4_h264(input: &MuxInput<'_>) -> Result<Vec<u8>> {
             if diff == 0 {
                 sample.duration_ms.clamp(1, 1000)
             } else {
-                diff.clamp(1, 2000) as u32
+                diff.clamp(1, 60_000) as u32
             }
         } else {
             sample.duration_ms.clamp(1, 1000)
@@ -502,26 +694,44 @@ pub fn mux_mp4_h264(input: &MuxInput<'_>) -> Result<Vec<u8>> {
     }
     let video_dur_ms: u64 = video_deltas.iter().map(|&d| u64::from(d)).sum();
 
-    let has_audio = !input.audio.is_empty();
     let mut audio_payload = Vec::new();
     let mut audio_sizes = Vec::with_capacity(input.audio.len());
     let mut audio_deltas = Vec::with_capacity(input.audio.len());
+    let mut first_audio_pts: Option<u64> = None;
+    let mut audio_end_ms: u64 = 0;
+    const OPUS_SILENCE_20MS: [u8; 3] = [0xF8, 0xFF, 0xFE];
+    const MAX_GAP_FILL_MS: u64 = 60_000;
     for pkt in input.audio {
         if pkt.data.is_empty() {
             continue;
         }
+        let pkt_pts_rel = pkt.pts_ms.saturating_sub(base_pts);
+        if let Some(start_ms) = first_audio_pts {
+            let expected_pts = start_ms.saturating_add(audio_end_ms);
+            if pkt_pts_rel > expected_pts.saturating_add(30) {
+                let gap = (pkt_pts_rel - expected_pts).min(MAX_GAP_FILL_MS);
+                let silence_pkts = gap / 20;
+                for _ in 0..silence_pkts {
+                    audio_sizes.push(OPUS_SILENCE_20MS.len() as u32);
+                    audio_payload.extend_from_slice(&OPUS_SILENCE_20MS);
+                    audio_deltas.push(960);
+                    audio_end_ms = audio_end_ms.saturating_add(20);
+                }
+            }
+        } else {
+            first_audio_pts = Some(pkt_pts_rel);
+        }
+        let dur_samples = pkt.duration_samples.max(1);
         audio_sizes.push(u32::try_from(pkt.data.len())?);
         audio_payload.extend_from_slice(&pkt.data);
-        audio_deltas.push(pkt.duration_samples.max(1));
+        audio_deltas.push(dur_samples);
+        audio_end_ms =
+            audio_end_ms.saturating_add((u64::from(dur_samples) * 1000) / u64::from(OPUS_RATE));
     }
-    let has_audio = has_audio && !audio_sizes.is_empty();
+    let has_audio = !audio_sizes.is_empty();
     let audio_dur_samples: u64 = audio_deltas.iter().map(|&d| u64::from(d)).sum();
     let audio_dur_ms = (audio_dur_samples * 1000) / u64::from(OPUS_RATE);
-    let audio_offset_ms = if has_audio {
-        input.audio[0].pts_ms.saturating_sub(base_pts)
-    } else {
-        0
-    };
+    let audio_offset_ms = first_audio_pts.unwrap_or(0);
     let movie_dur_ms = video_dur_ms.max(audio_offset_ms.saturating_add(audio_dur_ms));
 
     // ftyp box
@@ -840,7 +1050,15 @@ pub fn mux_matroska(input: &MuxInput<'_>) -> Result<Vec<u8>> {
     let (codec_id, codec_private): (&[u8], Option<Vec<u8>>) = match input.codec {
         VideoCodec::Vp8 => (b"V_VP8", None),
         VideoCodec::Vp9 => (b"V_VP9", None),
-        VideoCodec::Av1 => (b"V_AV1", None),
+        VideoCodec::Av1 => {
+            let av1c = input
+                .video
+                .iter()
+                .find(|s| s.keyframe)
+                .and_then(|s| build_av1c(&s.data))
+                .or_else(|| input.extra_params.and_then(build_av1c));
+            (b"V_AV1", av1c)
+        }
         VideoCodec::H264 => {
             let (sps, pps) =
                 find_h264_params(input).ok_or_else(|| anyhow::anyhow!("missing H.264 SPS/PPS"))?;
@@ -1239,5 +1457,415 @@ mod tests {
             pictures >= 2,
             "decoded {pictures} VP8 pictures from muxed WebM"
         );
+    }
+
+    #[cfg(feature = "discord")]
+    fn parse_ebml_vint(data: &[u8], pos: usize, mask_len: bool) -> Option<(u64, usize)> {
+        let first = *data.get(pos)?;
+        let len = (first.leading_zeros() as usize) + 1;
+        if len > 8 || pos + len > data.len() {
+            return None;
+        }
+        let mut val = if mask_len {
+            u64::from(first & (0xFFu8.checked_shr(len as u32).unwrap_or(0)))
+        } else {
+            u64::from(first)
+        };
+        for &b in &data[pos + 1..pos + len] {
+            val = (val << 8) | u64::from(b);
+        }
+        Some((val, len))
+    }
+
+    #[cfg(feature = "discord")]
+    fn extract_mkv_hevc_and_opus(bytes: &[u8]) -> (Vec<u8>, u32, u32, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let mut pos = 0usize;
+        let (hdr_id, hdr_len) = parse_ebml_vint(bytes, pos, false).expect("EBML header");
+        assert_eq!(hdr_id, 0x1A45_DFA3);
+        pos += hdr_len;
+        let (hdr_sz, hdr_sz_len) = parse_ebml_vint(bytes, pos, true).expect("EBML size");
+        pos += hdr_sz_len + hdr_sz as usize;
+        let (seg_id, seg_len) = parse_ebml_vint(bytes, pos, false).expect("Segment id");
+        assert_eq!(seg_id, 0x1853_8067);
+        pos += seg_len;
+        let (seg_sz, seg_sz_len) = parse_ebml_vint(bytes, pos, true).expect("Segment size");
+        pos += seg_sz_len;
+        let seg_end = (pos + seg_sz as usize).min(bytes.len());
+
+        let mut hvcc = Vec::new();
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut video_track = 0u64;
+        let mut audio_track = 0u64;
+        let mut video_blocks = Vec::new();
+        let mut audio_blocks = Vec::new();
+
+        while pos < seg_end {
+            let Some((id, id_len)) = parse_ebml_vint(bytes, pos, false) else {
+                break;
+            };
+            pos += id_len;
+            let Some((sz, sz_len)) = parse_ebml_vint(bytes, pos, true) else {
+                break;
+            };
+            pos += sz_len;
+            let elem_end = (pos + sz as usize).min(seg_end);
+            match id {
+                0x1654_AE6B => {
+                    // Tracks
+                    let mut tp = pos;
+                    while tp < elem_end {
+                        let (eid, elen) = parse_ebml_vint(bytes, tp, false).unwrap();
+                        tp += elen;
+                        let (esz, esz_len) = parse_ebml_vint(bytes, tp, true).unwrap();
+                        tp += esz_len;
+                        let te_end = (tp + esz as usize).min(elem_end);
+                        if eid == 0xAE {
+                            let mut ep = tp;
+                            let mut track_no = 0u64;
+                            let mut codec_id = String::new();
+                            let mut priv_data = Vec::new();
+                            while ep < te_end {
+                                let (fid, flen) = parse_ebml_vint(bytes, ep, false).unwrap();
+                                ep += flen;
+                                let (fsz, fsz_len) = parse_ebml_vint(bytes, ep, true).unwrap();
+                                ep += fsz_len;
+                                let fslice = &bytes[ep..(ep + fsz as usize).min(te_end)];
+                                match fid {
+                                    0xD7 => {
+                                        track_no = fslice
+                                            .iter()
+                                            .fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+                                    }
+                                    0x86 => codec_id = String::from_utf8_lossy(fslice).into_owned(),
+                                    0x63A2 => priv_data = fslice.to_vec(),
+                                    0xE0 => {
+                                        let mut vp = 0usize;
+                                        while vp < fslice.len() {
+                                            let (vid, vlen) =
+                                                parse_ebml_vint(fslice, vp, false).unwrap();
+                                            vp += vlen;
+                                            let (vsz, vsz_len) =
+                                                parse_ebml_vint(fslice, vp, true).unwrap();
+                                            vp += vsz_len;
+                                            let vslice =
+                                                &fslice[vp..(vp + vsz as usize).min(fslice.len())];
+                                            let val = vslice
+                                                .iter()
+                                                .fold(0u32, |acc, &b| (acc << 8) | u32::from(b));
+                                            if vid == 0xB0 {
+                                                width = val;
+                                            } else if vid == 0xBA {
+                                                height = val;
+                                            }
+                                            vp += vsz as usize;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                ep += fsz as usize;
+                            }
+                            if codec_id == "V_MPEGH/ISO/HEVC" {
+                                video_track = track_no;
+                                hvcc = priv_data;
+                            } else if codec_id == "A_OPUS" {
+                                audio_track = track_no;
+                            }
+                        }
+                        tp = te_end;
+                    }
+                }
+                0x1F43_B675 => {
+                    // Cluster
+                    let mut cp = pos;
+                    while cp < elem_end {
+                        let (cid, clen) = parse_ebml_vint(bytes, cp, false).unwrap();
+                        cp += clen;
+                        let (csz, csz_len) = parse_ebml_vint(bytes, cp, true).unwrap();
+                        cp += csz_len;
+                        let cend = (cp + csz as usize).min(elem_end);
+                        if cid == 0xA3 {
+                            let (trk, tlen) = parse_ebml_vint(bytes, cp, true).unwrap();
+                            let payload = &bytes[cp + tlen + 3..cend];
+                            if trk == video_track {
+                                video_blocks.push(payload.to_vec());
+                            } else if trk == audio_track {
+                                audio_blocks.push(payload.to_vec());
+                            }
+                        }
+                        cp = cend;
+                    }
+                }
+                _ => {}
+            }
+            pos = elem_end;
+        }
+        (hvcc, width, height, video_blocks, audio_blocks)
+    }
+
+    #[cfg(feature = "discord")]
+    #[test]
+    fn mp4_h264_static_gap_and_opus_silence_roundtrips_through_video_decoder() {
+        use crate::encode::{Effort, Encoder};
+        use crate::video::{Next, Video};
+        use yapfast_discord::{opus, rtp::Codec};
+
+        let (width, height) = (160u32, 96u32);
+        let mut enc = Encoder::new(Codec::H264, width, height, 30, 400, Effort::Fastest, false)
+            .expect("x264 encoder");
+        let mut samples = Vec::new();
+        for (idx, (pts_ms, luma)) in [(0u64, 40u8), (4_000, 140), (4_033, 220)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut rgba = vec![0u8; (width * height * 4) as usize];
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = luma;
+                px[1] = luma;
+                px[2] = luma;
+                px[3] = 255;
+            }
+            if let Some(frame) = enc.encode(&rgba, pts_ms * 90, idx == 0).unwrap() {
+                samples.push(VideoSample {
+                    pts_ms,
+                    duration_ms: 33,
+                    keyframe: frame.keyframe,
+                    data: frame.data.to_vec(),
+                });
+            }
+        }
+        assert_eq!(samples.len(), 3);
+        let mut opus_enc = opus::Encoder::new(2, opus::Application::Audio, 64_000).unwrap();
+        let pcm = vec![0.1f32; 960 * 2];
+        let mut pkt_buf = [0u8; 4000];
+        let n = opus_enc.encode_float(&pcm, &mut pkt_buf).unwrap();
+        let audio = vec![
+            AudioSample {
+                pts_ms: 0,
+                duration_samples: 960,
+                data: pkt_buf[..n].to_vec(),
+            },
+            AudioSample {
+                pts_ms: 500,
+                duration_samples: 960,
+                data: pkt_buf[..n].to_vec(),
+            },
+        ];
+
+        let (ext, mp4) = mux_for_codec(&MuxInput {
+            codec: VideoCodec::H264,
+            width,
+            height,
+            video: &samples,
+            audio_channels: 2,
+            audio: &audio,
+            extra_params: None,
+        })
+        .unwrap();
+        assert_eq!(ext, "mp4");
+        let mut decoded = Video::open(std::io::Cursor::new(mp4), true).expect("open gap mp4");
+        assert_eq!((decoded.width, decoded.height), (width, height));
+        assert_eq!(decoded.sound, Some((48_000, 2)));
+        let mut out_rgba = vec![0u8; (width * height * 4) as usize];
+        let mut lumas = Vec::new();
+        let mut sound_samples = 0usize;
+        while let Ok(next) = decoded.decode() {
+            match next {
+                Next::Picture(_) => {
+                    decoded.picture(&mut out_rgba, width, height).unwrap();
+                    lumas.push(out_rgba[0]);
+                }
+                Next::Sound(_) => {
+                    sound_samples += decoded.sound().samples.len();
+                }
+                Next::End => break,
+            }
+        }
+        assert!(lumas.len() >= 3, "decoded {lumas:?}");
+        assert!(lumas.first().unwrap().abs_diff(*lumas.last().unwrap()) > 100);
+        // 500ms gap filled with DTX silence packets must exceed two 20ms packets.
+        assert!(
+            sound_samples > 960 * 2 * 10,
+            "sound_samples={sound_samples}"
+        );
+    }
+
+    #[cfg(feature = "discord")]
+    #[test]
+    fn mkv_h265_with_opus_roundtrips_through_hevc_decoder() {
+        use crate::decode::Decoder;
+        use crate::encode::{Effort, Encoder};
+        use yapfast_discord::{opus, rtp::Codec};
+
+        let (width, height) = (320u32, 180u32);
+        let Ok(mut enc) = Encoder::new(Codec::H265, width, height, 30, 600, Effort::Light, true)
+        else {
+            eprintln!("skipping HEVC MKV roundtrip: no hardware H.265 encoder on this host");
+            return;
+        };
+        let mut samples = Vec::new();
+        for (i, shade) in [32u8, 120, 220, 64, 180, 240].into_iter().enumerate() {
+            let mut rgba = vec![0u8; (width * height * 4) as usize];
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = shade;
+                px[1] = shade;
+                px[2] = shade;
+                px[3] = 255;
+            }
+            if let Some(frame) = enc.encode(&rgba, i as u64 * 3_000, i == 0).unwrap() {
+                samples.push(VideoSample {
+                    pts_ms: i as u64 * 33,
+                    duration_ms: 33,
+                    keyframe: frame.keyframe,
+                    data: frame.data.to_vec(),
+                });
+            }
+        }
+        assert!(samples.len() >= 3);
+        let mut opus_enc = opus::Encoder::new(2, opus::Application::Audio, 64_000).unwrap();
+        let pcm = vec![0.1f32; 960 * 2];
+        let mut pkt_buf = [0u8; 4000];
+        let n = opus_enc.encode_float(&pcm, &mut pkt_buf).unwrap();
+        let audio = vec![AudioSample {
+            pts_ms: 0,
+            duration_samples: 960,
+            data: pkt_buf[..n].to_vec(),
+        }];
+
+        let (ext, mkv) = mux_for_codec(&MuxInput {
+            codec: VideoCodec::H265,
+            width,
+            height,
+            video: &samples,
+            audio_channels: 2,
+            audio: &audio,
+            extra_params: None,
+        })
+        .unwrap();
+        assert_eq!(ext, "mkv");
+        let (hvcc, parsed_w, parsed_h, video_blocks, audio_blocks) =
+            extract_mkv_hevc_and_opus(&mkv);
+        assert_eq!((parsed_w, parsed_h), (width, height));
+        assert!(hvcc.len() > 23 && hvcc[0] == 1);
+        assert!(!audio_blocks.is_empty());
+
+        // Rebuild Annex-B parameter prefix from hvcC arrays and decode every block.
+        let mut params = Vec::new();
+        let num_arrays = hvcc[22] as usize;
+        let mut hp = 23usize;
+        for _ in 0..num_arrays {
+            let num_nals = u16::from_be_bytes([hvcc[hp + 1], hvcc[hp + 2]]) as usize;
+            hp += 3;
+            for _ in 0..num_nals {
+                let len = u16::from_be_bytes([hvcc[hp], hvcc[hp + 1]]) as usize;
+                hp += 2;
+                params.extend_from_slice(&[0, 0, 0, 1]);
+                params.extend_from_slice(&hvcc[hp..hp + len]);
+                hp += len;
+            }
+        }
+
+        let mut decoder = Decoder::new(Codec::H265).expect("HEVC decoder");
+        let mut lumas = Vec::new();
+        for (idx, block) in video_blocks.iter().enumerate() {
+            let mut annexb = Vec::new();
+            if idx == 0 {
+                annexb.extend_from_slice(&params);
+            }
+            let mut bp = 0usize;
+            while bp + 4 <= block.len() {
+                let nlen = u32::from_be_bytes(block[bp..bp + 4].try_into().unwrap()) as usize;
+                bp += 4;
+                assert!(bp + nlen <= block.len());
+                annexb.extend_from_slice(&[0, 0, 0, 1]);
+                annexb.extend_from_slice(&block[bp..bp + nlen]);
+                bp += nlen;
+            }
+            if let Some(pic) = decoder.decode(&annexb).expect("decode HEVC block") {
+                assert_eq!((pic.width, pic.height), (width, height));
+                lumas.push(pic.i420().y[0]);
+            }
+        }
+        assert!(lumas.len() >= 3, "decoded HEVC lumas={lumas:?}");
+        assert!(lumas.iter().max().unwrap() - lumas.iter().min().unwrap() > 80);
+
+        let mut opus_dec = opus::Decoder::new(2).unwrap();
+        let mut out_pcm = vec![0i16; 960 * 2];
+        let decoded_samples = opus_dec
+            .decode(&audio_blocks[0], &mut out_pcm, false)
+            .unwrap();
+        assert!(decoded_samples > 0);
+    }
+
+    #[cfg(feature = "discord")]
+    #[test]
+    fn webm_av1_with_opus_roundtrips_through_video_decoder() {
+        use crate::encode::{Effort, Encoder};
+        use crate::video::{Next, Video};
+        use yapfast_discord::{opus, rtp::Codec};
+
+        let (width, height) = (320u32, 180u32);
+        let Ok(mut enc) = Encoder::new(Codec::Av1, width, height, 30, 600, Effort::Light, true)
+        else {
+            eprintln!("skipping AV1 WebM roundtrip: no hardware AV1 encoder on this host");
+            return;
+        };
+        let mut samples = Vec::new();
+        for (i, shade) in [32u8, 128, 224, 64, 192, 240].into_iter().enumerate() {
+            let mut rgba = vec![0u8; (width * height * 4) as usize];
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = shade;
+                px[1] = shade;
+                px[2] = shade;
+                px[3] = 255;
+            }
+            if let Some(frame) = enc.encode(&rgba, i as u64 * 3_000, i == 0).unwrap() {
+                samples.push(VideoSample {
+                    pts_ms: i as u64 * 33,
+                    duration_ms: 33,
+                    keyframe: frame.keyframe,
+                    data: frame.data.to_vec(),
+                });
+            }
+        }
+        assert!(samples.len() >= 3);
+        let mut opus_enc = opus::Encoder::new(2, opus::Application::Audio, 64_000).unwrap();
+        let pcm = vec![0.1f32; 960 * 2];
+        let mut pkt_buf = [0u8; 4000];
+        let n = opus_enc.encode_float(&pcm, &mut pkt_buf).unwrap();
+
+        let (ext, webm) = mux_for_codec(&MuxInput {
+            codec: VideoCodec::Av1,
+            width,
+            height,
+            video: &samples,
+            audio_channels: 2,
+            audio: &[AudioSample {
+                pts_ms: 0,
+                duration_samples: 960,
+                data: pkt_buf[..n].to_vec(),
+            }],
+            extra_params: None,
+        })
+        .unwrap();
+        assert_eq!(ext, "webm");
+        assert!(webm.windows(5).any(|w| w == b"V_AV1"));
+        let mut decoded = Video::open(std::io::Cursor::new(webm), true).expect("open AV1 webm");
+        assert_eq!((decoded.width, decoded.height), (width, height));
+        assert_eq!(decoded.sound, Some((48_000, 2)));
+        let mut out_rgba = vec![0u8; (width * height * 4) as usize];
+        let mut lumas = Vec::new();
+        while let Ok(next) = decoded.decode() {
+            match next {
+                Next::Picture(_) => {
+                    decoded.picture(&mut out_rgba, width, height).unwrap();
+                    lumas.push(out_rgba[0]);
+                }
+                Next::Sound(_) => {}
+                Next::End => break,
+            }
+        }
+        assert!(lumas.len() >= 3, "decoded AV1 lumas={lumas:?}");
+        assert!(lumas.iter().max().unwrap() - lumas.iter().min().unwrap() > 80);
     }
 }

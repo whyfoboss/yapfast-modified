@@ -185,7 +185,8 @@ impl Playback {
                 | Report::Screen { .. }
                 | Report::Watching(_)
                 | Report::ClipSaved { .. }
-                | Report::ClipFailed { .. },
+                | Report::ClipFailed { .. }
+                | Report::NetworkStatus(_),
             )) => {}
         }
         true

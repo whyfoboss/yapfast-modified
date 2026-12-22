@@ -263,6 +263,8 @@ struct Share {
     /// Uploading the stream's latest preview.
     preview: Option<tokio::task::JoinHandle<()>>,
     preview_backoff: Arc<std::sync::Mutex<PreviewBackoff>>,
+    replay_synced: Option<bool>,
+    pending_clip: bool,
 }
 
 impl Share {
@@ -292,6 +294,8 @@ impl Share {
             reconnect: ReconnectBudget::default(),
             preview: None,
             preview_backoff: Arc::new(std::sync::Mutex::new(PreviewBackoff::default())),
+            replay_synced: Some(stream_worker::instant_replay()),
+            pending_clip: false,
         })
     }
 
@@ -353,6 +357,16 @@ impl Share {
     fn stop(self, discord: &Discord, state: &mut State) {
         if let Some(preview) = &self.preview {
             preview.abort();
+        }
+        if self.pending_clip {
+            state.report_clip_failed(
+                "__local__".into(),
+                crate::clock::tr(
+                    "Stream stopped before the clip finished saving.",
+                    "Трансляция остановилась до завершения сохранения клипа.",
+                )
+                .into(),
+            );
         }
         drop(self.worker);
         if let Some(key) = &self.key {
@@ -491,6 +505,8 @@ struct Watch {
     waiting_for_gateway: bool,
     /// When `streamer_still_live` first turned false while online, for grace confirmation.
     not_live_since: Option<std::time::Instant>,
+    replay_synced: Option<bool>,
+    pending_clip: bool,
 }
 
 const MAX_STREAMS: usize = 4;
@@ -560,13 +576,27 @@ impl Watch {
             paused: false,
             waiting_for_gateway: false,
             not_live_since: None,
+            replay_synced: None,
+            pending_clip: false,
         }
     }
 
     fn park_for_gateway(&mut self, state: &mut State) {
+        if self.pending_clip {
+            self.pending_clip = false;
+            state.report_clip_failed(
+                self.user.clone(),
+                crate::clock::tr(
+                    "Stream disconnected before the clip finished saving.",
+                    "Стрим отключился до завершения сохранения клипа.",
+                )
+                .into(),
+            );
+        }
         self.generation = self.generation.wrapping_add(1);
         self.opening = None;
         self.worker = None;
+        self.replay_synced = None;
         self.waiting_for_gateway = true;
         self.reconnect.clear_healthy();
         if let Some(shown) = state.watching.iter_mut().find(|w| w.user == self.user) {
@@ -579,8 +609,20 @@ impl Watch {
     }
 
     fn schedule_reconnect(&mut self, discord: &Discord, state: &mut State, delay: Duration) {
+        if self.pending_clip {
+            self.pending_clip = false;
+            state.report_clip_failed(
+                self.user.clone(),
+                crate::clock::tr(
+                    "Stream reconnected before the clip finished saving — try again.",
+                    "Стрим переподключился до завершения сохранения клипа — попробуйте снова.",
+                )
+                .into(),
+            );
+        }
         self.generation = self.generation.wrapping_add(1);
         self.worker = None;
+        self.replay_synced = None;
         self.waiting_for_gateway = false;
         self.reconnect.clear_healthy();
         if let Some(shown) = state.watching.iter_mut().find(|w| w.user == self.user) {
@@ -609,6 +651,7 @@ impl Watch {
         self.waiting_for_gateway = false;
         self.generation = self.generation.wrapping_add(1);
         self.reconnect.clear_healthy();
+        self.replay_synced = Some(stream_worker::instant_replay());
         self.worker = Some((worker, reports));
         state.reconnecting_watches.retain(|u| u != &self.user);
         if let Some(shown) = state.watching.iter_mut().find(|w| w.user == self.user) {
@@ -619,6 +662,16 @@ impl Watch {
 
     /// Stops watching on Discord, and the worker with it.
     fn stop(self, discord: &Discord, state: &mut State) {
+        if self.pending_clip {
+            state.report_clip_failed(
+                self.user.clone(),
+                crate::clock::tr(
+                    "Stream stopped before the clip finished saving.",
+                    "Трансляция остановилась до завершения сохранения клипа.",
+                )
+                .into(),
+            );
+        }
         discord.end_stream(&self.key);
         drop(self.worker);
         state.stream_revision = next_stream_revision();
@@ -925,7 +978,22 @@ pub(crate) async fn call(
         let lost = tokio::time::sleep(MOVE_GRACE);
         tokio::pin!(lost);
         let mut last_duck: f32 = 1.0;
+        let mut desired_replay = stream_worker::instant_replay();
         loop {
+            if let Some(going) = share.as_mut()
+                && going.replay_synced != Some(desired_replay)
+                && going.worker.set_replay_enabled(desired_replay).is_ok()
+            {
+                going.replay_synced = Some(desired_replay);
+            }
+            for watched in watches.iter_mut() {
+                if watched.replay_synced != Some(desired_replay)
+                    && let Some((worker, _)) = watched.worker.as_mut()
+                    && worker.set_replay_enabled(desired_replay).is_ok()
+                {
+                    watched.replay_synced = Some(desired_replay);
+                }
+            }
             let talking = capture.as_ref().is_some_and(Capture::talking);
             let speaking_now = hearing.speaking();
             let duck = crate::push_to_talk::attenuation_gain(!speaking_now.is_empty());
@@ -1160,13 +1228,26 @@ pub(crate) async fn call(
                             }
                         }
                         Some(Command::SetInstantReplay(enabled)) => {
+                            desired_replay = enabled;
                             stream_worker::set_instant_replay(enabled);
                             if let Some(going) = share.as_mut() {
-                                let _ = going.worker.set_replay_enabled(enabled);
+                                match going.worker.set_replay_enabled(enabled) {
+                                    Ok(()) => going.replay_synced = Some(enabled),
+                                    Err(err) => {
+                                        going.replay_synced = None;
+                                        tracing::warn!(%err, "could not sync instant replay to share worker");
+                                    }
+                                }
                             }
                             for watched in watches.iter_mut() {
                                 if let Some((worker, _)) = watched.worker.as_mut() {
-                                    let _ = worker.set_replay_enabled(enabled);
+                                    match worker.set_replay_enabled(enabled) {
+                                        Ok(()) => watched.replay_synced = Some(enabled),
+                                        Err(err) => {
+                                            watched.replay_synced = None;
+                                            tracing::warn!(%err, "could not sync instant replay to watch worker");
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1287,17 +1368,88 @@ pub(crate) async fn call(
                             }
                         }
                         Some(Command::AddStream(request)) => {
-                            if request.valid(state) && request.user!=me && watches.len()==state.watching.len()
-                               && watches.iter().all(|w|state.watching.iter().any(|s|s.user==w.user)) {
-                                if let Some(old)=&request.replace {
-                                    let Some(pos)=watches.iter().position(|w|&w.user==old) else{continue};
-                                    watches.remove(pos).stop(discord,state);
+                            if request.user == me {
+                                continue;
+                            }
+                            if state.room.as_deref() != Some(request.room.as_str()) {
+                                continue;
+                            }
+                            if request.replace.is_none()
+                                && (watches.iter().any(|w| w.user == request.user)
+                                    || state.watching.iter().any(|w| w.user == request.user))
+                            {
+                                continue;
+                            }
+                            if watches.len() != state.watching.len()
+                                || !watches
+                                    .iter()
+                                    .all(|w| state.watching.iter().any(|s| s.user == w.user))
+                            {
+                                tracing::warn!(
+                                    target: "yapfast_stream",
+                                    watches = watches.len(),
+                                    state_watching = state.watching.len(),
+                                    "add stream ignored due to watch list desync"
+                                );
+                                state.report_error(Some(
+                                    crate::clock::tr(
+                                        "Stream list is updating. Try again.",
+                                        "Список стримов обновляется. Попробуйте ещё раз.",
+                                    )
+                                    .into(),
+                                ));
+                                snapshots.send_replace(state.clone());
+                                continue;
+                            }
+                            if request.valid(state) {
+                                if let Some(old) = &request.replace {
+                                    let Some(pos) = watches.iter().position(|w| &w.user == old)
+                                    else {
+                                        state.report_error(Some(
+                                            crate::clock::tr(
+                                                "The stream list changed — try adding the stream again.",
+                                                "Список стримов изменился — попробуйте добавить стрим снова.",
+                                            )
+                                            .into(),
+                                        ));
+                                        snapshots.send_replace(state.clone());
+                                        continue;
+                                    };
+                                    watches.remove(pos).stop(discord, state);
                                 }
-                                state.error=None;
-                                let mut watch=Watch::start(discord,guild,&channel,&request.user,state);
-                                if request.replace.is_some() || watches.is_empty(){focused_stream=Some(request.user);}
-                                watch.restore=request.replace;
+                                state.error = None;
+                                let mut watch =
+                                    Watch::start(discord, guild, &channel, &request.user, state);
+                                if request.replace.is_some() || watches.is_empty() {
+                                    focused_stream = Some(request.user);
+                                }
+                                watch.restore = request.replace;
                                 watches.push(watch);
+                            } else {
+                                let msg = if request.replace.is_some() {
+                                    crate::clock::tr(
+                                        "The stream list changed — try adding the stream again.",
+                                        "Список стримов изменился — попробуйте добавить стрим снова.",
+                                    )
+                                } else if state.watching.len() >= MAX_STREAMS {
+                                    crate::clock::tr(
+                                        "Maximum of 4 remote streams reached. Choose one to replace.",
+                                        "Достигнут лимит из 4 чужих стримов. Выберите, какой заменить.",
+                                    )
+                                } else {
+                                    crate::clock::tr(
+                                        "That stream is no longer available.",
+                                        "Эта трансляция больше недоступна.",
+                                    )
+                                };
+                                tracing::warn!(
+                                    target: "yapfast_stream",
+                                    watching = state.watching.len(),
+                                    replace = request.replace.is_some(),
+                                    "add stream rejected"
+                                );
+                                state.report_error(Some(msg.into()));
+                                snapshots.send_replace(state.clone());
                             }
                         }
                         Some(Command::StopWatching(target)) => {
@@ -1329,8 +1481,14 @@ pub(crate) async fn call(
                             focused_stream = target;
                         }
                         Some(Command::SaveClip { user, path }) => {
-                            if !stream_worker::instant_replay() {
+                            let target = if user == "__local__" || (!me.is_empty() && user == me) {
+                                "__local__".to_owned()
+                            } else {
+                                user.clone()
+                            };
+                            if !desired_replay {
                                 state.report_clip_failed(
+                                    target,
                                     crate::clock::tr(
                                         "Enable the Stream Clips plugin in Settings → Plugins first.",
                                         "Сначала включите плагин Stream Clips в Настройки → Плагины.",
@@ -1340,38 +1498,84 @@ pub(crate) async fn call(
                                 snapshots.send_replace(state.clone());
                                 continue;
                             }
-                            let own_target =
-                                user == "__local__" || (!me.is_empty() && user == me);
-                            let result = if own_target {
-                                share.as_mut().map(|going| going.worker.save_clip(path))
-                            } else if user.is_empty() {
-                                let watch_idx = focused_stream
-                                    .as_deref()
-                                    .and_then(|u| watches.iter().position(|w| w.user == u))
-                                    .or_else(|| (!watches.is_empty()).then_some(0));
-                                if let Some(idx) = watch_idx {
-                                    watches[idx]
-                                        .worker
-                                        .as_mut()
-                                        .map(|(worker, _)| worker.save_clip(path))
+                            if target.is_empty() {
+                                state.report_clip_failed(
+                                    String::new(),
+                                    crate::clock::tr(
+                                        "Select a stream before saving a clip.",
+                                        "Выберите стрим перед сохранением клипа.",
+                                    )
+                                    .into(),
+                                );
+                                snapshots.send_replace(state.clone());
+                                continue;
+                            }
+                            let result = if target == "__local__" {
+                                if let Some(going) = share.as_mut() {
+                                    if going.replay_synced != Some(true) {
+                                        if let Err(err) = going.worker.set_replay_enabled(true) {
+                                            Some(Err(err))
+                                        } else {
+                                            going.replay_synced = Some(true);
+                                            let res = going.worker.save_clip(path);
+                                            if res.is_ok() {
+                                                going.pending_clip = true;
+                                            }
+                                            Some(res)
+                                        }
+                                    } else {
+                                        let res = going.worker.save_clip(path);
+                                        if res.is_ok() {
+                                            going.pending_clip = true;
+                                        }
+                                        Some(res)
+                                    }
                                 } else {
-                                    share.as_mut().map(|going| going.worker.save_clip(path))
+                                    None
                                 }
+                            } else if let Some(idx) = watches.iter().position(|w| w.user == target) {
+                                let w = &mut watches[idx];
+                                let need_sync = w.replay_synced != Some(true);
+                                let Some((worker, _)) = w.worker.as_mut() else {
+                                    state.report_clip_failed(
+                                        target,
+                                        crate::clock::tr(
+                                            "Stream isn't ready to save a clip yet.",
+                                            "Стрим ещё не готов для сохранения клипа.",
+                                        )
+                                        .into(),
+                                    );
+                                    snapshots.send_replace(state.clone());
+                                    continue;
+                                };
+                                let (synced, res) = if need_sync {
+                                    if let Err(err) = worker.set_replay_enabled(true) {
+                                        (false, Err(err))
+                                    } else {
+                                        (true, worker.save_clip(path))
+                                    }
+                                } else {
+                                    (true, worker.save_clip(path))
+                                };
+                                if synced {
+                                    w.replay_synced = Some(true);
+                                }
+                                if res.is_ok() {
+                                    w.pending_clip = true;
+                                }
+                                Some(res)
                             } else {
-                                watches
-                                    .iter()
-                                    .position(|w| w.user == user)
-                                    .and_then(|idx| watches[idx].worker.as_mut())
-                                    .map(|(worker, _)| worker.save_clip(path))
+                                None
                             };
                             match result {
                                 Some(Ok(())) => {}
                                 Some(Err(error)) => {
-                                    state.report_clip_failed(format!("{error:#}"));
+                                    state.report_clip_failed(target, format!("{error:#}"));
                                     snapshots.send_replace(state.clone());
                                 }
                                 None => {
                                     state.report_clip_failed(
+                                        target,
                                         crate::clock::tr(
                                             "Stream isn't ready to save a clip yet.",
                                             "Стрим ещё не готов для сохранения клипа.",
@@ -1516,10 +1720,16 @@ pub(crate) async fn call(
                             continue;
                         }
                         Some(Report::ClipSaved { path, duration_ms }) => {
-                            state.report_clip_saved(path, duration_ms);
+                            if let Some(going) = share.as_mut() {
+                                going.pending_clip = false;
+                            }
+                            state.report_clip_saved("__local__".into(), path, duration_ms);
                         }
                         Some(Report::ClipFailed { error }) => {
-                            state.report_clip_failed(error);
+                            if let Some(going) = share.as_mut() {
+                                going.pending_clip = false;
+                            }
+                            state.report_clip_failed("__local__".into(), error);
                         }
                         // Only a video's or watch worker reports these.
                         Some(
@@ -1529,7 +1739,8 @@ pub(crate) async fn call(
                             | Report::Screen { .. }
                             | Report::WatchReconnecting
                             | Report::ReconnectWatch { .. }
-                            | Report::Watching(_),
+                            | Report::Watching(_)
+                            | Report::NetworkStatus(_),
                         ) => {}
                         Some(Report::Ended { error }) => {
                             if let Some(stopped) = share.take() {
@@ -1783,12 +1994,16 @@ pub(crate) async fn call(
                             Some(Report::ClipSaved { path, duration_ms }),
                         ) => {
                             if idx < watches.len() && watches[idx].generation == generation {
-                                state.report_clip_saved(path, duration_ms);
+                                watches[idx].pending_clip = false;
+                                let target = watches[idx].user.clone();
+                                state.report_clip_saved(target, path, duration_ms);
                             }
                         }
                         WatchEvent::Report(idx, generation, Some(Report::ClipFailed { error })) => {
                             if idx < watches.len() && watches[idx].generation == generation {
-                                state.report_clip_failed(error);
+                                watches[idx].pending_clip = false;
+                                let target = watches[idx].user.clone();
+                                state.report_clip_failed(target, error);
                             }
                         }
                         WatchEvent::Report(idx, generation, Some(Report::Ended { error })) => {
@@ -1814,7 +2029,8 @@ pub(crate) async fn call(
                             | Report::Opened { .. }
                             | Report::Needs { .. }
                             | Report::Finished
-                            | Report::Screen { .. },
+                            | Report::Screen { .. }
+                            | Report::NetworkStatus(_),
                         )) => {}
                         WatchEvent::Report(idx, generation, None) => {
                             if idx < watches.len() && watches[idx].generation == generation {
@@ -1919,21 +2135,33 @@ pub(crate) async fn call(
                         // Who watches this account's stream, or the one it watches.
                         Live::StreamUpdated { stream_key, viewers, paused } => {
                             let mut changed = false;
+                            let cleaned = |exclude: &str| -> Vec<String> {
+                                let mut out = Vec::with_capacity(viewers.len());
+                                for id in &viewers {
+                                    if id != exclude && !out.iter().any(|existing| existing == id) {
+                                        out.push(id.clone());
+                                    }
+                                }
+                                out
+                            };
                             if share.as_ref().is_some_and(|share| share.key.as_ref() == Some(&stream_key))
                                 && let Some(sharing) = state.sharing.as_mut()
-                                && sharing.viewers != viewers
                             {
-                                sharing.viewers = viewers.clone();
-                                changed = true;
+                                let next_viewers = cleaned(&me);
+                                if sharing.viewers != next_viewers {
+                                    sharing.viewers = next_viewers;
+                                    changed = true;
+                                }
                             }
                             for w in &mut watches {
                                 if w.key == stream_key {
                                     w.set_paused(paused);
-                                    if let Some(shown) = state.watching.iter_mut().find(|s| s.user == w.user)
-                                        && shown.viewers != viewers
-                                    {
-                                        shown.viewers = viewers.clone();
-                                        changed = true;
+                                    if let Some(shown) = state.watching.iter_mut().find(|s| s.user == w.user) {
+                                        let next_viewers = cleaned(&w.user);
+                                        if shown.viewers != next_viewers {
+                                            shown.viewers = next_viewers;
+                                            changed = true;
+                                        }
                                     }
                                 }
                             }

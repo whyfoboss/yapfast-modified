@@ -91,10 +91,12 @@ pub struct Watching {
     pub viewers: Vec<String>,
 }
 
-/// Result of saving an Instant Replay clip from a watched Go Live stream.
+/// Result of saving an Instant Replay clip from a watched Go Live stream or local share.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipNotice {
     pub id: u64,
+    /// Target stream identifier (`"__local__"` or remote user ID; empty if unknown/unselected).
+    pub target: String,
     pub ok: bool,
     pub path: Option<PathBuf>,
     pub duration_ms: u64,
@@ -389,8 +391,10 @@ pub struct State {
     pub camera: Option<String>,
     pub error: Option<String>,
     pub error_id: u64,
-    /// Latest Instant Replay clip save outcome, consumed by the UI as a notice.
+    /// Latest Instant Replay clip save outcome, mirrored from `clip_notices`.
     pub clip_notice: Option<ClipNotice>,
+    /// Bounded queue of recent Instant Replay clip notices for independent streams.
+    pub clip_notices: std::collections::VecDeque<ClipNotice>,
     /// A problem that leaves the call usable, such as a participant who has
     /// not received this device's audio key.
     pub warning: Option<String>,
@@ -472,6 +476,7 @@ impl Default for State {
             error: None,
             error_id: 0,
             clip_notice: None,
+            clip_notices: std::collections::VecDeque::new(),
             warning: None,
             sharing: None,
             watching: vec![],
@@ -502,24 +507,36 @@ impl State {
         self.error = error;
     }
 
-    pub fn report_clip_saved(&mut self, path: PathBuf, duration_ms: u64) {
-        self.clip_notice = Some(ClipNotice {
+    pub fn report_clip_saved(&mut self, target: String, path: PathBuf, duration_ms: u64) {
+        let notice = ClipNotice {
             id: next_clip_notice_id(),
+            target,
             ok: true,
             path: Some(path),
             duration_ms,
             error: None,
-        });
+        };
+        if self.clip_notices.len() >= 8 {
+            self.clip_notices.pop_front();
+        }
+        self.clip_notices.push_back(notice.clone());
+        self.clip_notice = Some(notice);
     }
 
-    pub fn report_clip_failed(&mut self, error: String) {
-        self.clip_notice = Some(ClipNotice {
+    pub fn report_clip_failed(&mut self, target: String, error: String) {
+        let notice = ClipNotice {
             id: next_clip_notice_id(),
+            target,
             ok: false,
             path: None,
             duration_ms: 0,
             error: Some(error),
-        });
+        };
+        if self.clip_notices.len() >= 8 {
+            self.clip_notices.pop_front();
+        }
+        self.clip_notices.push_back(notice.clone());
+        self.clip_notice = Some(notice);
     }
 
     pub fn active(&self) -> bool {
@@ -533,6 +550,7 @@ impl State {
     fn disconnected(&mut self) {
         self.error = None;
         self.clip_notice = None;
+        self.clip_notices.clear();
         self.phase = Phase::Disconnected;
         self.room = None;
         self.participants.clear();
@@ -589,12 +607,27 @@ impl StreamRequest {
                 .iter()
                 .any(|p| p.id == self.user && p.streaming && !p.local)
     }
+    pub fn is_already_watched(&self, state: &State) -> bool {
+        state.watching.iter().any(|w| w.user == self.user)
+    }
+    pub fn valid_for_add(&self, state: &State) -> bool {
+        self.replace.is_none()
+            && state.phase == Phase::Connected
+            && state.room.as_ref() == Some(&self.room)
+            && state.watching.len() < 4
+            && !self.is_already_watched(state)
+            && state
+                .participants
+                .iter()
+                .any(|p| p.id == self.user && p.streaming && !p.local)
+    }
     pub(crate) fn valid(&self, state: &State) -> bool {
-        self.current(state)
-            && match &self.replace {
-                Some(user) => self.watched.len() == 4 && self.watched.contains(user),
-                None => self.watched.len() < 4,
+        match &self.replace {
+            Some(user) => {
+                self.current(state) && self.watched.len() == 4 && self.watched.contains(user)
             }
+            None => self.valid_for_add(state),
+        }
     }
 }
 
@@ -846,8 +879,9 @@ async fn worker(
                 #[cfg(not(feature = "discord"))]
                 let _ = enabled;
             }
-            Command::SaveClip { .. } => {
+            Command::SaveClip { user, .. } => {
                 state.report_clip_failed(
+                    user,
                     crate::clock::tr(
                         "No active stream to save a clip from.",
                         "Нет активного стрима для сохранения клипа.",

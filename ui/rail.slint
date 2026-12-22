@@ -179,11 +179,14 @@ export component RailItem inherits Rectangle {
     in property <bool> pinned: false;
     /// A dragged server is hovering directly over this server to form a folder.
     in property <bool> folder-target: false;
+    in property <bool> ctrl-tab-enabled: false;
     property <bool> dragging;
+    property <bool> suppress-click: false;
     callback drag-start(length, length, image);
     callback drag-move(length, length);
     callback drag-end(length, length);
     callback clicked;
+    callback new-tab-requested;
     /// A right click, or the Menu key or Shift+F10 when focused: where to open
     /// a menu in the window.
     callback context-menu(length, length);
@@ -296,7 +299,10 @@ export component RailItem inherits Rectangle {
         pointer := TouchArea {
             mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
             scroll-event(event) => { root.pinned ? accept : reject }
-            clicked => { if !root.dragging { root.clicked(); } }
+            clicked => {
+                if !root.dragging && !root.suppress-click { root.clicked(); }
+                root.suppress-click = false;
+            }
             moved => {
                 if self.pressed && root.reorderable && !root.dragging && (abs(self.mouse-y - self.pressed-y) > 4px || abs(self.mouse-x - self.pressed-x) > 4px) {
                     root.dragging = true;
@@ -314,6 +320,18 @@ export component RailItem inherits Rectangle {
                 if event.button == PointerEventButton.left && event.kind == PointerEventKind.up && root.dragging {
                     root.dragging = false;
                     root.drag-end(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+                if event.button == PointerEventButton.middle && event.kind == PointerEventKind.down && root.ctrl-tab-enabled {
+                    root.suppress-click = true;
+                    root.new-tab-requested();
+                }
+                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                    if root.ctrl-tab-enabled && event.modifiers.control {
+                        root.suppress-click = true;
+                        root.new-tab-requested();
+                    } else {
+                        root.suppress-click = false;
+                    }
                 }
                 if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                     root.context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
@@ -704,10 +722,13 @@ export component ChannelRow inherits Rectangle {
     /// list and stopped following the pointer: this row says where the
     /// pointer is and when the button goes up in its place.
     in property <bool> tracking;
+    in property <bool> ctrl-tab-enabled: false;
     property <bool> dragging;
+    property <bool> suppress-click: false;
     // Refused until the button goes down again.
     property <bool> refused;
     callback clicked;
+    callback new-tab-requested;
     /// Middle-clicked to mark read without triggering sidebar autoscroll.
     callback middle-clicked;
     /// Alt-hover read-only Peek entered/left on a readable server text channel.
@@ -816,7 +837,8 @@ export component ChannelRow inherits Rectangle {
             // Slint reports the click before the button going up, which
             // ends a drag.
             clicked => {
-                if !root.dragging { root.clicked(); }
+                if !root.dragging && !root.suppress-click { root.clicked(); }
+                root.suppress-click = false;
             }
             moved => {
                 if self.pressed && root.draggable && !root.dragging && !root.refused && abs(self.mouse-y - self.pressed-y) > 4px {
@@ -838,10 +860,21 @@ export component ChannelRow inherits Rectangle {
                     root.context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                 }
                 if event.button == PointerEventButton.middle && event.kind == PointerEventKind.down {
-                    root.middle-clicked();
+                    if root.ctrl-tab-enabled {
+                        root.suppress-click = true;
+                        root.new-tab-requested();
+                    } else {
+                        root.middle-clicked();
+                    }
                 }
                 if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
                     root.refused = false;
+                    if root.ctrl-tab-enabled && event.modifiers.control {
+                        root.suppress-click = true;
+                        root.new-tab-requested();
+                    } else {
+                        root.suppress-click = false;
+                    }
                 }
                 if event.button == PointerEventButton.left && event.kind == PointerEventKind.up && (root.dragging || root.tracking) {
                     root.dragging = false;
@@ -1364,7 +1397,10 @@ export component ServerRail inherits Rectangle {
     callback open-server-menu(string, length, length);
     /// Whether the "+" at the foot offers to join a Discord server.
     in property <bool> can-join;
+    in property <bool> tabs-plugin: false;
     callback join-server;
+    callback open-server-in-new-tab(string);
+    callback open-dm-in-new-tab(string);
     width: 72px; background: ThemeStyle.rail-cards ? Theme.edge : Theme.rail;
     border-radius: ThemeStyle.rail-cards ? 0px : ThemeStyle.rail-radius;
     border-width: ThemeStyle.panel-border-width;
@@ -1508,7 +1544,9 @@ export component ServerRail inherits Rectangle {
                                 + (server.badge != "" ? ", " + server.badge + I18n.t(" unread", " непрочит.") : I18n.t(", unread", ", непрочитано"));
                             tip: server.discord && root.matrix-build ? server.name + " (Discord)" : server.name;
                             unread: true; badge: server.badge; discord: server.discord;
+                            ctrl-tab-enabled: root.tabs-plugin;
                             clicked => { root.open-dm(server.id); }
+                            new-tab-requested => { root.open-dm-in-new-tab(server.id); }
                             context-menu(x, y) => { root.open-server-menu(server.id, x, y); }
                         }
                         if !server.folder && !server.dm && !server.divider: RailItem {
@@ -1525,7 +1563,9 @@ export component ServerRail inherits Rectangle {
                             call: server.call;
                             folder-target: server-slot.combine-zone;
                             opacity: server.unavailable || root.drag-id == server.id ? 0.5 : 1;
+                            ctrl-tab-enabled: root.tabs-plugin;
                             clicked => { root.navigate-server(server.id); }
+                            new-tab-requested => { root.open-server-in-new-tab(server.id); }
                             context-menu(x, y) => { root.open-server-menu(server.id, x, y); }
                             drag-start(x, y, picture) => {
                                 root.target-id = "";
@@ -1637,7 +1677,9 @@ export component RoomList inherits Rectangle {
     in property <[PersonRow]> participants;
     /// Said under the rooms, such as when none match the filter.
     in property <string> sidebar-empty;
+    in property <bool> tabs-plugin: false;
     callback select-room(string);
+    callback open-in-new-tab(string);
     /// A DM person's voice channel was clicked: its room id.
     callback open-voice(string);
     /// Wave at a DM's person (their id), by the button an empty DM offers.
@@ -1939,7 +1981,9 @@ export component RoomList inherits Rectangle {
                         selected-bounds(x, y, h) => { root.update-liquid(x, y, h); }
                         alt-held: root.alt-held;
                         peekable: root.peek-enabled && !room.selected && !room.locked;
+                        ctrl-tab-enabled: root.tabs-plugin;
                         clicked => { root.peek-leave(room.id); root.select-room(room.id); }
+                        new-tab-requested => { root.open-in-new-tab(room.id); }
                         middle-clicked => { root.middle-mark-read(room.id); }
                         peek-enter(x, y) => { root.peek-channel(room.id, x, y); }
                         peek-leave => { root.peek-leave(room.id); }
@@ -1977,7 +2021,9 @@ export component RoomList inherits Rectangle {
                     voice-channel: room.voice-channel; voice-server: room.voice-server;
                     // Discord doesn't dim a muted voice channel, only a text one.
                     pinned: room.pinned && room.direct; muted: room.muted && !room.voice;
+                    ctrl-tab-enabled: root.tabs-plugin;
                     clicked => { root.peek-leave(room.id); root.select-room(room.id); }
+                    new-tab-requested => { root.open-in-new-tab(room.id); }
                     middle-clicked => { root.middle-mark-read(room.id); }
                     peek-enter(x, y) => { root.peek-channel(room.id, x, y); }
                     peek-leave => { root.peek-leave(room.id); }

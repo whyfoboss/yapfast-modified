@@ -21,6 +21,7 @@ pub(super) fn open(page: &str) {
 /// Reveals a local saved file in the OS file manager (selecting the file on
 /// Windows/macOS, or opening its parent folder if the file is unavailable or
 /// on platforms without a standard file-selection launcher).
+#[cfg_attr(test, allow(dead_code))]
 pub(super) fn reveal_in_file_manager(path: &std::path::Path) {
     #[cfg(windows)]
     {

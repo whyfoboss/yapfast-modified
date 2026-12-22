@@ -23,6 +23,7 @@ export component StreamPopoutWindow inherits Window {
     in property <string> status;
     in property <string> stats;
     in property <bool> is-sharing: false;
+    in property <bool> share-live: false;
     in property <bool> can-save-clip: false;
     in property <string> clip-notice;
     in property <bool> clip-notice-error: false;
@@ -87,7 +88,7 @@ export component StreamPopoutWindow inherits Window {
             width: parent.width;
             height: 44px;
             background: @linear-gradient(180deg, #000000cc 0%, #00000000 100%);
-            opacity: touch.has-hover || (root.can-save-clip && (root.frame.width > 0 || root.is-sharing) && self.clip-hovered) || pin-btn.hovered || stop-btn.hovered || close-btn.hovered ? 1.0 : 0.0;
+            opacity: touch.has-hover || (root.can-save-clip && (root.is-sharing ? root.share-live : root.frame.width > 0) && self.clip-hovered) || pin-btn.hovered || stop-btn.hovered || close-btn.hovered ? 1.0 : 0.0;
             visible: self.opacity > 0.01;
             animate opacity { duration: 140ms; easing: ease-out; }
 
@@ -124,7 +125,7 @@ export component StreamPopoutWindow inherits Window {
                         }
                     }
                 }
-                if root.can-save-clip && (root.frame.width > 0 || root.is-sharing): Middle {
+                if root.can-save-clip && (root.is-sharing ? root.share-live : root.frame.width > 0): Middle {
                     IconButton {
                         icon: @image-url("icons/scissors.svg");
                         label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)");

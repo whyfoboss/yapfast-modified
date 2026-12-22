@@ -1,6 +1,6 @@
 [package]
 name = "yapfast"
-version = "1.0.1-modified"
+version = "1.1.0-modified"
 edition = "2024"
 rust-version = "1.97"
 publish = false

@@ -2056,9 +2056,9 @@ export component ProfileCard inherits Rectangle {
                                 background: root.themed
                                     ? Theme.overlay.with-alpha(conn-touch.has-hover ? 0.14 : 0.07)
                                     : conn-touch.has-hover ? Theme.hover : Theme.overlay.with-alpha(0.05);
-                                border-width: 1px;
-                                border-color: conn-touch.has-hover && connection.url != ""
-                                    ? Theme.accent.with-alpha(0.55)
+                                border-width: ThemeStyle.tui-chrome ? 2px : 1px;
+                                border-color: ThemeStyle.tui-chrome && conn-touch.has-hover && connection.url != ""
+                                    ? Theme.accent
                                     : Theme.line;
                                 animate background, border-color { duration: Theme.quick; }
                                 accessible-role: button;

@@ -3668,6 +3668,36 @@ fn pictures_on_screen<'a>(
         )
         .chain(
             state
+                .pins
+                .iter()
+                .flat_map(|pins| {
+                    pins.messages
+                        .iter()
+                        .filter_map(|r| r.as_ref().ok())
+                        .flatten()
+                })
+                .chain(
+                    state
+                        .search
+                        .iter()
+                        .flat_map(|search| search.results.iter().map(|hit| &hit.message)),
+                )
+                .flat_map(move |message| {
+                    message
+                        .avatar
+                        .as_deref()
+                        .into_iter()
+                        .chain(message.emoji.iter().map(|emoji| emoji.picture.as_str()))
+                }),
+        )
+        .chain(
+            state
+                .topic
+                .iter()
+                .flat_map(|topic| topic.emoji.iter().map(|emoji| emoji.picture.as_str())),
+        )
+        .chain(
+            state
                 .new_dm
                 .iter()
                 .flat_map(NewDm::people)
@@ -3922,17 +3952,19 @@ impl Application {
         }
         self.pictured_timeline = self.state.messages.clone();
         // The thread beside is short, and shows its custom emoji whole.
-        if let Some(aside) = &self.state.aside
-            && !Arc::ptr_eq(&self.pictured_aside, &aside.messages)
-        {
-            for url in pictures_on_screen(state, &aside.messages, false) {
-                if !self.requested_pictures.contains(url) {
-                    self.requested_pictures.insert(url.to_owned());
-                    self.let_go_emoji.remove(url);
-                    wanted.push(url.to_owned());
+        if let Some(aside) = &self.state.aside {
+            if !Arc::ptr_eq(&self.pictured_aside, &aside.messages) {
+                for url in pictures_on_screen(state, &aside.messages, false) {
+                    if !self.requested_pictures.contains(url) {
+                        self.requested_pictures.insert(url.to_owned());
+                        self.let_go_emoji.remove(url);
+                        wanted.push(url.to_owned());
+                    }
                 }
+                self.pictured_aside = aside.messages.clone();
             }
-            self.pictured_aside = aside.messages.clone();
+        } else if !self.pictured_aside.is_empty() {
+            self.pictured_aside = Arc::default();
         }
         (!wanted.is_empty()).then_some(Effect::Backend(Command::Discord(DiscordCommand::Pictures(
             wanted,
@@ -4160,12 +4192,24 @@ impl Application {
                 &messages[start..(range.end() + 1 + PICTURED_AROUND).min(messages.len())]
             },
         );
+        let frequent = self.frequent_reactions(4);
+        let frequent_urls: Vec<String> = self
+            .emoji_by_id(
+                &frequent
+                    .iter()
+                    .filter_map(|key| key.rsplit_once(':').map(|(_, id)| id))
+                    .collect(),
+            )
+            .into_iter()
+            .map(|emoji| emoji.picture)
+            .collect();
         let mut shown: HashSet<String> = pictures_on_screen(&self.state, timeline, true)
             .chain(
                 aside
                     .into_iter()
                     .flat_map(|aside| pictures_on_screen(&self.state, aside, true)),
             )
+            .chain(frequent_urls.iter().map(String::as_str))
             .map(str::to_owned)
             .collect();
         #[cfg(feature = "discord")]
@@ -4250,6 +4294,12 @@ impl Application {
             false
         });
         if evict_all {
+            if self.state.aside.is_none() && !self.pictured_aside.is_empty() {
+                self.pictured_aside = Arc::default();
+            }
+            if self.state.messages.is_empty() && !self.pictured_timeline.is_empty() {
+                self.pictured_timeline = Arc::default();
+            }
             let pictures = &self.state.pictures;
             self.requested_pictures
                 .retain(|url| shown.contains(url) || pictures.contains_key(url));

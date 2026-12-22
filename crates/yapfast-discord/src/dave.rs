@@ -184,6 +184,11 @@ impl Dave {
         self.version != 0 && self.session.as_ref().is_some_and(DaveSession::is_ready)
     }
 
+    pub(crate) fn active_epoch(&self) -> Option<u64> {
+        let session = self.session.as_ref().filter(|_| self.encrypting())?;
+        session.epoch().map(|epoch| epoch.as_u64())
+    }
+
     /// The group's voice privacy code, 30 digits, which Discord's clients
     /// show so the people in a call can compare it, while frames leave
     /// end-to-end encrypted.
@@ -816,6 +821,7 @@ mod tests {
     /// over, then hear and be heard.
     #[test]
     fn waits_for_its_welcome_past_a_commit() {
+        use crate::stream_connection::{ReceivedSound, WatchRotation};
         use davey::DaveSession;
         let (friend, me, channel) = (10, 20, 77);
         let server = Server::new();
@@ -872,6 +878,9 @@ mod tests {
         dave.recognise(3);
         let epoch = other.epoch().expect("active epoch").as_u64();
         let third_proposals = server.propose_add_at_epoch(&third_pkg, channel, epoch);
+        let now = tokio::time::Instant::now();
+        let mut watch = WatchRotation::default();
+        watch.begin(&dave, now);
         let _ = dave.handle(Event::from(
             serenity_voice_model::payload::DaveMlsProposals {
                 operation_type: DaveMlsProposalsOperationType::Append,
@@ -882,6 +891,41 @@ mod tests {
             .process_proposals(ProposalsOperationType::APPEND, &third_proposals, None)
             .unwrap()
             .expect("the friend commits third member's addition");
+        // UDP media can still be in flight when the gateway delivers the commit.
+        let picture = [0, 0, 0, 1, 0x02, 0x01, 0x80, 0x31, 0x82, 0x40];
+        let in_flight_video = other
+            .encrypt(MediaType::VIDEO, Codec::H265, &picture)
+            .unwrap()
+            .into_owned();
+        let in_flight_audio = other.encrypt_opus(b"before").unwrap().into_owned();
+        // The streamer can receive the same commit first. Its UDP packets may
+        // reach the viewer before the viewer's websocket delivers that commit.
+        other.process_commit(&rotation.commit).unwrap();
+        let early_video = other
+            .encrypt(MediaType::VIDEO, Codec::H265, &picture)
+            .unwrap()
+            .into_owned();
+        let early_audio = other.encrypt_opus(b"after").unwrap().into_owned();
+        let now = now + std::time::Duration::from_millis(50);
+        assert!(watch.update(&dave, now));
+        let mut reorder = rtp::Reorder::default();
+        let mut packetizer = rtp::Packetizer::new(9, rtp::Codec::H265);
+        let repair = std::time::Duration::from_millis(200);
+        for packet in packetizer.packets(&early_video, 3_000, false) {
+            let packet = rtp::Held::new(&rtp::parse(&packet).unwrap());
+            reorder.insert(packet, now.into_std());
+        }
+        let (ready, lost) = reorder.ready_batch(now.into_std(), repair, false, watch.video_hold());
+        assert!(ready.is_empty());
+        assert_eq!(lost, 0);
+        let sound = ReceivedSound {
+            ssrc: 10,
+            sequence: 4,
+            timestamp: 960,
+            data: early_audio,
+        };
+        assert!(watch.sound(sound, now).is_none());
+        assert!(watch.pop_sound(now).is_none());
         let ready = dave.handle(Event::from(
             serenity_voice_model::payload::DaveMlsAnnounceCommitTransition {
                 transition_id: 4,
@@ -896,13 +940,48 @@ mod tests {
             !dave.take_keyframe_needed(),
             "routine ACTIVE epoch commit must not trigger a video keyframe gate"
         );
+        assert_eq!(
+            dave.decrypt(friend, in_flight_video),
+            Some(picture.to_vec())
+        );
+        let now = now + std::time::Duration::from_millis(10);
+        assert!(watch.update(&dave, now));
+        assert!(watch.video_hold().is_zero());
         dave.handle(Event::from(DaveExecuteTransition { transition_id: 4 }));
         assert!(
             !dave.take_keyframe_needed(),
             "routine ACTIVE epoch execute must not trigger a video keyframe gate"
         );
-        other.process_commit(&rotation.commit).unwrap();
-
+        let (ready, lost) = reorder.ready_batch(now.into_std(), repair, false, watch.video_hold());
+        assert_eq!(lost, 0);
+        let mut assembler = rtp::Assembler::new(rtp::Codec::H265);
+        assembler.confirm_keyframe();
+        let video = ready
+            .iter()
+            .find_map(|packet| assembler.push(&packet.packet()).frame)
+            .expect("the early H265 picture");
+        assert_eq!(video.timestamp, 3_000);
+        assert_eq!(dave.decrypt(friend, video.data), Some(picture.to_vec()));
+        let audio = watch.pop_sound(now).expect("the early Opus packet");
+        assert_eq!((audio.sequence, audio.timestamp), (4, 960));
+        assert_eq!(
+            dave.decrypt_opus(friend, audio.data),
+            Some(b"after".to_vec())
+        );
+        assert_eq!(
+            dave.decrypt_opus(friend, in_flight_audio),
+            Some(b"before".to_vec())
+        );
+        let next_video = other
+            .encrypt(MediaType::VIDEO, Codec::H265, &picture)
+            .unwrap()
+            .into_owned();
+        assert_eq!(dave.decrypt(friend, next_video), Some(picture.to_vec()));
+        // Repeated proposals cannot extend the wait indefinitely.
+        watch.begin(&dave, now);
+        watch.begin(&dave, now + std::time::Duration::from_millis(100));
+        assert!(watch.update(&dave, now + std::time::Duration::from_millis(121)));
+        assert!(watch.video_hold().is_zero());
         let sealed = other.encrypt_opus(b"friend's voice").unwrap().into_owned();
         assert_eq!(
             dave.decrypt_opus(friend, sealed),

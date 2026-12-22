@@ -531,12 +531,31 @@ fn measure_returns(
             }
         });
         pump(140);
+        let other = {
+            let a = adapter.borrow();
+            let s = &a.app.state;
+            s.rooms
+                .iter()
+                .find(|r| !r.voice && s.in_scope(r))
+                .unwrap()
+                .id
+                .clone()
+        };
+        // Opening voice chat on the SAME voice channel keeps the call stage open side-by-side without PiP.
+        w.invoke_show_voice_chat(true);
+        pump(40);
+        assert!(w.get_voice_chat());
+        assert!(w.get_voice_drawer_open());
+        assert!(w.get_grid_shown());
+        assert!(!w.get_pip_shown());
+        w.invoke_show_voice_chat(false);
+        pump(40);
         for nav in [false, true] {
             let mut samples = [vec![], vec![], vec![]];
             let mut max_gap = Duration::ZERO;
             for i in 0..16 {
                 if nav {
-                    w.invoke_show_voice_chat(true);
+                    w.invoke_select_room(other.clone().into());
                     let ms = match (width, i) {
                         (1280, 2) => 500,
                         (1280, 4) => 1900,
@@ -792,9 +811,25 @@ fn worker_navigation(w: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>, lounge: 
     pump(620);
     log(w, adapter, "rtp-stage");
     assert_eq!(painted(w).0, 1280);
+    // Same-room voice chat drawer keeps the stage open side-by-side without PiP.
     w.invoke_show_voice_chat(true);
+    pump(40);
+    assert!(w.get_voice_drawer_open() && w.get_grid_shown() && !w.get_pip_shown());
+    let other = {
+        let a = adapter.borrow();
+        let s = &a.app.state;
+        s.rooms
+            .iter()
+            .find(|r| !r.voice && s.in_scope(r))
+            .unwrap()
+            .id
+            .clone()
+    };
+    // Navigating to a DIFFERENT room hides the stage, pauses background tile `active[1]`, and shows StreamPip for `active[0]`.
+    w.invoke_select_room(other.into());
     pump(70);
     assert!(!active[1].1.watch_visible());
+    assert!(w.get_pip_shown());
     let mut changes = 0;
     let mut last = 0;
     while base.elapsed() < Duration::from_millis(4300) {

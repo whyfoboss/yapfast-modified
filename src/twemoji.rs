@@ -9,7 +9,10 @@
 //! the pictures are 72px square, and each is shrunk once to the pixels the
 //! display draws, so drawing it copies it rather than scaling it again.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+};
 
 /// The font, each picture in it a glyph. A static, as a const would be a copy in
 /// the program for each place that names it.
@@ -25,28 +28,50 @@ static INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/twemoji.index"))
 /// display of twice the scale takes four times the bytes for each.
 const MOST_BYTES: u32 = 4 << 20;
 
+type TwemojiKey = (String, u32);
+type TwemojiCache = (
+    HashMap<TwemojiKey, Option<slint::Image>>,
+    VecDeque<TwemojiKey>,
+);
+
 thread_local! {
-    static PICTURES: RefCell<HashMap<(String, u32), Option<slint::Image>>> = RefCell::default();
+    static PICTURES: RefCell<TwemojiCache> = RefCell::default();
 }
 
 /// The picture of `glyph` at `px` logical pixels, for a display of `scale`, or
 /// none when Twemoji has no picture for it.
 pub fn picture(glyph: &str, px: f32, scale: f32) -> Option<slint::Image> {
     let pixels = (px * scale).round().max(1.0) as u32;
-    PICTURES.with_borrow_mut(|pictures| {
-        if pictures.len() as u32 >= MOST_BYTES / (pixels * pixels * 4) {
-            pictures.clear();
+    let entry_bytes = (pixels.saturating_mul(pixels).saturating_mul(4)).max(1);
+    let cap = (MOST_BYTES / entry_bytes).max(1) as usize;
+    PICTURES.with_borrow_mut(|(pictures, order)| {
+        let key = (glyph.to_owned(), pixels);
+        if let Some(cached) = pictures.get(&key) {
+            return cached.clone();
         }
-        pictures
-            .entry((glyph.to_owned(), pixels))
-            .or_insert_with(|| decode(glyph, pixels))
-            .clone()
+        while pictures.len() >= cap {
+            if let Some(oldest) = order.pop_front() {
+                pictures.remove(&oldest);
+            } else {
+                pictures.clear();
+                break;
+            }
+        }
+        let decoded = decode(glyph, pixels);
+        order.push_back(key.clone());
+        pictures.insert(key, decoded.clone());
+        decoded
     })
 }
 
 /// Lets go of the pictures kept, for when nothing shows them; a cell keeps its own.
 pub fn forget() {
-    PICTURES.with_borrow_mut(HashMap::clear);
+    PICTURES.with_borrow_mut(|(pictures, order)| {
+        pictures.clear();
+        pictures.shrink_to_fit();
+        order.clear();
+        order.shrink_to_fit();
+    });
 }
 
 /// Whether Twemoji has a picture for `glyph`, without decoding one.
@@ -153,17 +178,22 @@ fn spans(from: u32, to: u32) -> Vec<Vec<(usize, f32)>> {
 /// as most of them are (`2764.png` for ❤️, `31-20e3.png` for 1️⃣, while the
 /// sequences that need one keep it, as `2764-fe0f-200d-1f525.png` does).
 fn names(glyph: &str) -> [String; 2] {
-    let code_points: Vec<String> = glyph
-        .chars()
-        .map(|character| format!("{:x}", character as u32))
-        .collect();
-    let exact = code_points.join("-");
-    let dropped = code_points
-        .iter()
-        .filter(|point| point.as_str() != "fe0f")
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("-");
+    use std::fmt::Write;
+    let mut exact = String::with_capacity(glyph.len() * 3);
+    let mut dropped = String::with_capacity(glyph.len() * 3);
+    for character in glyph.chars() {
+        let code = character as u32;
+        if !exact.is_empty() {
+            exact.push('-');
+        }
+        let _ = write!(&mut exact, "{code:x}");
+        if code != 0xfe0f {
+            if !dropped.is_empty() {
+                dropped.push('-');
+            }
+            let _ = write!(&mut dropped, "{code:x}");
+        }
+    }
     [exact, dropped]
 }
 

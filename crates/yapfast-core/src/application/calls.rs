@@ -607,12 +607,71 @@ impl Application {
             }
             self.fake_deafen_desired = Some(enabled);
         }
-        if let voice::Command::AddStream(request) = &command
-            && (self.discord_generation() != request.account_generation
-                || !self.state.can_join_voice(&request.room)
-                || !request.valid(&self.state.voice))
-        {
-            return vec![];
+        if let voice::Command::AddStream(request) = &command {
+            if self.discord_generation() != request.account_generation
+                || self.state.voice.room.as_deref() != Some(request.room.as_str())
+            {
+                return vec![];
+            }
+            if !self.state.can_join_voice(&request.room) {
+                if self.state.voice.active() {
+                    self.state.voice.report_error(Some(
+                        crate::clock::tr(
+                            "You don't have permission to watch streams here right now.",
+                            "Сейчас нет прав или подключения для просмотра стрима в этом канале.",
+                        )
+                        .into(),
+                    ));
+                }
+                return vec![];
+            }
+            if request.is_already_watched(&self.state.voice) {
+                return vec![];
+            }
+            if !request.valid(&self.state.voice) {
+                let message = if request.replace.is_some() {
+                    crate::clock::tr(
+                        "The stream list changed — try adding the stream again.",
+                        "Список стримов изменился — попробуйте добавить стрим снова.",
+                    )
+                } else if self.state.voice.watching.len() >= 4 {
+                    crate::clock::tr(
+                        "Maximum of 4 remote streams reached. Choose one to replace.",
+                        "Достигнут лимит из 4 чужих стримов. Выберите, какой заменить.",
+                    )
+                } else {
+                    crate::clock::tr(
+                        "That stream is no longer available.",
+                        "Эта трансляция больше недоступна.",
+                    )
+                };
+                self.state.voice.report_error(Some(message.into()));
+                return vec![];
+            }
+        }
+        if let voice::Command::SaveClip { user, .. } = &command {
+            if user.is_empty() {
+                self.state.voice.report_clip_failed(
+                    String::new(),
+                    crate::clock::tr(
+                        "Select a stream before saving a clip.",
+                        "Выберите стрим перед сохранением клипа.",
+                    )
+                    .into(),
+                );
+                return vec![];
+            }
+            if self.state.preview {
+                self.state.voice.report_clip_failed(
+                    user.clone(),
+                    crate::clock::tr(
+                        "Saving clips is not available in preview mode.",
+                        "Сохранение клипов недоступно в режиме предпросмотра.",
+                    )
+                    .into(),
+                );
+                return vec![];
+            }
         }
         if matches!(command, voice::Command::Leave) {
             self.reset_call_intent();

@@ -123,23 +123,87 @@ impl PendingMediaSeek {
     }
 }
 
+/// Privacy-safe summary of SMTC session discovery (never contains track metadata or paths).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SmtcDiagnostic {
+    #[default]
+    NoSessions,
+    AllInactiveOrVideo,
+    UntrustedSource {
+        kind: &'static str,
+    },
+    Selected {
+        source: String,
+    },
+}
+
+/// Normalizes short persisted preference keys, display names, and known aliases
+/// to canonical player names used by `clean_source_name` and `is_trusted_music_source`.
+pub fn normalize_preferred_player(raw: &str) -> Option<&'static str> {
+    let cleaned = raw.replace('\u{00A0}', " ");
+    let lower = cleaned.trim().to_lowercase();
+    match lower.as_str() {
+        "" | "auto" => None,
+        "soundcloud" | "soundcloud-rs" | "soundcloud-desktop" | "soundcloud-native"
+        | "soundcloud native" | "soundcloud desktop" => Some("SoundCloud"),
+        "spotify" => Some("Spotify"),
+        "apple" | "apple music" | "applemusic" | "apple-music" => Some("Apple Music"),
+        "youtube" | "youtube music" | "youtubemusic" | "youtube-music" | "youtube_music" => {
+            Some("YouTube Music")
+        }
+        "yandex"
+        | "yandex music"
+        | "yandexmusic"
+        | "yandex-music"
+        | "yandex_music"
+        | "yandex.music"
+        | "яндекс"
+        | "яндекс музыка"
+        | "яндекс.музыка" => Some("Yandex Music"),
+        "tidal" => Some("TIDAL"),
+        "deezer" => Some("Deezer"),
+        "cider" => Some("Cider"),
+        "vk" | "vk music" | "vkmusic" | "vk-music" | "vk.music" | "вк музыка" => {
+            Some("VK Music")
+        }
+        "musicbee" => Some("MusicBee"),
+        "aimp" => Some("AIMP"),
+        "foobar2000" => Some("foobar2000"),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+type GuardedCommandQueue =
+    std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(Option<u64>, SmtcCommand)>>>;
+
 /// Bounded non-blocking handle for sending playback commands to the SMTC worker thread.
 #[derive(Clone, Debug)]
 pub struct SmtcController {
     sender: std::sync::mpsc::SyncSender<SmtcCommand>,
     preferred_player: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    session_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    diagnostic: std::sync::Arc<std::sync::Mutex<SmtcDiagnostic>>,
+    #[cfg(windows)]
+    guarded_queue: Option<GuardedCommandQueue>,
     #[cfg(windows)]
     wake: Option<winrt::CommandWake>,
 }
 
 impl SmtcController {
+    const MAX_QUEUE: usize = 16;
+
     /// Creates an unbound controller + receiver pair (used for deterministic tests).
     pub fn channel() -> (Self, std::sync::mpsc::Receiver<SmtcCommand>) {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(16);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(Self::MAX_QUEUE);
         (
             Self {
                 sender,
                 preferred_player: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                session_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                diagnostic: std::sync::Arc::new(std::sync::Mutex::new(SmtcDiagnostic::NoSessions)),
+                #[cfg(windows)]
+                guarded_queue: None,
                 #[cfg(windows)]
                 wake: None,
             },
@@ -149,6 +213,39 @@ impl SmtcController {
 
     /// Queues `command` and wakes the Windows SMTC thread when running.
     pub fn send(&self, command: SmtcCommand) -> bool {
+        self.send_for_session(0, command)
+    }
+
+    #[cfg(test)]
+    pub fn set_session_gen(&self, value: u64) {
+        use std::sync::atomic::Ordering;
+        self.session_gen.store(value, Ordering::Release);
+    }
+
+    /// Queues `command` only if the active SMTC session still matches `expected_gen`
+    /// (`0` skips the generation check for unbound test channels).
+    pub fn send_for_session(&self, expected_gen: u64, command: SmtcCommand) -> bool {
+        use std::sync::atomic::Ordering;
+        if expected_gen != 0 && self.session_gen.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        #[cfg(windows)]
+        if let Some(queue) = self.guarded_queue.as_ref() {
+            let sent = if let Ok(mut guard) = queue.lock() {
+                if guard.len() >= Self::MAX_QUEUE {
+                    false
+                } else {
+                    guard.push_back(((expected_gen != 0).then_some(expected_gen), command));
+                    true
+                }
+            } else {
+                false
+            };
+            if sent && let Some(wake) = &self.wake {
+                wake.wake();
+            }
+            return sent;
+        }
         let sent = self.sender.try_send(command).is_ok();
         #[cfg(windows)]
         if sent && let Some(wake) = &self.wake {
@@ -157,12 +254,21 @@ impl SmtcController {
         sent
     }
 
+    /// Returns the latest privacy-safe SMTC discovery diagnostic state.
+    pub fn diagnostic(&self) -> SmtcDiagnostic {
+        self.diagnostic
+            .lock()
+            .map(|d| d.clone())
+            .unwrap_or_default()
+    }
+
     /// Updates the preferred music player (`None` or `"auto"` restores automatic ranking)
     /// and wakes the SMTC session picker immediately.
     pub fn set_preferred_player(&self, player: Option<String>) {
         let normalized = player
-            .map(|p| p.trim().to_owned())
-            .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("auto"));
+            .as_deref()
+            .and_then(normalize_preferred_player)
+            .map(str::to_owned);
         if let Ok(mut guard) = self.preferred_player.lock() {
             if *guard == normalized {
                 return;
@@ -180,7 +286,8 @@ impl SmtcController {
 /// or a music service mentioned in an unrelated path is not an application ID.
 pub fn clean_source_name(raw_id: &str) -> String {
     let basename = raw_id.rsplit(['\\', '/']).next().unwrap_or_default().trim();
-    let lower = basename.to_lowercase();
+    let normalized = basename.replace('\u{00A0}', " ");
+    let lower = normalized.trim().to_lowercase();
     let app = lower.strip_suffix(".exe").unwrap_or(&lower);
     let package = app
         .split_once('!')
@@ -197,19 +304,35 @@ pub fn clean_source_name(raw_id: &str) -> String {
         | "soundcloud-desktop"
         | "soundcloud-native"
         | "soundcloud-native-ui"
+        | "soundcloudnative"
+        | "soundcloudnative.desktop.app"
         | "com.richardhbtz.soundcloud-rpc" => "SoundCloud",
-        "apple music" | "applemusic" | "appleinc.applemusicwin" => "Apple Music",
-        "cider" | "cidercollective.cider" => "Cider",
-        "tidal" | "tidalmusicas.tidal" => "TIDAL",
-        "deezer" | "deezermusic" | "deezer.62021768415af" => "Deezer",
-        "yandex music" | "yandexmusic" | "yandex-music" | "яндекс музыка" => {
-            "Yandex Music"
-        }
-        "youtube music" | "youtube-music" | "youtubemusic" => "YouTube Music",
-        "vk music" | "vkmusic" | "vk-music" => "VK Music",
+        "apple music" | "applemusic" | "apple-music" | "appleinc.applemusicwin" => "Apple Music",
+        "cider" | "cidercollective.cider" | "sh.cider.electron" => "Cider",
+        "tidal" | "tidalmusicas.tidal" | "tidal-hifi" => "TIDAL",
+        "deezer" | "deezermusic" | "deezer-desktop" | "deezer.62021768415af" => "Deezer",
+        "yandex music"
+        | "yandexmusic"
+        | "yandex-music"
+        | "yandex_music"
+        | "yandex.music"
+        | "yandexllc.yandexmusic"
+        | "ru.yandex.desktop.music"
+        | "ru.yandex.music"
+        | "a025c540.yandex.music"
+        | "яндекс музыка"
+        | "яндекс.музыка" => "Yandex Music",
+        "youtube music"
+        | "youtube-music"
+        | "youtubemusic"
+        | "youtube_music"
+        | "com.github.th-ch.youtube-music"
+        | "ytmdesktop"
+        | "youtube-music-desktop-app" => "YouTube Music",
+        "vk music" | "vkmusic" | "vk-music" | "vk.music" | "вк музыка" => "VK Music",
         "foobar2000" => "foobar2000",
         "musicbee" => "MusicBee",
-        "aimp" | "aimp3" | "aimp4" => "AIMP",
+        "aimp" | "aimp3" | "aimp4" | "aimp5" => "AIMP",
         "msedgewebview2" | "webview2" => "WebView2",
         "msedge" | "edge" => "Edge",
         "firefox" | "308046b0af4a39cb" => "Firefox",
@@ -225,14 +348,14 @@ pub fn clean_source_name(raw_id: &str) -> String {
         {
             "Media"
         }
-        _ if lower.ends_with(".exe") => &basename[..basename.len() - 4],
+        _ if lower.ends_with(".exe") => &basename[..basename.len().saturating_sub(4)],
         _ => basename,
     };
     name.to_owned()
 }
 
 /// State tracking for active media sessions, supporting deterministic event processing and testing.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaSessionState {
     pub playback_type: PlaybackType,
     pub source_id: String,
@@ -242,6 +365,12 @@ pub struct MediaSessionState {
     pub is_playing: bool,
     pub shuffle: bool,
     pub repeat_mode: RepeatMode,
+    pub can_play_pause: bool,
+    pub can_play: bool,
+    pub can_pause: bool,
+    pub can_previous: bool,
+    pub can_next: bool,
+    pub can_seek: bool,
     pub can_shuffle: bool,
     pub can_repeat: bool,
     pub duration_ms: u64,
@@ -249,6 +378,34 @@ pub struct MediaSessionState {
     pub position_updated_ms: Option<u64>,
     pub has_session: bool,
     pub thumbnail: Option<std::sync::Arc<crate::chat::Picture>>,
+}
+
+impl Default for MediaSessionState {
+    fn default() -> Self {
+        Self {
+            playback_type: PlaybackType::Unknown,
+            source_id: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            is_playing: false,
+            shuffle: false,
+            repeat_mode: RepeatMode::Off,
+            can_play_pause: true,
+            can_play: true,
+            can_pause: true,
+            can_previous: true,
+            can_next: true,
+            can_seek: true,
+            can_shuffle: false,
+            can_repeat: false,
+            duration_ms: 0,
+            position_ms: 0,
+            position_updated_ms: None,
+            has_session: false,
+            thumbnail: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -394,6 +551,12 @@ impl MediaSessionState {
         self.is_playing = false;
         self.shuffle = false;
         self.repeat_mode = RepeatMode::Off;
+        self.can_play_pause = true;
+        self.can_play = true;
+        self.can_pause = true;
+        self.can_previous = true;
+        self.can_next = true;
+        self.can_seek = true;
         self.can_shuffle = false;
         self.can_repeat = false;
         self.title.clear();
@@ -468,6 +631,12 @@ impl MediaSessionState {
             is_playing: self.is_playing,
             shuffle: self.shuffle,
             repeat_mode: self.repeat_mode,
+            can_play_pause: self.can_play_pause,
+            can_play: self.can_play,
+            can_pause: self.can_pause,
+            can_previous: self.can_previous,
+            can_next: self.can_next,
+            can_seek: self.can_seek,
             can_shuffle: self.can_shuffle,
             can_repeat: self.can_repeat,
             thumbnail_url: None,
@@ -850,9 +1019,7 @@ pub(crate) fn pick_preferred_session_with_pref(
     candidates: &[SessionCandidate],
     preferred_player: Option<&str>,
 ) -> Option<usize> {
-    let pref = preferred_player
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("auto"));
+    let pref = preferred_player.and_then(normalize_preferred_player);
     candidates
         .iter()
         .enumerate()
@@ -1155,6 +1322,7 @@ pub mod winrt {
     const TIMELINE: u8 = 128;
 
     const WEBVIEW_HOST_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+    const WEBVIEW_HOST_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
     #[derive(Default)]
     pub(super) struct WebViewHostCache {
@@ -1175,7 +1343,8 @@ pub mod winrt {
             let reuse = same_sessions
                 && !force
                 && match (&self.host, self.resolved_at) {
-                    (Some(_), _) => true,
+                    (Some(_), Some(at)) => now.saturating_duration_since(at) < WEBVIEW_HOST_TTL,
+                    (Some(_), None) => false,
                     (None, Some(at)) => now.saturating_duration_since(at) < WEBVIEW_HOST_RETRY,
                     (None, None) => false,
                 };
@@ -1459,6 +1628,8 @@ pub mod winrt {
         pub(super) timeline_retry: Option<Instant>,
         /// Bounded post-Next/Previous metadata reconciliation (`stage` 1 at 250ms, stage 2 at 900ms).
         pub(super) skip_reconcile: Option<(u8, Instant)>,
+        /// Retries unresolved WebView2 host discovery once after `WEBVIEW_HOST_RETRY`.
+        pub(super) webview_retry: Option<Instant>,
     }
 
     impl ModeDeadlines {
@@ -1471,6 +1642,10 @@ pub mod winrt {
         pub(super) fn poll(&mut self, now: Instant) -> (u8, bool) {
             let mut events = 0u8;
             let mut gap_expired = false;
+            if self.webview_retry.is_some_and(|deadline| now >= deadline) {
+                self.webview_retry = None;
+                events |= SESSION;
+            }
             if self.soundcloud_gap.is_some_and(|deadline| now >= deadline) {
                 self.soundcloud_gap = None;
                 events |= SESSION;
@@ -1524,6 +1699,7 @@ pub mod winrt {
                 self.artwork_retry,
                 self.timeline_retry,
                 self.skip_reconcile.map(|(_, d)| d),
+                self.webview_retry,
             ]
             .into_iter()
             .flatten()
@@ -1985,15 +2161,48 @@ pub mod winrt {
         }
     }
 
+    pub(super) fn classify_diagnostic(
+        candidates: &[SessionCandidate],
+        chosen: Option<usize>,
+    ) -> SmtcDiagnostic {
+        if candidates.is_empty() {
+            return SmtcDiagnostic::NoSessions;
+        }
+        let Some(idx) = chosen else {
+            return SmtcDiagnostic::AllInactiveOrVideo;
+        };
+        let source = clean_source_name(&candidates[idx].raw_id);
+        if is_trusted_music_source(&source) {
+            SmtcDiagnostic::Selected { source }
+        } else if source == "WebView2" {
+            SmtcDiagnostic::UntrustedSource { kind: "webview2" }
+        } else if matches!(
+            source.as_str(),
+            "Chrome" | "Edge" | "Firefox" | "Brave" | "Opera" | "Vivaldi" | "Arc" | "VLC"
+        ) {
+            SmtcDiagnostic::UntrustedSource {
+                kind: "browser_or_video",
+            }
+        } else {
+            SmtcDiagnostic::UntrustedSource { kind: "unknown" }
+        }
+    }
+
     impl WindowsSmtcListener {
         pub fn start(
             sender: watch::Sender<Option<MediaTrack>>,
         ) -> std::io::Result<(Self, SmtcController)> {
             let pending = Arc::new(AtomicU8::new(SESSION));
             let updates = pending.clone();
-            let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(16);
+            let (cmd_tx, _cmd_rx) = std::sync::mpsc::sync_channel(SmtcController::MAX_QUEUE);
+            let guarded_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+            let worker_queue = Arc::clone(&guarded_queue);
             let preferred_player = Arc::new(std::sync::Mutex::new(None));
             let worker_pref = Arc::clone(&preferred_player);
+            let session_gen_atom = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let worker_session_gen = Arc::clone(&session_gen_atom);
+            let diagnostic = Arc::new(std::sync::Mutex::new(SmtcDiagnostic::NoSessions));
+            let worker_diag = Arc::clone(&diagnostic);
             let worker = thread::Builder::new()
                 .name("windows-smtc".into())
                 .spawn(move || {
@@ -2003,8 +2212,10 @@ pub mod winrt {
                         .and_then(|()| {
                             let result = listen(
                                 &sender,
-                                &cmd_rx,
+                                &worker_queue,
                                 &worker_pref,
+                                &worker_session_gen,
+                                &worker_diag,
                                 Wake {
                                     pending: updates,
                                     thread: thread::current(),
@@ -2025,6 +2236,9 @@ pub mod winrt {
             let controller = SmtcController {
                 sender: cmd_tx,
                 preferred_player,
+                session_gen: session_gen_atom,
+                diagnostic,
+                guarded_queue: Some(guarded_queue),
                 wake: Some(CommandWake(wake.clone())),
             };
             Ok((Self(wake), controller))
@@ -2083,10 +2297,17 @@ pub mod winrt {
 
     fn listen(
         sender: &watch::Sender<Option<MediaTrack>>,
-        cmd_rx: &std::sync::mpsc::Receiver<SmtcCommand>,
+        cmd_queue: &super::GuardedCommandQueue,
         preferred_player: &Arc<std::sync::Mutex<Option<String>>>,
+        active_session_gen: &Arc<std::sync::atomic::AtomicU64>,
+        diagnostic: &Arc<std::sync::Mutex<SmtcDiagnostic>>,
         wake: Wake,
     ) -> windows::core::Result<()> {
+        let clear_queue = || {
+            if let Ok(mut q) = cmd_queue.lock() {
+                q.clear();
+            }
+        };
         let manager = Manager::RequestAsync()?.join()?;
         let current_token = manager.CurrentSessionChanged(&wake.handler(SESSION))?;
         let sessions_token = manager.SessionsChanged(&wake.handler(SESSION));
@@ -2189,17 +2410,27 @@ pub mod winrt {
                         if let Some(host) = webview_host_cache.resolve(
                             &raw_ids,
                             received,
-                            false,
+                            sessions_changed,
                             resolve_webview_music_host,
                         ) {
+                            deadlines.webview_retry = None;
                             apply_webview_host_resolution(&mut candidates, idx, host);
+                        } else {
+                            deadlines
+                                .webview_retry
+                                .get_or_insert(received + WEBVIEW_HOST_RETRY);
                         }
                     } else {
+                        deadlines.webview_retry = None;
                         webview_host_cache.clear();
                     }
                     let pref_player = preferred_player.lock().ok().and_then(|g| g.clone());
                     let chosen_idx =
                         pick_preferred_session_with_pref(&candidates, pref_player.as_deref());
+                    let diag = classify_diagnostic(&candidates, chosen_idx);
+                    if let Ok(mut slot) = diagnostic.lock() {
+                        *slot = diag;
+                    }
                     let source = chosen_idx.map(|idx| std::mem::take(&mut candidates[idx].raw_id));
                     let current = chosen_idx.and_then(|idx| all_sessions.get(idx).cloned());
                     let chosen_changed =
@@ -2208,7 +2439,7 @@ pub mod winrt {
                         peer_watchers = all_sessions
                             .into_iter()
                             .filter(|session| current.as_ref() != Some(session))
-                            .take(8)
+                            .take(16)
                             .filter_map(|session| {
                                 Subscription::session_watcher(session, &wake).ok()
                             })
@@ -2248,15 +2479,16 @@ pub mod winrt {
                             }
                         }
                     } else {
-                        while cmd_rx.try_recv().is_ok() {}
+                        clear_queue();
                         let retain_soundcloud = is_soundcloud_family(&state.source_id)
                             && source.as_deref().is_some_and(is_soundcloud_family);
                         session_gen = session_gen.wrapping_add(1).max(1);
                         track_gen = track_gen.wrapping_add(1).max(1);
+                        active_session_gen.store(session_gen, Ordering::Release);
+                        observation.session_gen = session_gen;
                         seeking = None;
                         deadlines.timeline_retry = None;
                         subscription = None;
-                        artwork_cache = ArtworkCache::default();
                         artwork_tracker.reset();
                         state.on_session_closed();
                         metadata = None;
@@ -2313,16 +2545,25 @@ pub mod winrt {
                     }
                 }
                 if deadlines.soundcloud_gap.is_some() {
-                    while cmd_rx.try_recv().is_ok() {}
+                    clear_queue();
                     continue;
                 }
                 let Some(sub) = &subscription else {
                     deadlines.clear_playback_deadlines();
-                    while cmd_rx.try_recv().is_ok() {}
+                    clear_queue();
                     continue;
                 };
                 if events & COMMAND != 0 {
-                    while let Ok(command) = cmd_rx.try_recv() {
+                    let pending_cmds: Vec<(Option<u64>, SmtcCommand)> = cmd_queue
+                        .lock()
+                        .map(|mut q| q.drain(..).collect())
+                        .unwrap_or_default();
+                    for (expected_session, command) in pending_cmds {
+                        if let Some(expected) = expected_session
+                            && expected != session_gen
+                        {
+                            continue;
+                        }
                         match command {
                             SmtcCommand::Seek {
                                 generation,
@@ -2386,6 +2627,8 @@ pub mod winrt {
                 let status = info.as_ref().and_then(|info| info.PlaybackStatus().ok());
                 if !matches!(status, Some(Status::Playing | Status::Paused)) {
                     tracing::debug!(target: "yapfast_media", "SMTC playback inactive");
+                    clear_queue();
+                    subscription = None;
                     metadata_dirty = true;
                     metadata_from_retry = false;
                     metadata = None;
@@ -2399,16 +2642,17 @@ pub mod winrt {
                     deadlines.clear_playback_deadlines();
                     session_gen = session_gen.wrapping_add(1).max(1);
                     track_gen = track_gen.wrapping_add(1).max(1);
-                    if let Some(bridge) = sc_bridge.as_ref() {
-                        bridge.set_session_gen(session_gen);
-                    }
-                    let source = std::mem::take(&mut state.source_id);
+                    active_session_gen.store(session_gen, Ordering::Release);
+                    observation.session_gen = session_gen;
+                    sc_bridge = None;
                     state.on_session_closed();
-                    state.on_session_changed(source);
                     sender.send_if_modified(|track| track.take().is_some());
+                    wake.notify(SESSION);
                     continue;
                 }
                 if playback_type == PlaybackType::Video {
+                    clear_queue();
+                    subscription = None;
                     state.playback_type = PlaybackType::Video;
                     artwork = None;
                     artwork_tracker.reset();
@@ -2422,14 +2666,43 @@ pub mod winrt {
                     deadlines.clear_playback_deadlines();
                     session_gen = session_gen.wrapping_add(1).max(1);
                     track_gen = track_gen.wrapping_add(1).max(1);
-                    if let Some(bridge) = sc_bridge.as_ref() {
-                        bridge.set_session_gen(session_gen);
-                    }
+                    active_session_gen.store(session_gen, Ordering::Release);
+                    observation.session_gen = session_gen;
+                    sc_bridge = None;
+                    state.on_session_closed();
                     sender.send_if_modified(|track| track.take().is_some());
+                    wake.notify(SESSION);
                     tracing::debug!(target: "yapfast_media", "SMTC video excluded");
                     continue;
                 }
                 let controls = info.as_ref().and_then(|info| info.Controls().ok());
+                let toggle_enabled = controls
+                    .as_ref()
+                    .and_then(|c| c.IsPlayPauseToggleEnabled().ok())
+                    .unwrap_or(true);
+                let play_enabled = controls
+                    .as_ref()
+                    .and_then(|c| c.IsPlayEnabled().ok())
+                    .unwrap_or(toggle_enabled);
+                let pause_enabled = controls
+                    .as_ref()
+                    .and_then(|c| c.IsPauseEnabled().ok())
+                    .unwrap_or(toggle_enabled);
+                state.can_play = play_enabled;
+                state.can_pause = pause_enabled;
+                state.can_play_pause = toggle_enabled || play_enabled || pause_enabled;
+                state.can_previous = controls
+                    .as_ref()
+                    .and_then(|c| c.IsPreviousEnabled().ok())
+                    .unwrap_or(true);
+                state.can_next = controls
+                    .as_ref()
+                    .and_then(|c| c.IsNextEnabled().ok())
+                    .unwrap_or(true);
+                state.can_seek = controls
+                    .as_ref()
+                    .and_then(|c| c.IsPlaybackPositionEnabled().ok())
+                    .unwrap_or(true);
                 let can_shuffle = controls
                     .as_ref()
                     .and_then(|c| c.IsShuffleEnabled().ok())
@@ -2542,6 +2815,7 @@ pub mod winrt {
                             observation = crate::activity::MediaObservation {
                                 seek_result: None,
                                 generation: track_gen,
+                                session_gen,
                                 requested,
                                 metadata: Some(at),
                                 thumbnail_request: None,
@@ -2634,6 +2908,7 @@ pub mod winrt {
                 was_paused = !state.is_playing;
                 deadlines.repeat_deadline = None;
                 if !state.can_repeat
+                    && state.can_seek
                     && state.repeat_mode == RepeatMode::One
                     && state.is_playing
                     && state.duration_ms >= 3_000
@@ -2664,6 +2939,7 @@ pub mod winrt {
                 }
                 let mut next = state.to_media_track();
                 if let Some(track) = next.as_mut() {
+                    observation.session_gen = session_gen;
                     track.observation = observation.clone();
                 }
                 if sender.send_if_modified(|track| {
@@ -4104,6 +4380,7 @@ mod tests {
             r"C:\soundcloud-native\target\release\soundcloud-native.exe",
             "soundcloud-native!App",
             "soundcloud-native-ui.exe",
+            "SoundCloudNative.Desktop.App",
         ] {
             assert_eq!(clean_source_name(raw), "SoundCloud", "raw={raw}");
             assert!(is_trusted_music_source(&clean_source_name(raw)));
@@ -4210,5 +4487,201 @@ mod tests {
         assert_eq!(legacy[1].raw_id, "SoundCloud");
         assert!(legacy[1].from_webview);
         assert_eq!(pick_preferred_session_with_pref(&legacy, None), Some(1));
+    }
+
+    #[test]
+    fn preferred_short_keys_and_yandex_aliases_resolve_and_stay_strict() {
+        // Short UI keys must match canonical player names (fixes yandex/apple/youtube mismatch).
+        for (raw, expected) in [
+            ("yandex", Some("Yandex Music")),
+            ("Yandex Music", Some("Yandex Music")),
+            ("Яндекс\u{00A0}Музыка", Some("Yandex Music")),
+            ("яндекс", Some("Yandex Music")),
+            ("apple", Some("Apple Music")),
+            ("youtube", Some("YouTube Music")),
+            ("soundcloud", Some("SoundCloud")),
+            ("spotify", Some("Spotify")),
+            ("vk", Some("VK Music")),
+            ("auto", None),
+            ("", None),
+            ("chrome", None),
+        ] {
+            assert_eq!(normalize_preferred_player(raw), expected, "raw={raw}");
+        }
+
+        // Data-driven identity matrix across supported players and negative cases.
+        for (raw_id, canonical, trusted) in [
+            ("Spotify.exe", "Spotify", true),
+            (
+                "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+                "Spotify",
+                true,
+            ),
+            ("ru.yandex.desktop.music", "Yandex Music", true),
+            ("ru.yandex.music", "Yandex Music", true),
+            (
+                "A025C540.Yandex.Music_vfvw9svesycw6!App",
+                "Yandex Music",
+                true,
+            ),
+            ("Yandex\u{00A0}Music.exe", "Yandex Music", true),
+            ("Яндекс.Музыка.exe", "Yandex Music", true),
+            ("SoundCloudNative.Desktop.App", "SoundCloud", true),
+            ("com.richardhbtz.soundcloud-rpc", "SoundCloud", true),
+            (
+                "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App",
+                "Apple Music",
+                true,
+            ),
+            ("com.github.th-ch.youtube-music", "YouTube Music", true),
+            ("ytmdesktop.exe", "YouTube Music", true),
+            ("TIDAL.exe", "TIDAL", true),
+            ("tidal-hifi.exe", "TIDAL", true),
+            (
+                "Deezer.62021768415AF_q7m17pa7q8kq0!Deezer.Music",
+                "Deezer",
+                true,
+            ),
+            ("sh.cider.electron", "Cider", true),
+            ("VK.Music", "VK Music", true),
+            ("вк музыка.exe", "VK Music", true),
+            ("MusicBee.exe", "MusicBee", true),
+            ("AIMP5.exe", "AIMP", true),
+            ("foobar2000.exe", "foobar2000", true),
+            // Negative cases: browsers, video players, unknown WebView2, GUIDs stay untrusted.
+            ("chrome.exe", "Chrome", false),
+            ("msedge.exe", "Edge", false),
+            ("308046B0AF4A39CB", "Firefox", false),
+            ("vlc.exe", "VLC", false),
+            ("msedgewebview2.exe", "WebView2", false),
+            ("550e8400-e29b-41d4-a716-446655440000", "Media", false),
+            ("UnknownVendor.RandomApp!App", "Media", false),
+        ] {
+            let cleaned = clean_source_name(raw_id);
+            assert_eq!(cleaned, canonical, "raw_id={raw_id}");
+            assert_eq!(
+                is_trusted_music_source(&cleaned),
+                trusted,
+                "raw_id={raw_id} cleaned={cleaned}"
+            );
+        }
+
+        // Competing Spotify + Yandex Music + Chrome video: short key "yandex" picks Yandex,
+        // fallback picks Spotify when Yandex disappears, and Chrome Video never wins.
+        let competing = vec![
+            SessionCandidate {
+                raw_id: "Spotify.exe".into(),
+                active: true,
+                playback_type: PlaybackType::Music,
+                reported: true,
+                from_webview: false,
+            },
+            SessionCandidate {
+                raw_id: "chrome.exe".into(),
+                active: true,
+                playback_type: PlaybackType::Video,
+                reported: true,
+                from_webview: false,
+            },
+            SessionCandidate {
+                raw_id: "ru.yandex.desktop.music".into(),
+                active: true,
+                playback_type: PlaybackType::Music,
+                reported: false,
+                from_webview: false,
+            },
+        ];
+        assert_eq!(
+            pick_preferred_session_with_pref(&competing, Some("yandex")),
+            Some(2)
+        );
+        assert_eq!(
+            pick_preferred_session_with_pref(&competing, Some("auto")),
+            Some(0)
+        );
+        let without_yandex = &competing[..2];
+        assert_eq!(
+            pick_preferred_session_with_pref(without_yandex, Some("yandex")),
+            Some(0)
+        );
+        // Yandex returning reclaims preference immediately.
+        assert_eq!(
+            pick_preferred_session_with_pref(&competing, Some("yandex")),
+            Some(2)
+        );
+
+        // WebView2HostCache invalidates on force and TTL expiry.
+        let mut cache = winrt::WebViewHostCache::default();
+        let t0 = std::time::Instant::now();
+        let ids = vec!["msedgewebview2.exe".to_owned()];
+        let mut calls = 0usize;
+        let first = cache.resolve(&ids, t0, false, || {
+            calls += 1;
+            Some("Yandex Music".into())
+        });
+        assert_eq!(first.as_deref(), Some("Yandex Music"));
+        assert_eq!(calls, 1);
+        let reused = cache.resolve(&ids, t0 + std::time::Duration::from_secs(5), false, || {
+            calls += 1;
+            Some("SoundCloud".into())
+        });
+        assert_eq!(reused.as_deref(), Some("Yandex Music"));
+        assert_eq!(calls, 1);
+        let forced = cache.resolve(&ids, t0 + std::time::Duration::from_secs(6), true, || {
+            calls += 1;
+            Some("SoundCloud".into())
+        });
+        assert_eq!(forced.as_deref(), Some("SoundCloud"));
+        assert_eq!(calls, 2);
+        let expired = cache.resolve(&ids, t0 + std::time::Duration::from_secs(40), false, || {
+            calls += 1;
+            Some("Yandex Music".into())
+        });
+        assert_eq!(expired.as_deref(), Some("Yandex Music"));
+        assert_eq!(calls, 3);
+
+        // Capability flags propagate and stale session-gen commands are rejected.
+        let mut state = MediaSessionState::new();
+        state.on_session_changed("ru.yandex.desktop.music".into());
+        state.playback_type = PlaybackType::Music;
+        state.on_media_properties_changed("Track".into(), "Artist".into(), "Album".into());
+        state.can_seek = false;
+        state.can_next = false;
+        let track = state.to_media_track().unwrap();
+        assert!(!track.can_seek && !track.can_next && track.can_play_pause && track.can_previous);
+
+        let (ctrl, rx) = SmtcController::channel();
+        ctrl.session_gen
+            .store(2, std::sync::atomic::Ordering::Release);
+        assert!(!ctrl.send_for_session(1, SmtcCommand::Next));
+        assert!(rx.try_recv().is_err());
+        assert!(ctrl.send_for_session(2, SmtcCommand::Next));
+        assert_eq!(rx.try_recv(), Ok(SmtcCommand::Next));
+
+        // Privacy-safe diagnostics never include titles/paths.
+        let diag = winrt::classify_diagnostic(&competing, Some(2));
+        assert_eq!(
+            diag,
+            SmtcDiagnostic::Selected {
+                source: "Yandex Music".into()
+            }
+        );
+        let browser_only = vec![SessionCandidate {
+            raw_id: "chrome.exe".into(),
+            active: true,
+            playback_type: PlaybackType::Music,
+            reported: true,
+            from_webview: false,
+        }];
+        assert_eq!(
+            winrt::classify_diagnostic(&browser_only, Some(0)),
+            SmtcDiagnostic::UntrustedSource {
+                kind: "browser_or_video"
+            }
+        );
+        assert_eq!(
+            winrt::classify_diagnostic(&[], None),
+            SmtcDiagnostic::NoSessions
+        );
     }
 }

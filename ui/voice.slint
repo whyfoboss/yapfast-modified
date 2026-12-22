@@ -846,9 +846,13 @@ export component CallInvite inherits Rectangle {
                         alignment: center;
                         inv-watch-btn := Rectangle {
                             width: min(parent.width - 16px, inv-watch-lbl.preferred-width + 24px);
-                            height: 32px; border-radius: 8px;
-                            background: inv-watch-touch.has-hover ? Theme.video-action-hover : Theme.video-action;
-                            border-width: 1px; border-color: Theme.line;
+                            height: 32px; border-radius: ThemeStyle.tui-chrome ? 2px : 8px;
+                            background: inv-watch-touch.pressed ? Theme.video-action.darker(0.14)
+                                : inv-watch-touch.has-hover ? Theme.video-action-hover
+                                : Theme.video-action;
+                            border-width: ThemeStyle.tui-chrome ? 2px : 0px;
+                            border-color: ThemeStyle.tui-chrome ? (inv-watch-touch.has-hover ? Theme.accent : Theme.outline) : transparent;
+                            animate background, border-color { duration: (Looks.better-animations && AnimConfig.anim-ui-menus) ? 100ms : 0ms; }
                             inv-watch-lbl := Text {
                                 text: I18n.t("Watch stream", "Смотреть стрим");
                                 color: Theme.on-video-action; font-size: 12px; font-weight: 700;
@@ -968,6 +972,8 @@ export component StreamPip inherits Rectangle {
         horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
     }
     if root.live: LivePill { x: 8px; y: 8px; }
+    // Keep overlay mounted and track child button hover so moving onto scissors/stop never unmounts it.
+    private property <bool> pip-hovered: touch.has-hover || (root.can-save-clip && pip-save-btn.hovered) || (root.stop-label != "" && pip-stop-btn.hovered);
     touch := TouchArea {
         mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
         moved => {
@@ -989,15 +995,18 @@ export component StreamPip inherits Rectangle {
                 root.open-call();
             }
         }
-        // Inside the touch area, so the pointer on the stop button still hovers it.
-        if self.has-hover && !root.dragging: Rectangle {
+        bar := Rectangle {
+            opacity: root.pip-hovered && !root.dragging ? 1.0 : 0.0;
+            visible: self.opacity > 0.01;
             background: @linear-gradient(180deg, #00000000 55%, #000000b0 100%);
             Text {
                 x: 12px; y: parent.height - 34px; width: parent.width - (root.can-save-clip ? 98px : 60px); height: 24px;
                 text: root.title; color: #ffffff; font-size: 14px; font-weight: 700;
                 vertical-alignment: center; overflow: elide;
             }
-            if root.can-save-clip: IconButton {
+            pip-save-btn := IconButton {
+                visible: root.can-save-clip && bar.visible;
+                enabled: self.visible;
                 x: root.stop-label != "" ? (parent.width - self.width * 2 - 14px) : (parent.width - self.width - 8px);
                 y: parent.height - self.size - 8px;
                 height: self.size;
@@ -1008,14 +1017,16 @@ export component StreamPip inherits Rectangle {
                 radius: 16px;
                 clicked => { root.save-clip(); }
             }
-            if root.stop-label != "": IconButton {
+            pip-stop-btn := IconButton {
+                visible: root.stop-label != "" && bar.visible;
+                enabled: self.visible;
                 x: parent.width - self.width - 8px; y: parent.height - self.size - 8px; height: self.size;
                 icon: root.stop-icon; label: root.stop-label; tint: #ffffff;
                 fill: #000000a6; radius: 16px;
                 clicked => { root.stop(); }
             }
         }
-        if touch.has-hover && !root.dragging: ViewerStack {
+        if root.pip-hovered && !root.dragging: ViewerStack {
             x: parent.width - self.width - 8px; y: 8px;
             viewers: root.viewers; names: root.viewer-names;
         }
@@ -1062,7 +1073,10 @@ component StageTile inherits Rectangle {
     in property <string> stream-quality-label;
     in property <string> stream-diag-text;
     in property <bool> diag-open;
+    in property <bool> full-hud-shown: true;
+    in property <bool> fs-bar-owns-actions: false;
     callback inspect;
+    callback pointer-activity(length);
     in property <string> source-id;
     in-out property <string> last-source;
     private property <string> press-source;
@@ -1071,6 +1085,7 @@ component StageTile inherits Rectangle {
     border-radius: root.full ? 0px : (root.is-strip ? 8px : 12px);
     accessible-role: button; accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
+    property <bool> overlay-shown: root.full ? root.full-hud-shown : (root.tile-hovered || (root.can-watch && root.always-show-watch-actions));
     property <bool> tile-hovered: touch.has-hover || (!root.header-owns-stream-hud && root.diag-open) || (!root.header-owns-stream-hud && root.stop-label != "" && stop-btn.hovered) || ((root.full || (root.focused && !root.is-multi-grid && !root.dm-call-mode)) && fs-btn.hovered) || (root.can-popout && !(root.dm-call-mode && root.focused && !root.full) && popout-btn.hovered) || (root.can-save-clip && !(root.dm-call-mode && root.focused && !root.full) && clip-btn.hovered) || (!root.header-owns-stream-hud && root.viewers.length > 0 && stack.hovered) || (root.can-watch && (eye-touch.has-hover || watch-touch.has-hover));
 
     // Slint 1.19 sends clicked, optional double-clicked, then Up in one release.
@@ -1089,6 +1104,9 @@ component StageTile inherits Rectangle {
             }
         }
         pointer-event(event) => {
+            if event.kind == PointerEventKind.move {
+                root.pointer-activity(self.absolute-position.y + self.mouse-y);
+            }
             if event.kind == PointerEventKind.cancel || event.kind == PointerEventKind.down {
                 root.press-source = root.source-id;
                 root.accepted = false;
@@ -1132,10 +1150,10 @@ component StageTile inherits Rectangle {
         // In DM available-stream cards, Watch actions remain directly visible and clickable.
         controls-overlay := Rectangle {
             x: 0px; y: 0px; width: parent.width; height: parent.height;
-            opacity: (root.tile-hovered || (root.can-watch && root.always-show-watch-actions)) ? 1.0 : 0.0;
-            visible: self.opacity > 0.01;
+            opacity: root.overlay-shown ? 1.0 : 0.0;
+            visible: root.overlay-shown || self.opacity > 0.01;
             animate opacity {
-                duration: (Looks.better-animations && AnimConfig.anim-ui-menus) ? (root.tile-hovered ? 120ms : 150ms) : 0ms;
+                duration: (Looks.better-animations && AnimConfig.anim-ui-menus) ? (root.overlay-shown ? 120ms : 150ms) : 0ms;
                 easing: ease-out;
             }
 
@@ -1180,7 +1198,7 @@ component StageTile inherits Rectangle {
                 y: stop-btn.y + (stop-btn.height - self.height) / 2;
                 viewers: root.viewers; names: root.viewer-names;
             }
-            property <bool> dm-bottom-bar-owns-actions: root.dm-call-mode && root.focused && !root.full;
+            property <bool> dm-bottom-bar-owns-actions: (root.dm-call-mode && root.focused && !root.full) || (root.fs-bar-owns-actions && !root.is-multi-grid);
             clip-btn := IconButton {
                 visible: root.can-save-clip && !root.is-strip && !controls-overlay.dm-bottom-bar-owns-actions;
                 enabled: self.visible;
@@ -1212,7 +1230,7 @@ component StageTile inherits Rectangle {
                 clicked => { root.popout(); }
             }
             fs-btn := IconButton {
-                visible: root.full || (root.focused && !root.is-multi-grid && !controls-overlay.dm-bottom-bar-owns-actions);
+                visible: (root.full || (root.focused && !root.is-multi-grid)) && !controls-overlay.dm-bottom-bar-owns-actions;
                 enabled: self.visible;
                 x: parent.width - self.width - 10px; y: parent.height - self.size - 10px; height: self.size;
                 icon: root.full ? @image-url("icons/minimize.svg") : @image-url("icons/maximize.svg");
@@ -1234,9 +1252,18 @@ component StageTile inherits Rectangle {
                 // [ Eye + ] button (Add stream / Multi-stream viewing)
                 eye-btn := Rectangle {
                     width: 30px; height: 30px; border-radius: ThemeStyle.tui-chrome ? 2px : 8px;
-                    background: eye-touch.has-hover ? Theme.video-action-hover : Theme.video-action;
-                    border-width: 1px; border-color: eye-touch.has-hover ? Theme.accent.with-alpha(0.55) : Theme.line;
-                    animate background { duration: (Looks.better-animations && AnimConfig.anim-ui-menus) ? 100ms : 0ms; }
+                    background: eye-touch.pressed ? Theme.video-action.darker(0.14)
+                        : eye-touch.has-hover ? Theme.video-action-hover
+                        : Theme.video-action;
+                    border-width: ThemeStyle.tui-chrome ? 2px : 0px;
+                    border-color: ThemeStyle.tui-chrome ? (eye-touch.has-hover ? Theme.accent : Theme.outline) : transparent;
+                    accessible-role: button;
+                    accessible-label: I18n.t("Add stream", "Добавить стрим");
+                    accessible-action-default => {
+                        Tip.text = "";
+                        root.add-stream();
+                    }
+                    animate background, border-color { duration: (Looks.better-animations && AnimConfig.anim-ui-menus) ? 100ms : 0ms; }
                     Image {
                         x: 7px; y: 7px; width: 16px; height: 16px;
                         source: @image-url("icons/eye-plus.svg");
@@ -1266,9 +1293,12 @@ component StageTile inherits Rectangle {
                 watch-btn := Rectangle {
                     width: min(watch-label.preferred-width + 20px, max(40px, root.width - 52px));
                     height: 30px; border-radius: ThemeStyle.tui-chrome ? 2px : 8px;
-                    background: watch-touch.has-hover ? Theme.video-action-hover : Theme.video-action;
-                    border-width: 1px; border-color: watch-touch.has-hover ? Theme.accent.with-alpha(0.55) : Theme.line;
-                    animate background { duration: (Looks.better-animations && AnimConfig.anim-ui-menus) ? 100ms : 0ms; }
+                    background: watch-touch.pressed ? Theme.video-action.darker(0.14)
+                        : watch-touch.has-hover ? Theme.video-action-hover
+                        : Theme.video-action;
+                    border-width: ThemeStyle.tui-chrome ? 2px : 0px;
+                    border-color: ThemeStyle.tui-chrome ? (watch-touch.has-hover ? Theme.accent : Theme.outline) : transparent;
+                    animate background, border-color { duration: (Looks.better-animations && AnimConfig.anim-ui-menus) ? 100ms : 0ms; }
                     HorizontalLayout {
                         padding-left: 10px; padding-right: 10px;
                         watch-label := Text {
@@ -1287,7 +1317,7 @@ component StageTile inherits Rectangle {
                 }
             }
         }
-        if root.show-live-pill: LivePill {
+        if root.show-live-pill && !(root.height < 80px && root.can-watch && root.overlay-shown): LivePill {
             x: root.dm-call-mode ? (parent.width - self.width - 8px) : 8px;
             y: 8px;
         }
@@ -1399,6 +1429,10 @@ export component ParticipantGrid inherits Flickable {
     in property <string> voice-channel;
     /// Over the whole window: the large tile alone, edge to edge.
     in property <bool> full;
+    /// Controls fullscreen HUD visibility and delegates bottom actions to an external bar.
+    in property <bool> full-hud-shown: true;
+    in property <bool> full-controls-owned: false;
+    callback pointer-activity(length);
     /// Presentation mode: Grid Mode (multiple streams in grid) vs Focus Mode (one large stream).
     in-out property <bool> grid-mode: false;
     in-out property <bool> compact: false;
@@ -1482,8 +1516,8 @@ export component ParticipantGrid inherits Flickable {
     property <int> focused-person-index: self.large-slot - self.extra;
     property <PersonRow> focused-person: root.participants[self.focused-person-index];
     property <bool> show-focused-profile: false;
-    // Redesigned DM/Group calls have NO permanent bottom participant strip (References 4–8).
-    property <int> strip-count: root.dm-call-mode ? 0
+    // Redesigned DM/Group calls and fullscreen mode have NO bottom participant strip.
+    property <int> strip-count: (root.dm-call-mode || root.full) ? 0
         : (root.is-focus-mode || (!root.has-active-streams && root.focusing))
             ? max(0, self.total-call-items - 1 + (self.show-focused-profile ? 1 : 0))
             : (root.is-multi-grid ? self.grid-strip-count : 0);
@@ -1502,8 +1536,8 @@ export component ParticipantGrid inherits Flickable {
     property <length> view-btn-reserve: self.view-btn-shown ? 100px : 0px;
     property <length> stage-avail-w: max(140px, self.avail-w - self.view-btn-reserve);
     property <length> stage-avail-h: self.strip-count > 0 ? (self.avail-h - self.strip-thumb-h - self.strip-gap) : self.avail-h;
-    property <length> focus-avail-h: root.dm-call-mode ? self.height : self.stage-avail-h;
-    property <length> focus-avail-w: root.dm-call-mode ? self.width
+    property <length> focus-avail-h: (root.full || root.dm-call-mode) ? self.height : self.stage-avail-h;
+    property <length> focus-avail-w: (root.full || root.dm-call-mode) ? self.width
         : (self.view-btn-shown
             ? (self.avail-w - 2 * self.view-btn-reserve >= 240px ? self.avail-w - 2 * self.view-btn-reserve : self.stage-avail-w)
             : self.avail-w);
@@ -1689,6 +1723,11 @@ export component ParticipantGrid inherits Flickable {
     // A click beside the large tile shows the grid again.
     TouchArea {
         x: 0px; y: 0px; width: root.width; height: root.content-height;
+        pointer-event(event) => {
+            if root.full && event.kind == PointerEventKind.move {
+                root.pointer-activity(self.absolute-position.y + self.mouse-y);
+            }
+        }
         clicked => {
             if !root.full && root.dm-call-mode && root.is-focus-mode {
                 root.focus-tile(-1);
@@ -1709,7 +1748,7 @@ export component ParticipantGrid inherits Flickable {
         property <int> active-slot: 0;
         property <bool> is-active: !root.dm-call-mode || !root.is-focus-mode || self.is-large;
         dm-call-mode: root.dm-call-mode;
-        header-owns-stream-hud: !root.full && !root.is-multi-grid && root.header-owns-stream-hud;
+        header-owns-stream-hud: !root.full && !root.is-multi-grid && !(root.dm-call-mode && root.grid-mode) && root.header-owns-stream-hud;
         x: self.is-active ? root.tile-x-pos(self.slot, self.is-large, self.in-strip, self.strip-index, self.active-slot) : -1000px;
         y: self.is-active ? root.tile-y-pos(self.slot, self.is-large, self.in-strip, self.active-slot) : -1000px;
         width: self.is-active ? root.tile-w-size(self.is-large, self.in-strip, self.active-slot) : 0px;
@@ -1717,6 +1756,9 @@ export component ParticipantGrid inherits Flickable {
         visible: self.is-active && (!root.full || self.is-large || (root.is-multi-grid && !self.in-strip));
         focused: !root.compact && (root.is-focus-mode ? self.is-large : (root.focused-active == 0));
         full: root.full;
+        full-hud-shown: root.full-hud-shown;
+        fs-bar-owns-actions: root.full && root.full-controls-owned;
+        pointer-activity(y) => { root.pointer-activity(y); }
         is-strip: self.in-strip;
         is-multi-grid: root.is-multi-grid;
         accept-wheel: !root.interactive;
@@ -1748,7 +1790,7 @@ export component ParticipantGrid inherits Flickable {
             Image { height: 34px; source: @image-url("icons/screen-share.svg"); image-fit: contain; colorize: Theme.muted; }
             Text { text: root.share-status; color: Theme.muted; font-size: 14px; horizontal-alignment: center; wrap: word-wrap; }
         }
-        TileChip {
+        if !(root.full && root.full-controls-owned): TileChip {
             tile-width: parent.width;
             // Keep the one name/live pair clear of the entire floating bar in either layout.
             tile-height: root.dm-call-mode && !root.full
@@ -1777,7 +1819,7 @@ export component ParticipantGrid inherits Flickable {
         property <bool> is-top-right: (root.is-focus-mode && self.is-large) || (root.is-multi-grid && (root.active-count == 2 ? self.active-slot == 1 : (root.active-count == 3 ? self.active-slot == root.g3-sub0 : self.active-slot == 1)));
         property <bool> is-active: !root.dm-call-mode || !root.is-focus-mode || self.is-large;
         dm-call-mode: root.dm-call-mode;
-        header-owns-stream-hud: !root.full && !root.is-multi-grid && root.header-owns-stream-hud;
+        header-owns-stream-hud: !root.full && !root.is-multi-grid && !(root.dm-call-mode && root.grid-mode) && root.header-owns-stream-hud;
         always-show-watch-actions: root.dm-call-mode && !self.watched;
         stream-quality-label: self.person.stream-stats;
         source-id: "stream:" + self.person.id; last-source <=> root.last-source;
@@ -1791,12 +1833,15 @@ export component ParticipantGrid inherits Flickable {
         visible: self.is-active && (!root.full || self.is-large || (root.is-multi-grid && !self.in-strip));
         focused: !root.compact && (root.is-focus-mode ? self.is-large : (self.watched && self.active-slot == root.focused-active));
         full: root.full;
+        full-hud-shown: root.full-hud-shown;
+        fs-bar-owns-actions: root.full && root.full-controls-owned;
+        pointer-activity(y) => { root.pointer-activity(y); }
         is-strip: self.in-strip;
         is-multi-grid: root.is-multi-grid;
         accept-wheel: !root.interactive;
         top-right-inset: 10px;
         video-frame: self.stream-pic; speaking-video: self.video-ready && self.person.speaking;
-        background: self.video-ready ? #000000 : (root.dm-call-mode ? #14161a : Theme.raised);
+        background: self.video-ready || (self.watched && self.person.stream-ready) ? #000000 : (root.dm-call-mode ? #14161a : Theme.raised);
         label: self.watched ? I18n.t(self.person.name + "'s screen", "Экран " + self.person.name) : I18n.t("Watch " + self.person.name + "'s stream", "Смотреть стрим " + self.person.name);
         viewers: self.video-ready
             ? (self.person.watched-index >= 0 && self.person.watched-index < root.watch-stream-viewers.length
@@ -1850,7 +1895,7 @@ export component ParticipantGrid inherits Flickable {
             alignment: center; spacing: 10px;
             Image { height: 30px; source: @image-url("icons/screen-share.svg"); image-fit: contain; colorize: Theme.muted; }
         }
-        TileChip {
+        if !(root.full && root.full-controls-owned): TileChip {
             tile-width: parent.width; tile-height: parent.height; name: stream.person.name; live: stream.is-large && !root.dm-call-mode;
             name-color: RoleColorConfig.voice-stage && stream.person.has-color ? stream.person.color : #ffffff;
             note: "";
@@ -1890,13 +1935,16 @@ export component ParticipantGrid inherits Flickable {
         visible: self.is-active && (!root.full || self.is-large || (root.is-multi-grid && !self.in-strip));
         focused: !root.compact && !root.is-multi-grid && self.is-large;
         full: root.full;
+        full-hud-shown: root.full-hud-shown;
+        fs-bar-owns-actions: root.full && root.full-controls-owned;
+        pointer-activity(y) => { root.pointer-activity(y); }
         is-strip: self.in-strip;
         is-multi-grid: root.is-multi-grid;
         accept-wheel: !root.interactive;
         top-right-inset: 10px;
         video-frame: self.video-ready ? self.stream-pic : @image-url(""); speaking-video: self.video-ready && tile.person.speaking;
         property <bool> pending: root.dm-call-mode && tile.person.ringing && !self.watched && !self.filmed;
-        background: self.filmed || self.video-ready ? #000000
+        background: self.filmed || self.video-ready || (self.watched && self.person.stream-ready) ? #000000
             : self.pending
                 ? (tile.person.has-tile-color ? tile.person.tile-color.mix(#1a1c22, 0.45) : #282b33)
                 : (tile.person.has-tile-color ? tile.person.tile-color : Theme.raised);

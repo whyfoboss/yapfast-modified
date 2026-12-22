@@ -373,11 +373,15 @@ impl Proxy {
     }
 }
 
-/// Underlying stream for WebSockets (direct TCP, HTTP/SOCKS5 tunnel, or TLS-wrapped HTTPS tunnel).
+/// Underlying stream for WebSockets (direct TCP, HTTP/SOCKS5 tunnel,
+/// TLS-wrapped HTTPS tunnel, or in-process auto-connectivity TLS stream).
 #[derive(Debug)]
 pub(crate) enum Transport {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    AutoTls(
+        Box<tokio_rustls::client::TlsStream<crate::connectivity::tls_frag::FragmentingTcpStream>>,
+    ),
 }
 
 impl AsyncRead for Transport {
@@ -389,6 +393,7 @@ impl AsyncRead for Transport {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            Self::AutoTls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -402,6 +407,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+            Self::AutoTls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
         }
     }
 
@@ -409,6 +415,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            Self::AutoTls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
         }
     }
 
@@ -416,6 +423,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            Self::AutoTls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -535,12 +543,70 @@ static PRIME: RwLock<Option<Prime>> = RwLock::new(None);
 
 /// Sets the process-wide proxy used by subsequent Discord HTTP/WS/hCaptcha clients.
 pub fn set_proxy(proxy: Option<Proxy>) {
+    let has_proxy = proxy.is_some();
     *PROXY.write().unwrap_or_else(PoisonError::into_inner) = proxy;
+    if has_proxy {
+        crate::connectivity::bridge::shutdown_bridge();
+    }
+    crate::connectivity::invalidate_caches();
 }
 
 /// Returns the active proxy configuration, if any.
 pub fn proxy() -> Option<Proxy> {
     PROXY.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Sets the built-in Discord block bypass mode (`AutoTurkey` by default, or `Off`).
+pub fn set_bypass_mode(mode: crate::connectivity::BypassMode) {
+    crate::connectivity::set_bypass_mode(mode);
+}
+
+/// Returns the active built-in Discord block bypass mode.
+pub fn bypass_mode() -> crate::connectivity::BypassMode {
+    crate::connectivity::bypass_mode()
+}
+
+/// Resets per-session connectivity caches and diagnostics on logout, account
+/// switch, or explicit retry.
+pub fn reset_connectivity_session() {
+    crate::connectivity::reset_session();
+}
+
+/// Cancels active transport probes and shuts down the restricted loopback bridge.
+pub fn shutdown_connectivity() {
+    crate::connectivity::shutdown();
+}
+
+/// Returns an anonymized snapshot of local Discord connectivity diagnostics.
+pub fn connectivity_snapshot() -> crate::connectivity::DiagnosticsSnapshot {
+    crate::connectivity::diagnostics_snapshot()
+}
+
+/// Snapshots the effective process-wide network settings for child stream
+/// workers (sent only over private stdin IPC, never via argv).
+pub fn worker_config() -> crate::connectivity::WorkerNetworkConfig {
+    let proxy_url = proxy().map(|p| p.url);
+    let prime = prime_setting().map(|p| crate::connectivity::PrimeConfig::from(&p));
+    crate::connectivity::WorkerNetworkConfig {
+        bypass_mode: bypass_mode(),
+        proxy_url,
+        prime,
+    }
+}
+
+/// Applies a [`crate::connectivity::WorkerNetworkConfig`] received over IPC
+/// inside `--stream-worker` before any sockets are opened.
+pub fn apply_worker_config(config: crate::connectivity::WorkerNetworkConfig) {
+    set_bypass_mode(config.bypass_mode);
+    match config.proxy_url.as_deref().map(Proxy::parse) {
+        Some(Ok(proxy)) => set_proxy(Some(proxy)),
+        Some(Err(error)) => {
+            tracing::warn!(%error, "ignoring invalid proxy URL in stream worker IPC");
+            set_proxy(None);
+        }
+        None => set_proxy(None),
+    }
+    set_prime(config.prime.map(Prime::from));
 }
 
 /// Sets the UDP priming configuration for subsequent voice/stream connections.
@@ -554,6 +620,8 @@ pub fn prime_setting() -> Option<Prime> {
 }
 
 /// Attaches the configured proxy to a `reqwest::ClientBuilder` without logging secrets.
+/// Used by non-Discord clients (updater, themes, hCaptcha relay) which stay
+/// outside automatic Discord bypass handling.
 pub(crate) fn with_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     match proxy().map(|p| (p.redacted(), p.for_reqwest())) {
         Some((_, Ok(proxy))) => builder.proxy(proxy),
@@ -562,6 +630,62 @@ pub(crate) fn with_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuil
             builder
         }
         None => builder,
+    }
+}
+
+/// Attaches Discord transport handling to `Api`'s `reqwest::ClientBuilder`:
+/// - An explicitly configured manual proxy always takes precedence.
+/// - Otherwise, eligible Discord HTTPS destinations use the restricted
+///   in-process loopback CONNECT bridge when `BypassMode::AutoTurkey` is active,
+///   preserving HTTP/2 reuse, full TLS certificate validation, and cookies.
+/// - Non-Discord hosts and `BypassMode::Off` stay direct with zero bridge use.
+pub(crate) fn with_discord_transport(
+    mut builder: reqwest::ClientBuilder,
+) -> reqwest::ClientBuilder {
+    if let Some(fixture) = crate::connectivity::policy::active_fixture() {
+        builder = builder.dns_resolver(Arc::new(FixtureDnsResolver(fixture.clone())));
+        if let Some(tls) = fixture.tls_config.as_ref() {
+            let mut tls = (**tls).clone();
+            if tls.alpn_protocols.is_empty() {
+                tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            }
+            builder = builder.tls_backend_preconfigured(tls);
+        }
+        builder = builder.connect_timeout(fixture.budget.total_budget);
+    }
+    if proxy().is_some() {
+        return with_proxy(builder);
+    }
+    builder.proxy(reqwest::Proxy::custom(|url| {
+        if proxy().is_some() || !crate::connectivity::bypass_mode().is_auto() {
+            return None;
+        }
+        if !crate::connectivity::policy::is_eligible_https_url(url) {
+            return None;
+        }
+        crate::connectivity::bridge::ensure_bridge().map(|ep| ep.proxy_url)
+    }))
+}
+
+struct FixtureDnsResolver(Arc<crate::connectivity::TestFixture>);
+
+impl reqwest::dns::Resolve for FixtureDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let fixture = self.0.clone();
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let port = fixture.port_override.unwrap_or(0);
+            match (fixture.system_dns)(&host, port) {
+                Some(addrs) if !addrs.is_empty() => {
+                    Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+                }
+                _ => Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("fixture DNS failed for {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>),
+            }
+        })
     }
 }
 

@@ -76,7 +76,7 @@ pub(super) struct Job {
 /// still waiting when the refresh no longer wants it is taken and dropped.
 #[derive(Default)]
 pub(super) struct Queue {
-    waiting: Vec<Job>,
+    waiting: std::collections::VecDeque<Job>,
 }
 
 impl Queue {
@@ -102,19 +102,15 @@ impl Queue {
             // the name the rows just asked for. Moving it in front is what a
             // refresh naming its rows again amounts to.
             self.waiting.remove(index);
-            self.waiting.insert(0, job);
+            self.waiting.push_front(job);
         } else {
-            self.waiting.push(job);
+            self.waiting.push_back(job);
         }
     }
 
     /// Takes the emoji to decode next, which is the one wanted most recently.
     pub(super) fn take(&mut self) -> Option<Job> {
-        if self.waiting.is_empty() {
-            None
-        } else {
-            Some(self.waiting.remove(0))
-        }
+        self.waiting.pop_front()
     }
 
     /// Forgets what was wanted, as everything wanted changed at once: another
@@ -142,6 +138,7 @@ pub(super) struct Cache {
     /// The emoji whose frames could not be decoded, so they are not asked for
     /// again on every refresh.
     stills: HashSet<String>,
+    stills_order: std::collections::VecDeque<String>,
     bytes: usize,
 }
 
@@ -162,6 +159,7 @@ impl Cache {
             shown: 0,
             pinned: HashSet::new(),
             stills: HashSet::new(),
+            stills_order: std::collections::VecDeque::new(),
             bytes: 0,
         }
     }
@@ -245,6 +243,12 @@ impl Cache {
                 self.bytes -= taken.frames.bytes();
             }
         }
+        if self.entries.capacity() > self.entries.len().saturating_mul(2) + 64 {
+            self.entries.shrink_to_fit();
+        }
+        if self.pinned.capacity() > self.pinned.len().saturating_mul(2) + 64 {
+            self.pinned.shrink_to_fit();
+        }
     }
 
     /// The key shown longest ago, of those neither pinned nor in `protected`.
@@ -279,9 +283,23 @@ impl Cache {
     }
 
     /// Remembers that an emoji's frames could not be decoded, so every refresh
-    /// until they do is spared asking again.
+    /// until they do is spared asking again. Evicts oldest entries rather than
+    /// wiping all 512 markers at once.
     pub(super) fn still(&mut self, key: &str) {
-        self.stills.insert(key.to_owned());
+        if self.stills.contains(key) {
+            return;
+        }
+        while self.stills.len() >= 512 {
+            if let Some(oldest) = self.stills_order.pop_front() {
+                self.stills.remove(&oldest);
+            } else {
+                self.stills.clear();
+                break;
+            }
+        }
+        let owned = key.to_owned();
+        self.stills_order.push_back(owned.clone());
+        self.stills.insert(owned);
     }
 
     /// Whether an emoji's frames are known not to decode. A still costs no
@@ -344,7 +362,7 @@ impl Drop for Cache {
 struct Decoded {
     key: String,
     glyph: Option<char>,
-    frames: Vec<Vec<u8>>,
+    frames: Vec<slint::SharedPixelBuffer<slint::Rgba8Pixel>>,
     delays: Vec<u32>,
 }
 
@@ -531,16 +549,7 @@ impl Animations {
                 self.cache.still(&decoded.key);
                 continue;
             }
-            let mut buffers = Vec::with_capacity(decoded.frames.len());
-            for frame in decoded.frames {
-                let mut buffer =
-                    slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(self.side, self.side);
-                let bytes = buffer.make_mut_bytes();
-                let count = bytes.len().min(frame.len());
-                bytes[..count].copy_from_slice(&frame[..count]);
-                buffers.push(buffer);
-            }
-            let frames = Frames::new(buffers, &decoded.delays);
+            let frames = Frames::new(decoded.frames, &decoded.delays);
             self.cache.insert(decoded.key, decoded.glyph, frames);
             self.cache.evict_except(&self.picker);
             registered_changed = true;
@@ -637,7 +646,10 @@ fn frame_side(scale: f32) -> u32 {
 
 /// An animation's frames at `side`, and how long each shows, decoded whole and
 /// scaled at once: the picture's own frames are as large as its file.
-fn decode(picture: &Picture, side: u32) -> (Vec<Vec<u8>>, Vec<u32>) {
+fn decode(
+    picture: &Picture,
+    side: u32,
+) -> (Vec<slint::SharedPixelBuffer<slint::Rgba8Pixel>>, Vec<u32>) {
     use image::imageops;
     let delays = picture
         .animation
@@ -647,14 +659,16 @@ fn decode(picture: &Picture, side: u32) -> (Vec<Vec<u8>>, Vec<u32>) {
     let frames = picture
         .frames()
         .filter_map(|frame| {
-            let decoded = image::RgbaImage::from_raw(picture.width, picture.height, frame)?;
-            let scaled = imageops::resize(
-                &crate::emoji_text::premultiplied(&decoded),
-                side,
-                side,
-                imageops::FilterType::Triangle,
-            );
-            Some(crate::emoji_text::unpremultiplied(&scaled).into_raw())
+            let mut decoded = image::RgbaImage::from_raw(picture.width, picture.height, frame)?;
+            crate::emoji_text::premultiply_in_place(&mut decoded);
+            let mut scaled = imageops::resize(&decoded, side, side, imageops::FilterType::Triangle);
+            crate::emoji_text::unpremultiply_in_place(&mut scaled);
+            let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(side, side);
+            let dst = buffer.make_mut_bytes();
+            let raw = scaled.as_raw();
+            let count = dst.len().min(raw.len());
+            dst[..count].copy_from_slice(&raw[..count]);
+            Some(buffer)
         })
         .collect();
     (frames, delays)
@@ -812,7 +826,7 @@ mod tests {
                 .send(Decoded {
                     key: key.clone(),
                     glyph: None,
-                    frames: vec![vec![0; 96 * 96 * 4]; 16],
+                    frames: vec![slint::SharedPixelBuffer::new(96, 96); 16],
                     delays: vec![50; 16],
                 })
                 .unwrap();
@@ -865,7 +879,7 @@ mod tests {
                 .send(Decoded {
                     key: key.clone(),
                     glyph: None,
-                    frames: vec![vec![0; 96 * 96 * 4]; 16],
+                    frames: vec![slint::SharedPixelBuffer::new(96, 96); 16],
                     delays: vec![50; 16],
                 })
                 .unwrap();
@@ -912,7 +926,7 @@ mod tests {
                 .send(Decoded {
                     key,
                     glyph: None,
-                    frames: vec![vec![0; 96 * 96 * 4]; 16],
+                    frames: vec![slint::SharedPixelBuffer::new(96, 96); 16],
                     delays: vec![50; 16],
                 })
                 .unwrap();
@@ -942,7 +956,7 @@ mod tests {
                 .send(Decoded {
                     key: key.into(),
                     glyph: None,
-                    frames: vec![vec![0; 16]],
+                    frames: vec![slint::SharedPixelBuffer::new(2, 2)],
                     delays: vec![50],
                 })
                 .unwrap();
@@ -962,7 +976,7 @@ mod tests {
             .send(Decoded {
                 key: picker.into(),
                 glyph: None,
-                frames: vec![vec![0; 16]],
+                frames: vec![slint::SharedPixelBuffer::new(2, 2)],
                 delays: vec![50],
             })
             .unwrap();
@@ -1069,7 +1083,7 @@ mod tests {
             .send(Decoded {
                 key: key.into(),
                 glyph: None,
-                frames: vec![vec![0; 16]],
+                frames: vec![slint::SharedPixelBuffer::new(2, 2)],
                 delays: vec![50],
             })
             .unwrap();

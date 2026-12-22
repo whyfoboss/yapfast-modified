@@ -252,23 +252,20 @@ fn square_png(emoji: &str) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// `image` with each colour scaled by its alpha, as a filter may mix it: a
-/// pixel it all but erased then stays a pixel's worth of nothing.
-pub(super) fn premultiplied(image: &image::RgbaImage) -> image::RgbaImage {
-    let mut out = image.clone();
-    for pixel in out.pixels_mut() {
+/// `image` with each colour scaled by its alpha in place, as a filter may mix
+/// it: a pixel it all but erased then stays a pixel's worth of nothing.
+pub(super) fn premultiply_in_place(image: &mut image::RgbaImage) {
+    for pixel in image.pixels_mut() {
         let alpha = u32::from(pixel[3]);
         for channel in 0..3 {
             pixel[channel] = ((u32::from(pixel[channel]) * alpha + 127) / 255) as u8;
         }
     }
-    out
 }
 
-/// `image` with its alpha divided out again, as a picture is stored.
-pub(super) fn unpremultiplied(image: &image::RgbaImage) -> image::RgbaImage {
-    let mut out = image.clone();
-    for pixel in out.pixels_mut() {
+/// `image` with its alpha divided out again in place, as a picture is stored.
+pub(super) fn unpremultiply_in_place(image: &mut image::RgbaImage) {
+    for pixel in image.pixels_mut() {
         let alpha = u32::from(pixel[3]);
         if alpha == 0 {
             pixel.0[..3].fill(0);
@@ -279,6 +276,20 @@ pub(super) fn unpremultiplied(image: &image::RgbaImage) -> image::RgbaImage {
             pixel[channel] = u8::try_from(colour.min(255)).unwrap_or(u8::MAX);
         }
     }
+}
+
+/// `image` with each colour scaled by its alpha, as a filter may mix it: a
+/// pixel it all but erased then stays a pixel's worth of nothing.
+pub(super) fn premultiplied(image: &image::RgbaImage) -> image::RgbaImage {
+    let mut out = image.clone();
+    premultiply_in_place(&mut out);
+    out
+}
+
+/// `image` with its alpha divided out again, as a picture is stored.
+pub(super) fn unpremultiplied(image: &image::RgbaImage) -> image::RgbaImage {
+    let mut out = image.clone();
+    unpremultiply_in_place(&mut out);
     out
 }
 

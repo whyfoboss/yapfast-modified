@@ -45,13 +45,21 @@ pub fn image(id: &str) -> Option<slint::Image> {
 /// cells hold while they show and the disk cache holds after; what a look shows
 /// next is put back by [`add_images`] from the pictures still in memory.
 pub fn forget_images() {
-    REGISTRY.with_borrow_mut(|registry| registry.images.clear());
+    REGISTRY.with_borrow_mut(|registry| {
+        registry.images.clear();
+        registry.images.shrink_to_fit();
+    });
 }
 
 /// Lets go of the pictures kept of emoji shown on their own but those whose
 /// ids `keep` holds, as the picker scrolls away from the rest.
 pub fn forget_images_except(keep: &std::collections::HashSet<String>) {
-    REGISTRY.with_borrow_mut(|registry| registry.images.retain(|id, _| keep.contains(id)));
+    REGISTRY.with_borrow_mut(|registry| {
+        registry.images.retain(|id, _| keep.contains(id));
+        if registry.images.capacity() > registry.images.len().saturating_mul(2) + 64 {
+            registry.images.shrink_to_fit();
+        }
+    });
 }
 
 /// Keeps the pictures that arrived of emoji shown on their own. True when
@@ -149,12 +157,13 @@ pub fn only_emoji(text: &str) -> bool {
                 first.len_utf8()
             } else {
                 // The longest emoji the rest starts with, such as a family.
-                let ends: Vec<usize> = rest
-                    .char_indices()
-                    .map(|(index, c)| index + c.len_utf8())
-                    .take(12)
-                    .collect();
-                let Some(&end) = ends
+                let mut ends = [0usize; 12];
+                let mut len = 0usize;
+                for (index, c) in rest.char_indices().take(12) {
+                    ends[len] = index + c.len_utf8();
+                    len += 1;
+                }
+                let Some(&end) = ends[..len]
                     .iter()
                     .rev()
                     .find(|&&end| emojis::get(&rest[..end]).is_some())

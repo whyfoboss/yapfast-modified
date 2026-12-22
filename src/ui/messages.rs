@@ -291,6 +291,12 @@ pub(super) fn show_timeline(
             start += count;
         }
     }
+    let older = shown.first().is_some_and(|first| {
+        messages
+            .iter()
+            .skip(1)
+            .any(|message| message.id == first.id)
+    });
     let update = || {
         let same = |old: usize, new: usize| shown[old].id == messages[new].id;
         let common = shown.len().min(messages.len());
@@ -298,6 +304,12 @@ pub(super) fn show_timeline(
         let end = (0..common - start)
             .take_while(|&back| same(shown.len() - 1 - back, messages.len() - 1 - back))
             .count();
+        // On a full replacement (switching rooms), reset instead of remove+insert so the
+        // repeater clears uninstantiated slots before `ensure-row-visible` runs.
+        if !older && start == 0 && end == 0 && !messages.is_empty() {
+            model.set_vec(rows.clone());
+            return;
+        }
         for _ in start..shown.len() - end {
             model.remove(start);
         }
@@ -309,12 +321,6 @@ pub(super) fn show_timeline(
             }
         }
     };
-    let older = shown.first().is_some_and(|first| {
-        messages
-            .iter()
-            .skip(1)
-            .any(|message| message.id == first.id)
-    });
     if older {
         i_slint_core::yapfast_anchor::hold(update);
     } else {
@@ -580,6 +586,28 @@ thread_local! {
 
 /// Shows a reply or search target, or brings the first unread row to the top.
 pub(super) fn show_message(window: &YapfastWindow, index: usize, item: &str, lit: bool) {
+    show_message_inner(window, index, item, lit, None, None);
+}
+
+/// Restores a previously viewed message row at its saved viewport offset.
+pub(super) fn show_message_at(
+    window: &YapfastWindow,
+    index: usize,
+    item: &str,
+    offset: f32,
+    seek_index: Option<usize>,
+) {
+    show_message_inner(window, index, item, false, Some(offset), seek_index);
+}
+
+fn show_message_inner(
+    window: &YapfastWindow,
+    index: usize,
+    item: &str,
+    lit: bool,
+    offset: Option<f32>,
+    seek_index: Option<usize>,
+) {
     const TICK: Duration = Duration::from_millis(40);
     const MAX_UNPLACED_TICKS: u32 = 75;
     let weak = window.as_weak();
@@ -596,7 +624,16 @@ pub(super) fn show_message(window: &YapfastWindow, index: usize, item: &str, lit
             .and_then(|index| i32::try_from(index).ok())
             .unwrap_or(-1)
     });
-    let request = window.invoke_show_message(i32::try_from(index).unwrap_or(-1), item.into(), lit);
+    let idx = i32::try_from(index).unwrap_or(-1);
+    let request = match offset {
+        Some(offset) => {
+            let seek_idx = seek_index
+                .and_then(|s| i32::try_from(s).ok())
+                .unwrap_or(idx);
+            window.invoke_show_message_at(idx, item.into(), offset, seek_idx)
+        }
+        None => window.invoke_show_message(idx, item.into(), lit),
+    };
     let mut unplaced = 0;
     let mut steady = 0;
     let mut previous: Option<[f32; 3]> = None;

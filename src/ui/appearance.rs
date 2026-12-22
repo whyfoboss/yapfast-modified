@@ -304,6 +304,7 @@ impl Adapter {
         self.set_theme(window, &chosen);
         self.layout.write(&self.root);
         self.layout.apply_icons(&self.root, window, true);
+        super::games::sync_media_player(self, window);
         true
     }
 
@@ -701,6 +702,7 @@ impl Adapter {
         let active_font = self.editor_font(editor_ref);
         style.apply_with_font(window, active_font.as_deref());
         self.set_theme(window, &theme);
+        super::games::sync_media_player(self, window);
     }
 
     pub(super) fn theme_style_override_changed(
@@ -813,6 +815,7 @@ impl Adapter {
             self.refresh_theme_sounds();
             close_theme_editor(window);
             self.layout.apply_appearance(window);
+            super::games::sync_media_player(self, window);
             self.restyle_mentions();
             self.refresh(window);
             self.layout.apply_icons(&self.root, window, false);
@@ -1169,6 +1172,7 @@ impl Adapter {
         self.set_theme(window, &palette);
         self.refresh(window);
         self.sync_preview_icons(window, palette.accent, palette.on_accent);
+        super::games::sync_media_player(self, window);
 
         window.set_theme_trial_name(ui.name.into());
         window.set_theme_trial_seconds(30);
@@ -1236,6 +1240,7 @@ impl Adapter {
         self.refresh(window);
         self.layout.apply_icons(&self.root, window, false);
         self.sync_font_ui_state(window);
+        super::games::sync_media_player(self, window);
     }
 
     // -------------------------------------------------------------------------

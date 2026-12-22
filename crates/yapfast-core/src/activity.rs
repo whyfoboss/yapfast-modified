@@ -77,6 +77,7 @@ impl RepeatMode {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaObservation {
     pub generation: u64,
+    pub session_gen: u64,
     pub requested: Option<std::time::Instant>,
     pub metadata: Option<std::time::Instant>,
     pub thumbnail_request: Option<std::time::Instant>,
@@ -86,7 +87,7 @@ pub struct MediaObservation {
 }
 
 /// A media session track (from SMTC, Spotify, or compatible player).
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MediaTrack {
     #[serde(skip)]
     pub observation: MediaObservation,
@@ -105,6 +106,18 @@ pub struct MediaTrack {
     pub shuffle: bool,
     #[serde(default)]
     pub repeat_mode: RepeatMode,
+    #[serde(default = "default_true")]
+    pub can_play_pause: bool,
+    #[serde(default = "default_true")]
+    pub can_play: bool,
+    #[serde(default = "default_true")]
+    pub can_pause: bool,
+    #[serde(default = "default_true")]
+    pub can_previous: bool,
+    #[serde(default = "default_true")]
+    pub can_next: bool,
+    #[serde(default = "default_true")]
+    pub can_seek: bool,
     #[serde(default)]
     pub can_shuffle: bool,
     #[serde(default)]
@@ -115,6 +128,36 @@ pub struct MediaTrack {
     pub url: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+}
+
+impl Default for MediaTrack {
+    fn default() -> Self {
+        Self {
+            observation: MediaObservation::default(),
+            requires_music_rpc: false,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 0,
+            position_ms: 0,
+            position_updated_ms: None,
+            is_playing: false,
+            shuffle: false,
+            repeat_mode: RepeatMode::Off,
+            can_play_pause: true,
+            can_play: true,
+            can_pause: true,
+            can_previous: true,
+            can_next: true,
+            can_seek: true,
+            can_shuffle: false,
+            can_repeat: false,
+            thumbnail_url: None,
+            thumbnail: None,
+            url: None,
+            source: None,
+        }
+    }
 }
 
 /// User configuration rule for a specific game/application.
@@ -1185,8 +1228,9 @@ impl ActivityManager {
 
     pub fn set_preferred_music_player(&mut self, player: Option<String>) {
         self.preferred_music_player = player
-            .map(|p| p.trim().to_owned())
-            .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("auto"));
+            .as_deref()
+            .and_then(windows_smtc::normalize_preferred_player)
+            .map(str::to_owned);
     }
 
     pub fn music_source_kind(&self, rpc_music_active: bool) -> MusicSourceKind {

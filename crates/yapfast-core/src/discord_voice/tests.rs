@@ -653,3 +653,90 @@ fn watch_stop_suppresses_errors_when_broadcaster_ends_or_leaves() {
         Some("You aren't allowed to stream or watch here.")
     );
 }
+
+#[test]
+fn stream_request_allows_concurrent_adds_and_guards_replace_revision() {
+    use crate::frames::Frames;
+    use crate::voice::StreamRequest;
+    let p = |id: &str, local: bool, streaming: bool| Participant {
+        id: id.into(),
+        user: id.into(),
+        person: id.into(),
+        local,
+        muted: false,
+        deafened: false,
+        server_muted: false,
+        server_deafened: false,
+        speaking: false,
+        connected: true,
+        problem: None,
+        avatar: None,
+        color: None,
+        streaming,
+        video: None,
+    };
+    let mut state = State {
+        phase: Phase::Connected,
+        room: Some("room-1".into()),
+        stream_revision: 10,
+        participants: vec![
+            p("me", true, true),
+            p("u1", false, true),
+            p("u2", false, true),
+            p("u3", false, true),
+            p("u4", false, true),
+            p("u5", false, true),
+        ],
+        sharing: Some(Sharing {
+            phase: SharePhase::Live,
+            frames: Arc::new(Frames::create_i420(16, 16).unwrap()),
+            viewers: vec![],
+        }),
+        watching: vec![Watching {
+            user: "u1".into(),
+            name: "u1".into(),
+            opening: false,
+            frames: None,
+            viewers: vec![],
+        }],
+        ..State::default()
+    };
+
+    // Two additive requests created from the same snapshot both stay valid even after the first opens
+    // and an unrelated streamer toggles (bumping stream_revision).
+    let req2 = StreamRequest::new(&state, 7, "u2".into()).unwrap();
+    let req3 = StreamRequest::new(&state, 7, "u3".into()).unwrap();
+    assert!(req2.valid(&state));
+    state.stream_revision += 1;
+    state.watching.push(Watching {
+        user: "u2".into(),
+        name: "u2".into(),
+        opening: true,
+        frames: None,
+        viewers: vec![],
+    });
+    assert!(req2.is_already_watched(&state));
+    assert!(!req2.valid(&state));
+    // Unrelated revision bump + u2 added must not drop req3!
+    state.stream_revision += 1;
+    assert!(req3.valid(&state));
+
+    // Own share does not consume one of the 4 remote slots.
+    for id in ["u3", "u4"] {
+        state.watching.push(Watching {
+            user: id.into(),
+            name: id.into(),
+            opening: false,
+            frames: None,
+            viewers: vec![],
+        });
+    }
+    assert_eq!(state.watching.len(), 4);
+    assert!(state.sharing.is_some());
+    let mut replace_req = StreamRequest::new(&state, 7, "u5".into()).unwrap();
+    replace_req.replace = Some("u2".into());
+    assert!(replace_req.valid(&state));
+    // Replacement MUST still reject stale revision.
+    state.stream_revision += 1;
+    assert!(!replace_req.valid(&state));
+}

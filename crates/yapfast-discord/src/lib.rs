@@ -15,6 +15,7 @@ pub mod collectibles;
 pub mod commands;
 pub mod components;
 pub mod congestion;
+pub mod connectivity;
 pub mod cookies;
 mod dave;
 pub mod embed;

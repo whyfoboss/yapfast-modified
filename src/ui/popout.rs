@@ -30,6 +30,7 @@ impl PopoutManager {
             && let Some(popout) = &self.window
         {
             popout.set_streamer_name(streamer_name.into());
+            popout.set_share_live(main_window.get_share_live());
             popout.set_can_save_clip(main_window.get_instant_replay_plugin());
             let _ = popout.show();
             return;
@@ -45,6 +46,7 @@ impl PopoutManager {
         theme::Theme::shown(main_window).set(&popout.global::<yapfast_ui::Theme>());
         popout.set_streamer_name(streamer_name.into());
         popout.set_is_sharing(target == "__local__");
+        popout.set_share_live(main_window.get_share_live());
         popout.set_can_save_clip(main_window.get_instant_replay_plugin());
         popout.set_pinned_top(self.pinned);
         let generation = self.generation;
@@ -78,14 +80,30 @@ impl PopoutManager {
         let open_clip_owner = owner.clone();
         popout.on_open_clip(move || {
             let path = open_clip_owner.upgrade().and_then(|ad| {
-                ad.try_borrow().ok().and_then(|ad| {
-                    (ad.popout.generation == generation)
-                        .then(|| ad.popout.clip_notice_path.clone())
-                        .flatten()
-                })
+                #[cfg(test)]
+                {
+                    ad.try_borrow_mut().ok().and_then(|mut ad| {
+                        let path = (ad.popout.generation == generation)
+                            .then(|| ad.popout.clip_notice_path.clone())
+                            .flatten()?;
+                        ad.revealed_clip_paths.push(path.clone());
+                        Some(path)
+                    })
+                }
+                #[cfg(not(test))]
+                {
+                    ad.try_borrow().ok().and_then(|ad| {
+                        (ad.popout.generation == generation)
+                            .then(|| ad.popout.clip_notice_path.clone())
+                            .flatten()
+                    })
+                }
             });
             if let Some(path) = path {
+                #[cfg(not(test))]
                 browser::reveal_in_file_manager(&path);
+                #[cfg(test)]
+                let _ = path;
             }
         });
         let action = move |stop: bool, clip: bool| {
@@ -117,12 +135,38 @@ impl PopoutManager {
                     }
                 }
                 if !valid {
+                    if clip {
+                        let msg = i18n::tr(
+                            "Could not save clip: stream disconnected or changed.",
+                            "Не удалось сохранить клип: стрим отключился или изменился.",
+                        );
+                        ad.popout.show_clip_notice(msg, false, None);
+                    }
                     return;
                 }
                 let cmd = if clip && ad.layout.instant_replay_plugin {
+                    let base = {
+                        #[cfg(test)]
+                        {
+                            ad.clip_dir_override
+                                .clone()
+                                .map(|dir| {
+                                    dir.join(
+                                        chrono::Local::now()
+                                            .format("clip-%Y%m%d-%H%M%S")
+                                            .to_string(),
+                                    )
+                                })
+                                .unwrap_or_else(|| default_clip_base_path(&ad.root))
+                        }
+                        #[cfg(not(test))]
+                        {
+                            default_clip_base_path(&ad.root)
+                        }
+                    };
                     voice::Command::SaveClip {
                         user: id,
-                        path: default_clip_base_path(&ad.root),
+                        path: base,
                     }
                 } else if stop && id == "__local__" {
                     voice::Command::StopLive
@@ -207,6 +251,15 @@ impl PopoutManager {
         main_window: &YapfastWindow,
         voice: &yapfast_core::voice::State,
     ) {
+        if let Some(popout) = &self.window {
+            let live = voice
+                .sharing
+                .as_ref()
+                .is_some_and(|s| s.phase == voice::SharePhase::Live);
+            if popout.get_share_live() != live {
+                popout.set_share_live(live);
+            }
+        }
         if self.target.is_some() && self.source_changed(voice) && !self.source_alive(voice) {
             self.close(main_window);
         }
@@ -301,6 +354,14 @@ impl PopoutManager {
                 }
             },
         );
+    }
+
+    #[cfg(test)]
+    pub(super) fn clip_notice_text(&self) -> String {
+        self.window
+            .as_ref()
+            .map(|p| p.get_clip_notice().to_string())
+            .unwrap_or_default()
     }
 
     pub(super) fn close_detached(&mut self) {

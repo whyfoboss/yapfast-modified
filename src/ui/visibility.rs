@@ -19,12 +19,16 @@ const OCCLUSION_DEBOUNCE: Duration = Duration::from_millis(1_800);
 const OCCLUSION_ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1_500);
 #[cfg(any(windows, test))]
 const OCCLUSION_LOW_MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(4);
+#[cfg(any(windows, test))]
+const OCCLUSION_STREAM_LOW_MEMORY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 #[cfg(windows)]
 const MEMORY_RELEASE_RETRY: Duration = Duration::from_millis(800);
 #[cfg(windows)]
 const POST_PAUSE_PURGE_DELAY: Duration = Duration::from_millis(150);
 #[cfg(windows)]
 const OCCLUDED_MEMORY_RELEASE_DELAY: Duration = Duration::from_millis(220);
+#[cfg(windows)]
+const OCCLUDED_STREAM_MEMORY_RELEASE_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Hidden {
@@ -90,18 +94,22 @@ pub(super) const fn evaluate_debounce_expiry(phase: Phase, hidden_now: bool) -> 
 /// Chooses whether Windows occlusion polling should run, and at what cadence.
 /// Polls every 1.5s while unfocused and active/debouncing so occlusion triggers
 /// promptly, and relaxes to 4s once already in low-memory mode to minimize
-/// steady-state Win32 DWM/Z-order wakeups.
+/// steady-state Win32 DWM/Z-order wakeups (except while a live stream is active,
+/// where 250ms polling recovers promptly after transient screenshot overlays
+/// close without immediately returning focus).
 #[cfg(any(windows, test))]
 const fn occlusion_poll_interval(
     focused: bool,
     has_window: bool,
     minimized: bool,
     phase: Phase,
+    active_stream: bool,
 ) -> Option<Duration> {
     if focused || !has_window || minimized {
         return None;
     }
     Some(match phase {
+        Phase::LowMemory if active_stream => OCCLUSION_STREAM_LOW_MEMORY_POLL_INTERVAL,
         Phase::LowMemory => OCCLUSION_LOW_MEMORY_POLL_INTERVAL,
         Phase::Active | Phase::Debouncing => OCCLUSION_ACTIVE_POLL_INTERVAL,
     })
@@ -653,11 +661,15 @@ impl Adapter {
 
     #[cfg(windows)]
     fn sync_visibility_poll(&mut self, window: &YapfastWindow, focused: bool) {
+        let active_stream = self.app.state.voice.active()
+            && (!self.app.state.voice.watching.is_empty()
+                || self.app.state.voice.sharing.is_some());
         let desired = occlusion_poll_interval(
             focused,
             win32::has_native_window(window),
             is_minimized(window),
             self.visibility.phase,
+            active_stream,
         );
         let Some(interval) = desired else {
             self.visibility.poll.stop();
@@ -760,8 +772,12 @@ impl Adapter {
                     }
                 },
             );
+            let active_stream = self.app.state.voice.active()
+                && (!self.app.state.voice.watching.is_empty()
+                    || self.app.state.voice.sharing.is_some());
             let release_delay = match reason {
                 Some(Hidden::Minimized) => Duration::ZERO,
+                _ if active_stream => OCCLUDED_STREAM_MEMORY_RELEASE_DELAY,
                 _ => OCCLUDED_MEMORY_RELEASE_DELAY,
             };
             self.visibility
@@ -847,6 +863,7 @@ impl Adapter {
         let watch_user = window.get_watch_user();
         let stream_frames = &self.models.stream_frames;
         let mut rgba_scratch = Vec::new();
+        let mut pool = super::callbacks::FramePool::new();
         for watching in &voice.watching {
             let Some(frames) = watching.frames.as_ref() else {
                 continue;
@@ -854,7 +871,6 @@ impl Adapter {
             frames.set_watch_visible(true);
             let mut filled: Option<slint::Image> = None;
             frames.current_stream(|w, h, pixels, pic| {
-                let mut pool = super::callbacks::FramePool::new();
                 let (img, _) = pool.fill(w, h, pixels, pic, None, &mut rgba_scratch);
                 filled = Some(img);
                 Some(())
@@ -1033,28 +1049,32 @@ mod tests {
     #[test]
     fn occlusion_poll_adapts_interval_for_active_and_low_memory_phases() {
         assert_eq!(
-            occlusion_poll_interval(true, true, false, Phase::Active),
+            occlusion_poll_interval(true, true, false, Phase::Active, false),
             None
         );
         assert_eq!(
-            occlusion_poll_interval(false, false, false, Phase::Active),
+            occlusion_poll_interval(false, false, false, Phase::Active, false),
             None
         );
         assert_eq!(
-            occlusion_poll_interval(false, true, true, Phase::Active),
+            occlusion_poll_interval(false, true, true, Phase::Active, true),
             None
         );
         assert_eq!(
-            occlusion_poll_interval(false, true, false, Phase::Active),
+            occlusion_poll_interval(false, true, false, Phase::Active, false),
             Some(OCCLUSION_ACTIVE_POLL_INTERVAL)
         );
         assert_eq!(
-            occlusion_poll_interval(false, true, false, Phase::Debouncing),
+            occlusion_poll_interval(false, true, false, Phase::Debouncing, true),
             Some(OCCLUSION_ACTIVE_POLL_INTERVAL)
         );
         assert_eq!(
-            occlusion_poll_interval(false, true, false, Phase::LowMemory),
+            occlusion_poll_interval(false, true, false, Phase::LowMemory, false),
             Some(OCCLUSION_LOW_MEMORY_POLL_INTERVAL)
+        );
+        assert_eq!(
+            occlusion_poll_interval(false, true, false, Phase::LowMemory, true),
+            Some(OCCLUSION_STREAM_LOW_MEMORY_POLL_INTERVAL)
         );
         assert_eq!(Hidden::Occluded.debounce(), Duration::from_millis(1_800));
     }

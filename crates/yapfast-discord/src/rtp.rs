@@ -2279,7 +2279,7 @@ pub struct Reorder {
     /// The extended sequence number of the next packet to hand on.
     next: Option<u64>,
     highest: Option<u64>,
-    held: std::collections::BTreeMap<u64, Held>,
+    held: std::collections::BTreeMap<u64, (Held, std::time::Instant)>,
     missing: std::collections::BTreeMap<u64, Missing>,
     /// For receiver reports: the first extended sequence number, and the
     /// packets received since.
@@ -2288,7 +2288,7 @@ pub struct Reorder {
     last_progress: Option<std::time::Instant>,
     consecutive_late: u32,
     resyncs: u64,
-    last_recovery_rtt: Option<std::time::Duration>,
+    last_recovery_rtt: Option<(std::time::Duration, u32)>,
     last_arrival: Option<(std::time::Instant, u32)>,
     jitter: f64,
 }
@@ -2322,6 +2322,12 @@ impl Reorder {
         }
     }
 
+    /// RTX can only repair a gap in this epoch. A delayed duplicate must never
+    /// establish the initial sequence or trigger the primary's restart detector.
+    pub(crate) fn missing_packet(&self, sequence: u16) -> bool {
+        self.missing.contains_key(&self.extend(sequence))
+    }
+
     pub fn insert(&mut self, packet: Held, now: std::time::Instant) -> Arrival {
         let sequence = self.extend(packet.sequence);
         let next = *self.next.get_or_insert(sequence);
@@ -2344,7 +2350,7 @@ impl Reorder {
                     self.consecutive_late = 0;
                     self.last_progress = Some(now);
                     self.resyncs += 1;
-                    self.held.insert(resynced, packet);
+                    self.held.insert(resynced, (packet, now));
                     return Arrival::New;
                 }
             }
@@ -2364,7 +2370,7 @@ impl Reorder {
                 if sample >= std::time::Duration::from_millis(2)
                     && sample <= std::time::Duration::from_secs(2)
                 {
-                    self.last_recovery_rtt = Some(sample);
+                    self.last_recovery_rtt = Some((sample, entry.asks));
                 }
             }
         } else if !packet.payload.is_empty() {
@@ -2412,7 +2418,7 @@ impl Reorder {
         if self.highest.is_none_or(|highest| sequence > highest) {
             self.highest = Some(sequence);
         }
-        self.held.insert(sequence, packet);
+        self.held.insert(sequence, (packet, now));
         if recovered {
             Arrival::Recovered
         } else {
@@ -2430,11 +2436,11 @@ impl Reorder {
         now: std::time::Instant,
         repair_window: std::time::Duration,
     ) -> (Vec<Held>, u64) {
-        self.ready_batch(now, repair_window, false)
+        self.ready_batch(now, repair_window, false, std::time::Duration::ZERO)
     }
 
     pub(crate) fn held_payload_bytes(&self) -> usize {
-        self.held.values().map(|p| p.payload.len()).sum()
+        self.held.values().map(|(p, _)| p.payload.len()).sum()
     }
 
     // During a layer probe, keep dependent packets in the reorder queue until
@@ -2444,11 +2450,21 @@ impl Reorder {
         now: std::time::Instant,
         repair_window: std::time::Duration,
         one_frame: bool,
+        min_age: std::time::Duration,
     ) -> (Vec<Held>, u64) {
         let mut ready = vec![];
         let mut skipped = 0;
         while let Some(next) = self.next {
-            if let Some(packet) = self.held.remove(&next) {
+            // Keep tracking gaps and requesting repairs while the gateway
+            // catches up. Never let the extra hold exceed the reorder bound.
+            if !min_age.is_zero()
+                && self.held.len() < HELD
+                && let Some((_, arrived)) = self.held.get(&next)
+                && now.saturating_duration_since(*arrived) < min_age
+            {
+                break;
+            }
+            if let Some((packet, _)) = self.held.remove(&next) {
                 let stop = one_frame && packet.marker;
                 ready.push(packet);
                 self.next = Some(next + 1);
@@ -2490,6 +2506,18 @@ impl Reorder {
         retry_interval: std::time::Duration,
         reorder_grace: std::time::Duration,
     ) -> Vec<u16> {
+        self.take_due_nacks(now, retry_interval, reorder_grace, std::time::Duration::MAX)
+    }
+
+    /// Always allow the initial request. Only retry while a reply can still
+    /// arrive before the gap expires, measured from when we noticed the gap.
+    pub(crate) fn take_due_nacks(
+        &mut self,
+        now: std::time::Instant,
+        retry_interval: std::time::Duration,
+        reorder_grace: std::time::Duration,
+        retry_before: std::time::Duration,
+    ) -> Vec<u16> {
         let mut asking = vec![];
         let highest = self.highest;
         for (&sequence, missing) in &mut self.missing {
@@ -2499,7 +2527,23 @@ impl Reorder {
                         || highest.is_some_and(|h| h >= sequence + FAST_NACK_GAP)
                         || now.duration_since(missing.since) >= reorder_grace
                 }
-                Some(asked) => now.duration_since(asked) >= retry_interval,
+                Some(asked) => {
+                    // Wait a full round trip first. When another no longer
+                    // fits, budget the time left for attempts 3 and 4 plus
+                    // one interval of slack for coarse Windows timers.
+                    let remaining =
+                        retry_before.saturating_sub(asked.duration_since(missing.since));
+                    let interval = if matches!(missing.asks, 2 | 3) && retry_interval >= remaining {
+                        let slots = 5 - missing.asks;
+                        (remaining / slots)
+                            .clamp(ASK_AGAIN / 2, ASK_AGAIN)
+                            .min(retry_interval)
+                    } else {
+                        retry_interval
+                    };
+                    now.duration_since(asked) >= interval
+                        && now.duration_since(missing.since) < retry_before
+                }
             };
             if asking.len() >= MAX_ASKED {
                 break;
@@ -2517,6 +2561,11 @@ impl Reorder {
     /// Returns the most recent NACK-to-recovery latency sample when a NACKed
     /// packet arrived before timing out.
     pub fn take_recovery_rtt(&mut self) -> Option<std::time::Duration> {
+        self.take_recovery_sample().map(|(elapsed, _)| elapsed)
+    }
+
+    /// Time since the first NACK and how many requests might have elicited the reply.
+    pub(crate) fn take_recovery_sample(&mut self) -> Option<(std::time::Duration, u32)> {
         self.last_recovery_rtt.take()
     }
 
@@ -3352,6 +3401,53 @@ mod tests {
     }
 
     #[test]
+    fn a_short_media_hold_keeps_nacks_running_and_releases_in_sequence() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let repair = Duration::from_millis(180);
+        let hold = Duration::from_millis(40);
+        let mut reorder = Reorder::default();
+        for (seq, time) in [(10, 0), (12, 1)] {
+            reorder.insert(
+                Held {
+                    payload_type: H265,
+                    marker: true,
+                    sequence: seq,
+                    timestamp: 0,
+                    ssrc: 7,
+                    payload: vec![1],
+                },
+                at(time),
+            );
+        }
+        assert_eq!(
+            reorder.ready_batch(at(10), repair, false, hold),
+            (vec![], 0)
+        );
+        assert_eq!(reorder.to_ask(at(10)), vec![11]);
+        let (ready, lost) = reorder.ready_batch(at(40), repair, false, hold);
+        assert_eq!(lost, 0);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].sequence, 10);
+        let mut retry = ready[0].clone();
+        retry.sequence = 11;
+        assert_eq!(reorder.insert(retry, at(45)), Arrival::Recovered);
+        assert!(
+            reorder
+                .ready_batch(at(45), repair, false, hold)
+                .0
+                .is_empty()
+        );
+        let (ready, lost) = reorder.ready_for_playback_with(at(45), repair);
+        assert_eq!(lost, 0);
+        assert_eq!(
+            ready.iter().map(|p| p.sequence).collect::<Vec<_>>(),
+            [11, 12]
+        );
+    }
+
+    #[test]
     fn reorder_grace_fast_nack_recovery_rtt_and_jump_counts() {
         use std::time::{Duration, Instant};
         let base = Instant::now();
@@ -3365,9 +3461,13 @@ mod tests {
             payload: vec![1, 2, 3],
         };
         let mut reorder = Reorder::default();
+        assert!(!reorder.missing_packet(10));
         assert_eq!(reorder.insert(pkt(10, 900), at(0)), Arrival::New);
         // Single-packet gap waits for reorder_grace before NACKing.
         assert_eq!(reorder.insert(pkt(12, 900), at(1)), Arrival::New);
+        assert!(reorder.missing_packet(11));
+        assert!(!reorder.missing_packet(10));
+        assert!(!reorder.missing_packet(13));
         assert!(
             reorder
                 .to_ask_with(at(2), Duration::from_millis(50), Duration::from_millis(4))
@@ -3382,6 +3482,7 @@ mod tests {
         );
         // RTX arrives 48 ms after first NACK -> records recovery RTT sample.
         assert_eq!(reorder.insert(pkt(11, 900), at(50)), Arrival::Recovered);
+        assert!(!reorder.missing_packet(11));
         assert_eq!(reorder.take_recovery_rtt(), Some(Duration::from_millis(48)));
         assert_eq!(reorder.take_recovery_rtt(), None);
 

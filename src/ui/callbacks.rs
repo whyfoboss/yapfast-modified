@@ -545,6 +545,129 @@ fn show_emoji(adapter: &Rc<RefCell<Adapter>>, window: &YapfastWindow, query: &st
     adapter.action(window, Action::CacheEmojiPictures);
 }
 
+/// Starts watching a remote participant's stream (or focuses it if already watched).
+/// Shows the replacement dialog when four remote streams are already watched.
+pub(super) fn add_stream(adapter: &mut Adapter, window: &YapfastWindow, id: &str) {
+    let is_already_watching = adapter
+        .app
+        .state
+        .voice
+        .watching
+        .iter()
+        .any(|w| w.user == id);
+    if is_already_watching {
+        if window.get_dm_call_mode() {
+            window.set_voice_grid_mode(false);
+        }
+        adapter.call_focus = Some(super::tiles::Focus::Stream(id.to_owned()));
+        adapter.show_stage(window);
+        return;
+    }
+    let Some(request) = voice::StreamRequest::new(
+        &adapter.app.state.voice,
+        adapter.app.discord_generation(),
+        id.to_owned(),
+    ) else {
+        adapter.show_local_notice(
+            window,
+            super::i18n::tr(
+                "This stream is no longer available.",
+                "Этот стрим больше недоступен.",
+            )
+            .to_owned(),
+            4,
+        );
+        return;
+    };
+    if !adapter.app.state.can_join_voice(&request.room) {
+        adapter.show_local_notice(
+            window,
+            super::i18n::tr(
+                "You do not have permission to watch this stream.",
+                "Недостаточно прав для просмотра этого стрима.",
+            )
+            .to_owned(),
+            4,
+        );
+        return;
+    }
+    if adapter.app.state.voice.watching.len() >= 4 {
+        let target_name = adapter
+            .app
+            .state
+            .voice
+            .participants
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| display_part(&p.user).to_owned())
+            .unwrap_or_else(|| id.to_owned());
+        let rows: Vec<StreamLimitRow> = adapter
+            .app
+            .state
+            .voice
+            .watching
+            .iter()
+            .map(|w| {
+                let detail = adapter
+                    .app
+                    .state
+                    .voice
+                    .watch_stats
+                    .get(&w.user)
+                    .map(voice::WatchStats::format_label)
+                    .unwrap_or_default();
+                StreamLimitRow {
+                    id: w.user.clone().into(),
+                    name: w.name.clone().into(),
+                    detail: detail.into(),
+                }
+            })
+            .collect();
+        adapter.pending_stream_limit_target = Some(request);
+        window.set_stream_limit_target_name(target_name.into());
+        window.set_stream_limit_rows(ModelRc::new(VecModel::from(rows)));
+        window.set_stream_limit_open(true);
+        return;
+    }
+    // Clear any stale frame for this participant before starting the watch.
+    if let Some(pos) = adapter
+        .app
+        .state
+        .voice
+        .participants
+        .iter()
+        .position(|p| p.id == id)
+    {
+        if pos < adapter.models.stream_frames.row_count() {
+            adapter
+                .models
+                .stream_frames
+                .set_row_data(pos, slint::Image::default());
+        }
+        if let Some(mut row) = adapter.models.participants.row_data(pos)
+            && row.stream_ready
+        {
+            row.stream_ready = false;
+            adapter.models.participants.set_row_data(pos, row);
+        }
+    }
+    // Ensure currently focused stream stays firmly focused so adding does not visually interrupt it
+    if adapter.call_focus.is_none() && !(window.get_dm_call_mode() && window.get_voice_grid_mode())
+    {
+        let current_first = adapter
+            .app
+            .state
+            .voice
+            .watching
+            .first()
+            .map(|w| w.user.clone());
+        if let Some(u) = current_first {
+            adapter.call_focus = Some(super::tiles::Focus::Stream(u));
+        }
+    }
+    adapter.action(window, Action::Voice(voice::Command::AddStream(request)));
+}
+
 pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
     #[cfg(feature = "discord")]
     super::account_settings::bind(window, adapter);
@@ -904,7 +1027,17 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         });
     }
     bind!(on_restore, Action::Restore);
-    bind!(on_logout, Action::Logout);
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_logout(move || {
+            #[cfg(feature = "discord")]
+            yapfast_core::yapfast_discord::net::reset_connectivity_session();
+            if let Some(window) = weak.upgrade() {
+                state.borrow_mut().action(&window, Action::Logout);
+            }
+        });
+    }
     bind!(on_refresh_trust, Action::RefreshTrust);
     bind!(on_retry_sync, Action::RetrySync);
     {
@@ -1158,7 +1291,16 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         });
     }
     bind!(on_close_forward, Action::CloseForward);
-    bind!(on_close_switcher, Action::CloseSwitcher);
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_close_switcher(move || {
+            if let Some(window) = weak.upgrade() {
+                let mut ad = adapter.borrow_mut();
+                ad.action(&window, Action::CloseSwitcher);
+            }
+        });
+    }
     {
         let adapter = adapter.clone();
         let weak = window.as_weak();
@@ -1178,13 +1320,33 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     {
         let adapter = adapter.clone();
         window.on_open_notice_action(move || {
-            let path = adapter
-                .borrow()
-                .local_notice_action
-                .as_ref()
-                .map(|(_, path)| path.clone());
+            let path = {
+                #[cfg(test)]
+                {
+                    let mut ad = adapter.borrow_mut();
+                    let path = ad
+                        .local_notice_action
+                        .as_ref()
+                        .map(|(_, path)| path.clone());
+                    if let Some(p) = &path {
+                        ad.revealed_clip_paths.push(p.clone());
+                    }
+                    path
+                }
+                #[cfg(not(test))]
+                {
+                    adapter
+                        .borrow()
+                        .local_notice_action
+                        .as_ref()
+                        .map(|(_, path)| path.clone())
+                }
+            };
             if let Some(path) = path {
+                #[cfg(not(test))]
                 browser::reveal_in_file_manager(&path);
+                #[cfg(test)]
+                let _ = path;
             }
         });
     }
@@ -1635,7 +1797,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 }
                 let voice = &ad.app.state.voice;
                 let focused = window.get_watch_user();
-                if !focused.is_empty() && voice.watching.iter().any(|w| w.user == focused.as_str())
+                if matches!(ad.call_focus, Some(super::tiles::Focus::OwnScreen))
+                    && voice.sharing.is_some()
+                {
+                    Some("__local__".to_owned())
+                } else if !focused.is_empty()
+                    && voice.watching.iter().any(|w| w.user == focused.as_str())
                 {
                     Some(focused.to_string())
                 } else if let Some(first) = voice.watching.first() {
@@ -1658,6 +1825,15 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             let Some(window) = weak.upgrade() else { return };
             let mut ad = adapter.borrow_mut();
             if !ad.layout.instant_replay_plugin {
+                ad.show_local_notice(
+                    &window,
+                    super::i18n::tr(
+                        "Enable Stream Clips in Settings → Plugins first.",
+                        "Сначала включите плагин Stream Clips в Настройки → Плагины.",
+                    )
+                    .to_owned(),
+                    5,
+                );
                 return;
             }
             let target = if !user.is_empty() {
@@ -1673,26 +1849,65 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     {
                         focused.clone()
                     }
+                    Some(super::tiles::Focus::Person(_)) => String::new(),
                     _ => {
-                        let watched = window.get_watch_user();
-                        if !watched.is_empty()
-                            && voice.watching.iter().any(|w| w.user == watched.as_str())
-                        {
-                            watched.to_string()
-                        } else if let Some(first) = voice.watching.first() {
-                            first.user.clone()
-                        } else if voice.sharing.is_some() {
-                            "__local__".to_owned()
+                        let stream_count =
+                            voice.watching.len() + usize::from(voice.sharing.is_some());
+                        if stream_count == 1 {
+                            if let Some(only) = voice.watching.first() {
+                                only.user.clone()
+                            } else {
+                                "__local__".to_owned()
+                            }
                         } else {
                             String::new()
                         }
                     }
                 }
             };
-            if !valid_stream_target(&ad.app.state.voice, &target) {
+            if target.is_empty() {
+                ad.show_local_notice(
+                    &window,
+                    super::i18n::tr(
+                        "Select a stream before saving a clip.",
+                        "Выберите стрим перед сохранением клипа.",
+                    )
+                    .to_owned(),
+                    4,
+                );
                 return;
             }
-            let path = default_clip_base_path(&ad.root);
+            if !valid_stream_target(&ad.app.state.voice, &target) {
+                ad.show_local_notice(
+                    &window,
+                    super::i18n::tr(
+                        "Stream is no longer active.",
+                        "Стрим уже завершён или недоступен.",
+                    )
+                    .to_owned(),
+                    4,
+                );
+                return;
+            }
+            let path = {
+                #[cfg(test)]
+                {
+                    ad.clip_dir_override
+                        .clone()
+                        .map(|dir| {
+                            dir.join(
+                                chrono::Local::now()
+                                    .format("clip-%Y%m%d-%H%M%S")
+                                    .to_string(),
+                            )
+                        })
+                        .unwrap_or_else(|| default_clip_base_path(&ad.root))
+                }
+                #[cfg(not(test))]
+                {
+                    default_clip_base_path(&ad.root)
+                }
+            };
             ad.action(
                 &window,
                 Action::Voice(yapfast_core::voice::Command::SaveClip { user: target, path }),
@@ -2125,7 +2340,15 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         });
     }
     bind_item!(on_switcher_search, Action::SearchSwitcher);
-    bind_item!(on_switch_to, Action::SwitchTo);
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_switch_to(move |id| {
+            let Some(window) = weak.upgrade() else { return };
+            let mut ad = adapter.borrow_mut();
+            ad.action(&window, Action::SwitchTo(id.into()));
+        });
+    }
     bind!(on_open_new_dm, Action::OpenNewDm);
     bind!(on_open_add_friend, Action::OpenAddFriend);
     bind!(on_open_requests, Action::OpenDmScreen(DmScreen::Requests));
@@ -3720,6 +3943,8 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let state = adapter.clone();
     let weak = window.as_weak();
     window.on_switch_discord_account(move |user_id| {
+        #[cfg(feature = "discord")]
+        yapfast_core::yapfast_discord::net::reset_connectivity_session();
         if let Some(window) = weak.upgrade() {
             state
                 .borrow_mut()
@@ -3729,6 +3954,8 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let state = adapter.clone();
     let weak = window.as_weak();
     window.on_logout_discord_account(move |user_id| {
+        #[cfg(feature = "discord")]
+        yapfast_core::yapfast_discord::net::reset_connectivity_session();
         if let Some(window) = weak.upgrade() {
             state
                 .borrow_mut()
@@ -4384,6 +4611,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     .unwrap_or_default()
                     .into(),
             );
+            super::sync_network_connectivity_ui(
+                &window,
+                &adapter.layout,
+                &adapter.active_proxy,
+                window.get_discord_bypass_reconnect_needed(),
+            );
             adapter.show_title(&window);
             adapter.show_account(&window);
             adapter.show_sidebar(&window);
@@ -4404,6 +4637,53 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     });
     let state = adapter.clone();
     let weak = window.as_weak();
+    window.on_discord_bypass_changed(move |index| {
+        let Some(window) = weak.upgrade() else { return };
+        let mut adapter = state.borrow_mut();
+        let next = super::DiscordBypassSetting::from_index(index);
+        let changed = adapter.layout.discord_bypass != next;
+        adapter.layout.discord_bypass = next;
+        super::apply_network_bypass(&adapter.layout);
+        if changed {
+            adapter.write_layout_soon();
+        }
+        let reconnect_needed = changed && adapter.backend.is_some();
+        super::sync_network_connectivity_ui(
+            &window,
+            &adapter.layout,
+            &adapter.active_proxy,
+            reconnect_needed,
+        );
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_discord_bypass_refresh(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let adapter = state.borrow();
+        super::sync_network_connectivity_ui(
+            &window,
+            &adapter.layout,
+            &adapter.active_proxy,
+            window.get_discord_bypass_reconnect_needed(),
+        );
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_discord_bypass_retry(move || {
+        let Some(window) = weak.upgrade() else { return };
+        #[cfg(feature = "discord")]
+        yapfast_core::yapfast_discord::net::reset_connectivity_session();
+        let adapter = state.borrow();
+        #[cfg(feature = "discord")]
+        if let Some(backend) = adapter.backend.as_ref() {
+            let _ = backend.send(Command::Discord(
+                yapfast_core::chat::DiscordCommand::Reconnect,
+            ));
+        }
+        super::sync_network_connectivity_ui(&window, &adapter.layout, &adapter.active_proxy, false);
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
     window.on_network_prime_changed(move || {
         let Some(window) = weak.upgrade() else { return };
         let mut adapter = state.borrow_mut();
@@ -4420,6 +4700,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             .err()
             .unwrap_or_default();
         window.set_voice_udp_prime_error(err.into());
+        super::sync_network_connectivity_ui(
+            &window,
+            &adapter.layout,
+            &adapter.active_proxy,
+            window.get_discord_bypass_reconnect_needed(),
+        );
         adapter.write_layout_soon();
     });
     let state = adapter.clone();
@@ -4440,6 +4726,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             }
         }
         super::sync_proxy_restart_flag(&window, &adapter.layout, &adapter.active_proxy);
+        super::sync_network_connectivity_ui(
+            &window,
+            &adapter.layout,
+            &adapter.active_proxy,
+            window.get_discord_bypass_reconnect_needed(),
+        );
     });
     let state = adapter.clone();
     let weak = window.as_weak();
@@ -4775,6 +5067,93 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 &window,
                 Action::Voice(yapfast_core::voice::Command::SetInstantReplay(on)),
             );
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_tabs_plugin_toggled(move |on| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.tabs_plugin = on;
+        adapter.layout.write(&adapter.root);
+        if let Some(window) = weak.upgrade() {
+            window.set_tabs_plugin(on);
+            if on {
+                let Adapter { tabs, app, .. } = &mut *adapter;
+                tabs.enable(app);
+                adapter.push_tabs(&window);
+                adapter.schedule_tab_idle_timer(&window);
+            } else {
+                let Adapter { tabs, app, .. } = &mut *adapter;
+                tabs.disable(app);
+                adapter.tab_idle_deadline = None;
+                adapter.tab_idle_timer.stop();
+                update_model(&adapter.models.open_tabs, Vec::new());
+                window.set_active_tab_index(-1);
+                window.set_can_go_back(adapter.app.state.can_go_back());
+                window.set_can_go_forward(adapter.app.state.can_go_forward());
+            }
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_activate_tab(move |idx| {
+        if let Some(window) = weak.upgrade()
+            && idx >= 0
+        {
+            state.borrow_mut().activate_tab(&window, idx as usize);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_close_tab(move |idx| {
+        if let Some(window) = weak.upgrade()
+            && idx >= 0
+        {
+            state.borrow_mut().close_tab(&window, idx as usize);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_new_tab(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().open_new_friends_tab(&window);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_reorder_tab(move |from, to| {
+        if let Some(window) = weak.upgrade()
+            && from >= 0
+            && to >= 0
+        {
+            let mut adapter = state.borrow_mut();
+            if adapter.tabs.reorder(from as usize, to as usize) {
+                adapter.push_tabs(&window);
+            }
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_open_in_new_tab(move |id| {
+        if let Some(window) = weak.upgrade() {
+            let mut adapter = state.borrow_mut();
+            if !adapter.layout.tabs_plugin {
+                return;
+            }
+            let dest = super::tabs::TabManager::destination_from_id(&adapter.app, id.as_str());
+            adapter.open_background_tab(&window, dest);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_open_server_in_new_tab(move |id| {
+        if let Some(window) = weak.upgrade() {
+            let mut adapter = state.borrow_mut();
+            if !adapter.layout.tabs_plugin {
+                return;
+            }
+            let dest = super::tabs::TabDestination::Server(id.to_string());
+            adapter.open_background_tab(&window, dest);
         }
     });
     let state = adapter.clone();
@@ -5856,107 +6235,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     window.on_add_stream(move |id| {
         if let Some(window) = weak.upgrade() {
             let mut adapter = state.borrow_mut();
-            let is_already_watching = adapter
-                .app
-                .state
-                .voice
-                .watching
-                .iter()
-                .any(|w| w.user == id.as_str());
-            if is_already_watching {
-                if window.get_dm_call_mode() {
-                    window.set_voice_grid_mode(false);
-                }
-                adapter.call_focus = Some(super::tiles::Focus::Stream(id.to_string()));
-                adapter.show_stage(&window);
-                return;
-            }
-            let Some(request) = voice::StreamRequest::new(
-                &adapter.app.state.voice,
-                adapter.app.discord_generation(),
-                id.to_string(),
-            ) else {
-                return;
-            };
-            if !adapter.app.state.can_join_voice(&request.room) {
-                return;
-            }
-            if adapter.app.state.voice.watching.len() >= 4 {
-                let target_name = adapter
-                    .app
-                    .state
-                    .voice
-                    .participants
-                    .iter()
-                    .find(|p| p.id == id.as_str())
-                    .map(|p| display_part(&p.user).to_owned())
-                    .unwrap_or_else(|| id.to_string());
-                let rows: Vec<StreamLimitRow> = adapter
-                    .app
-                    .state
-                    .voice
-                    .watching
-                    .iter()
-                    .map(|w| {
-                        let detail = adapter
-                            .app
-                            .state
-                            .voice
-                            .watch_stats
-                            .get(&w.user)
-                            .map(voice::WatchStats::format_label)
-                            .unwrap_or_default();
-                        StreamLimitRow {
-                            id: w.user.clone().into(),
-                            name: w.name.clone().into(),
-                            detail: detail.into(),
-                        }
-                    })
-                    .collect();
-                adapter.pending_stream_limit_target = Some(request);
-                window.set_stream_limit_target_name(target_name.into());
-                window.set_stream_limit_rows(ModelRc::new(VecModel::from(rows)));
-                window.set_stream_limit_open(true);
-                return;
-            }
-            // Clear any stale frame for this participant before starting the watch.
-            if let Some(pos) = adapter
-                .app
-                .state
-                .voice
-                .participants
-                .iter()
-                .position(|p| p.id == id.as_str())
-            {
-                if pos < adapter.models.stream_frames.row_count() {
-                    adapter
-                        .models
-                        .stream_frames
-                        .set_row_data(pos, slint::Image::default());
-                }
-                if let Some(mut row) = adapter.models.participants.row_data(pos)
-                    && row.stream_ready
-                {
-                    row.stream_ready = false;
-                    adapter.models.participants.set_row_data(pos, row);
-                }
-            }
-            // Ensure currently focused stream stays firmly focused so adding does not visually interrupt it
-            if adapter.call_focus.is_none()
-                && !(window.get_dm_call_mode() && window.get_voice_grid_mode())
-            {
-                let current_first = adapter
-                    .app
-                    .state
-                    .voice
-                    .watching
-                    .first()
-                    .map(|w| w.user.clone());
-                if let Some(u) = current_first {
-                    adapter.call_focus = Some(super::tiles::Focus::Stream(u));
-                }
-            }
-            adapter.action(&window, Action::Voice(voice::Command::AddStream(request)));
+            add_stream(&mut adapter, &window, id.as_str());
         }
     });
     {
@@ -5987,6 +6266,15 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     ))
                 )
             }) {
+                adapter.show_local_notice(
+                    &window,
+                    super::i18n::tr(
+                        "Could not replace stream — the call or stream changed.",
+                        "Не удалось заменить стрим — звонок или стрим изменился.",
+                    )
+                    .to_owned(),
+                    4,
+                );
                 return;
             }
             adapter.execute(effects);
@@ -6001,6 +6289,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             let mut adapter = state.borrow_mut();
             let target_user = if id.is_empty() {
                 match &adapter.call_focus {
+                    Some(super::tiles::Focus::OwnScreen) => return,
                     Some(super::tiles::Focus::Stream(u))
                         if adapter
                             .app
@@ -6157,6 +6446,16 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let compact_call = window.get_compact_call();
         let streams_visible = grid_shown || pip_shown;
         let popout_target = adapter.popout.active_target();
+        if surface_hidden && popout_target.is_none() && adapter.visibility.is_low_memory() {
+            if !watch_pools.is_empty() {
+                watch_pools.clear();
+                watch_pools.shrink_to_fit();
+            }
+            video_pool = FramePool::new();
+            if rgba_scratch.capacity() > 0 {
+                rgba_scratch = Vec::new();
+            }
+        }
         let share_popped = popout_target == Some("__local__");
         let force_refresh =
             (streams_visible || popout_target.is_some()) && adapter.stream_refresh_needed.replace(false);
@@ -6422,20 +6721,29 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                                     .row_data(index)
                                     .is_none_or(|img| img.size().width == 0);
                             if is_popped_watch {
-                                let stats = if can_store {
+                                let (status, stats) = if can_store {
                                     adapter
                                         .models
                                         .participants
                                         .row_data(index)
-                                        .map(|r| r.stream_stats.to_string())
+                                        .map(|r| {
+                                            (r.stream_status.to_string(), r.stream_stats.to_string())
+                                        })
                                         .unwrap_or_default()
+                                } else {
+                                    (String::new(), String::new())
+                                };
+                                let status = if !status.is_empty() {
+                                    status
+                                } else if is_watch_frame_user {
+                                    window.get_watch_status().to_string()
                                 } else {
                                     String::new()
                                 };
                                 adapter.popout.push_frame(
                                     &person.id,
                                     frame.clone(),
-                                    &window.get_watch_status(),
+                                    &status,
                                     &stats,
                                 );
                             }

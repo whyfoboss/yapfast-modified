@@ -1,0 +1,469 @@
+import { Theme, ThemeStyle, FocusRing, I18n, Tip, Middle } from "../theme.slint";
+
+/// Lightweight identity/projection row for one open experimental tab.
+/// `kind`: 0 = text channel, 1 = DM/group DM, 2 = voice channel, 3 = thread, 4 = server/home.
+export struct TabRow {
+    id: int,
+    title: string,
+    disambiguator: string,
+    tooltip: string,
+    kind: int,
+    active: bool,
+    unread: bool,
+    mentions: int,
+    voice-active: bool,
+}
+
+export component TabsBar inherits Rectangle {
+    in property <[TabRow]> tabs;
+    in property <int> active-index: -1;
+    callback activate-tab(int);
+    callback close-tab(int);
+    callback new-tab();
+    callback reorder-tab(int, int);
+
+    private property <int> drag-from: -1;
+    private property <int> drag-target: -1;
+    private property <length> drag-start-x: 0px;
+    private property <length> drag-drop-x: 0px;
+    private property <int> drag-probe-seq: 0;
+    private property <length> drag-probe-x: 0px;
+    private property <bool> dragging: false;
+    private property <bool> suppress-click: false;
+    private property <int> hovered-index: -1;
+    private property <length> active-chip-x: 0px;
+    private property <length> active-chip-w: 0px;
+    private property <length> item-h: ThemeStyle.tui-chrome ? 24px : 28px;
+    private property <length> gap: ThemeStyle.tui-chrome ? 2px : 0px;
+    private property <length> tab-min-w: 96px;
+    private property <length> tab-max-w: 204px;
+    private property <length> add-slot-w: 28px;
+
+    height: ThemeStyle.tui-chrome ? 30px : 32px;
+    background: ThemeStyle.tui-chrome ? Theme.edge
+        : ThemeStyle.panel-gap > 0px ? Theme.panel
+        : Theme.sunken;
+    border-radius: ThemeStyle.panel-gap > 0px ? ThemeStyle.panel-radius : 0px;
+    border-width: ThemeStyle.tui-chrome ? ThemeStyle.panel-border-width
+        : ThemeStyle.panel-gap > 0px ? ThemeStyle.panel-border-width
+        : 0px;
+    border-color: Theme.line;
+    clip: true;
+
+    function clamp-scroll() {
+        if strip.content-width <= strip.width {
+            strip.content-x = 0px;
+        } else {
+            strip.content-x = clamp(strip.content-x, strip.width - strip.content-width, 0px);
+        }
+    }
+
+    function ensure-active-visible() {
+        if root.active-index < 0 || root.tabs.length == 0 || root.active-chip-w <= 0px {
+            root.clamp-scroll();
+            return;
+        }
+        let left = root.active-chip-x;
+        let right = left + root.active-chip-w;
+        let max-scroll = max(0px, strip.content-width - strip.width);
+        if max-scroll <= 0px {
+            strip.content-x = 0px;
+            return;
+        }
+        let view-left = -strip.content-x;
+        let view-right = view-left + strip.width;
+        if left < view-left {
+            strip.content-x = -min(max-scroll, max(0px, left));
+        } else if right > view-right {
+            strip.content-x = -min(max-scroll, max(0px, right - strip.width));
+        }
+    }
+
+    function scroll-strip(dx: length, dy: length) -> EventResult {
+        if (dx != 0px || dy != 0px) && strip.content-width > strip.width {
+            strip.content-x = clamp(
+                strip.content-x + (dx != 0px ? dx : dy),
+                strip.width - strip.content-width,
+                0px,
+            );
+            return accept;
+        }
+        return reject;
+    }
+
+    function auto-scroll-drag(pointer-win-x: length) {
+        if strip.content-width <= strip.width {
+            return;
+        }
+        let local-x = pointer-win-x - strip.absolute-position.x;
+        if local-x < 24px {
+            strip.content-x = min(0px, strip.content-x + 14px);
+        } else if local-x > strip.width - 24px {
+            strip.content-x = max(strip.width - strip.content-width, strip.content-x - 14px);
+        }
+    }
+
+    changed active-index => { root.ensure-active-visible(); }
+    changed tabs => {
+        if root.hovered-index >= root.tabs.length {
+            root.hovered-index = -1;
+        }
+        root.clamp-scroll();
+    }
+
+    if ThemeStyle.panel-gap == 0px && !ThemeStyle.tui-chrome: Rectangle {
+        x: 0px; y: parent.height - 1px; width: parent.width; height: 1px;
+        background: Theme.line;
+    }
+
+    HorizontalLayout {
+        padding-left: 6px; padding-right: 6px;
+        padding-top: 0px; padding-bottom: 0px;
+        spacing: 6px;
+        alignment: start;
+
+        strip := Flickable {
+            property <length> max-strip-w: max(0px, root.width - 12px - 6px - root.add-slot-w);
+            width: min(tabs-row.preferred-width, self.max-strip-w);
+            height: parent.height;
+            interactive: false;
+            content-width: max(self.width, tabs-row.preferred-width);
+            content-height: self.height;
+
+            changed width => { root.clamp-scroll(); root.ensure-active-visible(); }
+            changed content-width => { root.clamp-scroll(); root.ensure-active-visible(); }
+
+            TouchArea {
+                scroll-event(event) => {
+                    return root.scroll-strip(event.delta-x, event.delta-y);
+                }
+            }
+
+            tabs-row := HorizontalLayout {
+                x: 0px; y: 0px;
+                alignment: start;
+                height: strip.height;
+                spacing: root.gap;
+
+                for tab[i] in root.tabs: tab-box := Rectangle {
+                    property <bool> is-active-chip: tab.active;
+                    property <bool> is-hovered: tab-touch.has-hover || close-touch.has-hover;
+                    private property <int> drag-probe: root.drag-probe-seq;
+                    property <bool> show-separator: i > 0
+                        && !tab.active
+                        && i - 1 != root.active-index
+                        && root.hovered-index != i
+                        && root.hovered-index != i - 1;
+                    width: min(root.tab-max-w, max(root.tab-min-w, tab-inner.preferred-width));
+                    height: root.item-h;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: ThemeStyle.tui-chrome ? 0px : 7px;
+                    background: tab.active
+                        ? Theme.raised
+                        : (self.is-hovered ? Theme.hover : transparent);
+                    border-width: ThemeStyle.tui-chrome && tab.active ? 1px : 0px;
+                    border-color: ThemeStyle.tui-chrome && tab.active ? Theme.accent : transparent;
+                    accessible-role: AccessibleRole.tab;
+                    accessible-label: tab.tooltip != "" ? tab.tooltip : tab.title;
+                    accessible-action-default => { root.activate-tab(i); }
+                    forward-focus: tab-focus;
+
+                    function sync-active-bounds() {
+                        if self.is-active-chip {
+                            root.active-chip-x = self.x;
+                            root.active-chip-w = self.width;
+                            root.ensure-active-visible();
+                        }
+                    }
+
+                    init => { self.sync-active-bounds(); }
+                    changed is-active-chip => { self.sync-active-bounds(); }
+                    changed x => { self.sync-active-bounds(); }
+                    changed width => { self.sync-active-bounds(); }
+                    changed is-hovered => {
+                        if self.is-hovered {
+                            root.hovered-index = i;
+                        } else if root.hovered-index == i {
+                            root.hovered-index = -1;
+                        }
+                    }
+                    changed drag-probe => {
+                        if !root.dragging || root.drag-from < 0 {
+                            return;
+                        }
+                        let px = root.drag-probe-x;
+                        let mid = self.x + self.width / 2;
+                        let hi = i + 1 == root.tabs.length ? self.x + self.width : self.x + self.width + root.gap;
+                        if i == 0 && px < self.x {
+                            root.drag-target = 0;
+                            root.drag-drop-x = self.x;
+                        } else if i + 1 == root.tabs.length && px >= self.x + self.width {
+                            root.drag-target = i;
+                            root.drag-drop-x = self.x + self.width;
+                        } else if px >= self.x && px < hi {
+                            if px < mid {
+                                root.drag-target = root.drag-from < i ? max(0, i - 1) : i;
+                                root.drag-drop-x = self.x;
+                            } else {
+                                root.drag-target = root.drag-from > i ? min(root.tabs.length - 1, i + 1) : i;
+                                root.drag-drop-x = self.x + self.width;
+                            }
+                        }
+                    }
+
+                    // Single centered hairline strictly between inactive, unhovered sibling tabs.
+                    if self.show-separator: Rectangle {
+                        x: 0px;
+                        y: (parent.height - 16px) / 2;
+                        width: 1px;
+                        height: 16px;
+                        background: ThemeStyle.tui-chrome ? Theme.line : Theme.faint.with-alpha(0.65);
+                    }
+
+                    tab-focus := FocusScope {
+                        key-pressed(event) => {
+                            if event.text == "\n" || event.text == " " {
+                                root.activate-tab(i);
+                                return accept;
+                            }
+                            if event.text == Key.Delete {
+                                root.close-tab(i);
+                                return accept;
+                            }
+                            if event.text == Key.LeftArrow && i > 0 {
+                                if event.modifiers.shift && event.modifiers.alt {
+                                    root.reorder-tab(i, i - 1);
+                                } else {
+                                    root.activate-tab(i - 1);
+                                }
+                                return accept;
+                            }
+                            if event.text == Key.RightArrow && i + 1 < root.tabs.length {
+                                if event.modifiers.shift && event.modifiers.alt {
+                                    root.reorder-tab(i, i + 1);
+                                } else {
+                                    root.activate-tab(i + 1);
+                                }
+                                return accept;
+                            }
+                            return reject;
+                        }
+
+                        Rectangle {
+                            visible: tab-focus.has-focus && FocusRing.keyboard;
+                            border-radius: tab-box.border-radius;
+                            border-width: 1.5px;
+                            border-color: Theme.accent;
+                        }
+
+                        tab-touch := TouchArea {
+                            mouse-cursor: root.dragging && root.drag-from == i ? MouseCursor.grabbing : MouseCursor.pointer;
+                            scroll-event(event) => {
+                                return root.scroll-strip(event.delta-x, event.delta-y);
+                            }
+                            pointer-event(event) => {
+                                if event.button == PointerEventButton.middle && event.kind == PointerEventKind.down {
+                                    Tip.text = "";
+                                    root.close-tab(i);
+                                } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                                    root.drag-from = i;
+                                    root.drag-target = i;
+                                    root.drag-start-x = self.absolute-position.x + self.mouse-x;
+                                    root.drag-drop-x = tab-box.x;
+                                    root.dragging = false;
+                                    root.suppress-click = false;
+                                } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
+                                    if root.dragging && root.drag-from == i {
+                                        let from = root.drag-from;
+                                        let to = clamp(root.drag-target, 0, max(0, root.tabs.length - 1));
+                                        root.suppress-click = true;
+                                        if to != from {
+                                            root.reorder-tab(from, to);
+                                        }
+                                    }
+                                    root.drag-from = -1;
+                                    root.drag-target = -1;
+                                    root.dragging = false;
+                                } else if event.kind == PointerEventKind.cancel {
+                                    root.drag-from = -1;
+                                    root.drag-target = -1;
+                                    root.dragging = false;
+                                    root.suppress-click = false;
+                                }
+                            }
+                            moved => {
+                                if self.pressed && root.drag-from == i {
+                                    let ptr-win-x = self.absolute-position.x + self.mouse-x;
+                                    if abs(ptr-win-x - root.drag-start-x) > 6px {
+                                        root.dragging = true;
+                                    }
+                                    if root.dragging {
+                                        root.auto-scroll-drag(ptr-win-x);
+                                        root.drag-probe-x = ptr-win-x - tabs-row.absolute-position.x;
+                                        root.drag-probe-seq += 1;
+                                    }
+                                }
+                            }
+                            clicked => {
+                                if root.suppress-click || root.dragging {
+                                    root.suppress-click = false;
+                                    return;
+                                }
+                                Tip.text = "";
+                                root.activate-tab(i);
+                            }
+                            changed has-hover => {
+                                if self.has-hover && tab.tooltip != "" {
+                                    Tip.text = tab.tooltip;
+                                    Tip.side = 2;
+                                    Tip.x = tab-box.absolute-position.x + tab-box.width / 2;
+                                    Tip.y = tab-box.absolute-position.y + tab-box.height;
+                                } else if Tip.text == tab.tooltip {
+                                    Tip.text = "";
+                                }
+                            }
+                        }
+                    }
+
+                    tab-inner := HorizontalLayout {
+                        padding-left: 10px; padding-right: 6px;
+                        spacing: 6px;
+
+                        Middle {
+                            width: 14px;
+                            Image {
+                                width: 14px; height: 14px;
+                                source: tab.kind == 1 ? @image-url("../icons/message-circle.svg")
+                                    : tab.kind == 2 ? @image-url("../icons/volume-2.svg")
+                                    : tab.kind == 3 ? @image-url("../icons/thread.svg")
+                                    : tab.kind == 4 ? @image-url("../icons/users.svg")
+                                    : @image-url("../icons/hash.svg");
+                                colorize: tab.voice-active ? Theme.live
+                                    : tab.active ? Theme.text
+                                    : tab.unread ? Theme.text
+                                    : Theme.muted;
+                            }
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 24px;
+                            text: tab.title;
+                            color: tab.active ? Theme.text : tab.unread ? Theme.text : Theme.secondary;
+                            font-size: 12px;
+                            font-weight: tab.active || tab.unread ? 600 : 400;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if tab.disambiguator != "": Text {
+                            max-width: 56px;
+                            text: tab.disambiguator;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if tab.mentions > 0: Middle {
+                            Rectangle {
+                                height: 16px;
+                                width: max(16px, mention-txt.preferred-width + 6px);
+                                border-radius: ThemeStyle.tui-chrome ? 0px : 8px;
+                                background: Theme.danger;
+                                mention-txt := Text {
+                                    text: tab.mentions > 99 ? "99+" : "\{tab.mentions}";
+                                    color: Theme.on-danger;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        if tab.mentions == 0 && tab.unread && !tab.active: Middle {
+                            Rectangle {
+                                width: 5px; height: 5px;
+                                border-radius: ThemeStyle.tui-chrome ? 0px : 2.5px;
+                                background: Theme.accent;
+                            }
+                        }
+
+                        close-btn := Middle {
+                            width: 18px;
+                            Rectangle {
+                                width: 18px; height: 18px;
+                                border-radius: ThemeStyle.tui-chrome ? 0px : 4px;
+                                opacity: tab.active || tab-touch.has-hover || close-touch.has-hover || tab-focus.has-focus ? 1.0 : 0.0;
+                                background: close-touch.has-hover ? Theme.active : transparent;
+                                accessible-role: button;
+                                accessible-label: I18n.t("Close tab: ", "Закрыть вкладку: ") + tab.title;
+                                accessible-action-default => { root.close-tab(i); }
+                                Image {
+                                    x: 4px; y: 4px; width: 10px; height: 10px;
+                                    source: @image-url("../icons/x.svg");
+                                    colorize: close-touch.has-hover ? Theme.text : Theme.muted;
+                                }
+                                close-touch := TouchArea {
+                                    enabled: tab.active || tab-touch.has-hover || self.has-hover || tab-focus.has-focus;
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => {
+                                        Tip.text = "";
+                                        root.close-tab(i);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.dragging && root.drag-target >= 0: Rectangle {
+                x: clamp(root.drag-drop-x - 1px, 0px, max(0px, tabs-row.preferred-width - 2px));
+                y: (parent.height - 20px) / 2;
+                width: 2px;
+                height: 20px;
+                border-radius: 1px;
+                background: Theme.accent;
+            }
+        }
+
+        Middle {
+            width: root.add-slot-w;
+            add-btn := Rectangle {
+                width: 26px; height: root.item-h;
+                border-radius: ThemeStyle.tui-chrome ? 0px : 6px;
+                background: add-touch.has-hover ? Theme.hover : transparent;
+                border-width: add-focus.has-focus && FocusRing.keyboard ? 1.5px : 0px;
+                border-color: Theme.accent;
+                accessible-role: button;
+                accessible-label: I18n.t("New tab", "Новая вкладка");
+                accessible-action-default => { root.new-tab(); }
+                forward-focus: add-focus;
+                Image {
+                    x: 6px; y: (parent.height - 14px) / 2;
+                    width: 14px; height: 14px;
+                    source: @image-url("../icons/plus.svg");
+                    colorize: add-touch.has-hover ? Theme.text : Theme.secondary;
+                }
+                add-focus := FocusScope {
+                    key-pressed(event) => {
+                        if !FocusRing.suppress-activate && (event.text == "\n" || event.text == " ") {
+                            root.new-tab();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    add-touch := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => {
+                            Tip.text = "";
+                            root.new-tab();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

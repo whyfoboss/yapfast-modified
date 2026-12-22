@@ -504,6 +504,62 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
             next.separated = true;
         }
     }
+    let can_open_in_tab = adapter.layout.tabs_plugin
+        && !person
+        && in_voice.is_none()
+        && !id_is_header
+        && !category
+        && (server
+            || thread.is_some()
+            || state.rooms.iter().any(|r| r.id == id && !r.locked)
+            || state
+                .threads
+                .iter()
+                .any(|tl| tl.room == id || tl.archived.iter().any(|t| t.room == id)));
+    if can_open_in_tab {
+        let insert_at = usize::from(
+            rows.first()
+                .is_some_and(|r| r.id == choice_id(MenuChoice::MarkRead)),
+        );
+        let had_after = insert_at < rows.len();
+        rows.insert(
+            insert_at,
+            MenuRow {
+                id: "ui:open-in-new-tab".into(),
+                text: super::i18n::tr("Open in new tab", "Открыть в новой вкладке").into(),
+                separated: insert_at > 0,
+                plain,
+                ..Default::default()
+            },
+        );
+        if had_after {
+            rows[insert_at + 1].separated = true;
+        }
+    }
+    if let Some((voice_room, voice_user)) = in_voice
+        && state.voice.active()
+        && state.voice.room.as_deref() == Some(voice_room)
+        && state
+            .voice
+            .participants
+            .iter()
+            .any(|p| p.id == voice_user && p.streaming && !p.local)
+        && !state.voice.watching.iter().any(|w| w.user == voice_user)
+    {
+        let had_rows = !rows.is_empty();
+        rows.insert(
+            0,
+            MenuRow {
+                id: "ui:add-stream".into(),
+                text: super::i18n::tr("Add stream", "Добавить стрим").into(),
+                plain,
+                ..Default::default()
+            },
+        );
+        if had_rows {
+            rows[1].separated = true;
+        }
+    }
     let notify = Notify::of(adapter, id);
     if let Some(notify) = &notify {
         for row in &mut rows {
@@ -1218,6 +1274,23 @@ pub(super) fn choose(
             adapter.sidebar = None;
             adapter.show_sidebar(window);
         }
+        return;
+    }
+    if id == "ui:open-in-new-tab" {
+        if adapter.layout.tabs_plugin {
+            let dest_id = thread_more(&target)
+                .map(|(room, _)| room)
+                .unwrap_or(target.as_str());
+            let dest = super::tabs::TabManager::destination_from_id(&adapter.app, dest_id);
+            adapter.open_background_tab(window, dest);
+        }
+        return;
+    }
+    if id == "ui:add-stream" {
+        let user = voice_target(&target)
+            .map(|(_, user)| user.to_owned())
+            .unwrap_or(target);
+        super::callbacks::add_stream(adapter, window, &user);
         return;
     }
     // Someone's menu in a voice channel acts on them in its server.

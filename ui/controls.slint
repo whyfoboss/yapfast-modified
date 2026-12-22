@@ -31,17 +31,16 @@ export component ActionButton inherits Rectangle {
         : root.danger ? (root.wire-btn ? (pointer.has-hover ? Theme.danger.with-alpha(0.18) : Theme.sunken) : pointer.has-hover ? Theme.danger-hover : Theme.danger)
         : (root.ghost || root.soft-btn) ? (pointer.has-hover ? Theme.overlay.with-alpha(0.08) : (root.soft-btn ? Theme.overlay.with-alpha(0.04) : transparent))
         : (pointer.has-hover ? Theme.button-default-hover : Theme.button-default);
-    animate background { duration: Theme.quick; }
+    animate background, border-color { duration: Theme.quick; }
     transform-scale: Popup.hover-scale(root.enabled && pointer.has-hover);
     animate transform-scale { duration: pointer.has-hover ? Popup.hover-enter : Popup.hover-exit; easing: AnimConfig.hover-style == 5 ? ease-out-back : AnimConfig.easing-choice == 1 ? ease-out-quart : AnimConfig.easing-choice == 2 ? cubic-bezier(0.34, 1.45, 0.64, 1.0) : AnimConfig.easing-choice == 3 ? ease-out : ease-out-expo; }
     border-width: FocusRing.keyboard && focus.has-focus ? 2px
-        : (root.wire-btn || ((root.compact-btn || root.fluent-btn) && !root.ghost) || (!ThemeStyle.subtle-control-borders && ThemeStyle.accent-headings && pointer.has-hover)) ? max(1px, ThemeStyle.border-width) : 0px;
+        : (root.wire-btn || ((root.compact-btn || root.fluent-btn) && !root.ghost)) ? max(1px, ThemeStyle.border-width) : 0px;
     border-color: ThemeStyle.subtle-control-borders
         ? (FocusRing.keyboard && focus.has-focus ? Theme.outline.brighter(0.35)
-            : pointer.has-hover ? Theme.outline.brighter(0.28) : Theme.outline)
+            : pointer.has-hover && root.enabled ? Theme.outline.brighter(0.28) : Theme.outline)
         : FocusRing.keyboard && focus.has-focus ? Theme.accent
-        : ThemeStyle.accent-headings && pointer.has-hover ? Theme.accent
-        : root.wire-btn ? (root.danger ? Theme.danger : root.primary ? Theme.accent : Theme.outline)
+        : root.wire-btn ? (root.danger ? Theme.danger : (root.primary || (ThemeStyle.tui-chrome && root.enabled && pointer.has-hover)) ? Theme.accent : Theme.outline)
         : Theme.outline;
     accessible-role: button;
     accessible-label: root.label;

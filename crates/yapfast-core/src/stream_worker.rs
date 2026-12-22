@@ -144,6 +144,9 @@ pub enum Job {
         /// Buffer the last ~30 seconds of compressed video/audio for Stream Clips.
         #[serde(default)]
         replay_enabled: bool,
+        /// Effective parent network settings applied before opening sockets.
+        #[serde(default)]
+        network: yapfast_discord::connectivity::WorkerNetworkConfig,
     },
     /// Receives and decodes the stream at `server`, writing pictures that
     /// fit `width` by `height` to the frames file at `frames`.
@@ -168,6 +171,9 @@ pub enum Job {
         /// Buffer the last ~30 seconds of compressed video/audio for Stream Clips.
         #[serde(default)]
         replay_enabled: bool,
+        /// Effective parent network settings applied before opening sockets.
+        #[serde(default)]
+        network: yapfast_discord::connectivity::WorkerNetworkConfig,
     },
     /// Plays the video file at `file`, which may still be downloading,
     /// writing pictures that fit `width` by `height` to the frames file at
@@ -348,6 +354,8 @@ fn picked(source: Source) -> Source {
 pub enum Control {
     /// Send the video to the server Discord started the stream on.
     Send(StreamServer),
+    /// Updates the worker's effective Discord network settings before opening sockets.
+    Network(yapfast_discord::connectivity::WorkerNetworkConfig),
     /// Share this screen or window in place of the one shared, once it gives
     /// a picture; where [`portal_picks`], what the system's dialog picks. The
     /// stream goes on with the one shared until then, and when the dialog is
@@ -449,6 +457,8 @@ pub enum Report {
         #[serde(with = "base64_pixels")]
         rgba: Vec<u8>,
     },
+    /// Anonymized connectivity/media status update from the child worker.
+    NetworkStatus(yapfast_discord::connectivity::WorkerConnectivityUpdate),
     /// The job ended: without an error when it was told to stop.
     Ended { error: Option<String> },
 }
@@ -467,16 +477,31 @@ pub fn run() -> Result<()> {
     }
     // The stream connection uses TLS; nothing else here has started it.
     let _ = crate::init_tls();
-    let mut output = std::io::stdout();
+    let output = Arc::new(Mutex::new(std::io::stdout()));
+    let net_output = output.clone();
+    yapfast_discord::connectivity::set_worker_reporter(Some(Arc::new(move |update| {
+        if let Ok(line) = serde_json::to_string(&Report::NetworkStatus(update)) {
+            let mut out = net_output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        }
+    })));
     serve(Box::new(BufReader::new(std::io::stdin())), &mut |report| {
         // Yapfast is gone if this fails; the job ends when its input closes.
+        let mut out = output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = writeln!(
-            output,
+            out,
             "{}",
             serde_json::to_string(&report).unwrap_or_default()
         );
-        let _ = output.flush();
+        let _ = out.flush();
     });
+    yapfast_discord::connectivity::set_worker_reporter(None);
+    yapfast_discord::net::shutdown_connectivity();
     Ok(())
 }
 
@@ -520,7 +545,9 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
             enhanced_preview,
             hide_preview,
             replay_enabled,
+            network,
         } => {
+            yapfast_discord::net::apply_worker_config(network);
             let _high_res_timer = crate::timer::HighResTimerGuard::acquire();
             let fps = fps.clamp(1, 60);
             let preview_bounds = if enhanced_preview {
@@ -566,7 +593,9 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
             volume,
             paused,
             replay_enabled,
+            network,
         } => {
+            yapfast_discord::net::apply_worker_config(network);
             let _high_res_timer = crate::timer::HighResTimerGuard::acquire();
             let writer = Writer::open(&frames)?;
             report(Report::Ready);
@@ -1090,6 +1119,7 @@ impl Sink {
         while let Ok(control) = self.controls.try_recv() {
             match control {
                 Control::Send(server) => self.server = Some(server),
+                Control::Network(network) => yapfast_discord::net::apply_worker_config(network),
                 Control::Switch(source) => switch = Some(source),
                 Control::IncludeAudioPid(pid) if self.include_audio_pid != pid => {
                     self.include_audio_pid = pid;
@@ -1332,14 +1362,12 @@ impl WatchStallMonitor {
 }
 
 const BASE_PLAYOUT_BUFFER: Duration = Duration::from_millis(35);
-const MAX_PLAYOUT_BUFFER: Duration = Duration::from_millis(140);
+const MAX_PLAYOUT_BUFFER: Duration = Duration::from_millis(480);
 const PLAYOUT_RAMP_UP_US: u64 = 2_000;
-const PLAYOUT_RAMP_DOWN_US: u64 = 500;
-const PLAYOUT_DECAY_PER_SEC_US: u64 = 6_000;
+const PLAYOUT_DECAY_PER_SEC_US: u64 = 20_000;
 const PLAYOUT_JITTER_HEADROOM_US: u64 = 16_000;
-const PLAYOUT_GAP_RESET: Duration = Duration::from_millis(250);
-const PLAYOUT_MAX_LATE_BEFORE_REANCHOR: Duration = Duration::from_millis(120);
-const PLAYOUT_BYPASS_PENDING: usize = 24;
+const PLAYOUT_GAP_RESET: Duration = Duration::from_millis(750);
+const PLAYOUT_BYPASS_PENDING: usize = 40;
 const PLAYOUT_UI_ACTIVE_WINDOW: Duration = Duration::from_millis(150);
 const PLAYOUT_DRIFT_WINDOW_FRAMES: u32 = 60;
 const MAX_SUBMITTED_META: usize = 16;
@@ -1586,22 +1614,16 @@ impl PlayoutPacer {
         }
 
         let rtp_delta_us = rtp_ticks_to_us(ts.wrapping_sub(a_rtp) as i32);
-        let expected_queued = usize::try_from(
-            self.current_delay_us
-                .div_ceil(self.frame_interval_us.max(4_000))
-                .max(1),
-        )
-        .unwrap_or(usize::MAX);
-
-        // Track true network arrival jitter from `received_at` without pulling
-        // `play_anchor` backward during a reorder-release burst.
+        // Keep the earliest transit time as the baseline. If a burst starts
+        // the clock, its later frames reveal the reserve we already have.
         let expected_rx = shift_instant(a_rx, rtp_delta_us);
         let rx_offset_us = instant_diff_us(rx, expected_rx);
         if rx_offset_us < 0 {
             a_rx = shift_instant(a_rx, rx_offset_us);
-            if pending_frames <= expected_queued + 1 {
-                a_play = shift_instant(a_play, rx_offset_us.max(-1_000));
-            }
+            a_play = shift_instant(a_play, rx_offset_us);
+            self.current_delay_us = self
+                .current_delay_us
+                .saturating_add(rx_offset_us.unsigned_abs());
             self.drift_min_rx_offset_us = 0;
         } else {
             self.drift_min_rx_offset_us = self.drift_min_rx_offset_us.min(rx_offset_us);
@@ -1615,9 +1637,10 @@ impl PlayoutPacer {
         self.drift_frames += 1;
         if self.drift_frames >= PLAYOUT_DRIFT_WINDOW_FRAMES {
             if self.drift_min_rx_offset_us > 1_000 && self.drift_min_rx_offset_us < i64::MAX {
-                let adjust = self.drift_min_rx_offset_us / 2;
+                let adjust = (self.drift_min_rx_offset_us / 2).min(self.current_delay_us as i64);
                 a_rx = shift_instant(a_rx, adjust);
                 a_play = shift_instant(a_play, adjust);
+                self.current_delay_us -= adjust as u64;
             }
             self.drift_frames = 0;
             self.drift_min_rx_offset_us = i64::MAX;
@@ -1640,36 +1663,30 @@ impl PlayoutPacer {
             }
         }
 
-        if self.current_delay_us < self.target_delay_us {
+        if self.current_delay_us < self.target_delay_us && rx_offset_us >= 0 {
             self.current_delay_us =
                 (self.current_delay_us + PLAYOUT_RAMP_UP_US).min(self.target_delay_us);
         } else if self.current_delay_us > self.target_delay_us {
+            // Only shorten the interval for real excess delay. A full queue
+            // immediately after a network pause is the reserve for the next one.
+            let trim = if self.current_delay_us > max_us || pending_frames >= 32 {
+                self.frame_interval_us / 4
+            } else {
+                self.frame_interval_us / 40
+            };
             self.current_delay_us = self
                 .current_delay_us
-                .saturating_sub(PLAYOUT_RAMP_DOWN_US)
+                .saturating_sub(trim)
                 .max(self.target_delay_us);
         }
-
-        let excess = pending_frames.saturating_sub(expected_queued);
-        if excess >= 2 {
-            let trim_pct = if excess >= 12 {
-                45
-            } else if excess >= 6 {
-                28
-            } else {
-                15
-            };
-            let trim_us = (self.frame_interval_us * trim_pct) / 100;
-            a_play = shift_instant(a_play, -(trim_us as i64));
-        }
-
         let due = shift_instant(a_play, rtp_delta_us + self.current_delay_us as i64);
         let wait = if due > now {
-            (due - now).min(MAX_PLAYOUT_BUFFER + Duration::from_millis(40))
+            (due - now).min(Duration::from_millis(180))
         } else {
-            if now.saturating_duration_since(due) > PLAYOUT_MAX_LATE_BEFORE_REANCHOR {
-                a_play = shift_instant(now, -(rtp_delta_us + self.current_delay_us as i64));
-            }
+            // After an underrun, pace subsequent frames from this picture
+            // instead of racing through them to meet an expired deadline.
+            self.current_delay_us =
+                (self.current_delay_us + instant_diff_us(now, due) as u64).min(max_us);
             Duration::ZERO
         };
 
@@ -1799,6 +1816,7 @@ struct WatchState {
     awaiting_post_reconnect_picture: bool,
     started: Instant,
     last_picture: Instant,
+    max_picture_gap: Duration,
     last_picture_at: Option<Instant>,
     last_decoded_at: Option<Instant>,
     pacer: PlayoutPacer,
@@ -1848,6 +1866,8 @@ impl WatchState {
         self.hidden_frame = None;
         self.awaiting_post_reconnect_picture = true;
         self.decoder_has_picture = false;
+        self.last_width = 0;
+        self.last_height = 0;
         self.pacer.reset();
     }
 
@@ -2134,6 +2154,9 @@ impl WatchState {
         self.retry_hidden = None;
         let now_picture = Instant::now();
         let gap = now_picture.saturating_duration_since(self.last_picture);
+        if self.published > 0 {
+            self.max_picture_gap = self.max_picture_gap.max(gap);
+        }
         self.last_picture = now_picture;
         self.last_picture_at = Some(now_picture);
         stall.note_picture(now_picture, receiver.telemetry());
@@ -2506,11 +2529,37 @@ impl ReplaySnapshotPlan {
         }
         let duration_ms = prev_pts_ms.saturating_add(u64::from(last_step_ms));
 
-        let dominant_ssrc = self.raw_audio.last().map(|p| p.ssrc);
+        let dominant_ssrc = {
+            let mut has_overlap = false;
+            let mut last_by_ssrc: HashMap<u32, Instant> = HashMap::new();
+            for pkt in &self.raw_audio {
+                if let Some(&prev) = last_by_ssrc.get(&pkt.ssrc) {
+                    let _ = prev;
+                }
+                for (&other_ssrc, &other_at) in &last_by_ssrc {
+                    if other_ssrc != pkt.ssrc
+                        && pkt.received_at.saturating_duration_since(other_at)
+                            < Duration::from_millis(60)
+                    {
+                        has_overlap = true;
+                        break;
+                    }
+                }
+                if has_overlap {
+                    break;
+                }
+                last_by_ssrc.insert(pkt.ssrc, pkt.received_at);
+            }
+            has_overlap
+                .then(|| self.raw_audio.last().map(|p| p.ssrc))
+                .flatten()
+        };
         let mut audio_samples = Vec::with_capacity(self.raw_audio.len());
-        let mut prev_audio: Option<(u32, u64)> = None;
+        let mut prev_audio: Option<(u32, u32, u64)> = None;
         for pkt in self.raw_audio {
-            if Some(pkt.ssrc) != dominant_ssrc {
+            if let Some(dom) = dominant_ssrc
+                && pkt.ssrc != dom
+            {
                 continue;
             }
             let wall_ms = pkt
@@ -2518,7 +2567,7 @@ impl ReplaySnapshotPlan {
                 .saturating_duration_since(origin)
                 .as_millis() as u64;
             let pts_ms = match prev_audio {
-                Some((last_rtp, last_ms)) => {
+                Some((last_ssrc, last_rtp, last_ms)) if last_ssrc == pkt.ssrc => {
                     let delta_samples = pkt.rtp_ts.wrapping_sub(last_rtp);
                     if (480..=2880).contains(&delta_samples) {
                         let rtp_ms = last_ms + u64::from(delta_samples) / 48;
@@ -2531,12 +2580,13 @@ impl ReplaySnapshotPlan {
                         wall_ms.max(last_ms + 1)
                     }
                 }
+                Some((_, _, last_ms)) => wall_ms.max(last_ms + 1),
                 None => wall_ms,
             };
             if pts_ms > duration_ms.saturating_add(200) {
                 continue;
             }
-            prev_audio = Some((pkt.rtp_ts, pts_ms));
+            prev_audio = Some((pkt.ssrc, pkt.rtp_ts, pts_ms));
             audio_samples.push(crate::mux::AudioSample {
                 pts_ms,
                 duration_samples: 960,
@@ -3010,26 +3060,151 @@ impl ReplayBuffer {
     }
 }
 
-fn unique_clip_path(base: &std::path::Path, ext: &str) -> PathBuf {
-    let candidate = base.with_extension(ext);
-    if !candidate.exists() {
-        return candidate;
+fn candidate_clip_path(base: &std::path::Path, ext: &str, suffix: u32) -> PathBuf {
+    let first = base.with_extension(ext);
+    if suffix <= 1 {
+        return first;
     }
-    let parent = candidate
+    let parent = first
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
-    let stem = candidate
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("clip");
-    for n in 2..=999 {
-        let next = parent.join(format!("{stem}-{n}.{ext}"));
-        if !next.exists() {
-            return next;
+    let stem = first.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    parent.join(format!("{stem}-{suffix}.{ext}"))
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
-    candidate
+}
+
+fn next_clip_temp_seq() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn write_replay_clip_bytes(
+    bytes: &[u8],
+    ext: &str,
+    duration_ms: u64,
+    base_path: &std::path::Path,
+    #[cfg(test)] fault: Option<std::io::ErrorKind>,
+    #[cfg(test)] max_suffix: u32,
+) -> Result<(PathBuf, u64)> {
+    use std::io::Write;
+    let first = base_path.with_extension(ext);
+    let parent = first
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    #[cfg(test)]
+    if let Some(kind) = fault {
+        let err = std::io::Error::new(kind, "injected clip I/O fault");
+        return Err(err).with_context(|| format!("could not write {}", first.display()));
+    }
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("could not create {}", parent.display()))?;
+
+    let tmp_path = loop {
+        let seq = next_clip_temp_seq();
+        let candidate = parent.join(format!(".yapfast-clip-{}-{seq}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let write_res = file.write_all(bytes).and_then(|()| file.sync_data());
+                drop(file);
+                if let Err(error) = write_res {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error)
+                        .with_context(|| format!("could not write {}", first.display()));
+                }
+                break candidate;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("could not write {}", first.display()));
+            }
+        }
+    };
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    #[cfg(not(test))]
+    let max_suffix = 999u32;
+
+    for n in 1..=max_suffix {
+        let final_path = candidate_clip_path(base_path, ext, n);
+        match std::fs::hard_link(&tmp_path, &final_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                tmp_guard.disarm();
+                return Ok((final_path, duration_ms));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                // Filesystems without hard-link support (e.g. exFAT/FAT32): claim final_path exclusively.
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) {
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&final_path)
+                    {
+                        Ok(mut file) => {
+                            let write_res = file.write_all(bytes).and_then(|()| file.sync_data());
+                            drop(file);
+                            if let Err(write_err) = write_res {
+                                let _ = std::fs::remove_file(&final_path);
+                                return Err(write_err).with_context(|| {
+                                    format!("could not finalize {}", final_path.display())
+                                });
+                            }
+                            let _ = std::fs::remove_file(&tmp_path);
+                            tmp_guard.disarm();
+                            return Ok((final_path, duration_ms));
+                        }
+                        Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            continue;
+                        }
+                        Err(open_err) => {
+                            return Err(open_err).with_context(|| {
+                                format!("could not finalize {}", final_path.display())
+                            });
+                        }
+                    }
+                }
+                return Err(err)
+                    .with_context(|| format!("could not finalize {}", final_path.display()));
+            }
+        }
+    }
+    anyhow::bail!(
+        "{}",
+        crate::clock::tr(
+            "Too many clips saved at the same timestamp — try again in a second.",
+            "Слишком много клипов сохранено в одну секунду — попробуйте через секунду.",
+        )
+    )
 }
 
 fn write_replay_clip(snapshot: ReplaySnapshot, base_path: PathBuf) -> Result<(PathBuf, u64)> {
@@ -3043,23 +3218,16 @@ fn write_replay_clip(snapshot: ReplaySnapshot, base_path: PathBuf) -> Result<(Pa
         extra_params: (!snapshot.extra_params.is_empty()).then_some(&snapshot.extra_params),
     };
     let (ext, bytes) = crate::mux::mux_for_codec(&input)?;
-    let final_path = unique_clip_path(&base_path, ext);
-    if let Some(parent) = final_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("could not create {}", parent.display()))?;
-    }
-    let tmp_path = final_path.with_extension(format!("{ext}.tmp"));
-    if let Err(error) = std::fs::write(&tmp_path, &bytes) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(error).with_context(|| format!("could not write {}", final_path.display()));
-    }
-    if let Err(error) = std::fs::rename(&tmp_path, &final_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(error).with_context(|| format!("could not finalize {}", final_path.display()));
-    }
-    Ok((final_path, snapshot.duration_ms))
+    write_replay_clip_bytes(
+        &bytes,
+        ext,
+        snapshot.duration_ms,
+        &base_path,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        999,
+    )
 }
 
 enum SpoolCommand {
@@ -3090,11 +3258,10 @@ struct ReplaySpoolHandle {
 
 impl Drop for ReplaySpoolHandle {
     fn drop(&mut self) {
-        // Closing `tx` ends the spool loop, which drops all temp segment handles.
+        // Closing `tx` ends the spool loop asynchronously so live video/capture
+        // threads never block on disk flush/cleanup when Stream Clips is disabled.
         self.tx.take();
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
+        let _ = self.thread.take();
     }
 }
 
@@ -3119,6 +3286,8 @@ struct ReplayRecorder {
     clip_tx: channel::Sender<Result<(PathBuf, u64), String>>,
     clip_rx: channel::Receiver<Result<(PathBuf, u64), String>>,
     clip_saving: Arc<AtomicBool>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    spool_enabled: Arc<AtomicBool>,
 }
 
 impl ReplayRecorder {
@@ -3138,6 +3307,8 @@ impl ReplayRecorder {
             clip_tx,
             clip_rx,
             clip_saving: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            spool_enabled: Arc::new(AtomicBool::new(enabled)),
         }
     }
 
@@ -3183,6 +3354,31 @@ impl ReplayRecorder {
         }
     }
 
+    fn request_keyframe_now(&mut self, now: Instant) -> ReplayKeyframeAction {
+        if !self.enabled || self.keyframe_ready.load(Ordering::Acquire) {
+            return ReplayKeyframeAction::None;
+        }
+        if let Some(asked_at) = self.last_keyframe_request_at
+            && now.saturating_duration_since(asked_at) < REPLAY_KEYFRAME_RETRY
+        {
+            return ReplayKeyframeAction::None;
+        }
+        self.last_keyframe_request_at = Some(now);
+        let attempt = self.keyframe_request_attempts;
+        self.keyframe_request_attempts = attempt.saturating_add(1);
+        if attempt >= 1 {
+            ReplayKeyframeAction::FirNudge
+        } else {
+            ReplayKeyframeAction::SoftPli
+        }
+    }
+
+    fn note_video_gap(&mut self) {
+        if self.enabled {
+            self.dropped_since_keyframe = true;
+        }
+    }
+
     fn ensure_spool(&mut self) -> Option<&channel::SyncSender<SpoolCommand>> {
         if self.spool.is_none() {
             let (tx, rx) = channel::sync_channel::<SpoolCommand>(REPLAY_SPOOL_QUEUE_CAPACITY);
@@ -3190,6 +3386,8 @@ impl ReplayRecorder {
             let clip_tx = self.clip_tx.clone();
             let clip_saving = self.clip_saving.clone();
             let keyframe_ready = self.keyframe_ready.clone();
+            let active_gen = self.generation.clone();
+            let spool_enabled = self.spool_enabled.clone();
             let spawned = std::thread::Builder::new()
                 .name("yapfast-replay-spool".into())
                 .spawn(move || {
@@ -3229,30 +3427,79 @@ impl ReplayRecorder {
                                 fallback_height,
                                 path,
                             } => {
+                                let save_gen = active_gen.load(Ordering::Acquire);
+                                let release_busy =
+                                    |busy: &AtomicBool, gen_ref: &std::sync::atomic::AtomicU64| {
+                                        if gen_ref.load(Ordering::Acquire) == save_gen {
+                                            busy.store(false, Ordering::Release);
+                                        }
+                                    };
+                                if !spool_enabled.load(Ordering::Acquire) {
+                                    release_busy(&clip_saving, &active_gen);
+                                    let _ = clip_tx.send(Err(crate::clock::tr(
+                                        "Stream Clips was disabled while saving.",
+                                        "Stream Clips был выключен во время сохранения.",
+                                    )
+                                    .into()));
+                                    continue;
+                                }
                                 match buffer.snapshot_plan(fallback_width, fallback_height, &audio)
                                 {
                                     Ok(plan) => {
                                         let remux_tx = clip_tx.clone();
                                         let busy = clip_saving.clone();
+                                        let gen_ref = active_gen.clone();
                                         let remux = std::thread::Builder::new()
                                             .name("yapfast-clip-remux".into())
                                             .spawn(move || {
+                                                struct SaveGuard {
+                                                    busy: Arc<AtomicBool>,
+                                                    gen_ref: Arc<std::sync::atomic::AtomicU64>,
+                                                    save_gen: u64,
+                                                    tx: channel::Sender<
+                                                        Result<(PathBuf, u64), String>,
+                                                    >,
+                                                    finished: bool,
+                                                }
+                                                impl Drop for SaveGuard {
+                                                    fn drop(&mut self) {
+                                                        if self.gen_ref.load(Ordering::Acquire)
+                                                            == self.save_gen
+                                                        {
+                                                            self.busy
+                                                                .store(false, Ordering::Release);
+                                                        }
+                                                        if !self.finished {
+                                                            let _ = self.tx.send(Err(
+                                                                "Clip save stopped unexpectedly."
+                                                                    .into(),
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                let mut guard = SaveGuard {
+                                                    busy,
+                                                    gen_ref,
+                                                    save_gen,
+                                                    tx: remux_tx.clone(),
+                                                    finished: false,
+                                                };
                                                 let outcome = plan
                                                     .materialize()
                                                     .and_then(|snap| write_replay_clip(snap, path))
                                                     .map_err(|e| format!("{e:#}"));
-                                                busy.store(false, Ordering::Release);
+                                                guard.finished = true;
                                                 let _ = remux_tx.send(outcome);
                                             });
                                         if let Err(error) = remux {
-                                            clip_saving.store(false, Ordering::Release);
+                                            release_busy(&clip_saving, &active_gen);
                                             let _ = clip_tx.send(Err(format!(
                                                 "could not start clip saver: {error}"
                                             )));
                                         }
                                     }
                                     Err(error) => {
-                                        clip_saving.store(false, Ordering::Release);
+                                        release_busy(&clip_saving, &active_gen);
                                         let _ = clip_tx.send(Err(format!("{error:#}")));
                                     }
                                 }
@@ -3309,7 +3556,10 @@ impl ReplayRecorder {
         self.keyframe_request_attempts = 0;
         self.keyframe_ready.store(false, Ordering::Release);
         self.audio.set_enabled(enabled);
+        self.spool_enabled.store(enabled, Ordering::Release);
         if !enabled {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.clip_saving.store(false, Ordering::Release);
             self.spool = None;
         }
     }
@@ -3410,7 +3660,8 @@ impl ReplayRecorder {
                     self.frames_since_keyframe = 0;
                     self.last_keyframe_request_at = None;
                     self.keyframe_request_attempts = 0;
-                    self.keyframe_ready.store(true, Ordering::Release);
+                    // Do not set `keyframe_ready` here; the spool thread sets it
+                    // only after confirmed disk storage of the keyframe.
                 } else {
                     self.frames_since_keyframe = self.frames_since_keyframe.saturating_add(1);
                 }
@@ -3593,6 +3844,7 @@ fn watch(
         awaiting_post_reconnect_picture: false,
         started,
         last_picture: started,
+        max_picture_gap: Duration::ZERO,
         last_picture_at: None,
         last_decoded_at: None,
         pacer: PlayoutPacer::new(),
@@ -3638,15 +3890,23 @@ fn watch(
                 }
                 Control::ReplayEnabled(enabled) => {
                     replay.set_enabled(enabled);
+                    if enabled {
+                        replay.last_keyframe_request_at = None;
+                        replay.keyframe_request_attempts = 0;
+                    }
                 }
                 Control::SaveClip { path } => {
                     if replay.enabled && !replay.has_keyframe() && !paused_remote && !waiting {
-                        if replay.keyframe_request_attempts >= 1 {
-                            state.fir_nudge_count += 1;
-                            receiver.request_fir_nudge_for(last_keyframe_gen);
-                        } else {
-                            state.soft_pli_count += 1;
-                            receiver.request_soft_keyframe_for(last_keyframe_gen);
+                        match replay.request_keyframe_now(Instant::now()) {
+                            ReplayKeyframeAction::SoftPli => {
+                                state.soft_pli_count += 1;
+                                receiver.request_soft_keyframe_for(last_keyframe_gen);
+                            }
+                            ReplayKeyframeAction::FirNudge => {
+                                state.fir_nudge_count += 1;
+                                receiver.request_fir_nudge_for(last_keyframe_gen);
+                            }
+                            ReplayKeyframeAction::None => {}
                         }
                     }
                     replay.save_clip(state.last_width, state.last_height, path, report);
@@ -3673,6 +3933,8 @@ fn watch(
             layer = None;
             state.begin_reconnect();
             decoder = None;
+            state.last_width = 0;
+            state.last_height = 0;
             submitted_meta.clear();
             in_flight = 0;
             waiting = true;
@@ -3775,6 +4037,8 @@ fn watch(
                 (avg, p95)
             };
             let transport = receiver.transport_stats();
+            let (video_rx_gap_ms, audio_rx_gap_ms) = receiver.take_receive_gaps_ms();
+            let picture_gap_ms = std::mem::take(&mut state.max_picture_gap).as_millis() as u64;
             tracing::info!(
                 elapsed_ms = state.started.elapsed().as_millis() as u64,
                 input,
@@ -3794,6 +4058,9 @@ fn watch(
                 q = receiver.pending_frames(),
                 buf_ms = state.pacer.current_delay_ms(),
                 buf_target_ms = state.pacer.target_delay_ms(),
+                video_rx_gap_ms,
+                audio_rx_gap_ms,
+                picture_gap_ms,
                 rtx_rec = transport.recovered,
                 rtx_lost = transport.given_up,
                 rtx_late = transport.late,
@@ -3829,9 +4096,12 @@ fn watch(
         if writer.watch_refresh_pending() {
             continue;
         }
+        // Publishing the previous picture can already have spent the entire
+        // drain interval. Count it once, from submission to the decoder.
+        let drain_after = Duration::from_millis(20);
         let rx_timeout =
             if in_flight > 0 && decoder.as_ref().is_some_and(Decoder::is_frame_threaded) {
-                Duration::from_millis(20)
+                drain_after.saturating_sub(last_feed_at.elapsed())
             } else {
                 Duration::from_millis(50)
             };
@@ -3840,7 +4110,7 @@ fn watch(
             // When a static screen pauses new packets, synchronously drain any
             // in-flight frame-threaded pictures without flushing DPB references.
             if in_flight > 0
-                && last_feed_at.elapsed() >= Duration::from_millis(20)
+                && last_feed_at.elapsed() >= drain_after
                 && let Some(dec) = decoder.as_mut()
                 && dec.is_frame_threaded()
             {
@@ -4023,25 +4293,38 @@ fn watch(
             }
             submitted_meta.clear();
             needs_flush = false;
-            state.pacer.reset();
         }
         waiting = false;
         last_keyframe_gen = frame.keyframe_gen;
         input += 1;
         last_feed_at = Instant::now();
         state.frames_fed_since_picture = state.frames_fed_since_picture.saturating_add(1);
-        let used_param_buf = if frame.codec == Codec::H264
-            && frame.keyframe
-            && state.decoder_needs_h264_params
+        let used_param_buf = if frame.keyframe
+            && ((frame.codec == Codec::H264
+                && (state.decoder_needs_h264_params
+                    || (replay.enabled && (!replay.has_keyframe() || params_changed))))
+                || (frame.codec == Codec::H265
+                    && (state.decoder_needs_hevc_params
+                        || (replay.enabled && (!replay.has_keyframe() || params_changed))))
+                || (frame.codec == Codec::Av1
+                    && (state.decoder_needs_av1_params
+                        || (replay.enabled && (!replay.has_keyframe() || params_changed)))))
         {
-            let slice = h264_params.prepend_missing(&frame.data, &mut h264_param_buf);
-            slice.as_ptr() != frame.data.as_ptr()
-        } else if frame.codec == Codec::H265 && frame.keyframe && state.decoder_needs_hevc_params {
-            let slice = hevc_params.prepend_missing(&frame.data, &mut hevc_param_buf);
-            slice.as_ptr() != frame.data.as_ptr()
-        } else if frame.codec == Codec::Av1 && frame.keyframe && state.decoder_needs_av1_params {
-            let slice = av1_params.prepend_missing(&frame.data, &mut av1_param_buf);
-            slice.as_ptr() != frame.data.as_ptr()
+            match frame.codec {
+                Codec::H264 => {
+                    let slice = h264_params.prepend_missing(&frame.data, &mut h264_param_buf);
+                    slice.as_ptr() != frame.data.as_ptr()
+                }
+                Codec::H265 => {
+                    let slice = hevc_params.prepend_missing(&frame.data, &mut hevc_param_buf);
+                    slice.as_ptr() != frame.data.as_ptr()
+                }
+                Codec::Av1 => {
+                    let slice = av1_params.prepend_missing(&frame.data, &mut av1_param_buf);
+                    slice.as_ptr() != frame.data.as_ptr()
+                }
+                Codec::Vp8 => false,
+            }
         } else {
             false
         };
@@ -4292,6 +4575,7 @@ fn watch(
                 && state.consecutive_failures <= 2
             {
                 state.soft_pli_count += 1;
+                replay.note_video_gap();
                 receiver.request_soft_keyframe_for(frame.keyframe_gen);
                 continue;
             }
@@ -4320,13 +4604,16 @@ fn watch(
                 needs_flush = false;
             }
             state.hard_pli_count += 1;
+            replay.note_video_gap();
             receiver.request_keyframe();
             continue;
         }
-        if params_changed && (frame.keyframe || av1_seq_changed) {
+        if params_changed && frame.keyframe {
             replay.reset_video();
         }
         let replay_data = param_owned.unwrap_or(frame.data);
+        let _ = av1_seq_changed;
+        // Pass 0, 0: decoded dims lag incoming RTP packets, so simulcast switches must not reset on trailing P-frames.
         replay.push_video_owned(
             frame.codec,
             0,
@@ -5166,6 +5453,7 @@ impl Worker {
             enhanced_preview,
             hide_preview: HIDE_STREAM_PREVIEW.load(Ordering::Relaxed),
             replay_enabled: INSTANT_REPLAY.load(Ordering::Relaxed),
+            network: yapfast_discord::net::worker_config(),
         };
         let (worker, reports) = Self::start(&job)?;
         Ok((worker, frames, reports))
@@ -5206,6 +5494,7 @@ impl Worker {
             volume,
             paused,
             replay_enabled: INSTANT_REPLAY.load(Ordering::Relaxed),
+            network: yapfast_discord::net::worker_config(),
         };
         let (worker, reports) = Self::start(&job)?;
         Ok((worker, frames, reports))
@@ -5264,8 +5553,10 @@ impl Worker {
         self.control(&Control::SaveClip { path })
     }
 
-    /// Hands the worker the server Discord started the stream on.
+    /// Hands the worker the server Discord started the stream on, carrying the
+    /// latest effective network settings ahead of socket creation.
     pub fn send(&mut self, server: &StreamServer) -> Result<()> {
+        self.control(&Control::Network(yapfast_discord::net::worker_config()))?;
         self.control(&Control::Send(server.clone()))
     }
 
@@ -5362,6 +5653,9 @@ impl Worker {
                     .flat_map(|stdout| BufReader::new(stdout).lines().map_while(Result::ok))
                 {
                     match serde_json::from_str::<Report>(&line) {
+                        Ok(Report::NetworkStatus(update)) => {
+                            yapfast_discord::connectivity::merge_worker_update(update);
+                        }
                         Ok(report) => {
                             ended |= matches!(report, Report::Ended { .. });
                             last.saw(&report);
@@ -6207,6 +6501,7 @@ mod tests {
             enhanced_preview: false,
             hide_preview: false,
             replay_enabled: false,
+            network: Default::default(),
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -6260,6 +6555,7 @@ mod tests {
             enhanced_preview: false,
             hide_preview: false,
             replay_enabled: false,
+            network: Default::default(),
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -6399,6 +6695,7 @@ mod tests {
                 enhanced_preview: false,
                 hide_preview: false,
                 replay_enabled: false,
+                network: Default::default(),
             };
             let (input, mut feed) = std::io::pipe().unwrap();
             writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -6456,6 +6753,7 @@ mod tests {
             enhanced_preview: false,
             hide_preview: false,
             replay_enabled: false,
+            network: Default::default(),
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -6495,6 +6793,7 @@ mod tests {
             enhanced_preview: false,
             hide_preview: false,
             replay_enabled: false,
+            network: Default::default(),
         };
         let mut reports = Vec::new();
         let input = format!("{}\n", serde_json::to_string(&gone).unwrap());
@@ -6661,6 +6960,43 @@ mod tests {
             ),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn playout_pacer_keeps_a_burst_in_reserve_then_returns_to_low_latency() {
+        for fps in [30u32, 60] {
+            let start = Instant::now();
+            let mut last = start;
+            let mut pacer = PlayoutPacer::new();
+            let burst = fps * 2 / 5;
+            let at =
+                |frame: u32| start + Duration::from_secs_f64(f64::from(frame) / f64::from(fps));
+            for frame in 0..fps * 30 {
+                let delivery = if (fps..fps * 6).contains(&frame) {
+                    fps + ((frame - fps) / burst + 1) * burst - 1
+                } else {
+                    frame
+                };
+                let rx = at(delivery);
+                let now = last.max(rx);
+                let ts = (u32::MAX - 180_000).wrapping_add(frame * (90_000 / fps));
+                let wait =
+                    pacer.compute_wait(now, Some(ts), Some(rx), (delivery - frame) as usize, true);
+                let published = now + wait;
+                if frame >= fps * 2 {
+                    let step = published.duration_since(last);
+                    assert!(
+                        step > Duration::from_millis(10) && step < Duration::from_millis(50),
+                        "{fps} fps frame {frame} interval {step:?}"
+                    );
+                }
+                if frame == fps * 5 {
+                    assert!((350..=480).contains(&pacer.current_delay_ms()));
+                }
+                last = published;
+            }
+            assert!(last.saturating_duration_since(at(fps * 30 - 1)) < Duration::from_millis(45));
+        }
     }
 
     #[test]
@@ -7759,9 +8095,11 @@ mod tests {
             ReplayKeyframeAction::FirNudge
         );
 
-        // Once a keyframe arrives, requests stop while screen is static or within interval.
+        // Once a keyframe is confirmed written by the spool, requests stop while screen is static.
         let t_kf = t0 + REPLAY_KEYFRAME_RETRY * 2 + Duration::from_millis(200);
         recorder.push_video(Codec::Vp8, 320, 180, true, t_kf, 0, &[0x10; 40]);
+        assert!(!recorder.has_keyframe() || recorder.inspect_spool().0 >= 1);
+        assert_eq!(recorder.inspect_spool().0, 1);
         assert!(recorder.has_keyframe());
         assert_eq!(
             recorder.poll_keyframe_action(t_kf + REPLAY_KEYFRAME_INTERVAL + Duration::from_secs(5)),
@@ -7845,6 +8183,7 @@ mod tests {
             awaiting_post_reconnect_picture: false,
             started: now,
             last_picture: now,
+            max_picture_gap: Duration::ZERO,
             last_picture_at: Some(now),
             last_decoded_at: Some(now),
             pacer: PlayoutPacer::new(),
@@ -8160,5 +8499,1016 @@ mod tests {
                 assert!(result.i420().y[0].abs_diff(value) < 4);
             }
         }
+    }
+
+    #[test]
+    fn write_replay_clip_bytes_handles_collisions_faults_unicode_and_suffix_exhaustion() {
+        let root = tempfile::tempdir().unwrap();
+        let unicode_dir = root.path().join("Клипы Тест 🎬");
+        let base = unicode_dir.join("clip-20261222-120000");
+
+        // Pre-existing target file and stale temp file stay untouched.
+        std::fs::create_dir_all(&unicode_dir).unwrap();
+        let existing = base.with_extension("mp4");
+        std::fs::write(&existing, b"EXISTING").unwrap();
+        let stale_tmp = unicode_dir.join(".yapfast-clip-999999-1.tmp");
+        std::fs::write(&stale_tmp, b"STALE").unwrap();
+
+        // Concurrent same-second saves never overwrite existing or each other.
+        let (p1, p2) = std::thread::scope(|scope| {
+            let b1 = base.clone();
+            let b2 = base.clone();
+            let h1 = scope.spawn(move || {
+                write_replay_clip_bytes(b"CLIP-A", "mp4", 1500, &b1, None, 999).unwrap()
+            });
+            let h2 = scope.spawn(move || {
+                write_replay_clip_bytes(b"CLIP-B", "mp4", 2500, &b2, None, 999).unwrap()
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_ne!(p1.0, existing);
+        assert_ne!(p2.0, existing);
+        assert_ne!(p1.0, p2.0);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"EXISTING");
+        let contents = [std::fs::read(&p1.0).unwrap(), std::fs::read(&p2.0).unwrap()];
+        assert!(contents.contains(&b"CLIP-A".to_vec()));
+        assert!(contents.contains(&b"CLIP-B".to_vec()));
+        // Only the pre-existing stale temp file remains; new .tmp files cleaned up.
+        let temps: Vec<_> = std::fs::read_dir(&unicode_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert_eq!(temps.len(), 1);
+        assert_eq!(temps[0].path(), stale_tmp);
+
+        // Suffix exhaustion returns an error and leaves all files intact.
+        let exhaust_base = unicode_dir.join("exhaust");
+        let e1 = write_replay_clip_bytes(b"ONE", "mp4", 1000, &exhaust_base, None, 2).unwrap();
+        let e2 = write_replay_clip_bytes(b"TWO", "mp4", 1000, &exhaust_base, None, 2).unwrap();
+        let err = write_replay_clip_bytes(b"THREE", "mp4", 1000, &exhaust_base, None, 2)
+            .expect_err("must refuse to overwrite on suffix exhaustion");
+        assert!(err.to_string().to_lowercase().contains("too many clips"));
+        assert_eq!(std::fs::read(&e1.0).unwrap(), b"ONE");
+        assert_eq!(std::fs::read(&e2.0).unwrap(), b"TWO");
+
+        // Injected StorageFull and PermissionDenied faults leave zero files and allow retry.
+        let fault_base = unicode_dir.join("fault");
+        assert!(
+            write_replay_clip_bytes(
+                b"FULL",
+                "mp4",
+                1000,
+                &fault_base,
+                Some(std::io::ErrorKind::StorageFull),
+                999,
+            )
+            .is_err()
+        );
+        assert!(
+            write_replay_clip_bytes(
+                b"DENIED",
+                "mp4",
+                1000,
+                &fault_base,
+                Some(std::io::ErrorKind::PermissionDenied),
+                999,
+            )
+            .is_err()
+        );
+        assert!(!fault_base.with_extension("mp4").exists());
+        let recovered =
+            write_replay_clip_bytes(b"OK", "mp4", 1200, &fault_base, None, 999).unwrap();
+        assert_eq!(std::fs::read(&recovered.0).unwrap(), b"OK");
+
+        // Unavailable / invalid directory path returns clean error.
+        let missing = root.path().join("missing\0invalid").join("clip");
+        assert!(write_replay_clip_bytes(b"NO", "mp4", 500, &missing, None, 999).is_err());
+    }
+
+    #[test]
+    fn replay_buffer_mid_stream_params_trims_30s_and_bridges_ssrc_switch() {
+        let mut buf = ReplayBuffer::default();
+        let audio = ReplayAudioBuffer::default();
+        audio.set_enabled(true);
+        let t0 = Instant::now();
+
+        // Feed HEVC VPS/SPS/PPS via parameter update (as when cached prior to enabling replay),
+        // then push IDR without inline params.
+        let param_frame = [
+            0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, // VPS (32)
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, // SPS (33)
+            0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x73, // PPS (34)
+        ];
+        buf.update_params(Codec::H265, &param_frame);
+        let idr_only = [0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x01, 0x02];
+        buf.push_video(Codec::H265, true, t0, 0, &idr_only);
+        let extra = buf.extra_params(Codec::H265);
+        assert!(extra.windows(4).any(|w| w == [0x40, 0x01, 0x0C, 0x01]));
+        assert!(extra.windows(4).any(|w| w == [0x42, 0x01, 0x01, 0x01]));
+        assert!(extra.windows(4).any(|w| w == [0x44, 0x01, 0xC1, 0x73]));
+
+        // 35s of GOPs trims oldest GOPs while preserving >=30s window.
+        for sec in 1..=35u64 {
+            buf.push_video(
+                Codec::H265,
+                true,
+                t0 + Duration::from_secs(sec),
+                (sec * 90_000) as u32,
+                &idr_only,
+            );
+        }
+        assert!(buf.frames.len() <= 32, "frames={}", buf.frames.len());
+        let span = buf
+            .frames
+            .back()
+            .unwrap()
+            .received_at
+            .saturating_duration_since(buf.frames.front().unwrap().received_at);
+        assert!(span >= REPLAY_WINDOW, "span={span:?}");
+
+        // Non-overlapping SSRC switch retains packets from BOTH SSRCs with monotonic timestamps.
+        let a_start = t0 + Duration::from_secs(20);
+        audio.push_at(a_start, 1001, 0, &[0xFC, 0xFF, 0xFE]);
+        audio.push_at(
+            a_start + Duration::from_millis(20),
+            1001,
+            960,
+            &[0xFC, 0xFF, 0xFE],
+        );
+        audio.push_at(
+            a_start + Duration::from_millis(400),
+            2002,
+            50_000,
+            &[0xFC, 0xFF, 0xFE],
+        );
+        audio.push_at(
+            a_start + Duration::from_millis(420),
+            2002,
+            50_960,
+            &[0xFC, 0xFF, 0xFE],
+        );
+        let snap = buf.snapshot(320, 180, &audio).expect("snapshot");
+        assert!(
+            snap.audio.len() == 4,
+            "got {} audio packets across SSRC switch",
+            snap.audio.len()
+        );
+        for pair in snap.audio.windows(2) {
+            assert!(
+                pair[1].pts_ms > pair[0].pts_ms,
+                "non-monotonic audio pts: {pair:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_network_config_ipc_parity_and_secret_redaction() {
+        struct ResetNet;
+        impl Drop for ResetNet {
+            fn drop(&mut self) {
+                yapfast_discord::net::set_proxy(None);
+                yapfast_discord::net::set_prime(None);
+                yapfast_discord::net::set_bypass_mode(
+                    yapfast_discord::connectivity::BypassMode::AutoTurkey,
+                );
+                yapfast_discord::net::reset_connectivity_session();
+            }
+        }
+        let _reset = ResetNet;
+
+        // Snapshot effective parent settings into WorkerNetworkConfig.
+        yapfast_discord::net::set_bypass_mode(yapfast_discord::connectivity::BypassMode::Off);
+        yapfast_discord::net::set_proxy(Some(
+            yapfast_discord::net::Proxy::parse("socks5h://bob:TopSecretPass99@127.0.0.1:1080")
+                .unwrap(),
+        ));
+        yapfast_discord::net::set_prime(Some(
+            yapfast_discord::net::Prime::from_inputs("aa bb", "00, 01", 75).unwrap(),
+        ));
+
+        let cfg = yapfast_discord::net::worker_config();
+        assert_eq!(
+            cfg.bypass_mode,
+            yapfast_discord::connectivity::BypassMode::Off
+        );
+        assert!(cfg.proxy_url.is_some());
+        assert!(cfg.prime.is_some());
+
+        // Debug representation MUST redact credentials so logs never leak proxy passwords.
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("TopSecretPass99"), "{dbg}");
+        assert!(dbg.contains("***@127.0.0.1:1080"), "{dbg}");
+
+        // Round-trip over JSON IPC line (Job::Share & Control::Network) into a clean worker state.
+        let json = serde_json::to_string(&Control::Network(cfg.clone())).unwrap();
+        let decoded: Control = serde_json::from_str(&json).unwrap();
+        let Control::Network(decoded_cfg) = decoded else {
+            panic!("expected Control::Network");
+        };
+
+        yapfast_discord::net::set_bypass_mode(
+            yapfast_discord::connectivity::BypassMode::AutoTurkey,
+        );
+        yapfast_discord::net::set_proxy(None);
+        yapfast_discord::net::set_prime(None);
+
+        yapfast_discord::net::apply_worker_config(decoded_cfg);
+        assert_eq!(
+            yapfast_discord::net::bypass_mode(),
+            yapfast_discord::connectivity::BypassMode::Off
+        );
+        assert_eq!(
+            yapfast_discord::net::proxy().unwrap().redacted(),
+            "socks5h://***@127.0.0.1:1080"
+        );
+        let applied_prime = yapfast_discord::net::prime_setting().unwrap();
+        assert_eq!(
+            applied_prime.packets,
+            vec![vec![0xaa, 0xbb], vec![0], vec![1]]
+        );
+        assert_eq!(applied_prime.delay, Duration::from_millis(75));
+
+        // Child status update merges into parent diagnostics cleanly without secrets.
+        yapfast_discord::net::reset_connectivity_session();
+        yapfast_discord::connectivity::merge_worker_update(
+            yapfast_discord::connectivity::WorkerConnectivityUpdate::VoiceStage(
+                yapfast_discord::connectivity::StageStatus::BypassUsed(
+                    yapfast_discord::connectivity::BypassKind::AutoUdpPrime,
+                ),
+            ),
+        );
+        yapfast_discord::connectivity::merge_worker_update(
+            yapfast_discord::connectivity::WorkerConnectivityUpdate::MediaFlow {
+                outbound: true,
+                inbound: true,
+            },
+        );
+        let snap = yapfast_discord::net::connectivity_snapshot();
+        assert_eq!(
+            snap.voice_stream,
+            yapfast_discord::connectivity::StageStatus::BypassUsed(
+                yapfast_discord::connectivity::BypassKind::AutoUdpPrime
+            )
+        );
+        assert!(snap.voice_media_outbound);
+        assert!(snap.voice_media_inbound);
+    }
+
+    /// Minimal RFC 3174 SHA-1 for RFC 6455 Sec-WebSocket-Accept in tests.
+    fn test_sha1(input: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [
+            0x6745_2301,
+            0xefcd_ab89,
+            0x98ba_dcfe,
+            0x1032_5476,
+            0xc3d2_e1f0,
+        ];
+        let bit_len = (input.len() as u64) * 8;
+        let mut msg = input.to_vec();
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
+                    20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                    _ => (b ^ c ^ d, 0xca62_c1d6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    async fn test_ws_accept(stream: &mut tokio::net::TcpStream) -> bool {
+        use base64::Engine;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut head = Vec::with_capacity(512);
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut b).await {
+                Ok(1) => head.push(b[0]),
+                _ => return false,
+            }
+            if head.len() > 8192 {
+                return false;
+            }
+        }
+        let text = String::from_utf8_lossy(&head);
+        let Some(key) = text.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| v.trim().to_owned())
+        }) else {
+            return false;
+        };
+        let accept = base64::engine::general_purpose::STANDARD.encode(test_sha1(
+            format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+        ));
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(resp.as_bytes()).await.is_ok() && stream.flush().await.is_ok()
+    }
+
+    async fn test_ws_send_text(stream: &mut tokio::net::TcpStream, payload: &str) -> bool {
+        use tokio::io::AsyncWriteExt;
+        let bytes = payload.as_bytes();
+        let mut frame = Vec::with_capacity(bytes.len() + 10);
+        frame.push(0x81); // FIN + text
+        if bytes.len() < 126 {
+            frame.push(bytes.len() as u8);
+        } else if bytes.len() <= u16::MAX as usize {
+            frame.push(126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(bytes);
+        stream.write_all(&frame).await.is_ok() && stream.flush().await.is_ok()
+    }
+
+    async fn test_ws_recv_text(stream: &mut tokio::net::TcpStream) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+        loop {
+            let mut hdr = [0u8; 2];
+            stream.read_exact(&mut hdr).await.ok()?;
+            let opcode = hdr[0] & 0x0f;
+            let masked = (hdr[1] & 0x80) != 0;
+            let mut len = u64::from(hdr[1] & 0x7f);
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).await.ok()?;
+                len = u64::from(u16::from_be_bytes(ext));
+            } else if len == 127 {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).await.ok()?;
+                len = u64::from_be_bytes(ext);
+            }
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                stream.read_exact(&mut m).await.ok()?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut data = vec![0u8; len as usize];
+            stream.read_exact(&mut data).await.ok()?;
+            if let Some(m) = mask {
+                for (i, byte) in data.iter_mut().enumerate() {
+                    *byte ^= m[i % 4];
+                }
+            }
+            if opcode == 0x08 {
+                return None;
+            }
+            if opcode == 0x01 {
+                return String::from_utf8(data).ok();
+            }
+        }
+    }
+
+    #[test]
+    fn share_worker_applies_ipc_network_config_and_streams_media_after_primed_udp_recovery() {
+        use tokio::net::{TcpListener, UdpSocket};
+
+        struct ResetNet;
+        impl Drop for ResetNet {
+            fn drop(&mut self) {
+                yapfast_discord::net::set_proxy(None);
+                yapfast_discord::net::set_prime(None);
+                yapfast_discord::net::set_bypass_mode(
+                    yapfast_discord::connectivity::BypassMode::AutoTurkey,
+                );
+                yapfast_discord::net::reset_connectivity_session();
+            }
+        }
+        let _reset = ResetNet;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let media_packets_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let media_bg = media_packets_received.clone();
+        let primed_recovered = Arc::new(AtomicBool::new(false));
+        let primed_bg = primed_recovered.clone();
+
+        let (ws_port, _server_handle) = rt.block_on(async {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let udp_port = udp.local_addr().unwrap().port();
+            let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_port = ws_listener.local_addr().unwrap().port();
+
+            let key: Vec<u8> = (0u8..32u8).collect();
+            let key_for_ws = key.clone();
+
+            let handle = tokio::spawn(async move {
+                let udp_task = tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let mut seen: HashMap<u16, Vec<Vec<u8>>> = HashMap::new();
+                    let mut accepted_port: Option<u16> = None;
+                    while let Ok((len, from)) = udp.recv_from(&mut buf).await {
+                        let pkt = buf[..len].to_vec();
+                        if accepted_port == Some(from.port()) {
+                            // Count actual outbound encrypted RTP media packets (>20 bytes) after discovery!
+                            if len > 20 {
+                                media_bg.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        let list = seen.entry(from.port()).or_default();
+                        list.push(pkt);
+                        if len == 74
+                            && list.len() >= 3
+                            && list[0] == vec![0u8]
+                            && list[1] == vec![1u8]
+                        {
+                            accepted_port = Some(from.port());
+                            primed_bg.store(true, Ordering::Relaxed);
+                            let mut reply = [0u8; 74];
+                            reply[..2].copy_from_slice(&2u16.to_be_bytes());
+                            reply[2..4].copy_from_slice(&70u16.to_be_bytes());
+                            reply[8..17].copy_from_slice(b"127.0.0.1");
+                            reply[72..74].copy_from_slice(&from.port().to_be_bytes());
+                            let _ = udp.send_to(&reply, from).await;
+                        }
+                    }
+                });
+
+                if let Ok((mut stream, _)) = ws_listener.accept().await
+                    && test_ws_accept(&mut stream).await
+                {
+                    let _ = test_ws_recv_text(&mut stream).await;
+                    let _ = test_ws_send_text(
+                        &mut stream,
+                        r#"{"op":8,"d":{"heartbeat_interval":41250}}"#,
+                    )
+                    .await;
+                    let _ = test_ws_send_text(
+                        &mut stream,
+                        &format!(
+                            r#"{{"op":2,"d":{{"ssrc":100,"ip":"127.0.0.1","port":{udp_port},"modes":["aead_xchacha20_poly1305_rtpsize"],"streams":[{{"ssrc":101,"rtx_ssrc":102}}]}}}}"#
+                        ),
+                    )
+                    .await;
+                    while let Some(t) = test_ws_recv_text(&mut stream).await {
+                        if t.contains("\"op\":1") {
+                            break;
+                        }
+                    }
+                    let _ = test_ws_send_text(
+                        &mut stream,
+                        &serde_json::json!({
+                            "op": 4,
+                            "d": {
+                                "mode": "aead_xchacha20_poly1305_rtpsize",
+                                "secret_key": key_for_ws,
+                                "video_codec": "H264",
+                                "dave_protocol_version": 0
+                            }
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                }
+                udp_task.abort();
+            });
+            (ws_port, handle)
+        });
+
+        let frames = Frames::create_i420(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
+        let job = Job::Share {
+            source: Source::TestPattern,
+            frames: frames.path().unwrap(),
+            width: PREVIEW_WIDTH,
+            height: PREVIEW_HEIGHT,
+            fps: 15,
+            effort: Effort::Light,
+            hardware: false,
+            include_audio_pid: None,
+            enhanced_preview: false,
+            hide_preview: true,
+            replay_enabled: false,
+            network: yapfast_discord::connectivity::WorkerNetworkConfig {
+                bypass_mode: yapfast_discord::connectivity::BypassMode::AutoTurkey,
+                proxy_url: None,
+                prime: None,
+            },
+        };
+        let (input, mut feed) = std::io::pipe().unwrap();
+        writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
+        let server = StreamServer {
+            stream_key: "guild:1:2:3".into(),
+            rtc_server_id: "10".into(),
+            endpoint: format!("ws://127.0.0.1:{ws_port}"),
+            token: "tok".into(),
+            session_id: "sess".into(),
+            user_id: "3".into(),
+        };
+        writeln!(
+            feed,
+            "{}",
+            serde_json::to_string(&Control::Send(server)).unwrap()
+        )
+        .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Start from Off locally so we prove `serve()` applies the IPC Job::Share.network (AutoTurkey)!
+        yapfast_discord::net::set_bypass_mode(yapfast_discord::connectivity::BypassMode::Off);
+        let serving = std::thread::spawn(move || {
+            serve(Box::new(BufReader::new(input)), &mut |report| {
+                let _ = tx.send(report);
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_streaming = false;
+        while Instant::now() < deadline {
+            if let Ok(report) = rx.recv_timeout(Duration::from_millis(50))
+                && matches!(report, Report::Streaming)
+            {
+                saw_streaming = true;
+            }
+            if saw_streaming && media_packets_received.load(Ordering::Relaxed) >= 3 {
+                break;
+            }
+        }
+        writeln!(feed, "stop").unwrap();
+        serving.join().unwrap();
+
+        assert!(
+            primed_recovered.load(Ordering::Relaxed),
+            "share worker must recover UDP via automatic Drover priming from Job.network"
+        );
+        assert!(saw_streaming, "share worker must reach Report::Streaming");
+        assert!(
+            media_packets_received.load(Ordering::Relaxed) >= 3,
+            "share worker must transmit actual encrypted outbound RTP video packets"
+        );
+        assert!(
+            yapfast_discord::net::connectivity_snapshot().voice_media_outbound,
+            "outbound media flow must be confirmed in connectivity diagnostics"
+        );
+    }
+
+    /// Real child-process boundary test exercising `Worker::share` AND `Worker::watch`
+    /// (plus replacement worker reconnect!) against a priming-required UDP stream fixture
+    /// when `YAPFAST_STREAM_WORKER` points to the compiled `yapfast.exe`.
+    #[test]
+    fn real_child_process_worker_share_and_watch_primed_udp_parity() {
+        let Some(worker_exe) = std::env::var_os("YAPFAST_STREAM_WORKER") else {
+            return;
+        };
+        assert!(
+            std::path::Path::new(&worker_exe).is_file(),
+            "YAPFAST_STREAM_WORKER must point to an executable"
+        );
+        use tokio::net::{TcpListener, UdpSocket};
+
+        struct ResetNet;
+        impl Drop for ResetNet {
+            fn drop(&mut self) {
+                yapfast_discord::net::set_proxy(None);
+                yapfast_discord::net::set_prime(None);
+                yapfast_discord::net::set_bypass_mode(
+                    yapfast_discord::connectivity::BypassMode::AutoTurkey,
+                );
+                yapfast_discord::net::reset_connectivity_session();
+            }
+        }
+        let _reset = ResetNet;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outbound_pkts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let outbound_bg = outbound_pkts.clone();
+        let primed_share = Arc::new(AtomicBool::new(false));
+        let primed_share_bg = primed_share.clone();
+
+        // Spawn a priming-required share server accepting TWO connections (initial + reconnect).
+        let (ws_port, _srv) = rt.block_on(async {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let udp_port = udp.local_addr().unwrap().port();
+            let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_port = ws_listener.local_addr().unwrap().port();
+            let key: Vec<u8> = (0u8..32u8).collect();
+
+            let handle = tokio::spawn(async move {
+                let udp_task = tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let mut seen: HashMap<u16, Vec<Vec<u8>>> = HashMap::new();
+                    let mut accepted: std::collections::HashSet<u16> = Default::default();
+                    while let Ok((len, from)) = udp.recv_from(&mut buf).await {
+                        if accepted.contains(&from.port()) {
+                            if len > 20 {
+                                outbound_bg.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        let list = seen.entry(from.port()).or_default();
+                        list.push(buf[..len].to_vec());
+                        if len == 74
+                            && list.len() >= 3
+                            && list[0] == vec![0u8]
+                            && list[1] == vec![1u8]
+                        {
+                            accepted.insert(from.port());
+                            primed_share_bg.store(true, Ordering::Relaxed);
+                            let mut reply = [0u8; 74];
+                            reply[..2].copy_from_slice(&2u16.to_be_bytes());
+                            reply[2..4].copy_from_slice(&70u16.to_be_bytes());
+                            reply[8..17].copy_from_slice(b"127.0.0.1");
+                            reply[72..74].copy_from_slice(&from.port().to_be_bytes());
+                            let _ = udp.send_to(&reply, from).await;
+                        }
+                    }
+                });
+
+                for _ in 0..2 {
+                    let Ok((mut stream, _)) = ws_listener.accept().await else {
+                        break;
+                    };
+                    let key_ws = key.clone();
+                    tokio::spawn(async move {
+                        if !test_ws_accept(&mut stream).await {
+                            return;
+                        }
+                        let _ = test_ws_recv_text(&mut stream).await;
+                        let _ = test_ws_send_text(
+                            &mut stream,
+                            r#"{"op":8,"d":{"heartbeat_interval":41250}}"#,
+                        )
+                        .await;
+                        let _ = test_ws_send_text(
+                            &mut stream,
+                            &format!(
+                                r#"{{"op":2,"d":{{"ssrc":100,"ip":"127.0.0.1","port":{udp_port},"modes":["aead_xchacha20_poly1305_rtpsize"],"streams":[{{"ssrc":101,"rtx_ssrc":102}}]}}}}"#
+                            ),
+                        )
+                        .await;
+                        while let Some(t) = test_ws_recv_text(&mut stream).await {
+                            if t.contains("\"op\":1") {
+                                break;
+                            }
+                        }
+                        let _ = test_ws_send_text(
+                            &mut stream,
+                            &serde_json::json!({
+                                "op": 4,
+                                "d": {
+                                    "mode": "aead_xchacha20_poly1305_rtpsize",
+                                    "secret_key": key_ws,
+                                    "video_codec": "H264",
+                                    "dave_protocol_version": 0
+                                }
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_secs(8)).await;
+                    });
+                }
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                udp_task.abort();
+            });
+            (ws_port, handle)
+        });
+
+        let server = StreamServer {
+            stream_key: "guild:1:2:3".into(),
+            rtc_server_id: "10".into(),
+            endpoint: format!("ws://127.0.0.1:{ws_port}"),
+            token: "tok".into(),
+            session_id: "sess".into(),
+            user_id: "3".into(),
+        };
+
+        // 1. Real child process with AutoTurkey recovers via primed UDP and forwards status over stdout IPC!
+        yapfast_discord::net::set_bypass_mode(
+            yapfast_discord::connectivity::BypassMode::AutoTurkey,
+        );
+        yapfast_discord::net::reset_connectivity_session();
+        let quality = StreamQuality {
+            resolution: crate::voice::Resolution::P720,
+            fps: 15,
+            high_quality: false,
+        };
+        let (mut worker1, _frames1, mut reports1) =
+            Worker::share(Source::TestPattern, quality, None).unwrap();
+        worker1.send(&server).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut streaming1 = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(Report::Streaming)) = rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(80), reports1.recv()).await
+            }) {
+                streaming1 = true;
+            }
+            if streaming1 && outbound_pkts.load(Ordering::Relaxed) >= 3 {
+                break;
+            }
+        }
+        drop(worker1);
+        assert!(primed_share.load(Ordering::Relaxed));
+        assert!(
+            streaming1,
+            "real child share worker must reach Report::Streaming"
+        );
+        assert!(outbound_pkts.load(Ordering::Relaxed) >= 3);
+        let snap = yapfast_discord::net::connectivity_snapshot();
+        assert!(
+            snap.voice_media_outbound,
+            "parent diagnostics must receive outbound media confirmation from child process: {snap:?}"
+        );
+
+        // 2. Replacement worker spawned after restart also carries effective mode & streams frames!
+        let before_reconnect = outbound_pkts.load(Ordering::Relaxed);
+        let (mut worker2, _frames2, mut reports2) =
+            Worker::share(Source::TestPattern, quality, None).unwrap();
+        worker2.send(&server).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut streaming2 = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(Report::Streaming)) = rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(80), reports2.recv()).await
+            }) {
+                streaming2 = true;
+            }
+            if streaming2 && outbound_pkts.load(Ordering::Relaxed) >= before_reconnect + 3 {
+                break;
+            }
+        }
+        drop(worker2);
+        assert!(
+            streaming2,
+            "replacement child share worker must also recover and stream"
+        );
+
+        // 3. Real child Watch worker: Off fails UDP discovery; AutoTurkey recovers via
+        //    Drover priming and decodes actual H.264 video frames into shared Frames!
+        let mut enc = Encoder::new(Codec::H264, 64, 64, 15, 300, Effort::Light, false).unwrap();
+        let rgba = vec![180u8; 64 * 64 * 4];
+        let mut h264_idr = Vec::new();
+        for pts in 0..5u64 {
+            if let Ok(Some(pkt)) = enc.encode(&rgba, pts * 6000, true) {
+                h264_idr = pkt.data.to_vec();
+                break;
+            }
+        }
+        assert!(!h264_idr.is_empty(), "test H264 IDR frame must encode");
+
+        let primed_watch = Arc::new(AtomicBool::new(false));
+        let primed_watch_bg = primed_watch.clone();
+        let h264_shared = Arc::new(h264_idr);
+
+        let (watch_ws_port, _watch_srv) = rt.block_on(async {
+            let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let udp_port = udp.local_addr().unwrap().port();
+            let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_port = ws_listener.local_addr().unwrap().port();
+            let key: Vec<u8> = (0u8..32u8).collect();
+
+            let handle = tokio::spawn(async move {
+                let udp_rx = udp.clone();
+                let h264_for_udp = h264_shared.clone();
+                let key_udp = key.clone();
+                let udp_task = tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let mut seen: HashMap<u16, Vec<Vec<u8>>> = HashMap::new();
+                    while let Ok((len, from)) = udp_rx.recv_from(&mut buf).await {
+                        let list = seen.entry(from.port()).or_default();
+                        list.push(buf[..len].to_vec());
+                        if len == 74
+                            && list.len() >= 3
+                            && list[0] == vec![0u8]
+                            && list[1] == vec![1u8]
+                        {
+                            primed_watch_bg.store(true, Ordering::Relaxed);
+                            let mut reply = [0u8; 74];
+                            reply[..2].copy_from_slice(&2u16.to_be_bytes());
+                            reply[2..4].copy_from_slice(&70u16.to_be_bytes());
+                            reply[8..17].copy_from_slice(b"127.0.0.1");
+                            reply[72..74].copy_from_slice(&from.port().to_be_bytes());
+                            let _ = udp_rx.send_to(&reply, from).await;
+
+                            // Stream sealed H.264 IDR frames over UDP to the recovered watch client!
+                            let udp_tx = udp_rx.clone();
+                            let frame_data = h264_for_udp.clone();
+                            let key_send = key_udp.clone();
+                            tokio::spawn(async move {
+                                let mut transport = yapfast_discord::rtp::Transport::new(
+                                    "aead_xchacha20_poly1305_rtpsize",
+                                    &key_send,
+                                )
+                                .unwrap();
+                                let mut packetizer =
+                                    yapfast_discord::rtp::Packetizer::new(501, Codec::H264);
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                for n in 0..30u32 {
+                                    let pkts = packetizer.packets(&frame_data, n * 6000, true);
+                                    for mut p in pkts {
+                                        let clear =
+                                            yapfast_discord::rtp::rtp_clear_len(&p).unwrap_or(12);
+                                        if transport.seal(&mut p, clear).is_ok() {
+                                            let _ = udp_tx.send_to(&p, from).await;
+                                        }
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(40)).await;
+                                }
+                            });
+                        }
+                    }
+                });
+
+                for _ in 0..2 {
+                    let Ok((mut stream, _)) = ws_listener.accept().await else {
+                        break;
+                    };
+                    let key_ws = key.clone();
+                    tokio::spawn(async move {
+                        if !test_ws_accept(&mut stream).await {
+                            return;
+                        }
+                        let _ = test_ws_recv_text(&mut stream).await;
+                        let _ = test_ws_send_text(
+                            &mut stream,
+                            r#"{"op":8,"d":{"heartbeat_interval":41250}}"#,
+                        )
+                        .await;
+                        let _ = test_ws_send_text(
+                            &mut stream,
+                            &format!(
+                                r#"{{"op":2,"d":{{"ssrc":200,"ip":"127.0.0.1","port":{udp_port},"modes":["aead_xchacha20_poly1305_rtpsize"],"streams":[{{"ssrc":201,"rtx_ssrc":202}}]}}}}"#
+                            ),
+                        )
+                        .await;
+                        while let Some(t) = test_ws_recv_text(&mut stream).await {
+                            if t.contains("\"op\":1") {
+                                break;
+                            }
+                        }
+                        let _ = test_ws_send_text(
+                            &mut stream,
+                            &serde_json::json!({
+                                "op": 4,
+                                "d": {
+                                    "mode": "aead_xchacha20_poly1305_rtpsize",
+                                    "secret_key": key_ws,
+                                    "video_codec": "H264",
+                                    "dave_protocol_version": 0
+                                }
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                        // Announce streamer's H.264 video SSRC 501 (op 12)
+                        let _ = test_ws_send_text(
+                            &mut stream,
+                            &serde_json::json!({
+                                "op": 12,
+                                "d": {
+                                    "user_id": "99",
+                                    "audio_ssrc": 500,
+                                    "video_ssrc": 501,
+                                    "streams": [{"type": "screen", "ssrc": 501, "rtx_ssrc": 502, "rid": "100", "active": true}]
+                                }
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    });
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                udp_task.abort();
+            });
+            (ws_port, handle)
+        });
+
+        let watch_server = StreamServer {
+            stream_key: "guild:1:2:99".into(),
+            rtc_server_id: "20".into(),
+            endpoint: format!("ws://127.0.0.1:{watch_ws_port}"),
+            token: "tok".into(),
+            session_id: "sess".into(),
+            user_id: "3".into(),
+        };
+
+        // Off mode fails UDP discovery on the real child watch worker.
+        yapfast_discord::net::set_bypass_mode(yapfast_discord::connectivity::BypassMode::Off);
+        yapfast_discord::net::reset_connectivity_session();
+        let (_w_off, _f_off, mut r_off) =
+            Worker::watch(&watch_server, None, true, 0.0, false).unwrap();
+        let off_deadline = Instant::now() + Duration::from_secs(10);
+        let mut off_ended_err = false;
+        while Instant::now() < off_deadline {
+            if let Ok(Some(report)) = rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(100), r_off.recv()).await
+            }) {
+                match report {
+                    Report::ReconnectWatch { reason } => {
+                        assert!(
+                            reason.contains("address discovery") || !reason.is_empty(),
+                            "unexpected watch failure reason: {reason:?}"
+                        );
+                        off_ended_err = true;
+                        break;
+                    }
+                    Report::Ended { error: Some(_) } => {
+                        off_ended_err = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            off_ended_err,
+            "child watch worker with Off mode must fail UDP discovery"
+        );
+        assert!(
+            !primed_watch.load(Ordering::Relaxed),
+            "Off mode must not send Drover priming packets"
+        );
+
+        // AutoTurkey recovers via Drover priming and delivers real decoded video frames!
+        yapfast_discord::net::set_bypass_mode(
+            yapfast_discord::connectivity::BypassMode::AutoTurkey,
+        );
+        yapfast_discord::net::reset_connectivity_session();
+        let (_w_auto, frames_auto, mut r_auto) =
+            Worker::watch(&watch_server, None, true, 0.0, false).unwrap();
+        let auto_deadline = Instant::now() + Duration::from_secs(12);
+        let mut watch_streaming = false;
+        let mut decoded_frame = false;
+        while Instant::now() < auto_deadline {
+            if let Ok(Some(Report::Streaming)) = rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(60), r_auto.recv()).await
+            }) {
+                watch_streaming = true;
+            }
+            if frames_auto
+                .take_stream(|w, h, bytes, i420| {
+                    w > 0 && h > 0 && (!bytes.is_empty() || i420.is_some())
+                })
+                .unwrap_or(false)
+            {
+                decoded_frame = true;
+            }
+            if watch_streaming && decoded_frame {
+                break;
+            }
+        }
+        assert!(primed_watch.load(Ordering::Relaxed));
+        assert!(
+            watch_streaming,
+            "real child watch worker must reach Report::Streaming"
+        );
+        assert!(
+            decoded_frame,
+            "real child watch worker must deliver decoded video frames after UDP recovery"
+        );
+        let snap_watch = yapfast_discord::net::connectivity_snapshot();
+        assert!(
+            snap_watch.voice_media_inbound,
+            "parent diagnostics must receive inbound media confirmation from child watch worker: {snap_watch:?}"
+        );
     }
 }

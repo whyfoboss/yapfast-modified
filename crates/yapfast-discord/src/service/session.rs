@@ -184,7 +184,9 @@ pub(super) async fn run(mut requests: mpsc::UnboundedReceiver<Request>, mut shar
             });
             // Keep answering until Yapfast drops the handles.
             while let Some(request) = requests.recv().await {
-                if matches!(request, Request::Relogin(_)) && shared.api.token().as_str() != token {
+                if (matches!(request, Request::Relogin(_)) && shared.api.token().as_str() != token)
+                    || matches!(request, Request::Reconnect)
+                {
                     reconnects = Reconnects::default();
                     continue 'connect;
                 }
@@ -206,6 +208,10 @@ pub(super) async fn run(mut requests: mpsc::UnboundedReceiver<Request>, mut shar
                 () = &mut wait => break,
                 request = requests.recv() => match request {
                     Some(Request::Relogin(_)) if shared.api.token().as_str() != token => break,
+                    Some(Request::Reconnect) => {
+                        reconnects = Reconnects::default();
+                        break;
+                    }
                     Some(request) => refuse(request, &mut shared),
                     None => return,
                 },
@@ -798,6 +804,7 @@ impl Session<'_> {
                 }
                 Ok(())
             }
+            Request::Reconnect => Err(anyhow!("reconnecting after network change")),
             Request::AccountUser(data) => {
                 self.event(Dispatch {
                     event: Event::UserUpdate,

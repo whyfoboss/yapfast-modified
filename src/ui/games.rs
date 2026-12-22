@@ -44,6 +44,20 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
     {
         let state = adapter.clone();
         let weak = window.as_weak();
+        window.on_compact_music_dock_toggled(move |on| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let mut ad = state.borrow_mut();
+            ad.layout.compact_music_dock = on;
+            ad.write_layout_soon();
+            window.set_compact_music_dock(on);
+            sync_media_player(&mut ad, &window);
+        });
+    }
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
         window.on_refresh_music_diagnostics(move || {
             let Some(window) = weak.upgrade() else {
                 return;
@@ -51,7 +65,37 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
             let ad = state.borrow();
             #[cfg(feature = "discord")]
             {
-                let text = format_transition_diagnostics(&ad.activity_manager.last_transition);
+                let mut text = format_transition_diagnostics(&ad.activity_manager.last_transition);
+                if let Some(ctrl) = ad.media_controller.as_ref() {
+                    use yapfast_core::activity::windows_smtc::SmtcDiagnostic;
+                    let smtc = match ctrl.diagnostic() {
+                        SmtcDiagnostic::NoSessions => super::i18n::tr(
+                            "SMTC: no active media sessions.",
+                            "SMTC: нет активных медиа-сессий.",
+                        )
+                        .to_owned(),
+                        SmtcDiagnostic::AllInactiveOrVideo => super::i18n::tr(
+                            "SMTC: sessions are paused/inactive or classified as video.",
+                            "SMTC: сессии неактивны или определены как видео.",
+                        )
+                        .to_owned(),
+                        SmtcDiagnostic::UntrustedSource { kind } => {
+                            if super::i18n::is_ru() {
+                                format!("SMTC: источник не доверен ({kind}).")
+                            } else {
+                                format!("SMTC: source untrusted ({kind}).")
+                            }
+                        }
+                        SmtcDiagnostic::Selected { source } => {
+                            if super::i18n::is_ru() {
+                                format!("SMTC: выбран {source}.")
+                            } else {
+                                format!("SMTC: selected {source}.")
+                            }
+                        }
+                    };
+                    text = format!("{smtc}\n{text}");
+                }
                 window.set_music_transition_diag(text.into());
             }
             #[cfg(not(feature = "discord"))]
@@ -329,20 +373,45 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
         }
     });
 
-    let state = adapter.clone();
     let weak = window.as_weak();
     let media = window.global::<yapfast_ui::MediaPlayer>();
     media.on_format_position(|position| {
         yapfast_core::activity::windows_smtc::format_media_time(position.max(0) as u64).into()
     });
+    let state = adapter.clone();
+    let collapse_weak = weak.clone();
+    media.on_toggle_collapsed(move || {
+        let Some(window) = collapse_weak.upgrade() else {
+            return;
+        };
+        let mut ad = state.borrow_mut();
+        let next = !ad.layout.media_dock_collapsed;
+        ad.layout.media_dock_collapsed = next;
+        ad.write_layout_soon();
+        window
+            .global::<yapfast_ui::MediaPlayer>()
+            .set_collapsed(next);
+        if !next {
+            sync_media_player(&mut ad, &window);
+        }
+    });
+    let state = adapter.clone();
     media.on_prev(move || {
         use yapfast_core::activity::windows_smtc::SmtcCommand;
         let mut ad = state.borrow_mut();
-        if ad
-            .media_controller
-            .as_ref()
-            .is_some_and(|controller| controller.send(SmtcCommand::Previous))
-        {
+        let Some((can_prev, session_gen)) = ad
+            .activity_manager
+            .raw_media()
+            .map(|t| (t.can_previous, t.observation.session_gen))
+        else {
+            return;
+        };
+        if !can_prev {
+            return;
+        }
+        if ad.media_controller.as_ref().is_some_and(|controller| {
+            controller.send_for_session(session_gen, SmtcCommand::Previous)
+        }) {
             ad.activity_manager
                 .last_transition
                 .begin(std::time::Instant::now(), true);
@@ -351,18 +420,42 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
     let state = adapter.clone();
     media.on_toggle(move || {
         use yapfast_core::activity::windows_smtc::SmtcCommand;
-        if let Some(controller) = state.borrow().media_controller.as_ref() {
-            controller.send(SmtcCommand::TogglePlayPause);
+        let ad = state.borrow();
+        let Some((can_toggle, session_gen)) = ad.activity_manager.raw_media().map(|t| {
+            let can = if t.is_playing {
+                t.can_pause
+            } else {
+                t.can_play
+            };
+            (can, t.observation.session_gen)
+        }) else {
+            return;
+        };
+        if !can_toggle {
+            return;
+        }
+        if let Some(controller) = ad.media_controller.as_ref() {
+            controller.send_for_session(session_gen, SmtcCommand::TogglePlayPause);
         }
     });
     let state = adapter.clone();
     media.on_next(move || {
         use yapfast_core::activity::windows_smtc::SmtcCommand;
         let mut ad = state.borrow_mut();
+        let Some((can_next, session_gen)) = ad
+            .activity_manager
+            .raw_media()
+            .map(|t| (t.can_next, t.observation.session_gen))
+        else {
+            return;
+        };
+        if !can_next {
+            return;
+        }
         if ad
             .media_controller
             .as_ref()
-            .is_some_and(|controller| controller.send(SmtcCommand::Next))
+            .is_some_and(|controller| controller.send_for_session(session_gen, SmtcCommand::Next))
         {
             ad.activity_manager
                 .last_transition
@@ -377,13 +470,27 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
             return;
         };
         let mut ad = state.borrow_mut();
-        let next = !window.global::<yapfast_ui::MediaPlayer>().get_shuffle();
-        if let Some(track) = ad.activity_manager.active_media.as_mut() {
-            track.shuffle = next;
+        let Some((can_shuffle, session_gen)) = ad
+            .activity_manager
+            .raw_media()
+            .map(|t| (t.can_shuffle, t.observation.session_gen))
+        else {
+            return;
+        };
+        if !can_shuffle {
+            return;
         }
-        window.global::<yapfast_ui::MediaPlayer>().set_shuffle(next);
-        if let Some(controller) = ad.media_controller.as_ref() {
-            controller.send(SmtcCommand::SetShuffle(next));
+        let prev = window.global::<yapfast_ui::MediaPlayer>().get_shuffle();
+        let next = !prev;
+        let sent = ad
+            .media_controller
+            .as_ref()
+            .is_some_and(|c| c.send_for_session(session_gen, SmtcCommand::SetShuffle(next)));
+        if sent {
+            if let Some(track) = ad.activity_manager.active_media.as_mut() {
+                track.shuffle = next;
+            }
+            window.global::<yapfast_ui::MediaPlayer>().set_shuffle(next);
         }
     });
     let state = adapter.clone();
@@ -394,17 +501,30 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
             return;
         };
         let mut ad = state.borrow_mut();
+        let Some((can_repeat, session_gen)) = ad
+            .activity_manager
+            .raw_media()
+            .map(|t| (t.can_repeat, t.observation.session_gen))
+        else {
+            return;
+        };
+        if !can_repeat {
+            return;
+        }
         let current =
             RepeatMode::from_i32(window.global::<yapfast_ui::MediaPlayer>().get_repeat_mode());
         let next = current.next();
-        if let Some(track) = ad.activity_manager.active_media.as_mut() {
-            track.repeat_mode = next;
-        }
-        window
-            .global::<yapfast_ui::MediaPlayer>()
-            .set_repeat_mode(next.as_i32());
-        if let Some(controller) = ad.media_controller.as_ref() {
-            controller.send(SmtcCommand::SetRepeat(next));
+        let sent = ad
+            .media_controller
+            .as_ref()
+            .is_some_and(|c| c.send_for_session(session_gen, SmtcCommand::SetRepeat(next)));
+        if sent {
+            if let Some(track) = ad.activity_manager.active_media.as_mut() {
+                track.repeat_mode = next;
+            }
+            window
+                .global::<yapfast_ui::MediaPlayer>()
+                .set_repeat_mode(next.as_i32());
         }
     });
     let state = adapter.clone();
@@ -418,6 +538,9 @@ pub(super) fn bind(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
         let Some(track) = ad.activity_manager.raw_media() else {
             return;
         };
+        if !track.can_seek {
+            return;
+        }
         let Some(target) = seek_position_ms(track.duration_ms, ratio) else {
             return;
         };
@@ -557,25 +680,27 @@ fn player_source<'a>(
 pub(super) fn sync_media_player(adapter: &mut Adapter, window: &YapfastWindow) {
     use yapfast_core::activity::windows_smtc::format_media_time;
     let media = window.global::<yapfast_ui::MediaPlayer>();
-    let selected = matches!(
-        window.get_ui_theme_id().as_str(),
-        "spotify-discord" | "system24" | "midnight"
-    )
-    .then(|| adapter.activity_manager.raw_media())
-    .flatten()
-    .and_then(|track| {
-        player_source(
-            track,
-            #[cfg(feature = "discord")]
-            adapter
-                .app
-                .state
-                .discord_playing
-                .as_ref()
-                .and_then(|playing| playing.activity.as_deref()),
-        )
-        .map(|source| (track, source))
-    });
+    let style = window.global::<yapfast_ui::ThemeStyle>();
+    let dock_enabled = style.get_spotify_dock()
+        || style.get_tui_chrome()
+        || style.get_midnight_player()
+        || adapter.layout.compact_music_dock;
+    let selected = dock_enabled
+        .then(|| adapter.activity_manager.raw_media())
+        .flatten()
+        .and_then(|track| {
+            player_source(
+                track,
+                #[cfg(feature = "discord")]
+                adapter
+                    .app
+                    .state
+                    .discord_playing
+                    .as_ref()
+                    .and_then(|playing| playing.activity.as_deref()),
+            )
+            .map(|source| (track, source))
+        });
     let Some((track, source)) = selected else {
         if media.get_has_track() {
             media.set_has_track(false);
@@ -586,6 +711,14 @@ pub(super) fn sync_media_player(adapter: &mut Adapter, window: &YapfastWindow) {
             media.set_playing(false);
             media.set_shuffle(false);
             media.set_repeat_mode(0);
+            media.set_can_play_pause(false);
+            media.set_can_play(false);
+            media.set_can_pause(false);
+            media.set_can_previous(false);
+            media.set_can_next(false);
+            media.set_can_seek(false);
+            media.set_can_shuffle(false);
+            media.set_can_repeat(false);
             media.set_duration_ms(0);
             media.set_position_ms(0);
             media.set_elapsed_text("0:00".into());
@@ -643,6 +776,34 @@ pub(super) fn sync_media_player(adapter: &mut Adapter, window: &YapfastWindow) {
     let repeat_mode = track.repeat_mode.as_i32();
     if media.get_repeat_mode() != repeat_mode {
         media.set_repeat_mode(repeat_mode);
+    }
+    if media.get_can_play_pause() != track.can_play_pause {
+        media.set_can_play_pause(track.can_play_pause);
+    }
+    if media.get_can_play() != track.can_play {
+        media.set_can_play(track.can_play);
+    }
+    if media.get_can_pause() != track.can_pause {
+        media.set_can_pause(track.can_pause);
+    }
+    if media.get_can_previous() != track.can_previous {
+        media.set_can_previous(track.can_previous);
+    }
+    if media.get_can_next() != track.can_next {
+        media.set_can_next(track.can_next);
+    }
+    let can_seek = track.can_seek && duration_ms > 0;
+    if media.get_can_seek() != can_seek {
+        media.set_can_seek(can_seek);
+    }
+    if media.get_can_shuffle() != track.can_shuffle {
+        media.set_can_shuffle(track.can_shuffle);
+    }
+    if media.get_can_repeat() != track.can_repeat {
+        media.set_can_repeat(track.can_repeat);
+    }
+    if media.get_collapsed() != adapter.layout.media_dock_collapsed {
+        media.set_collapsed(adapter.layout.media_dock_collapsed);
     }
     if media.get_duration_ms() != duration_i32 {
         media.set_duration_ms(duration_i32);
@@ -702,7 +863,7 @@ fn deliver_seek(adapter: &mut Adapter, window: &YapfastWindow) {
     if !adapter
         .media_controller
         .as_ref()
-        .is_some_and(|c| c.send(command))
+        .is_some_and(|c| c.send_for_session(track.observation.session_gen, command))
     {
         restore_seek(adapter, window);
         return;

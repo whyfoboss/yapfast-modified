@@ -451,6 +451,14 @@ pub fn network_id(id: &str) -> &str {
 }
 
 impl Application {
+    pub fn open_dm_screen_without_history(&mut self, screen: DmScreen) -> Vec<Effect> {
+        self.cancel_pending_jump();
+        self.state.navigation = Navigation::DirectMessages;
+        self.state.browse = None;
+        self.state.dm_screen = Some(screen);
+        self.deselect()
+    }
+
     pub(super) fn navigate(&mut self, navigation: Navigation) -> Vec<Effect> {
         if self.state.navigation == navigation {
             return vec![];
@@ -486,6 +494,25 @@ impl Application {
                 )));
             }
         }
+        effects
+    }
+
+    /// Goes to a conversation or thread without appending the previous room to
+    /// `nav_back` (used when switching experimental tabs so history stays per-tab).
+    pub fn open_without_history(&mut self, id: String, chat: bool) -> Vec<Effect> {
+        let prev_walking = self.state.nav_walking;
+        self.state.nav_walking = true;
+        let effects = self.open(id, chat);
+        self.state.nav_walking = prev_walking;
+        effects
+    }
+
+    /// Switches server/DM scope without recording the previous room into `nav_back`.
+    pub fn navigate_without_history(&mut self, navigation: Navigation) -> Vec<Effect> {
+        let prev_walking = self.state.nav_walking;
+        self.state.nav_walking = true;
+        let effects = self.navigate(navigation);
+        self.state.nav_walking = prev_walking;
         effects
     }
 

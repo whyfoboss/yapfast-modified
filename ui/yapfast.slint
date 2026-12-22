@@ -3,6 +3,7 @@ import { AccountEditStep, AccountSettingsDetails, AccountEditorView, AccountEdit
 import { ClientStyle } from "yapfast/style.slint";
 import { WindowBar } from "yapfast/window-bar.slint";
 import { CompactMediaPlayer } from "yapfast/media-player.slint";
+import { TabsBar, TabRow } from "yapfast/tabs-bar.slint";
 import { Palette } from "std-widgets.slint";
 import { ListView, Autoscroll, AutoscrollMarker } from "scrollview.slint";
 // Primary UI typeface (Inter Variable, full Latin + Cyrillic) and legacy classic
@@ -37,7 +38,7 @@ import "fonts/AtkinsonHyperlegibleNext-ExtraBold.ttf";
 // Yapfast's window. Its parts live beside it, by area: theme.slint, controls.slint,
 // discord.slint, voice.slint, rail.slint, composer.slint, messages.slint,
 // settings.slint, people.slint, friends.slint, dialogs.slint and sign-in.slint.
-import { Theme, ThemeStyle, TuiLegend, AnimConfig, RoleColorConfig, SettingsJump, Tip, BadgeTip, ReactionHover, Middle, Popup, PopupMotion, Twemoji, Looks, MediaPlayer, I18n, StreamerMode } from "theme.slint";
+import { Theme, ThemeStyle, FocusRing, TuiLegend, AnimConfig, RoleColorConfig, SettingsJump, Tip, BadgeTip, ReactionHover, Middle, Popup, PopupMotion, Twemoji, Looks, MediaPlayer, I18n, StreamerMode } from "theme.slint";
 import { TitleBar, ResizeEdges } from "title_bar.slint";
 import { InboxRow, BookmarkRow, InboxPopout } from "yapfast/inbox.slint";
 import { StreamPopoutWindow, VoiceOverlayWindow, OverlayPersonRow } from "popout.slint";
@@ -184,6 +185,7 @@ export component YapfastWindow inherits Window {
     always-on-top: false;
     /// Space for the custom window bar unless the desktop draws it or the window is full-screen.
     property <length> title-height: root.own-title-bar && !root.full-screen && !root.stage-full-active ? (ThemeStyle.tui-chrome ? 26px : 32px) : 0px;
+    property <length> tabs-height: root.tabs-plugin && root.workspace && !root.full-screen && !root.stage-full-active ? (ThemeStyle.tui-chrome ? 30px : 32px) : 0px;
     property <bool> themed-window-bar: ClientStyle.enabled || ThemeStyle.tui-chrome;
     callback move-window();
     callback resize-window(int);
@@ -1721,6 +1723,7 @@ export component YapfastWindow inherits Window {
     in property <bool> any-camera;
     in property <string> stage-stream;
     in property <string> header-stream-id;
+    in property <string> header-stream-label;
     in property <string> header-stream-stats;
     in property <bool> header-stream-watching;
     in property <bool> header-stream-live;
@@ -1771,6 +1774,7 @@ export component YapfastWindow inherits Window {
         }
         if !self.settings-open && self.theme-editor { self.cancel-theme(); }
         if self.settings-open && self.settings-section == 7 { self.appearance-opened(); }
+        if self.settings-open && self.settings-section == 6 { self.discord-bypass-refresh(); }
     }
     in-out property <int> settings-section;
     in property <string> build-version;
@@ -1923,6 +1927,16 @@ export component YapfastWindow inherits Window {
     callback fake-deafen-plugin-toggled(bool);
     in-out property <bool> instant-replay-plugin: false;
     callback instant-replay-plugin-toggled(bool);
+    in-out property <bool> tabs-plugin: false;
+    callback tabs-plugin-toggled(bool);
+    in property <[TabRow]> open-tabs;
+    in property <int> active-tab-index: -1;
+    callback activate-tab(int);
+    callback close-tab(int);
+    callback new-tab();
+    callback reorder-tab(int, int);
+    callback open-in-new-tab(string);
+    callback open-server-in-new-tab(string);
     in-out property <bool> translator-plugin: false;
     callback translator-plugin-toggled(bool);
     in-out property <bool> chat-export-plugin: false;
@@ -1949,12 +1963,14 @@ export component YapfastWindow inherits Window {
     callback resource-monitor-ready;
     in-out property <int> preferred-music-player-index: 0;
     in-out property <bool> keep-music-while-paused: true;
+    in-out property <bool> compact-music-dock: false;
     in property <string> music-source-badge;
     in property <string> music-missing-hint;
     in property <string> music-transition-diag;
     in-out property <bool> music-diag-open;
     callback preferred-music-player-chosen(int);
     callback keep-music-while-paused-toggled(bool);
+    callback compact-music-dock-toggled(bool);
     callback refresh-music-diagnostics;
     in-out property <bool> read-all-notifications-button: false;
     callback read-all-notifications;
@@ -1998,6 +2014,14 @@ export component YapfastWindow inherits Window {
     in-out property <bool> start-minimized;
     in property <bool> autostart-available;
     in property <string> autostart-note;
+    in-out property <int> discord-bypass-mode: 0;
+    in property <string> discord-bypass-override-note;
+    in property <string> discord-bypass-status-text;
+    in property <bool> discord-bypass-has-failure;
+    in property <bool> discord-bypass-reconnect-needed;
+    callback discord-bypass-changed(int);
+    callback discord-bypass-refresh;
+    callback discord-bypass-retry;
     in-out property <bool> voice-udp-prime;
     in-out property <string> voice-udp-prime-packets: "00, 01";
     in-out property <string> voice-udp-prime-first-packet;
@@ -2178,6 +2202,7 @@ export component YapfastWindow inherits Window {
     changed settings-section => {
         if root.theme-editor && root.settings-section != 7 { root.cancel-theme(); }
         if root.settings-open && root.settings-section == 7 { root.appearance-opened(); }
+        if root.settings-open && root.settings-section == 6 { root.discord-bypass-refresh(); }
         if root.talk-recording && root.settings-section != 1 { root.record-talk-key(false); }
         if root.keybind-recording >= 0 && root.settings-section != 10 { root.record-keybind(root.keybind-recording, false); }
         if root.resource-monitor-open && root.settings-section != 6 {
@@ -2634,6 +2659,7 @@ export component YapfastWindow inherits Window {
     property <int> jump-index: -1;
     property <JumpHoldPhase> jump-hold: JumpHoldPhase.idle;
     property <bool> jump-lit;
+    property <length> jump-offset: 0px;
     property <int> jump-probe;
     property <int> jump-reported: -1;
     property <int> jump-layout-revision;
@@ -2652,7 +2678,7 @@ export component YapfastWindow inherits Window {
     property <length> jump-anim-offset;
     property <float> jump-anim-start-ms;
     property <length> jump-target-y: root.clamp-jump(
-        (!root.jump-lit ? 0px : root.jump-view-height + 24px > timeline.height
+        (!root.jump-lit ? root.jump-offset : root.jump-view-height + 24px > timeline.height
             ? 12px : (timeline.height - root.jump-view-height) / 2) - root.jump-row-start);
     callback jump-to(string);
     callback find-jump-row(string) -> int;
@@ -2759,6 +2785,7 @@ export component YapfastWindow inherits Window {
         root.jump-placed = false;
         root.jump-target = "";
         root.jump-item = "";
+        root.jump-offset = 0px;
     }
     public function show-message(index: int, item: string, lit: bool) -> int {
         root.cancel-jump();
@@ -2777,6 +2804,16 @@ export component YapfastWindow inherits Window {
         root.jump-settling = true;
         return root.jump-request;
     }
+    public function show-message-at(index: int, item: string, offset: length, seek-index: int) -> int {
+        let request = root.show-message(index, item, false);
+        root.jump-offset = offset;
+        let seek = seek-index >= index && seek-index < root.messages.length ? seek-index : index;
+        if seek >= 0 && seek < root.messages.length {
+            root.jump-seeked = true;
+            timeline.ensure-row-visible(seek, ScrollBehavior.instant);
+        }
+        return request;
+    }
     public function settle-jump() {
         if !root.jump-settling { return; }
         // Give the newly laid-out list a chance to report the real row first.
@@ -2788,6 +2825,9 @@ export component YapfastWindow inherits Window {
                 root.jump-animating = false;
                 root.jump-seeked = true;
                 timeline.ensure-row-visible(index, ScrollBehavior.instant);
+                // Let the list finish laying out before probing so actual_y and content-y agree.
+                root.jump-probe = 0;
+                return;
             }
         }
         root.jump-probe += 1;
@@ -2880,6 +2920,7 @@ export component YapfastWindow inherits Window {
     // cascading across all other visible rows.
     out property <int> top-index: -1;
     out property <string> top-item;
+    out property <length> top-start;
     out property <length> top-edge;
     out property <int> bottom-index: -1;
     property <int> timeline-view-revision;
@@ -2887,6 +2928,7 @@ export component YapfastWindow inherits Window {
         root.top-index = -1;
         root.bottom-index = -1;
         root.top-item = "";
+        root.top-start = 0px;
         root.top-edge = 0px;
         root.latest-row-visible = false;
         root.latest-row-item = "";
@@ -3129,7 +3171,7 @@ export component YapfastWindow inherits Window {
     }
     media-player-timer := Timer {
         interval: 1s;
-        running: root.workspace && !Motion.surface-paused && (ThemeStyle.spotify-dock || ThemeStyle.tui-chrome || ThemeStyle.midnight-player) && MediaPlayer.has-track && MediaPlayer.playing && MediaPlayer.position-ms < MediaPlayer.duration-ms;
+        running: root.workspace && !Motion.surface-paused && (!MediaPlayer.collapsed || ThemeStyle.spotify-dock) && (ThemeStyle.spotify-dock || ThemeStyle.tui-chrome || ThemeStyle.midnight-player || root.compact-music-dock) && MediaPlayer.has-track && MediaPlayer.playing && MediaPlayer.position-ms < MediaPlayer.duration-ms;
         triggered => { MediaPlayer.tick(); }
     }
     pure function device-popup-y(h: length) -> length {
@@ -4058,11 +4100,24 @@ export component YapfastWindow inherits Window {
         open-discord-captcha => { root.open-discord-captcha(); }
     }
 
-    HorizontalLayout {
+    if root.tabs-plugin && root.workspace && !root.full-screen && !root.stage-full-active: TabsBar {
         x: ThemeStyle.window-pad;
         y: root.title-height + ThemeStyle.window-pad;
         width: parent.width - 2 * ThemeStyle.window-pad;
-        height: root.height - root.title-height - ThemeStyle.window-pad - (ThemeStyle.spotify-dock ? 0px : ThemeStyle.window-pad);
+        height: root.tabs-height;
+        tabs: root.open-tabs;
+        active-index: root.active-tab-index;
+        activate-tab(idx) => { root.activate-tab(idx); }
+        close-tab(idx) => { root.close-tab(idx); }
+        new-tab => { root.new-tab(); }
+        reorder-tab(from, to) => { root.reorder-tab(from, to); }
+    }
+
+    HorizontalLayout {
+        x: ThemeStyle.window-pad;
+        y: root.title-height + root.tabs-height + (root.tabs-height > 0px ? ThemeStyle.panel-gap : 0px) + ThemeStyle.window-pad;
+        width: parent.width - 2 * ThemeStyle.window-pad;
+        height: root.height - root.title-height - root.tabs-height - (root.tabs-height > 0px ? ThemeStyle.panel-gap : 0px) - ThemeStyle.window-pad - (ThemeStyle.spotify-dock ? 0px : ThemeStyle.window-pad);
         visible: root.workspace;
         spacing: ThemeStyle.panel-gap;
         // Navigation: the rail and the sidebar, with the voice and account dock across both
@@ -4087,6 +4142,9 @@ export component YapfastWindow inherits Window {
                 read-all => { root.read-all-notifications(); }
                 navigate-dms => { root.navigate-dms(); }
                 navigate-server(id) => { root.navigate-server(id); }
+                tabs-plugin: root.tabs-plugin;
+                open-server-in-new-tab(id) => { root.open-server-in-new-tab(id); }
+                open-dm-in-new-tab(id) => { root.open-in-new-tab(id); }
                 toggle-folder(id) => { root.toggle-folder(id); }
                 open-dm(id) => { root.open-conversation(id); }
                 open-server-menu(id, x, y) => { root.open-context-menu(id, false, x, y); }
@@ -4310,6 +4368,8 @@ export component YapfastWindow inherits Window {
                                 first-mention-row: root.sidebar-first-mention;
                                 last-mention-row: root.sidebar-last-mention;
                                 select-room(id) => { root.select-room(id); }
+                                tabs-plugin: root.tabs-plugin;
+                                open-in-new-tab(id) => { root.open-in-new-tab(id); }
                                 middle-mark-read(id) => { root.middle-mark-read(id); }
                                 peek-channel(id, x, y) => { root.peek-channel(id, x, y); }
                                 peek-leave(id) => { root.peek-leave(id); }
@@ -4468,93 +4528,130 @@ export component YapfastWindow inherits Window {
                                                     ? (MediaPlayer.artist != ""
                                                         ? (MediaPlayer.source != "" ? MediaPlayer.artist + " \u{2022} " + MediaPlayer.source : MediaPlayer.artist)
                                                         : MediaPlayer.source)
-                                                    : I18n.t("Open Spotify or SoundCloud", "Откройте Spotify или SoundCloud");
+                                                    : I18n.t("Open a supported music player", "Откройте поддерживаемый музыкальный плеер");
                                                 color: Theme.muted; font-size: 12px; overflow: elide;
                                             }
                                         }
                                         HorizontalLayout {
                                             spacing: 4px; alignment: end;
-                                            Rectangle {
+                                            sp-prev-btn := Rectangle {
+                                                property <bool> can-act: MediaPlayer.has-track && MediaPlayer.can-previous;
                                                 width: 30px; height: 30px; y: (parent.height - self.height) / 2; border-radius: 15px;
-                                                background: MediaPlayer.has-track && sp-prev-touch.has-hover ? Theme.hover : transparent;
-                                                border-width: sp-prev-focus.has-focus ? 2px : 0px;
+                                                background: self.can-act && sp-prev-touch.has-hover ? Theme.hover : transparent;
+                                                border-width: sp-prev-focus.has-focus && FocusRing.keyboard ? 2px : 0px;
                                                 border-color: Theme.accent;
                                                 forward-focus: sp-prev-focus;
-                                                accessible-role: button; accessible-label: I18n.t("Previous track", "Предыдущий трек"); accessible-enabled: MediaPlayer.has-track;
-                                                accessible-action-default => { if MediaPlayer.has-track { MediaPlayer.prev(); } }
+                                                accessible-role: button; accessible-label: I18n.t("Previous track", "Предыдущий трек"); accessible-enabled: self.can-act;
+                                                accessible-action-default => { if self.can-act { MediaPlayer.prev(); } }
                                                 Path {
                                                     x: 7px; y: 7px; width: 16px; height: 16px; viewbox-width: 12; viewbox-height: 12;
-                                                    fill: MediaPlayer.has-track ? (sp-prev-touch.has-hover ? Theme.text : Theme.secondary) : Theme.faint;
+                                                    fill: sp-prev-btn.can-act ? (sp-prev-touch.has-hover ? Theme.text : Theme.secondary) : Theme.faint;
+                                                    opacity: sp-prev-btn.can-act ? 1.0 : 0.4;
                                                     commands: "M 2 2 L 3.5 2 L 3.5 10 L 2 10 Z M 10 2.2 L 4.5 6 L 10 9.8 Z";
                                                 }
                                                 sp-prev-focus := FocusScope {
-                                                    enabled: MediaPlayer.has-track;
+                                                    enabled: sp-prev-btn.can-act;
                                                     key-pressed(event) => {
-                                                        if event.text == "\n" || event.text == " " {
+                                                        if sp-prev-btn.can-act && !FocusRing.suppress-activate && (event.text == "\n" || event.text == " ") {
                                                             MediaPlayer.prev(); return accept;
                                                         }
                                                         return reject;
                                                     }
                                                     sp-prev-touch := TouchArea {
-                                                        enabled: MediaPlayer.has-track; mouse-cursor: MouseCursor.pointer;
-                                                        clicked => { MediaPlayer.prev(); }
+                                                        enabled: sp-prev-btn.can-act; mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+                                                        clicked => { if sp-prev-btn.can-act { Tip.text = ""; MediaPlayer.prev(); } }
+                                                        changed has-hover => {
+                                                            if self.has-hover {
+                                                                Tip.text = I18n.t("Previous track", "Предыдущий трек");
+                                                                Tip.side = 0;
+                                                                Tip.x = sp-prev-btn.absolute-position.x + sp-prev-btn.width / 2;
+                                                                Tip.y = sp-prev-btn.absolute-position.y;
+                                                            } else if Tip.text == I18n.t("Previous track", "Предыдущий трек") {
+                                                                Tip.text = "";
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
-                                            Rectangle {
+                                            sp-play-btn := Rectangle {
+                                                property <bool> can-act: MediaPlayer.has-track && (MediaPlayer.playing ? MediaPlayer.can-pause : MediaPlayer.can-play);
+                                                property <string> btn-label: MediaPlayer.playing ? I18n.t("Pause", "Пауза") : I18n.t("Play", "Воспроизвести");
                                                 width: 32px; height: 32px; y: (parent.height - self.height) / 2; border-radius: 16px;
-                                                background: MediaPlayer.has-track && sp-play-touch.has-hover ? Theme.hover : transparent;
-                                                border-width: sp-play-focus.has-focus ? 2px : 0px;
+                                                background: self.can-act && sp-play-touch.has-hover ? Theme.hover : transparent;
+                                                border-width: sp-play-focus.has-focus && FocusRing.keyboard ? 2px : 0px;
                                                 border-color: Theme.accent;
                                                 forward-focus: sp-play-focus;
                                                 animate background { duration: Theme.quick; }
-                                                accessible-role: button; accessible-label: MediaPlayer.playing ? I18n.t("Pause", "Пауза") : I18n.t("Play", "Воспроизвести"); accessible-enabled: MediaPlayer.has-track;
-                                                accessible-action-default => { if MediaPlayer.has-track { MediaPlayer.toggle(); } }
+                                                accessible-role: button; accessible-label: self.btn-label; accessible-enabled: self.can-act;
+                                                accessible-action-default => { if self.can-act { MediaPlayer.toggle(); } }
                                                 Image {
                                                     x: (parent.width - self.width) / 2;
                                                     y: (parent.height - self.height) / 2;
                                                     width: 18px; height: 18px; image-fit: contain;
                                                     source: MediaPlayer.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
-                                                    colorize: MediaPlayer.has-track ? (sp-play-touch.has-hover ? Theme.text : Theme.secondary) : Theme.faint;
+                                                    colorize: sp-play-btn.can-act ? (sp-play-touch.has-hover ? Theme.text : Theme.secondary) : Theme.faint;
+                                                    opacity: sp-play-btn.can-act ? 1.0 : 0.4;
                                                 }
                                                 sp-play-focus := FocusScope {
-                                                    enabled: MediaPlayer.has-track;
+                                                    enabled: sp-play-btn.can-act;
                                                     key-pressed(event) => {
-                                                        if event.text == "\n" || event.text == " " {
+                                                        if sp-play-btn.can-act && !FocusRing.suppress-activate && (event.text == "\n" || event.text == " ") {
                                                             MediaPlayer.toggle(); return accept;
                                                         }
                                                         return reject;
                                                     }
                                                     sp-play-touch := TouchArea {
-                                                        enabled: MediaPlayer.has-track; mouse-cursor: MouseCursor.pointer;
-                                                        clicked => { MediaPlayer.toggle(); }
+                                                        enabled: sp-play-btn.can-act; mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+                                                        clicked => { if sp-play-btn.can-act { Tip.text = ""; MediaPlayer.toggle(); } }
+                                                        changed has-hover => {
+                                                            if self.has-hover {
+                                                                Tip.text = sp-play-btn.btn-label;
+                                                                Tip.side = 0;
+                                                                Tip.x = sp-play-btn.absolute-position.x + sp-play-btn.width / 2;
+                                                                Tip.y = sp-play-btn.absolute-position.y;
+                                                            } else if Tip.text == sp-play-btn.btn-label {
+                                                                Tip.text = "";
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
-                                            Rectangle {
+                                            sp-next-btn := Rectangle {
+                                                property <bool> can-act: MediaPlayer.has-track && MediaPlayer.can-next;
                                                 width: 30px; height: 30px; y: (parent.height - self.height) / 2; border-radius: 15px;
-                                                background: MediaPlayer.has-track && sp-next-touch.has-hover ? Theme.hover : transparent;
-                                                border-width: sp-next-focus.has-focus ? 2px : 0px;
+                                                background: self.can-act && sp-next-touch.has-hover ? Theme.hover : transparent;
+                                                border-width: sp-next-focus.has-focus && FocusRing.keyboard ? 2px : 0px;
                                                 border-color: Theme.accent;
                                                 forward-focus: sp-next-focus;
-                                                accessible-role: button; accessible-label: I18n.t("Next track", "Следующий трек"); accessible-enabled: MediaPlayer.has-track;
-                                                accessible-action-default => { if MediaPlayer.has-track { MediaPlayer.next(); } }
+                                                accessible-role: button; accessible-label: I18n.t("Next track", "Следующий трек"); accessible-enabled: self.can-act;
+                                                accessible-action-default => { if self.can-act { MediaPlayer.next(); } }
                                                 Path {
                                                     x: 7px; y: 7px; width: 16px; height: 16px; viewbox-width: 12; viewbox-height: 12;
-                                                    fill: MediaPlayer.has-track ? (sp-next-touch.has-hover ? Theme.text : Theme.secondary) : Theme.faint;
+                                                    fill: sp-next-btn.can-act ? (sp-next-touch.has-hover ? Theme.text : Theme.secondary) : Theme.faint;
+                                                    opacity: sp-next-btn.can-act ? 1.0 : 0.4;
                                                     commands: "M 2 2.2 L 7.5 6 L 2 9.8 Z M 8.5 2 L 10 2 L 10 10 L 8.5 10 Z";
                                                 }
                                                 sp-next-focus := FocusScope {
-                                                    enabled: MediaPlayer.has-track;
+                                                    enabled: sp-next-btn.can-act;
                                                     key-pressed(event) => {
-                                                        if event.text == "\n" || event.text == " " {
+                                                        if sp-next-btn.can-act && !FocusRing.suppress-activate && (event.text == "\n" || event.text == " ") {
                                                             MediaPlayer.next(); return accept;
                                                         }
                                                         return reject;
                                                     }
                                                     sp-next-touch := TouchArea {
-                                                        enabled: MediaPlayer.has-track; mouse-cursor: MouseCursor.pointer;
-                                                        clicked => { MediaPlayer.next(); }
+                                                        enabled: sp-next-btn.can-act; mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+                                                        clicked => { if sp-next-btn.can-act { Tip.text = ""; MediaPlayer.next(); } }
+                                                        changed has-hover => {
+                                                            if self.has-hover {
+                                                                Tip.text = I18n.t("Next track", "Следующий трек");
+                                                                Tip.side = 0;
+                                                                Tip.x = sp-next-btn.absolute-position.x + sp-next-btn.width / 2;
+                                                                Tip.y = sp-next-btn.absolute-position.y;
+                                                            } else if Tip.text == I18n.t("Next track", "Следующий трек") {
+                                                                Tip.text = "";
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -4573,6 +4670,22 @@ export component YapfastWindow inherits Window {
                                             property <bool> dragging: seek-touch.pressed && self.drag-generation == MediaPlayer.track-generation;
                                             property <float> drag-progress;
                                             property <float> shown-progress: self.dragging ? self.drag-progress : MediaPlayer.progress;
+                                            property <bool> seekable: MediaPlayer.has-track && MediaPlayer.can-seek && MediaPlayer.duration-ms > 0;
+                                            function step(ms: int) {
+                                                if self.seekable {
+                                                    MediaPlayer.seek(clamp((MediaPlayer.position-ms + ms) / MediaPlayer.duration-ms, 0.0, 1.0));
+                                                }
+                                            }
+                                            accessible-role: slider;
+                                            accessible-label: I18n.t("Playback position", "Позиция воспроизведения");
+                                            accessible-enabled: self.seekable;
+                                            accessible-value: MediaPlayer.elapsed-text;
+                                            accessible-value-minimum: 0;
+                                            accessible-value-maximum: MediaPlayer.duration-ms;
+                                            accessible-value-step: 5000;
+                                            accessible-action-increment => { self.step(5000); }
+                                            accessible-action-decrement => { self.step(-5000); }
+                                            forward-focus: seek-focus;
                                             Rectangle {
                                                 y: 5px; width: parent.width; height: 4px; border-radius: 2px;
                                                 background: Theme.text.with-alpha(0.24);
@@ -4581,28 +4694,41 @@ export component YapfastWindow inherits Window {
                                                 x: 0px; y: 5px;
                                                 width: MediaPlayer.has-track ? parent.width * seek-track.shown-progress : 0px;
                                                 height: 4px; border-radius: 2px;
-                                                background: MediaPlayer.has-track ? (seek-touch.has-hover || seek-track.dragging ? Theme.accent : Theme.secondary) : Theme.faint;
+                                                background: MediaPlayer.has-track ? (seek-track.seekable && (seek-touch.has-hover || seek-track.dragging) ? Theme.accent : Theme.secondary) : Theme.faint;
                                             }
-                                            if MediaPlayer.has-track && MediaPlayer.duration-ms > 0 && (seek-touch.has-hover || seek-track.dragging): Rectangle {
+                                            if seek-track.seekable && (seek-touch.has-hover || seek-track.dragging): Rectangle {
                                                 x: clamp(parent.width * seek-track.shown-progress - 5px, 0px, max(0px, parent.width - 10px));
                                                 y: 2px; width: 10px; height: 10px; border-radius: 5px;
                                                 background: Theme.text;
                                             }
-                                            seek-touch := TouchArea {
-                                                enabled: MediaPlayer.has-track && MediaPlayer.duration-ms > 0;
-                                                mouse-cursor: MouseCursor.pointer;
-                                                pure function pointer-progress() -> float { return clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0); }
-                                                moved => { if seek-track.dragging { seek-track.drag-progress = self.pointer-progress(); } }
-                                                pointer-event(event) => {
-                                                    if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
-                                                        seek-track.drag-generation = MediaPlayer.track-generation;
-                                                        seek-track.drag-progress = self.pointer-progress();
-                                                    }
-                                                    if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
-                                                        if seek-track.drag-generation == MediaPlayer.track-generation {
-                                                            MediaPlayer.seek(self.pointer-progress());
+                                            if seek-focus.has-focus && FocusRing.keyboard: Rectangle {
+                                                x: -2px; y: 0px; width: parent.width + 4px; height: parent.height;
+                                                border-radius: 4px; border-width: 1.5px; border-color: Theme.accent;
+                                            }
+                                            seek-focus := FocusScope {
+                                                enabled: seek-track.seekable;
+                                                key-pressed(event) => {
+                                                    if event.text == Key.LeftArrow { seek-track.step(-5000); return accept; }
+                                                    if event.text == Key.RightArrow { seek-track.step(5000); return accept; }
+                                                    return reject;
+                                                }
+                                                seek-touch := TouchArea {
+                                                    enabled: seek-track.seekable;
+                                                    mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+                                                    pure function pointer-progress() -> float { return clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0); }
+                                                    moved => { if seek-track.dragging { seek-track.drag-progress = self.pointer-progress(); } }
+                                                    pointer-event(event) => {
+                                                        if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                                                            seek-track.drag-generation = MediaPlayer.track-generation;
+                                                            seek-track.drag-progress = self.pointer-progress();
+                                                        } else if event.kind == PointerEventKind.cancel {
+                                                            seek-track.drag-generation = -1;
+                                                        } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
+                                                            if seek-track.drag-generation == MediaPlayer.track-generation {
+                                                                MediaPlayer.seek(self.pointer-progress());
+                                                            }
+                                                            seek-track.drag-generation = -1;
                                                         }
-                                                        seek-track.drag-generation = -1;
                                                     }
                                                 }
                                             }
@@ -4615,8 +4741,8 @@ export component YapfastWindow inherits Window {
                                 }
                             }
                         }
-                        if (ThemeStyle.tui-chrome || ThemeStyle.midnight-player) && MediaPlayer.has-track: CompactMediaPlayer {}
-                        if (ThemeStyle.tui-chrome || ThemeStyle.midnight-player) && MediaPlayer.has-track: Rectangle {
+                        if !ThemeStyle.spotify-dock && (ThemeStyle.tui-chrome || ThemeStyle.midnight-player || root.compact-music-dock) && MediaPlayer.has-track: CompactMediaPlayer {}
+                        if !ThemeStyle.spotify-dock && (ThemeStyle.tui-chrome || ThemeStyle.midnight-player || root.compact-music-dock) && MediaPlayer.has-track: Rectangle {
                             height: 1px; background: Theme.line;
                         }
                         if !ThemeStyle.spotify-dock: account-panel := Rectangle {
@@ -5010,6 +5136,25 @@ export component YapfastWindow inherits Window {
                         if root.voice-here && root.header-stream-id != "": Middle {
                             HorizontalLayout {
                                 spacing: 6px;
+                                if root.header-stream-id == "__local__" && root.header-stream-label != "": Middle {
+                                    Rectangle {
+                                        height: 24px;
+                                        width: min(140px, own-label-row.preferred-width);
+                                        border-radius: ThemeStyle.tui-chrome ? 2px : 6px;
+                                        background: Theme.raised;
+                                        border-width: 1px;
+                                        border-color: Theme.line;
+                                        own-label-row := HorizontalLayout {
+                                            padding-left: 8px; padding-right: 8px;
+                                            Text {
+                                                text: root.header-stream-label;
+                                                color: Theme.text;
+                                                font-size: 11px; font-weight: 600;
+                                                vertical-alignment: center; overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
                                 Middle {
                                     ViewerStack {
                                         header-style: true;
@@ -5017,7 +5162,26 @@ export component YapfastWindow inherits Window {
                                         names: root.header-stream-id == "__local__" ? root.share-viewer-names : root.watch-viewer-names;
                                     }
                                 }
-                                if root.header-stream-stats != "": Middle {
+                                if root.header-stream-stats != "" && root.header-stream-id == "__local__": Middle {
+                                    Rectangle {
+                                        height: 26px;
+                                        width: min(260px, own-stats-row.preferred-width);
+                                        border-radius: ThemeStyle.tui-chrome ? 2px : 6px;
+                                        background: Theme.raised;
+                                        border-width: 1px;
+                                        border-color: Theme.line;
+                                        own-stats-row := HorizontalLayout {
+                                            padding-left: 8px; padding-right: 8px;
+                                            Text {
+                                                text: root.header-stream-stats;
+                                                color: Theme.secondary;
+                                                font-size: 11px; font-weight: 600;
+                                                vertical-alignment: center; overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.header-stream-stats != "" && root.header-stream-id != "__local__": Middle {
                                     header-stats-pill := Rectangle {
                                         height: 26px;
                                         width: min(300px, header-stats-row.preferred-width);
@@ -5056,7 +5220,16 @@ export component YapfastWindow inherits Window {
                                 if root.header-stream-live: Middle {
                                     LivePill { }
                                 }
-                                if root.header-stream-watching && !(root.voice-grid-mode && root.watched-stream-count >= 2): Middle {
+                                if root.header-stream-id == "__local__": Middle {
+                                    IconButton {
+                                        icon: @image-url("icons/monitor-x.svg");
+                                        label: I18n.t("Stop sharing", "Остановить трансляцию");
+                                        size: 26px; glyph: 14px; radius: 13px; tip-side: 2;
+                                        tint: Theme.secondary;
+                                        clicked => { root.toggle-share(); }
+                                    }
+                                }
+                                if root.header-stream-id != "__local__" && root.header-stream-watching && !(root.voice-grid-mode && root.watched-stream-count >= 2): Middle {
                                     IconButton {
                                         icon: @image-url("icons/x.svg");
                                         label: I18n.t("Stop watching", "Прекратить просмотр");
@@ -5411,6 +5584,12 @@ export component YapfastWindow inherits Window {
                         if !ThemeStyle.full-width-header && !ThemeStyle.separate-chat-header: Rectangle {
                             height: root.effective-header-height;
                             vertical-stretch: 0;
+                        }
+                        if root.voice-room && !root.voice-drawer-shown && !root.stage-full-active && root.notice != "": Banner {
+                            text: root.notice;
+                            action-label: root.notice-action;
+                            action-clicked => { root.open-notice-action(); }
+                            dismissed => { root.dismiss-notice(); }
                         }
                         Rectangle {
                             vertical-stretch: 1;
@@ -5850,7 +6029,7 @@ export component YapfastWindow inherits Window {
                                         has-media: !dm-stage-grid.dm-voice-only;
                                         grid-mode: root.voice-grid-mode;
                                         streamer-name: root.dm-streamer-name;
-                                        can-save-clip: root.instant-replay-plugin && root.stage-stream != "" && (root.stage-stream != "__local__" || root.share-live);
+                                        can-save-clip: root.instant-replay-plugin && root.stage-stream != "" && (root.stage-stream == "__local__" ? root.share-live : root.watch-frame.width > 0);
                                         can-popout: root.stage-stream != "" && (root.stage-stream != "__local__" || root.share-frame.width > 0);
                                         full: root.stage-full;
                                         muted: root.muted; deafened: root.deafened;
@@ -6111,6 +6290,7 @@ export component YapfastWindow inherits Window {
                                                 if self.view-y <= 0px && self.view-y + self.height > 0px {
                                                     if root.top-index != index { root.top-index = index; }
                                                     if root.top-item != message.item { root.top-item = message.item; }
+                                                    root.top-start = self.view-y + self.top;
                                                     root.top-edge = self.view-y + self.height;
                                                 }
                                                 if self.view-y < timeline.height && (self.view-y + self.height >= timeline.height || index == root.messages.length - 1) {
@@ -7489,8 +7669,37 @@ export component YapfastWindow inherits Window {
     // The call's large tile over the whole window, in full screen, until
     // Escape, F11, its button or a double click.
     if root.stage-full-active: fs-overlay := Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
         background: #000000;
-        TouchArea { }
+        property <bool> fs-hud-active: true;
+        property <bool> fs-pointer-in-bar: false;
+        property <bool> fs-hud-pinned: fs-controls.hovered || self.fs-pointer-in-bar
+            || input-menu.is-open || output-menu.is-open
+            || share-menu.is-open || soundboard-volume-menu.is-open || root.soundboard-open
+            || watch-stop-menu.is-open || context-menu.is-open || voice-menu.is-open
+            || root.inspector-id != "";
+        property <bool> fs-hud-shown: self.fs-hud-active || self.fs-hud-pinned;
+        function wake-fs-hud(y: length) {
+            self.fs-pointer-in-bar = y >= self.height - fs-controls.height;
+            self.fs-hud-active = true;
+            if !self.fs-hud-pinned {
+                fs-idle-timer.restart();
+            }
+        }
+        fs-idle-timer := Timer {
+            interval: 2500ms;
+            running: fs-overlay.fs-hud-active && !fs-overlay.fs-hud-pinned;
+            triggered => {
+                fs-overlay.fs-hud-active = false;
+            }
+        }
+        TouchArea {
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.move {
+                    fs-overlay.wake-fs-hud(self.absolute-position.y + self.mouse-y);
+                }
+            }
+        }
         FocusScope {
             width: parent.width; height: parent.height;
             init => { self.focus(); }
@@ -7505,6 +7714,9 @@ export component YapfastWindow inherits Window {
                 dm-call-mode: root.dm-call-mode; any-camera: root.any-camera;
                 width: parent.width; height: parent.height;
                 full: true;
+                full-hud-shown: fs-overlay.fs-hud-shown;
+                full-controls-owned: true;
+                pointer-activity(y) => { fs-overlay.wake-fs-hud(y); }
                 participants: root.participants; frames: root.participant-frames;
                 stream-frames: root.stream-frames;
                 camera-starting: root.camera-starting; sharing: root.sharing; share-live: root.share-live;
@@ -7540,25 +7752,74 @@ export component YapfastWindow inherits Window {
                 }
             }
         }
-        // Fallback exit pill in top-right corner so leaving full screen is always reachable.
+        // Top-center exit pill keeps top-right viewer stack and stop button unobstructed.
         fs-exit-pill := Rectangle {
-            x: parent.width - self.width - 14px;
-            y: 14px;
+            x: (parent.width - self.width) / 2;
+            y: 12px;
             width: fs-exit-row.preferred-width + 20px;
             height: 32px;
             border-radius: 16px;
             background: fs-exit-touch.has-hover ? #000000cc : #00000080;
-            opacity: fs-exit-touch.has-hover ? 1.0 : 0.45;
-            animate opacity { duration: 150ms; easing: ease-out; }
+            opacity: fs-overlay.fs-hud-shown ? (fs-exit-touch.has-hover ? 1.0 : 0.72) : 0.0;
+            visible: self.opacity > 0.01;
+            animate opacity {
+                duration: (Looks.better-animations && AnimConfig.anim-ui-menus) ? 150ms : 0ms;
+                easing: ease-out;
+            }
             fs-exit-row := HorizontalLayout {
                 padding-left: 10px; padding-right: 10px; spacing: 6px; alignment: center;
-                Image { source: @image-url("icons/minimize.svg"); width: 15px; height: 15px; image-fit: contain; colorize: #ffffff; }
+                Middle {
+                    Image { source: @image-url("icons/minimize.svg"); width: 15px; height: 15px; image-fit: contain; colorize: #ffffff; }
+                }
                 Text { text: I18n.t("Exit full screen (Esc)", "Выйти (Esc)"); color: #ffffff; font-size: 12px; font-weight: 600; vertical-alignment: center; }
             }
             fs-exit-touch := TouchArea {
                 mouse-cursor: MouseCursor.pointer;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.move {
+                        fs-overlay.wake-fs-hud(self.absolute-position.y + self.mouse-y);
+                    }
+                }
                 clicked => { root.stage-full = false; }
             }
+        }
+        // Animated DM-style bottom voice controls revealed on mouse movement in fullscreen.
+        fs-controls := DmCallControls {
+            x: 0px; y: max(0px, parent.height - self.height) + self.lift;
+            width: parent.width;
+            shown-overlay: fs-overlay.fs-hud-shown;
+            voice-only: false;
+            has-media: true;
+            grid-mode: root.voice-grid-mode;
+            streamer-name: root.dm-streamer-name;
+            can-save-clip: root.instant-replay-plugin && root.stage-stream != "" && (root.stage-stream == "__local__" ? root.share-live : root.watch-frame.width > 0);
+            can-popout: root.stage-stream != "" && (root.stage-stream != "__local__" || root.share-frame.width > 0);
+            full: true;
+            muted: root.muted; deafened: root.deafened;
+            server-muted: root.server-muted; server-deafened: root.server-deafened;
+            show-fake-deafen: root.show-fake-deafen; fake-deafened: root.fake-deafened;
+            voice-ready: root.voice-ready; voice-leaving: root.voice-leaving;
+            can-share: root.can-share; sharing: root.sharing;
+            watching: root.stage-stream != "" && root.stage-stream != "__local__";
+            can-film: root.can-film; camera-on: root.camera-on; camera-starting: root.camera-starting;
+            can-soundboard: root.can-soundboard;
+            toggle-camera => { root.toggle-camera(); }
+            toggle-mute => { root.toggle-mute(); }
+            toggle-fake-deafen => { root.toggle-fake-deafen(); }
+            toggle-deafen => { root.toggle-deafen(); }
+            toggle-share => { root.toggle-share(); }
+            stop-watching(id) => { root.stop-watching(root.stage-stream); }
+            open-watch-menu(x, y) => { root.open-watch-menu(x, y); }
+            open-share-menu(x, y) => { root.open-share-menu(x, y); }
+            open-soundboard(x, y) => { root.open-soundboard(x, y); }
+            open-soundboard-volume(x, y) => { root.open-soundboard-volume(x, y); }
+            open-mic-menu(x, y) => { root.open-device-menu(true, false, x, y); }
+            open-speaker-menu(x, y) => { root.open-device-menu(false, false, x, y); }
+            leave-voice => { root.leave-voice(); }
+            toggle-grid => { root.set-layout-mode(root.voice-grid-mode); }
+            save-clip => { root.save-stream-clip(root.stage-stream); }
+            popout => { root.popout-stream(root.stage-stream); }
+            toggle-fullscreen => { root.stage-full = false; }
         }
     }
 
@@ -7909,6 +8170,11 @@ export component YapfastWindow inherits Window {
             autostart-note: root.autostart-note;
             discord-links <=> root.discord-links; discord-links-available: root.discord-links-available;
             discord-build: root.discord-build;
+            discord-bypass-mode <=> root.discord-bypass-mode;
+            discord-bypass-override-note: root.discord-bypass-override-note;
+            discord-bypass-status-text: root.discord-bypass-status-text;
+            discord-bypass-has-failure: root.discord-bypass-has-failure;
+            discord-bypass-reconnect-needed: root.discord-bypass-reconnect-needed;
             voice-udp-prime <=> root.voice-udp-prime;
             voice-udp-prime-packets <=> root.voice-udp-prime-packets;
             voice-udp-prime-first-packet <=> root.voice-udp-prime-first-packet;
@@ -7918,6 +8184,9 @@ export component YapfastWindow inherits Window {
             network-proxy-error: root.network-proxy-error;
             network-proxy-restart-needed: root.network-proxy-restart-needed;
             preferences-changed => { root.preferences-changed(); }
+            discord-bypass-changed(index) => { root.discord-bypass-changed(index); }
+            discord-bypass-refresh => { root.discord-bypass-refresh(); }
+            discord-bypass-retry => { root.discord-bypass-retry(); }
             network-prime-changed => { root.network-prime-changed(); }
             network-proxy-changed => { root.network-proxy-changed(); }
             resource-monitor-open <=> root.resource-monitor-open;
@@ -7933,12 +8202,14 @@ export component YapfastWindow inherits Window {
             preview-status: root.game-activity-preview-status;
             preferred-music-player-index <=> root.preferred-music-player-index;
             keep-music-while-paused <=> root.keep-music-while-paused;
+            compact-music-dock: root.compact-music-dock;
             music-source-badge: root.music-source-badge;
             music-missing-hint: root.music-missing-hint;
             music-transition-diag: root.music-transition-diag;
             music-diag-open <=> root.music-diag-open;
             preferred-music-player-chosen(index) => { root.preferred-music-player-chosen(index); }
             keep-music-while-paused-toggled(on) => { root.keep-music-while-paused-toggled(on); }
+            compact-music-dock-toggled(on) => { root.compact-music-dock-toggled(on); }
             refresh-music-diagnostics => { root.refresh-music-diagnostics(); }
             active-scenario: root.active-simulated-scenario;
             custom-activity-plugin: root.custom-activity-plugin;
@@ -8008,6 +8279,8 @@ export component YapfastWindow inherits Window {
             fake-deafen-plugin-toggled(on) => { root.fake-deafen-plugin = on; root.fake-deafen-plugin-toggled(on); }
             instant-replay-plugin: root.instant-replay-plugin;
             instant-replay-plugin-toggled(on) => { root.instant-replay-plugin = on; root.instant-replay-plugin-toggled(on); }
+            tabs-plugin: root.tabs-plugin;
+            tabs-plugin-toggled(on) => { root.tabs-plugin = on; root.tabs-plugin-toggled(on); }
             translator-plugin: root.translator-plugin;
             translator-plugin-toggled(on) => { root.translator-plugin = on; root.translator-plugin-toggled(on); }
             translate-languages: root.translate-languages;

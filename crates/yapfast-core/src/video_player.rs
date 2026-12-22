@@ -604,6 +604,7 @@ fn take(shared: &Shared, progress: &Progress, control: Control) {
             None => progress.failed(),
         },
         Control::Send(_)
+        | Control::Network(_)
         | Control::Switch(_)
         | Control::Hear(_)
         | Control::IncludeAudioPid(_)

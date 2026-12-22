@@ -72,6 +72,12 @@ pub fn command(
         apply_logger_invalidations(channels, &evicted, discord, done, events, !*enabled);
         return;
     }
+    if let Command::Discord(DiscordCommand::Reconnect) = &command {
+        if let Ok(discord) = discord {
+            discord.reconnect();
+        }
+        return;
+    }
     if let Command::Discord(DiscordCommand::HideDeletedMessage(item)) = &command {
         let id = item.strip_prefix("d:").unwrap_or(item);
         let inv =

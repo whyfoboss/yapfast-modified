@@ -24,7 +24,7 @@ use yapfast_core::{
         opus,
         rtp::Codec,
         stream::StreamServer,
-        stream_connection::{Link, StreamReceiver},
+        stream_connection::{Link, StreamReceiver, TransportStats},
     },
 };
 
@@ -142,6 +142,7 @@ fn watched_video_reopens_when_packets_cannot_form_pictures() {
 }
 
 struct WatchedMetrics {
+    transport: TransportStats,
     layers: Vec<u32>,
     pictures_phase1: usize,
     pictures_phase2: usize,
@@ -208,6 +209,7 @@ fn watch_for_duration(server: StreamServer, duration: Duration) -> WatchedMetric
     let mut last_picture = None;
     let mut max_picture_gap = Duration::ZERO;
     let mut metrics = WatchedMetrics {
+        transport: TransportStats::default(),
         layers: Vec::new(),
         pictures_phase1: 0,
         pictures_phase2: 0,
@@ -303,7 +305,136 @@ fn watch_for_duration(server: StreamServer, duration: Duration) -> WatchedMetric
     metrics.audio_decoded = audio_decoded.load(Ordering::Relaxed);
     metrics.audio_errors = audio_errors.load(Ordering::Relaxed);
     metrics.max_audio_gap_ms = max_gap_ms.load(Ordering::Relaxed) as u128;
+    metrics.transport = receiver.transport_stats();
     metrics
+}
+
+#[test]
+fn av1_keeps_interframes_on_soft_requests_and_gates_only_after_real_loss() {
+    let fake = DualStreamServer::with_tracks(None);
+    let server = fake.server_for("1400000000000000014", "av1-recovery");
+    let receiver =
+        StreamReceiver::start_checked(server, DECODES.to_vec(), validates_layer).unwrap();
+    receiver.track_decoded();
+    let mut delivered = Vec::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        let Some(frame) = receiver.next(Duration::from_millis(100)) else {
+            continue;
+        };
+        assert_eq!(frame.codec, Codec::Av1);
+        let number = frame.timestamp / 3600;
+        assert_eq!(frame.keyframe, matches!(number, 0 | 48));
+        receiver.note_decoded();
+        match number {
+            3 => receiver.request_soft_keyframe_for(frame.keyframe_gen),
+            16 => receiver.request_fir_nudge_for(frame.keyframe_gen),
+            _ => {}
+        }
+        delivered.push(number);
+        if number >= 52 {
+            break;
+        }
+    }
+    assert_eq!(delivered, (0..24).chain(48..=52).collect::<Vec<_>>());
+    assert_eq!(receiver.transport_stats().given_up, 1);
+    assert_eq!(receiver.connection(), 1);
+}
+
+#[test]
+fn hevc_keeps_decoding_through_repeated_delayed_retransmissions() {
+    let fake = DualStreamServer::with_tracks(None);
+    let server = fake.server_for("1400000000000000011", "delayed-rtx");
+    let video = watch_for_duration(server, Duration::from_millis(4600));
+    let stats = video.transport;
+    let pictures = video.pictures_phase1 + video.pictures_phase2 + video.pictures_phase3;
+    eprintln!("HEVC pictures={pictures} {stats:?}");
+    assert!(video.saw_h265 && video.pictures_phase3 > 0);
+    assert_eq!(stats.given_up, 0, "{stats:?}");
+    assert_eq!(stats.recovered, 4, "{stats:?}");
+    assert!(
+        pictures >= 95,
+        "recovered video stopped advancing: {pictures}"
+    );
+}
+
+#[test]
+#[ignore = "set YAPFAST_STREAM_WORKER to the built Yapfast executable"]
+fn watched_hevc_repairs_delayed_retransmissions_without_losing_pictures() {
+    let (pictures, _) = watch_worker("1400000000000000011", "H265", false, 4600, 0);
+    assert!(pictures >= 90, "only {pictures} frames reached the viewer");
+}
+
+#[test]
+#[ignore = "set YAPFAST_STREAM_WORKER to the built Yapfast executable"]
+fn watched_hevc_smooths_repeated_bursts_and_ignores_obsolete_rtx() {
+    let (pictures, gap) = watch_worker("1400000000000000012", "H265", false, 37_000, 2200);
+    assert!(pictures >= 900, "only {pictures} frames reached the viewer");
+    assert!(gap < Duration::from_millis(130), "playout gap {gap:?}");
+}
+
+#[test]
+#[ignore = "set YAPFAST_STREAM_WORKER to the built Yapfast executable"]
+fn watched_av1_replay_refresh_does_not_interrupt_live_pictures() {
+    // Four 16-second GOPs at 60 fps. Each outlasts two replay PLIs and a FIR.
+    let (pictures, gap) = watch_worker("1400000000000000013", "AV1", true, 65_000, 1000);
+    assert!(
+        pictures >= 3650,
+        "only {pictures} frames reached the viewer"
+    );
+    assert!(gap < Duration::from_millis(160), "playout gap {gap:?}");
+}
+
+fn watch_worker(
+    streamer: &str,
+    codec: &str,
+    replay: bool,
+    duration_ms: u64,
+    warmup_ms: u64,
+) -> (usize, Duration) {
+    assert!(std::env::var_os("YAPFAST_STREAM_WORKER").is_some());
+    let fake = DualStreamServer::with_tracks(None);
+    let server = fake.server_for(streamer, "watch-worker");
+    let (mut worker, frames, mut reports) = Worker::watch(&server, None, true, 0.0, false).unwrap();
+    worker.set_replay_enabled(replay).unwrap();
+    let started = Instant::now();
+    let mut last = None;
+    let mut gap = Duration::ZERO;
+    let mut pictures = 0;
+    let mut lost = None;
+    while started.elapsed() < Duration::from_millis(duration_ms) {
+        if frames.take_stream(|_, _, _, _| ()).is_some() {
+            let now = started.elapsed();
+            if let Some(prev) = last.replace(now)
+                && prev >= Duration::from_millis(warmup_ms)
+            {
+                gap = gap.max(now - prev);
+            }
+            pictures += 1;
+        }
+        while let Ok(report) = reports.try_recv() {
+            match report {
+                Report::Watching(stats) => {
+                    assert_eq!(stats.codec, codec);
+                    lost = Some(stats.packets_lost);
+                }
+                Report::WatchReconnecting
+                | Report::ReconnectWatch { .. }
+                | Report::Ended { .. } => {
+                    panic!("unexpected interruption: {report:?}");
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!(
+        "{codec} worker pictures={pictures} largest_gap_ms={} lost={lost:?}",
+        gap.as_millis()
+    );
+    assert!(last.is_some_and(|at| started.elapsed() - at < Duration::from_millis(180)));
+    assert_eq!(lost, Some(0));
+    (pictures, gap)
 }
 
 #[test]
@@ -664,4 +795,236 @@ fn four_workers_static_resume_slow_reader_and_replay() {
         "static={saw_b} upgrade={saw_high} stopped_fps={zero} clip={saved}"
     );
     assert!(counts[1] > 120 && counts[2] > 60 && counts[3] > 120);
+}
+
+fn parse_ebml_vint_test(data: &[u8], pos: usize, mask_len: bool) -> Option<(u64, usize)> {
+    let first = *data.get(pos)?;
+    let len = (first.leading_zeros() as usize) + 1;
+    if len > 8 || pos + len > data.len() {
+        return None;
+    }
+    let mut val = if mask_len {
+        u64::from(first & (0xFFu8.checked_shr(len as u32).unwrap_or(0)))
+    } else {
+        u64::from(first)
+    };
+    for &b in &data[pos + 1..pos + len] {
+        val = (val << 8) | u64::from(b);
+    }
+    Some((val, len))
+}
+
+fn verify_hevc_mkv_decodes(bytes: &[u8]) {
+    let mut pos = 0usize;
+    let (hdr_id, hdr_len) = parse_ebml_vint_test(bytes, pos, false).expect("EBML header");
+    assert_eq!(hdr_id, 0x1A45_DFA3);
+    pos += hdr_len;
+    let (hdr_sz, hdr_sz_len) = parse_ebml_vint_test(bytes, pos, true).expect("EBML size");
+    pos += hdr_sz_len + hdr_sz as usize;
+    let (seg_id, seg_len) = parse_ebml_vint_test(bytes, pos, false).expect("Segment id");
+    assert_eq!(seg_id, 0x1853_8067);
+    pos += seg_len;
+    let (seg_sz, seg_sz_len) = parse_ebml_vint_test(bytes, pos, true).expect("Segment size");
+    pos += seg_sz_len;
+    let seg_end = (pos + seg_sz as usize).min(bytes.len());
+    let mut hvcc = Vec::new();
+    let mut video_track = 0u64;
+    let mut video_blocks = Vec::new();
+    while pos < seg_end {
+        let Some((id, id_len)) = parse_ebml_vint_test(bytes, pos, false) else {
+            break;
+        };
+        pos += id_len;
+        let Some((sz, sz_len)) = parse_ebml_vint_test(bytes, pos, true) else {
+            break;
+        };
+        pos += sz_len;
+        let end = (pos + sz as usize).min(seg_end);
+        if id == 0x1654_AE6B {
+            let mut tp = pos;
+            while tp < end {
+                let (eid, elen) = parse_ebml_vint_test(bytes, tp, false).unwrap();
+                tp += elen;
+                let (esz, esz_len) = parse_ebml_vint_test(bytes, tp, true).unwrap();
+                tp += esz_len;
+                let te = (tp + esz as usize).min(end);
+                if eid == 0xAE {
+                    let mut ep = tp;
+                    let mut track_no = 0u64;
+                    let mut codec_id = String::new();
+                    let mut priv_data = Vec::new();
+                    while ep < te {
+                        let (fid, flen) = parse_ebml_vint_test(bytes, ep, false).unwrap();
+                        ep += flen;
+                        let (fsz, fsz_len) = parse_ebml_vint_test(bytes, ep, true).unwrap();
+                        ep += fsz_len;
+                        let sl = &bytes[ep..(ep + fsz as usize).min(te)];
+                        match fid {
+                            0xD7 => {
+                                track_no =
+                                    sl.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+                            }
+                            0x86 => codec_id = String::from_utf8_lossy(sl).into_owned(),
+                            0x63A2 => priv_data = sl.to_vec(),
+                            _ => {}
+                        }
+                        ep += fsz as usize;
+                    }
+                    if codec_id == "V_MPEGH/ISO/HEVC" {
+                        video_track = track_no;
+                        hvcc = priv_data;
+                    }
+                }
+                tp = te;
+            }
+        } else if id == 0x1F43_B675 {
+            let mut cp = pos;
+            while cp < end {
+                let (cid, clen) = parse_ebml_vint_test(bytes, cp, false).unwrap();
+                cp += clen;
+                let (csz, csz_len) = parse_ebml_vint_test(bytes, cp, true).unwrap();
+                cp += csz_len;
+                let ce = (cp + csz as usize).min(end);
+                if cid == 0xA3 {
+                    let (trk, tlen) = parse_ebml_vint_test(bytes, cp, true).unwrap();
+                    if trk == video_track {
+                        video_blocks.push(bytes[cp + tlen + 3..ce].to_vec());
+                    }
+                }
+                cp = ce;
+            }
+        }
+        pos = end;
+    }
+    assert!(hvcc.len() > 23 && hvcc[0] == 1, "missing hvcC in MKV");
+    let mut params = Vec::new();
+    let num_arrays = hvcc[22] as usize;
+    let mut hp = 23usize;
+    for _ in 0..num_arrays {
+        let num_nals = u16::from_be_bytes([hvcc[hp + 1], hvcc[hp + 2]]) as usize;
+        hp += 3;
+        for _ in 0..num_nals {
+            let len = u16::from_be_bytes([hvcc[hp], hvcc[hp + 1]]) as usize;
+            hp += 2;
+            params.extend_from_slice(&[0, 0, 0, 1]);
+            params.extend_from_slice(&hvcc[hp..hp + len]);
+            hp += len;
+        }
+    }
+    let mut decoder = Decoder::new(Codec::H265).expect("HEVC decoder");
+    let mut decoded = 0usize;
+    for (idx, block) in video_blocks.iter().enumerate() {
+        let mut annexb = Vec::new();
+        if idx == 0 {
+            annexb.extend_from_slice(&params);
+        }
+        let mut bp = 0usize;
+        while bp + 4 <= block.len() {
+            let nlen = u32::from_be_bytes(block[bp..bp + 4].try_into().unwrap()) as usize;
+            bp += 4;
+            if bp + nlen > block.len() {
+                break;
+            }
+            annexb.extend_from_slice(&[0, 0, 0, 1]);
+            annexb.extend_from_slice(&block[bp..bp + nlen]);
+            bp += nlen;
+        }
+        if let Some(pic) = decoder.decode(&annexb).expect("decode HEVC clip frame") {
+            assert!(pic.width > 0 && pic.height > 0);
+            decoded += 1;
+        }
+    }
+    assert!(
+        decoded >= 3,
+        "decoded only {decoded} HEVC frames from MKV clip"
+    );
+}
+
+#[test]
+#[ignore = "set YAPFAST_STREAM_WORKER to the built Yapfast executable"]
+fn watched_hevc_and_av1_clip_save_produces_decodable_files() {
+    use yapfast_core::video::{Next, Video};
+    assert!(std::env::var_os("YAPFAST_STREAM_WORKER").is_some());
+    let dir = tempfile::tempdir().unwrap();
+    let fake = DualStreamServer::with_tracks(None);
+
+    for (streamer, expected_codec, expected_ext, name) in [
+        ("1400000000000000011", "H265", "mkv", "hevc-clip"),
+        ("1400000000000000013", "AV1", "webm", "av1-clip"),
+    ] {
+        let server = fake.server_for(streamer, name);
+        let (mut worker, frames, mut reports) =
+            Worker::watch(&server, None, true, 0.0, false).unwrap();
+        worker.set_replay_enabled(true).unwrap();
+        let warm = Instant::now();
+        let mut seen_frames = 0usize;
+        while warm.elapsed() < Duration::from_millis(2600) {
+            if frames.take_stream(|_, _, _, _| ()).is_some() {
+                seen_frames += 1;
+            }
+            while let Ok(report) = reports.try_recv() {
+                if let Report::Watching(stats) = report {
+                    assert_eq!(stats.codec, expected_codec);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        assert!(
+            seen_frames >= 10,
+            "{expected_codec}: saw only {seen_frames} live frames"
+        );
+        worker.save_clip(dir.path().join(name)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut saved = None;
+        while Instant::now() < deadline {
+            let _ = frames.take_stream(|_, _, _, _| ());
+            while let Ok(report) = reports.try_recv() {
+                match report {
+                    Report::ClipSaved { path, duration_ms } => saved = Some((path, duration_ms)),
+                    Report::ClipFailed { error } => {
+                        panic!("{expected_codec} clip save failed: {error}");
+                    }
+                    _ => {}
+                }
+            }
+            if saved.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (path, duration_ms) = saved.expect("clip saved report");
+        assert!(
+            duration_ms >= 500,
+            "{expected_codec}: duration_ms={duration_ms}"
+        );
+        assert_eq!(
+            path.extension().and_then(|e| e.to_str()),
+            Some(expected_ext)
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            bytes.len() > 1024,
+            "{expected_codec}: tiny file {}",
+            bytes.len()
+        );
+        if expected_ext == "mkv" {
+            verify_hevc_mkv_decodes(&bytes);
+        } else {
+            let mut decoded =
+                Video::open(std::io::Cursor::new(bytes), true).expect("open AV1 webm clip");
+            assert!(decoded.width > 0 && decoded.height > 0);
+            let mut pictures = 0usize;
+            while let Ok(next) = decoded.decode() {
+                match next {
+                    Next::Picture(_) => pictures += 1,
+                    Next::Sound(_) => {}
+                    Next::End => break,
+                }
+            }
+            assert!(
+                pictures >= 3,
+                "decoded only {pictures} AV1 frames from WebM clip"
+            );
+        }
+    }
 }

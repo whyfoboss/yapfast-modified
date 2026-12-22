@@ -3757,6 +3757,8 @@ pub enum DiscordCommand {
     HideAllDeletedMessages,
     /// Enable or disable message logger.
     SetMessageLogger(bool),
+    /// Reconnect the Discord gateway session immediately (e.g. after network settings change or retry).
+    Reconnect,
     /// Fetch Discord's V3 in-app message report menu tree.
     ReportMessageMenu {
         request: u64,

@@ -23,11 +23,12 @@ use tokio::{
 
 use crate::{
     congestion::{self, Controller},
+    dave::Dave,
     rtp::{self, Assembler, Codec, Packetizer},
     stream::{self, StreamServer},
     voice_connection::{
-        Closed, Connection, Identity, is_transient_udp_error, lock, receive, recv_udp, send_json,
-        send_out, send_udp,
+        Closed, Connection, Identity, Incoming, is_transient_udp_error, lock, receive, recv_udp,
+        send_json, send_out, send_udp,
     },
 };
 
@@ -41,6 +42,7 @@ const SOFT_PLI_COOLDOWN: Duration = Duration::from_millis(450);
 /// sub-4 ms UDP reordering resolves without spurious RTX traffic. Larger gaps
 /// (`>= 3` packets behind highest) still NACK immediately.
 const NACK_REORDER_GRACE: Duration = Duration::from_millis(4);
+const MAX_NACK_RETRY: Duration = Duration::from_millis(180);
 /// Timer cadence for reorder timeouts and RTT-paced NACK retries.
 const REPAIR_TICK: Duration = Duration::from_millis(5);
 /// Viewer RTCP REMB ceiling (bit/s) — generous headroom for Nitro 1440p60/4K60
@@ -78,8 +80,9 @@ const UNANNOUNCED_SSRC_SWITCH_GAP: Duration = Duration::from_millis(250);
 const SEND_QUEUE_CAPACITY: usize = 16;
 /// Maximum paced RTP packets buffered across frames while sending a large keyframe.
 const MAX_PENDING_PACKETS: usize = 384;
-/// Decrypted frames buffered between network receiver and video decoder (~533 ms at 60 fps).
-const RECEIVE_QUEUE_CAPACITY: usize = 32;
+/// Leave room for a half-second burst at 60 fps plus decoder and scheduling slack.
+const RECEIVE_QUEUE_CAPACITY: usize = 48;
+const MAX_RECEIVE_BYTES: usize = 24 << 20;
 /// How often a streamer sends an RTCP sender report.
 const SENDER_REPORTS: Duration = Duration::from_secs(1);
 /// How often a streamer sends an RTCP keepalive even when the shared screen is static.
@@ -224,6 +227,7 @@ pub struct TransportStats {
 #[derive(Clone, Copy, Debug, Default)]
 struct RttTracker {
     srtt: Option<Duration>,
+    retry_floor: Duration,
 }
 
 impl RttTracker {
@@ -239,15 +243,32 @@ impl RttTracker {
         });
     }
 
+    fn observe_recovery(&mut self, elapsed: Duration, requests: u32) {
+        // A retry makes the responding NACK ambiguous. Back off until we
+        // get a clean sample, without counting failed attempts as latency.
+        if requests == 1 || self.srtt.is_none() {
+            self.observe(elapsed);
+            self.retry_floor = Duration::ZERO;
+        } else {
+            self.retry_floor = elapsed.min(MAX_NACK_RETRY);
+        }
+    }
+
+    fn repair_rtt(&self) -> Option<Duration> {
+        self.srtt.map(|rtt| rtt.max(self.retry_floor))
+    }
+
     fn ms(&self) -> u32 {
         self.srtt
             .map_or(0, |d| d.as_millis().min(u128::from(u32::MAX)) as u32)
     }
 
     fn repair_window(&self) -> Duration {
-        self.srtt.map_or(Duration::from_millis(180), |rtt| {
-            (rtt.saturating_mul(2) + Duration::from_millis(100))
-                .clamp(Duration::from_millis(180), Duration::from_millis(320))
+        self.repair_rtt().map_or(Duration::from_millis(180), |rtt| {
+            // Leave room for two round trips, short final retries and timer
+            // jitter, without holding a lost packet for three full trips.
+            (rtt * 2 + Duration::from_millis(120))
+                .clamp(Duration::from_millis(180), Duration::from_millis(460))
         })
     }
 
@@ -256,10 +277,19 @@ impl RttTracker {
     }
 
     fn nack_retry(&self) -> Duration {
-        self.srtt.map_or(Duration::from_millis(45), |rtt| {
-            (rtt + Duration::from_millis(15))
-                .clamp(Duration::from_millis(30), Duration::from_millis(100))
+        self.repair_rtt().map_or(Duration::from_millis(45), |rtt| {
+            (rtt + Duration::from_millis(10)).clamp(Duration::from_millis(30), MAX_NACK_RETRY)
         })
+    }
+
+    fn nacks(
+        &self,
+        reorder: &mut rtp::Reorder,
+        now: std::time::Instant,
+        window: Duration,
+    ) -> Vec<u16> {
+        let retry_before = window.saturating_sub(self.repair_rtt().unwrap_or_default());
+        reorder.take_due_nacks(now, self.nack_retry(), NACK_REORDER_GRACE, retry_before)
     }
 
     fn soft_pli_cooldown(&self) -> Duration {
@@ -333,6 +363,8 @@ struct Shared {
     /// Receiving telemetry for freeze detection & pipeline recovery.
     video_packets: AtomicU64,
     audio_packets: AtomicU64,
+    video_gap_ms: AtomicU64,
+    audio_gap_ms: AtomicU64,
     transport_errors: AtomicU64,
     reset_pipeline: AtomicBool,
     paused: AtomicBool,
@@ -370,6 +402,8 @@ impl Shared {
             unsupported_codec: AtomicBool::new(false),
             video_packets: AtomicU64::new(0),
             audio_packets: AtomicU64::new(0),
+            video_gap_ms: AtomicU64::new(0),
+            audio_gap_ms: AtomicU64::new(0),
             transport_errors: AtomicU64::new(0),
             reset_pipeline: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -555,6 +589,7 @@ pub struct SentSoFar {
 
 struct FrameQueueState {
     frames: VecDeque<ReceivedFrame>,
+    bytes: usize,
     capacity: usize,
     woken: bool,
     sender_closed: bool,
@@ -594,9 +629,12 @@ impl FrameSender {
         if guard.receiver_closed {
             return Err(channel::TrySendError::Disconnected(frame));
         }
-        if guard.frames.len() >= guard.capacity {
+        if guard.frames.len() >= guard.capacity
+            || guard.bytes + frame.data.len() > MAX_RECEIVE_BYTES
+        {
             return Err(channel::TrySendError::Full(frame));
         }
+        guard.bytes += frame.data.len();
         guard.frames.push_back(frame);
         self.queue.ready.notify_one();
         Ok(())
@@ -619,6 +657,7 @@ impl FrameReceiver {
     fn recv_timeout(&self, wait: Duration) -> Option<ReceivedFrame> {
         let mut guard = lock(&self.queue.state);
         if let Some(frame) = guard.frames.pop_front() {
+            guard.bytes -= frame.data.len();
             guard.woken = false;
             return Some(frame);
         }
@@ -639,6 +678,7 @@ impl FrameReceiver {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard = next_guard;
             if let Some(frame) = guard.frames.pop_front() {
+                guard.bytes -= frame.data.len();
                 guard.woken = false;
                 return Some(frame);
             }
@@ -671,6 +711,7 @@ fn frame_channel(capacity: usize) -> (FrameSender, FrameReceiver) {
     let queue = Arc::new(FrameQueue {
         state: Mutex::new(FrameQueueState {
             frames: VecDeque::with_capacity(capacity),
+            bytes: 0,
             capacity,
             woken: false,
             sender_closed: false,
@@ -700,6 +741,87 @@ pub struct ReceivedSound {
     pub sequence: u16,
     pub timestamp: u32,
     pub data: Vec<u8>,
+}
+
+/// During an active membership change the streamer's UDP packets can arrive
+/// just before the viewer's commit. Give the gateway a short head start so
+/// each packet is authenticated once, in order, by the normal receiver.
+#[derive(Default)]
+pub(crate) struct WatchRotation {
+    pending: Option<(u64, Instant)>,
+    audio: VecDeque<(Instant, ReceivedSound)>,
+}
+
+impl WatchRotation {
+    const LIMIT: Duration = Duration::from_millis(120);
+    const VIDEO_HOLD: Duration = Duration::from_millis(40);
+    const AUDIO_HOLD: Duration = Duration::from_millis(20);
+    const MAX_AUDIO: usize = 6;
+
+    pub(crate) fn begin(&mut self, dave: &Dave, now: Instant) {
+        if self.pending.is_none()
+            && let Some(epoch) = dave.active_epoch()
+        {
+            self.pending = Some((epoch, now + Self::LIMIT));
+        }
+    }
+
+    pub(crate) fn sound(&mut self, packet: ReceivedSound, now: Instant) -> Option<ReceivedSound> {
+        if self.pending.is_none() {
+            return Some(packet);
+        }
+        let oldest = if self.audio.len() >= Self::MAX_AUDIO {
+            self.audio.pop_front().map(|(_, packet)| packet)
+        } else {
+            None
+        };
+        self.audio.push_back((now, packet));
+        oldest
+    }
+
+    pub(crate) fn update(&mut self, dave: &Dave, now: Instant) -> bool {
+        let Some((epoch, deadline)) = self.pending else {
+            return true;
+        };
+        let current = dave.active_epoch();
+        if current.is_none() {
+            *self = Self::default();
+            return false;
+        }
+        if current != Some(epoch) || now >= deadline {
+            self.pending = None;
+        }
+        true
+    }
+
+    pub(crate) fn pop_sound(&mut self, now: Instant) -> Option<ReceivedSound> {
+        let (arrived, _) = self.audio.front()?;
+        if self.pending.is_some() && now.saturating_duration_since(*arrived) < Self::AUDIO_HOLD {
+            return None;
+        }
+        self.audio.pop_front().map(|(_, packet)| packet)
+    }
+
+    pub(crate) fn video_hold(&self) -> Duration {
+        if self.pending.is_some() {
+            Self::VIDEO_HOLD
+        } else {
+            Duration::ZERO
+        }
+    }
+}
+
+fn deliver_stream_sound(
+    dave: &mut Dave,
+    sender: u64,
+    mut packet: ReceivedSound,
+    output: &channel::SyncSender<ReceivedSound>,
+) -> bool {
+    let Some(data) = dave.decrypt_opus(sender, packet.data) else {
+        return false;
+    };
+    packet.data = data;
+    output.try_send(packet).is_ok()
 }
 
 impl StreamReceiver {
@@ -842,6 +964,14 @@ impl StreamReceiver {
             self.shared.video_packets.load(Ordering::Relaxed),
             self.shared.audio_packets.load(Ordering::Relaxed),
             self.shared.transport_errors.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Longest gaps between primary video and audio packets since the last sample.
+    pub fn take_receive_gaps_ms(&self) -> (u64, u64) {
+        (
+            self.shared.video_gap_ms.swap(0, Ordering::Relaxed),
+            self.shared.audio_gap_ms.swap(0, Ordering::Relaxed),
         )
     }
 
@@ -1113,6 +1243,7 @@ async fn send_once(
     let mut heartbeat = tokio::time::interval_at(Instant::now() + interval, interval);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut datagram = vec![0u8; 1500];
+    let mut outbound_media_confirmed = false;
     // For RTCP sender reports: packets and payload bytes sent so far.
     let (mut packets, mut octets) = (0u32, 0u32);
     let mut reported = Instant::now() - SENDER_REPORTS;
@@ -1194,6 +1325,10 @@ async fn send_once(
                     octets = octets.wrapping_add((packet.len() - clear) as u32);
                     connection.transport.seal(&mut packet, clear)?;
                     send_udp(&connection.udp, &packet).await?;
+                    if !outbound_media_confirmed {
+                        outbound_media_confirmed = true;
+                        crate::connectivity::note_media_flow(true, false);
+                    }
                     shared.video_bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
                     pacing.sent(std::time::Instant::now(), packet.len());
                 }
@@ -1950,14 +2085,15 @@ impl CandidatePool {
     fn collect_nacks(
         &mut self,
         now_std: std::time::Instant,
-        nack_retry: Duration,
+        rtt: &RttTracker,
     ) -> Vec<(u32, Vec<u16>)> {
         let mut out = Vec::new();
         for (&ssrc, entry) in &mut self.entries {
-            let missing = entry
-                .video
-                .reorder
-                .to_ask_with(now_std, nack_retry, NACK_REORDER_GRACE);
+            let missing = rtt.nacks(
+                &mut entry.video.reorder,
+                now_std,
+                rtt.startup_repair_window(),
+            );
             if !missing.is_empty() {
                 out.push((ssrc, missing));
             }
@@ -1986,10 +2122,11 @@ impl CandidatePool {
             let Some(entry) = self.entries.get_mut(&ssrc) else {
                 continue;
             };
-            let (ready, _) = entry
-                .video
-                .reorder
-                .ready_batch(now_std, repair_window, true);
+            let (ready, _) =
+                entry
+                    .video
+                    .reorder
+                    .ready_batch(now_std, repair_window, true, Duration::ZERO);
             for held in ready {
                 // Count partial assembly as well as packets in reorder. Do not
                 // release the byte budget until the access unit ends.
@@ -2222,6 +2359,7 @@ async fn receive_stream_once(
     let mut last_udp_keepalive = Instant::now();
     let mut dave_decrypt_failed_since: Option<Instant> = None;
     let mut dave_reinit_attempted = false;
+    let mut rotation = WatchRotation::default();
     let mut consecutive_decrypt_failures = 0u32;
     let mut current_keyframe_gen = shared.keyframe_gen.load(Ordering::Relaxed);
     let mut checking: Option<ProbingLayer> = None;
@@ -2249,6 +2387,7 @@ async fn receive_stream_once(
     let mut datagram = vec![0u8; 4096];
     let mut plain = Vec::with_capacity(2048);
     let mut received = Received::default();
+    let mut inbound_media_confirmed = false;
     let mut log = tokio::time::interval_at(Instant::now() + LOG_EVERY, LOG_EVERY);
     log.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Frames handed to the decoder when the log last looked.
@@ -2274,7 +2413,11 @@ async fn receive_stream_once(
             _ = heartbeat.tick() => connection.heartbeat().await?,
             message = receive(&mut connection.ws, &mut connection.seq) => {
                 let handle_started = Instant::now();
-                let handled = connection.handle(message?).await?;
+                let message = message?;
+                if matches!(&message, Incoming::Dave(serenity_voice_model::Event::DaveMlsProposals(_))) {
+                    rotation.begin(&connection.dave, handle_started);
+                }
+                let handled = connection.handle(message).await?;
                 if handle_started.elapsed() >= LOCAL_STALL_TWCC_RESET {
                     twcc.reset_after_local_stall();
                 }
@@ -2593,6 +2736,10 @@ async fn receive_stream_once(
                             received.unparsed += 1;
                             break 'packet;
                         };
+                        if !inbound_media_confirmed {
+                            inbound_media_confirmed = true;
+                            crate::connectivity::note_media_flow(false, true);
+                        }
                         let arrived_std = std::time::Instant::now();
                         if let Some(twcc_seq) = rtp::transport_sequence(&plain) {
                             twcc.record(twcc_seq, arrived_std);
@@ -2604,14 +2751,19 @@ async fn receive_stream_once(
                         if packet.payload_type == rtp::OPUS {
                             received.sounds += 1;
                             shared.audio_packets.fetch_add(1, Ordering::Relaxed);
-                            last_audio = Some(Instant::now());
-                            match connection.dave.decrypt_opus(streamer_id, packet.payload.to_vec()) {
-                                // A full queue drops sound the player can't keep up with.
-                                Some(data) => drop(sounds.try_send(ReceivedSound {
-                                    ssrc: packet.ssrc,
-                                    sequence: packet.sequence, timestamp: packet.timestamp, data,
-                                })),
-                                None => received.unheard += 1,
+                            let arrived = Instant::now();
+                            if let Some(previous) = last_audio.replace(arrived) {
+                                shared.audio_gap_ms.fetch_max((arrived - previous).as_millis() as u64, Ordering::Relaxed);
+                            }
+                            let sound = ReceivedSound {
+                                ssrc: packet.ssrc,
+                                sequence: packet.sequence,
+                                timestamp: packet.timestamp,
+                                data: packet.payload.to_vec(),
+                            };
+                            if let Some(sound) = rotation.sound(sound, arrived)
+                                && !deliver_stream_sound(&mut connection.dave, streamer_id, sound, sounds) {
+                                received.unheard += 1;
                             }
                             break 'packet;
                         }
@@ -2619,6 +2771,18 @@ async fn receive_stream_once(
                         let resent = rtx_media.is_some();
                         let mut held = if let Some(media) = rtx_media {
                             received.resent += 1;
+                            if let Some((sequence, payload)) = packet.payload.split_first_chunk::<2>()
+                                && !payload.is_empty()
+                            {
+                                let video = incoming.get(&media)
+                                    .or_else(|| checking.as_ref().filter(|v| v.ssrc == media).map(|v| &v.video))
+                                    .or_else(|| candidates.entries.get(&media).map(|v| &v.video));
+                                if !video.is_some_and(|v| v.reorder.missing_packet(u16::from_be_bytes(*sequence))) {
+                                    received.late += 1;
+                                    shared.late_packets.store(received.late, Ordering::Relaxed);
+                                    break 'packet;
+                                }
+                            }
                             match rtp::Held::unwrap_rtx(&packet, media) {
                                 Some(held) => held,
                                 None => {
@@ -2715,7 +2879,12 @@ async fn receive_stream_once(
                             }
                         }
                         if !resent && !held.payload.is_empty() {
-                            last_video = Some(arrived);
+                            if let Some(previous) = last_video.replace(arrived) {
+                                let gap = (arrived - previous).as_millis() as u64;
+                                if gap > 0 {
+                                    shared.video_gap_ms.fetch_max(gap, Ordering::Relaxed);
+                                }
+                            }
                             sink_reasserts = 0;
                         }
                         // The watch worker owns stall recovery after its first decoded picture.
@@ -2755,8 +2924,8 @@ async fn receive_stream_once(
                             rtp::Arrival::New | rtp::Arrival::Recovered if resent => {
                                 received.recovered += 1;
                                 shared.recovered_packets.store(received.recovered, Ordering::Relaxed);
-                                if let Some(sample) = video.reorder.take_recovery_rtt() {
-                                    rtt.observe(sample);
+                                if let Some((sample, requests)) = video.reorder.take_recovery_sample() {
+                                    rtt.observe_recovery(sample, requests);
                                     shared.rtt_ms.store(u64::from(rtt.ms()), Ordering::Relaxed);
                                 }
                             }
@@ -2859,10 +3028,25 @@ async fn receive_stream_once(
                 fir_nudge = true;
             }
         }
+        let media_now = Instant::now();
+        if !rotation.update(&connection.dave, media_now) {
+            // Never carry packets across a session teardown or downgrade.
+            incoming.clear();
+            candidates.clear();
+            if let Some(layer) = &mut checking {
+                layer.obsolete = true;
+            }
+            recovering = true;
+            hard_keyframe = true;
+        }
+        while let Some(sound) = rotation.pop_sound(media_now) {
+            if !deliver_stream_sound(&mut connection.dave, streamer_id, sound, sounds) {
+                received.unheard += 1;
+            }
+        }
         let now = std::time::Instant::now();
         let live_repair_window = rtt.repair_window();
         let startup_repair_window = rtt.startup_repair_window();
-        let nack_retry = rtt.nack_retry();
         for (&ssrc, video) in &mut incoming {
             if Some(ssrc) != streamer.video {
                 continue;
@@ -2873,7 +3057,10 @@ async fn receive_stream_once(
             } else {
                 startup_repair_window
             };
-            let (ready, skipped) = video.reorder.ready_for_playback_with(now, repair_window);
+            let (ready, skipped) =
+                video
+                    .reorder
+                    .ready_batch(now, repair_window, false, rotation.video_hold());
             if skipped > 0 {
                 received.given_up += skipped;
                 shared
@@ -2882,15 +3069,8 @@ async fn receive_stream_once(
                 shared
                     .transport_errors
                     .fetch_add(skipped, Ordering::Relaxed);
-                // Gate post-loss inter-frames on a clean recovery keyframe across all
-                // codecs (H264, H265, VP8, AV1) so missing references never poison the
-                // decoder DPB or overwrite the last clean picture with solid-color blocks.
-                video.require_keyframe();
-                recovering = true;
-                if !hard_keyframe && asked.elapsed() >= Duration::from_millis(120) {
-                    asked = Instant::now() - KEYFRAME_REQUESTS;
-                }
-                hard_keyframe = true;
+                // A batch can also contain intact frames before the gap.
+                // Gate at the sequence discontinuity (pushed.lost) below.
                 tracing::info!(
                     target: "yapfast_stream",
                     skipped,
@@ -2966,11 +3146,11 @@ async fn receive_stream_once(
                     hard_keyframe = true;
                     continue;
                 }
-                let checking_av1_keyframe =
-                    codec == Codec::Av1 && (recovering || !video.keyframe_queued);
+                // AV1 can refresh without the RTP N bit. A replay PLI or FIR asks
+                // for a new keyframe but does not invalidate decoder references.
                 let keyframe =
-                    frame.keyframe || checking_av1_keyframe && rtp::av1_recovery_keyframe(&data);
-                if checking_av1_keyframe && !continue_now && !keyframe {
+                    frame.keyframe || (codec == Codec::Av1 && rtp::av1_recovery_keyframe(&data));
+                if codec == Codec::Av1 && !keyframe && (hard_keyframe || !video.keyframe_queued) {
                     received.av1_waiting += 1;
                     continue;
                 }
@@ -3026,9 +3206,7 @@ async fn receive_stream_once(
                     Err(channel::TrySendError::Disconnected(_)) => return Ok(false),
                 }
             }
-            let missing = video
-                .reorder
-                .to_ask_with(now, nack_retry, NACK_REORDER_GRACE);
+            let missing = rtt.nacks(&mut video.reorder, now, repair_window);
             if !missing.is_empty() {
                 received.asked += missing.len() as u64;
                 shared.nack_asked.store(received.asked, Ordering::Relaxed);
@@ -3102,7 +3280,7 @@ async fn receive_stream_once(
             last_upgrade_request = now_async;
             send_json(&mut connection.ws, 15, streamer.media_sink_wants()).await?;
         } else {
-            for (cand_ssrc, missing) in candidates.collect_nacks(now, nack_retry) {
+            for (cand_ssrc, missing) in candidates.collect_nacks(now, &rtt) {
                 received.asked += missing.len() as u64;
                 shared.nack_asked.store(received.asked, Ordering::Relaxed);
                 let mut request = rtp::nack(connection.ssrc, cand_ssrc, &missing);
@@ -3163,6 +3341,9 @@ async fn receive_stream_once(
                 "sent stream keyframe request"
             );
             send_keyframe_request(&mut connection, shared, media, request_kind).await?;
+            // Replay and the decoder schedule their own soft retries. Only
+            // startup and hard recovery need repeated requests from transport.
+            recovering = hard_keyframe || !decoded_picture;
         }
         if stalled_video.is_some_and(|(started, latest)| {
             started.elapsed() >= VIDEO_RECOVERY_GRACE && latest.elapsed() < VIDEO_PACKET_GAP
@@ -3179,6 +3360,36 @@ async fn receive_stream_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn membership_change_limits_audio_delay_and_drops_queued_media_on_teardown() {
+        let now = Instant::now();
+        let mut watch = WatchRotation::default();
+        let sound = |sequence| ReceivedSound {
+            ssrc: 7,
+            sequence,
+            timestamp: 960 * u32::from(sequence),
+            data: vec![1],
+        };
+        assert_eq!(watch.sound(sound(1), now).unwrap().sequence, 1);
+        watch.pending = Some((1, now + WatchRotation::LIMIT));
+        assert!(watch.sound(sound(2), now).is_none());
+        assert!(watch.pop_sound(now + Duration::from_millis(19)).is_none());
+        assert_eq!(
+            watch
+                .pop_sound(now + Duration::from_millis(20))
+                .unwrap()
+                .sequence,
+            2
+        );
+        for sequence in 3..9 {
+            assert!(watch.sound(sound(sequence), now).is_none());
+        }
+        assert_eq!(watch.sound(sound(9), now).unwrap().sequence, 3);
+        assert!(!watch.update(&Dave::new(1, 2), now));
+        assert!(watch.pop_sound(now + WatchRotation::LIMIT).is_none());
+        assert!(watch.video_hold().is_zero());
+    }
 
     #[test]
     fn expired_stream_session_does_not_retry() {
@@ -3914,6 +4125,82 @@ mod tests {
     }
 
     #[test]
+    fn hevc_repair_survives_lost_replies_on_a_slow_link() {
+        check_hevc_repair(Duration::from_millis(167), 2, REPAIR_TICK);
+        check_hevc_repair(Duration::from_millis(149), 3, REPAIR_TICK);
+        check_hevc_repair(Duration::from_millis(149), 3, Duration::from_micros(15_625));
+    }
+
+    fn check_hevc_repair(latency: Duration, lost_replies: usize, timer_step: Duration) {
+        let mut rtt = RttTracker::default();
+        rtt.observe(latency);
+        let start = std::time::Instant::now();
+        let fragment = |sequence, flags: u8| rtp::Held {
+            payload_type: rtp::H265,
+            marker: flags == 0x40,
+            sequence,
+            timestamp: 9000,
+            ssrc: 11,
+            payload: vec![49 << 1, 1, flags | 19, 0x80],
+        };
+        let mut reorder = rtp::Reorder::default();
+        let mut assembler = Assembler::new(Codec::H265);
+        reorder.insert(fragment(1, 0x80), start);
+        reorder.insert(fragment(3, 0x40), start);
+        let mut requests = Vec::new();
+        let mut reply = None;
+        for tick in 0..140 {
+            let now = start + timer_step * tick;
+            if reply.is_some_and(|at| now >= at) {
+                assert_eq!(reorder.insert(fragment(2, 0), now), rtp::Arrival::Recovered);
+                let (sample, count) = reorder.take_recovery_sample().unwrap();
+                rtt.observe_recovery(sample, count);
+                assert_eq!(rtt.srtt, Some(latency));
+                reply = None;
+            }
+            let (ready, lost) = reorder.ready_for_playback_with(now, rtt.repair_window());
+            assert_eq!(
+                lost,
+                0,
+                "gave up at {:?}, NACKs at {requests:?}",
+                now - start
+            );
+            for packet in ready {
+                if let Some(frame) = assembler.push(&packet.packet()).frame {
+                    assert!(frame.keyframe);
+                    assert!((lost_replies + 1..=4).contains(&requests.len()));
+                    assert!(requests[1] - requests[0] >= latency);
+                    assert!(now - start < Duration::from_millis(420));
+                    return;
+                }
+            }
+            let missing = rtt.nacks(&mut reorder, now, rtt.repair_window());
+            if !missing.is_empty() {
+                assert_eq!(missing, [2]);
+                requests.push(now - start);
+                if requests.len() == lost_replies + 1 {
+                    reply = Some(now + latency);
+                }
+            }
+        }
+        panic!("the repaired HEVC keyframe never reached the decoder");
+    }
+
+    #[test]
+    fn slow_rtx_can_outgrow_the_heartbeat_estimate_without_inflating_it() {
+        let mut rtt = RttTracker::default();
+        rtt.observe(Duration::from_millis(90));
+        let latency = Duration::from_millis(167);
+        rtt.observe_recovery(latency, 2);
+        assert_eq!(rtt.ms(), 90);
+        assert!(rtt.nack_retry() > latency);
+        assert!(rtt.repair_window() > latency * 2);
+        rtt.observe_recovery(latency, 1);
+        assert!(rtt.ms() > 90);
+        assert!(rtt.nack_retry() < latency);
+    }
+
+    #[test]
     fn rtt_tracker_and_keyframe_generation_filter_behave_cleanly() {
         let mut rtt = RttTracker::default();
         assert_eq!(rtt.repair_window(), Duration::from_millis(180));
@@ -3922,15 +4209,15 @@ mod tests {
 
         rtt.observe(Duration::from_millis(90));
         assert_eq!(rtt.ms(), 90);
-        assert_eq!(rtt.repair_window(), Duration::from_millis(280));
+        assert_eq!(rtt.repair_window(), Duration::from_millis(300));
         assert_eq!(rtt.nack_retry(), Duration::from_millis(100));
         assert_eq!(rtt.soft_pli_cooldown(), Duration::from_millis(570));
 
         // High RTT caps cleanly.
         let mut slow = RttTracker::default();
         slow.observe(Duration::from_millis(400));
-        assert_eq!(slow.repair_window(), Duration::from_millis(320));
-        assert_eq!(slow.nack_retry(), Duration::from_millis(100));
+        assert_eq!(slow.repair_window(), Duration::from_millis(460));
+        assert_eq!(slow.nack_retry(), Duration::from_millis(180));
         assert_eq!(slow.soft_pli_cooldown(), Duration::from_millis(1000));
 
         // Stale pre-IDR request (gen 4 -> encoded 5) is ignored once gen 5 is queued.

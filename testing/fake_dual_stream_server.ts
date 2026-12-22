@@ -77,6 +77,33 @@ const DAVE_STREAM = "guild:100:200:1400000000000000077";
 const STALLED_HEVC_STREAM = "guild:100:200:1400000000000000066";
 const STALLED_H264_STREAM = "guild:100:200:1400000000000000055";
 const LOSSY_H264_STREAM = "guild:100:200:1400000000000000044";
+const DELAYED_RTX_STREAM = "guild:100:200:1400000000000000011";
+const BURST_STREAM = "guild:100:200:1400000000000000012";
+const AV1_REPLAY_STREAM = "guild:100:200:1400000000000000013";
+const AV1_LOSS_STREAM = "guild:100:200:1400000000000000014";
+const REPLY_DELAY_MS = 167;
+
+// Send the first GOP from the AV1 fixture, then cycle its reference pictures
+// (show_existing_frame). Keep decoding live without answering PLIs with a keyframe.
+function av1FirstGop(file: Buffer): Buffer[][] {
+  const frames: Buffer[][] = [];
+  for (let at = 0; at < file.length;) {
+    const header = file[at++]!;
+    const type = (header >> 3) & 15;
+    if (type === 1 && frames.length > 1) break;
+    if ((header & 6) !== 2) throw new Error("expected sized AV1 fixture OBU without extension");
+    let size = 0;
+    for (let shift = 0; ; shift += 7) {
+      const byte = file[at++]!;
+      size += (byte & 127) * 2 ** shift;
+      if (!(byte & 128)) break;
+    }
+    if (type === 2) frames.push([]);
+    else frames.at(-1)!.push(Buffer.concat([Buffer.from([header & ~2]), file.subarray(at, at + size)]));
+    at += size;
+  }
+  return frames.filter(frame => frame.length);
+}
 
 // Use absolute deadlines: a Windows 15.6 ms timer tick otherwise turns 20 ms
 // setInterval into 31 ms Opus and the fixture itself drops a third of the audio.
@@ -114,11 +141,18 @@ const udp = await transport.udpSocket({
         socket.send(answer, port, address);
         return;
       }
+      if (data.length >= 12 && data[1] === 205 && (data[0]! & 0x1f) === 1) {
+        sessions.get(data.readUInt32BE(4))?.onNack?.();
+      }
       if (data.length >= 12 && data[1] === 206 && (data[0]! & 0x1f) === 1) {
         const sess = sessions.get(data.readUInt32BE(4));
         if (sess) {
           sess.plisReceived++;
-          if (!sess.awaitingSinkWants) sess.forceKeyNext = true;
+          if (sess.streamKey === DELAYED_RTX_STREAM && sess.lossInjected) {
+            setTimeout(() => { sess.forceKeyNext = true; }, REPLY_DELAY_MS);
+          } else if (!sess.awaitingSinkWants) {
+            sess.forceKeyNext = true;
+          }
         }
       }
     },
@@ -158,7 +192,7 @@ const server = await transport.serve<{ ssrc?: number; streamKey?: string; sess?:
           (c) => c.name.toUpperCase() === "H265" && c.decode !== false,
         );
 
-        let chosenCodec: "H265" | "H264" = "H264";
+        let chosenCodec: "H265" | "H264" | "AV1" = "H264";
         let clip = CLIPS.h264;
         let baseSsrc = 6000;
         let userId = "1400000000000000088";
@@ -167,7 +201,11 @@ const server = await transport.serve<{ ssrc?: number; streamKey?: string; sess?:
           baseSsrc = 8000;
           userId = streamKey.split(":").at(-1)!;
           clip = synthetic[0]!;
-        } else if (streamKey === BOB_STREAM || streamKey === STALLED_HEVC_STREAM) {
+        } else if (streamKey === AV1_REPLAY_STREAM || streamKey === AV1_LOSS_STREAM) {
+          baseSsrc = 9000;
+          userId = streamKey.split(":").at(-1)!;
+          chosenCodec = "AV1";
+        } else if ([BOB_STREAM, STALLED_HEVC_STREAM, DELAYED_RTX_STREAM, BURST_STREAM].includes(streamKey)) {
           baseSsrc = 5000;
           userId = streamKey.split(":").at(-1)!;
           chosenCodec = decodesH265 ? "H265" : "H264";
@@ -195,6 +233,7 @@ const server = await transport.serve<{ ssrc?: number; streamKey?: string; sess?:
           lossInjected: false,
           switchedSimulcast: false,
           awaitingSinkWants: false,
+          onNack: null as (() => void) | null,
           videoTimer: null as any,
           audioTimer: null as any,
         };
@@ -263,6 +302,20 @@ const server = await transport.serve<{ ssrc?: number; streamKey?: string; sess?:
           let soundSeq = streamKeySeed(sess.streamKey, sess.chosenCodec);
           let counter = 1;
           const startedAt = Date.now();
+          const av1 = sess.chosenCodec === "AV1"
+            ? av1FirstGop(readFileSync(join(FIXTURES, "stream-av1.obu"))) : null;
+          const fps = sess.streamKey === AV1_REPLAY_STREAM ? 60 : 25;
+          const burst: Buffer[] = [];
+          const oldPackets: (() => void)[] = [];
+          const deliver = (packet: Buffer) => {
+            const peer = peers.get(sess.viewerSsrc);
+            if (!peer) return;
+            if (sess.streamKey === BURST_STREAM && frameStep > 20 && frameStep <= 400) {
+              burst.push(packet);
+            } else {
+              udp.send(packet, peer.port, peer.address);
+            }
+          };
 
           const sendMedia = (
             payload: Buffer,
@@ -274,7 +327,30 @@ const server = await transport.serve<{ ssrc?: number; streamKey?: string; sess?:
           ) => {
             const thisSeq = sequences.get(ssrc) ?? 1000;
             sequences.set(ssrc, (thisSeq + 1) & 0xffff);
+            if (drop && sess.streamKey === DELAYED_RTX_STREAM) {
+              // Establish RTT on the first hole, then lose two or three replies.
+              const warmup = !sess.lossInjected;
+              const lastHole = ts === 85 * 3600;
+              sess.lossInjected = true;
+              let ignored = warmup ? 0 : lastHole ? 3 : 2;
+              sess.onNack = () => {
+                if (ignored-- > 0) return;
+                sess.onNack = null;
+                const original = Buffer.alloc(2);
+                original.writeUInt16BE(thisSeq);
+                setTimeout(() => {
+                  sendMedia(Buffer.concat([original, payload]), marker, ts, 104, ssrc + 1);
+                }, warmup ? 145 : lastHole ? 149 : REPLY_DELAY_MS);
+              };
+            }
             if (drop) return;
+            if (sess.streamKey === BURST_STREAM && frameStep <= 20 && oldPackets.length < 16) {
+              const original = Buffer.alloc(2);
+              original.writeUInt16BE(thisSeq);
+              oldPackets.push(() => {
+                sendMedia(Buffer.concat([original, payload]), marker, ts, 104, ssrc + 1);
+              });
+            }
             const header = Buffer.alloc(12);
             header[0] = 0x90;
             header[1] = (marker ? 0x80 : 0) | pt;
@@ -284,11 +360,7 @@ const server = await transport.serve<{ ssrc?: number; streamKey?: string; sess?:
             const peer = peers.get(sess.viewerSsrc);
             if (peer) {
               try {
-                udp.send(
-                  sealRtp(Buffer.concat([header, PLAYOUT_DELAY, payload]), sess.key, counter++),
-                  peer.port,
-                  peer.address,
-                );
+                deliver(sealRtp(Buffer.concat([header, PLAYOUT_DELAY, payload]), sess.key, counter++));
               } catch {}
             }
           };
@@ -304,18 +376,35 @@ const server = await transport.serve<{ ssrc?: number; streamKey?: string; sess?:
             ah.writeUInt32BE(sess.baseSsrc, 8);
             soundSeq++;
             try {
-              udp.send(
-                sealRtp(Buffer.concat([ah, OPUS_SILENCE]), sess.key, counter++, 12),
-                peer.port,
-                peer.address,
-              );
+              deliver(sealRtp(Buffer.concat([ah, OPUS_SILENCE]), sess.key, counter++, 12));
             } catch {}
           }, 20);
 
           sess.videoTimer = periodic(() => {
             const elapsed = Date.now() - startedAt;
             let ssrc = sess.baseSsrc + 1;
-            let dropPacket = false;
+            if (av1) {
+              const frame = frameStep++;
+              // Lose frame 24 permanently, then send a keyframe at 48 without
+              // a new sequence header or N bit. Requests before 24 are advisory.
+              const loss = sess.streamKey === AV1_LOSS_STREAM;
+              const inGop = loss ? frame : frame % (16 * fps);
+              const units = loss && frame === 48 ? av1[0]!.slice(1)
+                : av1[inGop] ?? [Buffer.from([0x18, 0x88 | ((frame & 7) << 4)])];
+              units.forEach((unit, index) => {
+                for (let at = 0; at < unit.length; at += 1100) {
+                  const more = at + 1100 < unit.length;
+                  const start = !inGop && !index && !at;
+                  const header = 0x10 | (at ? 0x80 : 0) | (more ? 0x40 : 0) | (start ? 8 : 0);
+                  const payload = Buffer.concat([Buffer.from([header]), unit.subarray(at, at + 1100)]);
+                  sendMedia(payload, index === units.length - 1 && !more, frame * (90000 / fps), 107, ssrc,
+                    loss && frame === 24);
+                }
+              });
+              return;
+            }
+            let dropPacket =
+              sess.streamKey === DELAYED_RTX_STREAM && [10, 35, 60, 85].includes(frameStep);
 
             if (!sess.lossInjected && elapsed >= 1800 && (
               (sess.streamKey === STALLED_HEVC_STREAM && sess.chosenCodec === "H265")
@@ -450,11 +539,25 @@ const server = await transport.serve<{ ssrc?: number; streamKey?: string; sess?:
                 }
               });
             };
+            // A late group of redundant RTX packets leads a burst after 400 ms of silence.
+            if (frameStep === 91) oldPackets.forEach(send => send());
             sendPicture(sourceFrame.units, ssrc);
-            if (sess.streamKey === UPGRADE_STREAM && frameStep >= 60 && synthetic) {
+            // First repeat the same outage, then vary delivery between 80 and 400 ms.
+            if (burst.length && (frameStep <= 160
+              ? frameStep % 10 === 0
+              : [0, 3, 5, 11, 15, 25, 32, 37].includes(frameStep % 40))) {
+              const peer = peers.get(sess.viewerSsrc);
+              if (peer) {
+                for (const packet of burst) udp.send(packet, peer.port, peer.address);
+              }
+              burst.length = 0;
+            }
+            // The test stops draining after ~20 pictures. Fill all 48 slots
+            // before offering the complete higher-resolution keyframe.
+            if (sess.streamKey === UPGRADE_STREAM && frameStep >= 76 && synthetic) {
               sendPicture(synthetic[1]![frameStep % 2]!.units, 8011);
             }
-          }, 40); // 25 fps
+          }, 1000 / fps);
         }
       } else if (msg.op === 3) {
         reply(6, d);

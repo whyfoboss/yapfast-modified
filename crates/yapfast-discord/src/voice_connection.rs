@@ -257,10 +257,20 @@ async fn discover(udp: &UdpSocket, ssrc: u32) -> Result<(IpAddr, u16)> {
     discover_waiting(udp, ssrc, DISCOVERY_WAIT).await
 }
 
-/// Asks up to [`DISCOVERY_ASKS`] times, `wait` apart, and takes the first
+/// Asks up to `asks` times, `wait` apart, and takes the first
 /// answer it can read. Anything else that arrives is passed over, so a
 /// stray packet can't end the connection either.
 async fn discover_waiting(udp: &UdpSocket, ssrc: u32, wait: Duration) -> Result<(IpAddr, u16)> {
+    discover_attempts(udp, ssrc, DISCOVERY_ASKS, wait).await
+}
+
+async fn discover_attempts(
+    udp: &UdpSocket,
+    ssrc: u32,
+    asks: u32,
+    wait: Duration,
+) -> Result<(IpAddr, u16)> {
+    let asks = asks.max(1);
     let mut request = [0u8; 74];
     request[..2].copy_from_slice(&1u16.to_be_bytes());
     request[2..4].copy_from_slice(&70u16.to_be_bytes());
@@ -268,7 +278,7 @@ async fn discover_waiting(udp: &UdpSocket, ssrc: u32, wait: Duration) -> Result<
     // Room for any datagram: Windows fails a receive that doesn't fit.
     let mut answer = [0u8; 1500];
     let mut unreadable = None;
-    for ask in 1..=DISCOVERY_ASKS {
+    for ask in 1..=asks {
         send_udp(udp, &request)
             .await
             .context("couldn't send address discovery to the voice server")?;
@@ -291,9 +301,7 @@ async fn discover_waiting(udp: &UdpSocket, ssrc: u32, wait: Duration) -> Result<
                     return Ok(found);
                 }
                 Ok(found) => {
-                    tracing::info!(
-                        "address discovery answered on attempt {ask} of {DISCOVERY_ASKS}"
-                    );
+                    tracing::info!("address discovery answered on attempt {ask} of {asks}");
                     return Ok(found);
                 }
                 Err(error) => {
@@ -304,18 +312,138 @@ async fn discover_waiting(udp: &UdpSocket, ssrc: u32, wait: Duration) -> Result<
         }
     }
     tracing::warn!(
-        attempts = DISCOVERY_ASKS,
-        "address discovery got no answer after {DISCOVERY_ASKS} attempts"
+        attempts = asks,
+        "address discovery got no answer after {asks} attempts"
     );
-    let seconds = (wait * DISCOVERY_ASKS).as_secs_f32();
+    let seconds = (wait * asks).as_secs_f32();
     Err(match unreadable {
         Some(error) => error.context(format!(
-            "the voice server's address discovery answer was malformed, after {DISCOVERY_ASKS} tries over {seconds} s"
+            "the voice server's address discovery answer was malformed, after {asks} tries over {seconds} s"
         )),
         None => anyhow!(
-            "the voice server didn't answer address discovery, asked {DISCOVERY_ASKS} times over {seconds} s"
+            "the voice server didn't answer address discovery, asked {asks} times over {seconds} s"
         ),
     })
+}
+
+async fn bind_voice_udp(ip: IpAddr, port: u16) -> Result<UdpSocket> {
+    let udp = UdpSocket::bind(if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+    let sock = socket2::SockRef::from(&udp);
+    if let Err(error) = sock.set_recv_buffer_size(UDP_RECV_BUFFER_BYTES) {
+        tracing::debug!(
+            %error,
+            bytes = UDP_RECV_BUFFER_BYTES,
+            "could not raise UDP receive buffer size"
+        );
+    }
+    if let Err(error) = sock.set_send_buffer_size(UDP_SEND_BUFFER_BYTES) {
+        tracing::debug!(
+            %error,
+            bytes = UDP_SEND_BUFFER_BYTES,
+            "could not raise UDP send buffer size"
+        );
+    }
+    udp.connect((ip, port)).await?;
+    Ok(udp)
+}
+
+/// Opens the connected UDP socket and performs Discord address discovery:
+/// - Manual priming (`net::prime_setting()`) takes precedence and runs once.
+/// - Otherwise, when `BypassMode::AutoTurkey` is active, tries direct discovery
+///   first; if that gets no answer, opens a fresh UDP socket (new local port /
+///   5-tuple), runs Drover priming once on that socket, and retries discovery
+///   on that same socket within a bounded budget.
+/// - When `BypassMode::Off`, runs direct discovery only.
+async fn open_and_discover_udp(
+    ip: IpAddr,
+    port: u16,
+    ssrc: u32,
+) -> Result<(UdpSocket, IpAddr, u16)> {
+    if crate::net::prime_setting().is_some() {
+        let udp = bind_voice_udp(ip, port).await?;
+        primed(&udp).await;
+        match discover(&udp, ssrc).await {
+            Ok((address, discovered_port)) => {
+                crate::connectivity::note_udp_discovery_result(
+                    crate::connectivity::UdpDiscoveryOutcome::ManualPrimed,
+                );
+                return Ok((udp, address, discovered_port));
+            }
+            Err(error) => {
+                crate::connectivity::note_udp_discovery_result(
+                    crate::connectivity::UdpDiscoveryOutcome::Failed,
+                );
+                return Err(error);
+            }
+        }
+    }
+
+    if crate::net::bypass_mode().is_auto() {
+        let budget = crate::connectivity::policy::current_budget();
+        let direct_udp = bind_voice_udp(ip, port).await?;
+        if let Ok((address, discovered_port)) = discover_attempts(
+            &direct_udp,
+            ssrc,
+            budget.udp_direct_asks,
+            budget.udp_direct_wait,
+        )
+        .await
+        {
+            crate::connectivity::note_udp_discovery_result(
+                crate::connectivity::UdpDiscoveryOutcome::Direct,
+            );
+            return Ok((direct_udp, address, discovered_port));
+        }
+
+        // Direct UDP discovery failed: drop the possibly DPI-flagged 5-tuple and
+        // try a fresh UDP socket with a single Drover priming sequence before
+        // sending the 74-byte discovery request from that exact same socket.
+        drop(direct_udp);
+        tracing::info!(
+            "direct voice UDP address discovery failed; retrying on a fresh socket with automatic Drover priming"
+        );
+        let primed_udp = bind_voice_udp(ip, port).await?;
+        let drover = crate::net::Prime::drover();
+        crate::net::prime(&primed_udp, &drover).await;
+        match discover_attempts(
+            &primed_udp,
+            ssrc,
+            budget.udp_primed_asks,
+            budget.udp_primed_wait,
+        )
+        .await
+        {
+            Ok((address, discovered_port)) => {
+                crate::connectivity::note_udp_discovery_result(
+                    crate::connectivity::UdpDiscoveryOutcome::AutoPrimed,
+                );
+                return Ok((primed_udp, address, discovered_port));
+            }
+            Err(error) => {
+                crate::connectivity::note_udp_discovery_result(
+                    crate::connectivity::UdpDiscoveryOutcome::Failed,
+                );
+                return Err(error
+                    .context("UDP media address discovery failed even after automatic priming"));
+            }
+        }
+    }
+
+    let udp = bind_voice_udp(ip, port).await?;
+    match discover(&udp, ssrc).await {
+        Ok((address, discovered_port)) => {
+            crate::connectivity::note_udp_discovery_result(
+                crate::connectivity::UdpDiscoveryOutcome::Direct,
+            );
+            Ok((udp, address, discovered_port))
+        }
+        Err(error) => {
+            crate::connectivity::note_udp_discovery_result(
+                crate::connectivity::UdpDiscoveryOutcome::Failed,
+            );
+            Err(error)
+        }
+    }
 }
 
 /// Before discovery, sends configured UDP priming packets ([`crate::net`]) if enabled.
@@ -445,25 +573,7 @@ impl Connection {
                 .as_u64()
                 .map_or(ssrc.wrapping_add(2), |ssrc| ssrc as u32);
 
-            let udp = UdpSocket::bind(if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
-            let sock = socket2::SockRef::from(&udp);
-            if let Err(error) = sock.set_recv_buffer_size(UDP_RECV_BUFFER_BYTES) {
-                tracing::debug!(
-                    %error,
-                    bytes = UDP_RECV_BUFFER_BYTES,
-                    "could not raise UDP receive buffer size"
-                );
-            }
-            if let Err(error) = sock.set_send_buffer_size(UDP_SEND_BUFFER_BYTES) {
-                tracing::debug!(
-                    %error,
-                    bytes = UDP_SEND_BUFFER_BYTES,
-                    "could not raise UDP send buffer size"
-                );
-            }
-            udp.connect((ip, port)).await?;
-            primed(&udp).await;
-            let (address, port) = discover(&udp, ssrc).await?;
+            let (udp, address, port) = open_and_discover_udp(ip, port, ssrc).await?;
             send_json(
                 &mut ws,
                 1,
