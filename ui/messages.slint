@@ -784,6 +784,7 @@ export struct ServerInviteCard {
     tint: color,
     online: int,
     members: int,
+    voice: bool,
     joined: bool,
     loading: bool,
     invalid: bool,
@@ -866,6 +867,27 @@ component ServerInviteView inherits HorizontalLayout {
                         font-weight: 700;
                         overflow: elide;
                     }
+                    if !root.invite.loading && !root.invite.invalid && !StreamerMode.active && root.invite.channel != "": HorizontalLayout {
+                        spacing: 5px;
+                        alignment: start;
+                        Middle {
+                            Image {
+                                source: root.invite.voice ? @image-url("icons/volume-2.svg") : @image-url("icons/hash.svg");
+                                width: 14px;
+                                height: 14px;
+                                colorize: Theme.muted;
+                            }
+                        }
+                        Text {
+                            text: root.invite.voice
+                                ? I18n.t("Voice channel", "Голосовой канал") + " · " + root.invite.channel
+                                : root.invite.channel;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
                     if !root.invite.loading && !root.invite.invalid: HorizontalLayout {
                         spacing: 10px;
                         alignment: start;
@@ -899,8 +921,10 @@ component ServerInviteView inherits HorizontalLayout {
                 }
                 if !root.invite.loading && !root.invite.invalid: Middle {
                     ActionButton {
-                        text: root.invite.joined ? I18n.t("Joined", "Открыть") : I18n.t("Join", "Вступить");
-                        primary: !root.invite.joined;
+                        text: root.invite.joined
+                            ? (root.invite.voice ? I18n.t("Join Voice", "Войти в голос") : I18n.t("Joined", "Открыть"))
+                            : I18n.t("Join", "Вступить");
+                        primary: !root.invite.joined || root.invite.voice;
                         small: true;
                         clicked => { InviteCards.join(root.invite.code); }
                     }
@@ -3520,13 +3544,14 @@ export component MessageContent inherits VerticalLayout {
                     view-reactions => { root.view-reactions(message.item, reaction.key); }
                 }
             }
-            if message.delivery != "" && !message.delivery-sending: HorizontalLayout {
+            if message.delivery != "" && !message.delivery-sending && !message.item.starts-with("c:"): HorizontalLayout {
                 spacing: 4px; alignment: start;
                 Text { text: message.delivery; color: message.delivery-failed ? Theme.danger : Theme.muted; font-size: 13px; vertical-alignment: center; wrap: word-wrap; }
                 if message.can-retry: ActionButton { text: I18n.t("Retry", "Повторить"); ghost: true; small: true; clicked => { root.retry(message.item); } }
             }
-            // As Discord's client marks an answer only this account sees.
-            if message.ephemeral: HorizontalLayout {
+            // As Discord's client marks an answer only this account sees, and
+            // a failed app command (which can be dismissed or retried).
+            if message.ephemeral || (message.delivery-failed && message.item.starts-with("c:")): HorizontalLayout {
                 spacing: 4px; alignment: start;
                 Image { source: @image-url("icons/eye.svg"); width: 16px; image-fit: contain; colorize: Theme.muted; }
                 Text { text: I18n.t("Only you can see this ·", "Видно только вам ·"); color: Theme.muted; font-size: 12px; vertical-alignment: center; }
@@ -3534,11 +3559,31 @@ export component MessageContent inherits VerticalLayout {
                     text: I18n.t("Dismiss message", "Скрыть сообщение"); font-size: 12px; vertical-alignment: center;
                     color: root.preview ? Theme.muted : dismiss-touch.has-hover ? Theme.text : Theme.link;
                     accessible-role: button; accessible-label: self.text; accessible-enabled: !root.preview;
-                    accessible-action-default => { root.dismiss-ephemeral(message.item); }
+                    accessible-action-default => {
+                        if message.item.starts-with("c:") { root.cancel-send(message.item); }
+                        else { root.dismiss-ephemeral(message.item); }
+                    }
                     dismiss-touch := TouchArea {
                         enabled: !root.preview;
                         mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
-                        clicked => { root.dismiss-ephemeral(message.item); }
+                        clicked => {
+                            if message.item.starts-with("c:") { root.cancel-send(message.item); }
+                            else { root.dismiss-ephemeral(message.item); }
+                        }
+                    }
+                }
+                if message.delivery-failed && message.item.starts-with("c:") && message.can-retry: Text {
+                    text: "·"; color: Theme.muted; font-size: 12px; vertical-alignment: center;
+                }
+                if message.delivery-failed && message.item.starts-with("c:") && message.can-retry: Text {
+                    text: I18n.t("Retry", "Повторить"); font-size: 12px; vertical-alignment: center;
+                    color: root.preview ? Theme.muted : retry-cmd-touch.has-hover ? Theme.text : Theme.link;
+                    accessible-role: button; accessible-label: self.text; accessible-enabled: !root.preview;
+                    accessible-action-default => { root.retry(message.item); }
+                    retry-cmd-touch := TouchArea {
+                        enabled: !root.preview;
+                        mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+                        clicked => { root.retry(message.item); }
                     }
                 }
             }

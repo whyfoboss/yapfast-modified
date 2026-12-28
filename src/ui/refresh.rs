@@ -917,6 +917,25 @@ impl Adapter {
     }
 
     pub(super) fn refresh(&mut self, window: &YapfastWindow) {
+        if let Some(user) = self.app.state.discord_user.as_ref()
+            && self.layout.mute_owner.as_ref() != Some(user)
+        {
+            if let Some(old) = self.layout.mute_owner.replace(user.clone()) {
+                for id in &self.layout.muted_people {
+                    yapfast_core::volume::mute(id, false);
+                }
+                self.layout
+                    .account_mutes
+                    .insert(old, std::mem::take(&mut self.layout.muted_people));
+                self.layout.muted_people =
+                    self.layout.account_mutes.remove(user).unwrap_or_default();
+                for id in &self.layout.muted_people {
+                    yapfast_core::volume::mute(id, true);
+                }
+                self.layout.write(&self.root);
+                self.sidebar = None;
+            }
+        }
         self.sync_privacy_session(window);
         self.reconcile_compression_target(window);
         self.sync_picture_store(window);
@@ -1435,26 +1454,11 @@ impl Adapter {
         if !self.nav_transition.is_workspace_exiting() {
             window.set_dms_selected(state.navigation == Navigation::DirectMessages);
         }
-        window.set_dms_unread(
-            state
-                .rooms
-                .iter()
-                .any(|room| room.direct && room.unread > 0),
-        );
-        // As in Discord, the DM home counts DM mentions and the friend
-        // requests waiting for an answer.
-        let dm_mentions: u64 = state
-            .rooms
-            .iter()
-            .filter(|room| room.direct)
-            .map(|room| room.mentions)
-            .sum();
-        let incoming = state
-            .friend_requests
-            .iter()
-            .filter(|request| request.incoming && !request.spam)
-            .count() as u64;
-        window.set_dms_badge(count_badge(dm_mentions + incoming));
+        window.set_dms_unread(false);
+        // As in Discord's Requests screen, the DM home badge counts pending
+        // incoming friend requests and non-spam message requests once per
+        // person, never unread DM messages.
+        window.set_dms_badge(count_badge(pending_requests_count(state)));
         window.set_discord_linked(
             state.discord_linked || state.servers.iter().any(|server| server.discord),
         );
@@ -1508,6 +1512,8 @@ impl Adapter {
         }
         window.set_show_hidden_channels(state.show_hidden_channels);
         window.set_sync_discord_reads(state.sync_discord_reads);
+        window.set_hide_blocked(state.hide_blocked);
+        window.set_show_blocked(state.show_blocked);
         #[cfg(feature = "discord")]
         {
             use std::hash::{Hash, Hasher};
@@ -1940,6 +1946,8 @@ impl Adapter {
                                     state,
                                     person.avatar.as_deref(),
                                 ),
+                                locally_muted: state.discord_user.as_ref() != Some(&person.id)
+                                    && yapfast_core::volume::muted(&person.id),
                                 muted: person.muted,
                                 deafened: person.deafened,
                                 server_muted: person.server_muted,
@@ -5232,6 +5240,7 @@ impl Adapter {
             revealed: &self.revealed,
             restyle: std::mem::take(&mut self.aside_restyle),
             decorations: self.layout.cosmetics().decorations,
+            show_blocked: state.show_blocked,
         };
         let rc = self.layout.role_colors();
         let message_colors = rc.message_zones();
@@ -5251,6 +5260,7 @@ impl Adapter {
                         marks.revealed,
                         Some(fit),
                         message_colors,
+                        marks.show_blocked,
                     ),
                 );
                 // In a server, keep display name font and apply enhanced role gradients.
@@ -5262,7 +5272,13 @@ impl Adapter {
                     message.color,
                     message.color_gradient,
                 );
-                messages::mark_reportable(&mut row, Some(room), message, marks.revealed);
+                messages::mark_reportable(
+                    &mut row,
+                    Some(room),
+                    message,
+                    marks.revealed,
+                    marks.show_blocked,
+                );
                 messages::apply_translation(&mut row, state.translations.get(&message.item));
                 row
             },
@@ -5757,7 +5773,12 @@ impl Adapter {
                 code.hash(&mut h);
                 let tag: u8 = match card {
                     yapfast_core::application::InviteCardState::Loading => 0,
-                    yapfast_core::application::InviteCardState::Ready(_) => 1,
+                    yapfast_core::application::InviteCardState::Ready(preview) => {
+                        let joined = state.servers.iter().any(|s| s.id == preview.server);
+                        joined.hash(&mut h);
+                        preview.voice.hash(&mut h);
+                        1
+                    }
                     yapfast_core::application::InviteCardState::Invalid => 2,
                 };
                 tag.hash(&mut h);
@@ -5803,6 +5824,7 @@ impl Adapter {
                 revealed: &self.revealed,
                 restyle,
                 decorations: self.layout.cosmetics().decorations,
+                show_blocked: state.show_blocked,
             };
             if selection_changed || reset {
                 window.set_message_entrance_item(SharedString::default());
@@ -5842,6 +5864,7 @@ impl Adapter {
                             message,
                             marks.revealed,
                             message_colors,
+                            marks.show_blocked,
                         ),
                     );
                     // In a server, keep display name font and apply enhanced role gradients.
@@ -5858,6 +5881,7 @@ impl Adapter {
                         state.selected.as_deref(),
                         message,
                         marks.revealed,
+                        marks.show_blocked,
                     );
                     row.bookmarked = has_account_bookmarks
                         && account_bookmarks.iter().any(|b| b.id == message.item);
@@ -6226,7 +6250,17 @@ impl Adapter {
                 .unwrap_or_default();
             window.set_watch_frame(frame);
         }
+        let pip_person = pip_user
+            .and_then(|u| {
+                voice
+                    .participants
+                    .iter()
+                    .find(|p| p.id == u)
+                    .map(|p| p.person.as_str())
+            })
+            .unwrap_or_else(|| pip_user.unwrap_or_default());
         window.set_watch_user(pip_user.unwrap_or_default().into());
+        window.set_watch_person(pip_person.into());
         let focused_watching = pip_user.and_then(|u| voice.watching.iter().find(|w| w.user == u));
         let voice_here =
             voice.active() && self.app.state.selected.as_deref() == voice.room.as_deref();
@@ -6671,6 +6705,14 @@ impl Adapter {
     }
 
     pub(super) fn show_voice(&mut self, window: &YapfastWindow) {
+        if self
+            .surface
+            .as_ref()
+            .is_some_and(|target| !target.alive(&self.app.state.voice, &window.get_surface_id()))
+        {
+            self.surface = None;
+            window.set_surface_id(Default::default());
+        }
         let member_list = self
             .app
             .state
@@ -6767,10 +6809,36 @@ impl Adapter {
                 }),
         );
         window.set_voice_visible(voice.active() || voice.error.is_some());
-        window.set_voice_ready(matches!(
-            voice.phase,
-            Phase::Connected | Phase::Reconnecting
-        ));
+        // Update mute/deafen/server-restriction flags before `voice_ready` so
+        // Slint's `changed voice-ready` handler sees the fresh call state.
+        window.set_muted(voice.muted);
+        window.set_deafened(voice.deafened);
+        let local_person = voice.participants.iter().find(|person| person.local);
+        window.set_server_muted(
+            voice.active() && local_person.is_some_and(|person| person.server_muted),
+        );
+        window.set_server_deafened(
+            voice.active() && local_person.is_some_and(|person| person.server_deafened),
+        );
+        let next_channel = voice
+            .room
+            .as_deref()
+            .filter(|_| voice.active())
+            .unwrap_or_default();
+        let next_ready = matches!(voice.phase, Phase::Connected | Phase::Reconnecting);
+        // Slint coalesces `true -> false -> true` within one call, so invoke
+        // the join preference directly when a channel switch skips Disconnected.
+        let switched_ready = window.get_voice_ready()
+            && voice.phase == Phase::Connected
+            && window.get_voice_channel().as_str() != next_channel;
+        window.set_voice_ready(next_ready);
+        if switched_ready {
+            if self.layout.deafen_on_join {
+                window.invoke_join_deafened();
+            } else if self.layout.unmute_on_join.unwrap_or(true) {
+                window.invoke_join_unmuted();
+            }
+        }
         window.set_voice_leaving(voice.phase == Phase::Leaving);
         window.set_voice_here(voice_here);
         window.set_voice_discord(
@@ -6794,6 +6862,7 @@ impl Adapter {
             voice::Resolution::Source => 2,
         });
         window.set_share_fps(voice.quality.fps as i32);
+        super::media_fx::status(window, voice);
         window.set_share_high_quality(voice.quality.high_quality);
         window.set_share_live(
             voice
@@ -6873,15 +6942,6 @@ impl Adapter {
         });
         link.set_end_to_end(voice.end_to_end);
         window.set_can_join(room.is_some_and(|room| state.can_join_voice(&room.id)));
-        window.set_muted(voice.muted);
-        window.set_deafened(voice.deafened);
-        let local_person = voice.participants.iter().find(|person| person.local);
-        window.set_server_muted(
-            voice.active() && local_person.is_some_and(|person| person.server_muted),
-        );
-        window.set_server_deafened(
-            voice.active() && local_person.is_some_and(|person| person.server_deafened),
-        );
         let discord_connected = !state.preview
             && voice.phase == Phase::Connected
             && voice
@@ -6993,6 +7053,7 @@ impl Adapter {
                 },
                 has_color: call_role_colors && person.color.is_some(),
                 picture,
+                locally_muted: !local && yapfast_core::volume::muted(&person.id),
                 live: !is_ringing && person.streaming,
                 connected: !is_ringing,
                 ringing: is_ringing,
@@ -7281,6 +7342,8 @@ impl Adapter {
                     if row.speaking != speaking
                         || row.ringing != ringing
                         || row.connected != person.connected
+                        || row.locally_muted
+                            != (!person.local && yapfast_core::volume::muted(&person.person))
                         || row.muted != person.muted
                         || row.deafened != person.deafened
                         || row.server_muted != person.server_muted
@@ -7290,6 +7353,8 @@ impl Adapter {
                         row.speaking = speaking;
                         row.ringing = ringing;
                         row.connected = person.connected;
+                        row.locally_muted =
+                            !person.local && yapfast_core::volume::muted(&person.person);
                         row.muted = person.muted;
                         row.deafened = person.deafened;
                         row.server_muted = person.server_muted;
@@ -7422,6 +7487,8 @@ impl Adapter {
                             elsewhere: false,
                             server_muted: person.server_muted,
                             server_deafened: person.server_deafened,
+                            locally_muted: !person.local
+                                && yapfast_core::volume::muted(&person.person),
                             person: person.person.clone().into(),
                             picture,
                             watched,
@@ -9930,6 +9997,43 @@ pub(super) struct RequestRows {
     pub(super) incoming: Vec<RequestRow>,
     pub(super) sent: Vec<RequestRow>,
     pub(super) spam: Vec<RequestRow>,
+}
+
+/// Pending incoming requests across all rooms: incoming non-spam friend
+/// requests and non-spam message requests, counted once per person. Matches
+/// the `incoming` list of [`request_rows`] regardless of the open server.
+pub(super) fn pending_requests_count(state: &AppState) -> u64 {
+    let mut count = 0u64;
+    for request in &state.friend_requests {
+        let room = state
+            .rooms
+            .iter()
+            .find(|room| {
+                room.category == discord::REQUESTS
+                    && room.person.as_deref() == Some(request.id.as_str())
+            })
+            .or_else(|| {
+                state.rooms.iter().find(|room| {
+                    room.category == discord::SPAM
+                        && room.person.as_deref() == Some(request.id.as_str())
+                })
+            });
+        let spammed = request.spam || room.is_some_and(|room| room.category == discord::SPAM);
+        if !spammed && (request.incoming || room.is_some()) {
+            count += 1;
+        }
+    }
+    for room in &state.rooms {
+        if room.category == discord::REQUESTS
+            && !state
+                .friend_requests
+                .iter()
+                .any(|request| room.person.as_deref() == Some(request.id.as_str()))
+        {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Friend requests and message requests as the requests screen lists them,

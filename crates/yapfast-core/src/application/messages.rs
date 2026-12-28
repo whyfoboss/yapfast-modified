@@ -753,15 +753,33 @@ impl Application {
     /// in place of its timeline. Pages on their way are for what shows now,
     /// which the backend drops.
     pub(super) fn focus(&mut self, item: String) -> Vec<Effect> {
-        let Some(room) = self
-            .state
-            .selected_room()
-            .filter(|room| self.state.shows_text() && !room.locked)
-            .map(|room| room.id.clone())
-        else {
+        let Some(room) = self.state.selected_room() else {
             self.seeking = None;
             return vec![];
         };
+        if room.locked {
+            self.seeking = None;
+            self.state.notice = Some(
+                crate::clock::tr(
+                    "You don't have access to that channel.",
+                    "У вас нет доступа к этому каналу.",
+                )
+                .into(),
+            );
+            return vec![];
+        }
+        if !self.state.shows_text() {
+            self.seeking = None;
+            self.state.notice = Some(
+                crate::clock::tr(
+                    "That channel has no text chat.",
+                    "У этого канала нет текстового чата.",
+                )
+                .into(),
+            );
+            return vec![];
+        }
+        let room = room.id.clone();
         self.focusing = true;
         self.state.loading_history = false;
         self.state.history_failed = false;

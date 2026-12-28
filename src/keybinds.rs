@@ -221,6 +221,8 @@ pub enum Action {
     ToggleFakeDeafen,
     /// Opens or closes the floating Go Live stream popout window.
     ToggleStreamPopout,
+    StudioCensor,
+    StudioStop,
     /// Does nothing, as a keybind just added; an action from a later
     /// build reads as this, so it's last.
     #[default]
@@ -230,7 +232,7 @@ pub enum Action {
 
 impl Action {
     /// The actions settings offer, in Discord's order.
-    pub const OFFERED: [Action; 9] = [
+    pub const OFFERED: [Action; 11] = [
         Action::Unassigned,
         Action::PushToTalk,
         Action::PushToMute,
@@ -240,6 +242,8 @@ impl Action {
         Action::ToggleVoiceOverlay,
         Action::ToggleFakeDeafen,
         Action::ToggleStreamPopout,
+        Action::StudioCensor,
+        Action::StudioStop,
     ];
 
     /// Its name, as Discord's settings give it; the portal shows it.
@@ -255,6 +259,8 @@ impl Action {
             Action::ToggleVoiceOverlay => "Toggle Voice Overlay",
             Action::ToggleFakeDeafen => "Toggle Fake Deafen",
             Action::ToggleStreamPopout => "Toggle Stream Popout",
+            Action::StudioCensor => "Hold to censor",
+            Action::StudioStop => "Stop soundpad",
         }
     }
 
@@ -293,6 +299,14 @@ impl Action {
                 "Toggle Fake Deafen in a Discord voice call (requires the Fake Deafen plugin).",
                 "Включить или отключить ложное заглушение в голосовом канале Discord (требует плагин Fake Deafen).",
             ),
+            Action::StudioCensor => yapfast_core::clock::tr(
+                "Replace your microphone with a beep while held in Voice Studio.",
+                "Заменять микрофон сигналом Voice Studio при удержании.",
+            ),
+            Action::StudioStop => yapfast_core::clock::tr(
+                "Stop Voice Studio pads and loops.",
+                "Остановить звуки и биты Voice Studio.",
+            ),
             Action::ToggleStreamPopout => yapfast_core::clock::tr(
                 "Open or close the floating stream popout window for an active Go Live stream.",
                 "Открыть или закрыть отдельное окно стрима для активной трансляции Go Live.",
@@ -302,7 +316,10 @@ impl Action {
 
     /// It lasts while its keys are held, rather than happening once a press.
     fn holds(self) -> bool {
-        matches!(self, Action::PushToTalk | Action::PushToMute)
+        matches!(
+            self,
+            Action::PushToTalk | Action::PushToMute | Action::StudioCensor
+        )
     }
 
     /// Its place among those that hold.
@@ -310,6 +327,7 @@ impl Action {
         match self {
             Action::PushToTalk => Some(0),
             Action::PushToMute => Some(1),
+            Action::StudioCensor => Some(2),
             _ => None,
         }
     }
@@ -516,12 +534,18 @@ struct Sink {
     toggled: Toggled,
 }
 
+pub(crate) static STUDIO_HELD: AtomicBool = AtomicBool::new(false);
+
 impl Sink {
     fn act(&self, action: Action, down: bool) {
         match action {
             Action::Unassigned => {}
             Action::PushToTalk => yapfast_core::push_to_talk::hold(down),
             Action::PushToMute => yapfast_core::push_to_talk::hold_mute(down),
+            Action::StudioCensor => {
+                STUDIO_HELD.store(down, Ordering::Release);
+                (self.toggled)(action);
+            }
             toggles if down => (self.toggled)(toggles),
             _ => {}
         }
@@ -551,7 +575,7 @@ struct Matcher {
     held: Vec<bool>,
     bindings: Vec<Compiled>,
     /// How many keybinds hold each holding action; see [`Action::hold_slot`].
-    holding: [u8; 2],
+    holding: [u8; 3],
 }
 
 struct Compiled {
@@ -622,7 +646,7 @@ impl Matcher {
             codes,
             held,
             bindings,
-            holding: [0; 2],
+            holding: [0; 3],
         }
     }
 
@@ -3092,7 +3116,11 @@ mod tests {
             (Action::ToggleFakeDeafen, "toggle_fake_deafen"),
             (Action::ToggleStreamPopout, "toggle_stream_popout"),
         ];
-        assert_eq!(Action::OFFERED.len(), 9);
+        assert_eq!(Action::OFFERED.len(), 11);
+        assert!(Action::OFFERED.contains(&Action::StudioCensor));
+        assert!(Action::StudioCensor.holds());
+        assert!(Action::OFFERED.contains(&Action::StudioStop));
+        assert!(!Action::StudioStop.holds());
         for (action, expected_json) in cases {
             assert!(Action::OFFERED.contains(&action));
             assert!(!action.label().is_empty());

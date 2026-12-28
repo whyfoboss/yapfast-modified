@@ -121,29 +121,46 @@ impl Application {
         }
     }
 
+    fn should_mark_discord_read(&self, room: &chat::ChatRoom) -> bool {
+        self.state.selected.as_deref() == Some(room.id.as_str())
+            && self.state.room_ready
+            && !self.state.detached
+            && !self.focusing
+            && self.seeking.is_none()
+            && self.state.dm_screen.is_none()
+            && self.state.browse.is_none()
+            && self.manual_unread_room.as_deref() != Some(room.id.as_str())
+            && (room.forum || self.state.reading && self.read_marker.is_none())
+            && room.network == Network::Discord
+            && (room.unread > 0 || room.mentions > 0)
+    }
+
     /// Reading the newest messages of an unread Discord channel reads it,
     /// as Discord's client does: once they're in view with the window in
     /// front, and the "New" divider is placed, so the view isn't about to
     /// jump to it. A forum reads on showing it. Matrix rooms are read in the
     /// backend.
-    pub(super) fn mark_discord_read(&self) -> Vec<Effect> {
-        match self.state.selected_room() {
-            Some(room)
-                // A window of older messages doesn't read the newest.
-                if self.state.room_ready
-                    && !self.state.detached
-                    && self.manual_unread_room.as_deref() != Some(room.id.as_str())
-                    && (room.forum || self.state.reading && self.read_marker.is_none())
-                    && room.network == Network::Discord
-                    && (room.unread > 0 || room.mentions > 0) =>
-            {
-                vec![Effect::Backend(Command::MarkRead {
-                    room: room.id.clone(),
-                    sync: self.state.sync_discord_reads,
-                })]
-            }
-            _ => vec![],
+    pub(super) fn mark_discord_read(&mut self) -> Vec<Effect> {
+        let Some(room) = self
+            .state
+            .selected_room()
+            .filter(|room| self.should_mark_discord_read(room))
+            .map(|room| room.id.clone())
+        else {
+            return vec![];
+        };
+        #[cfg(feature = "discord")]
+        self.discord_index.clear_unread(&room);
+        if let Some(listed) = self.state.rooms.iter_mut().find(|listed| listed.id == room) {
+            let updated = Arc::make_mut(listed);
+            updated.unread = 0;
+            updated.mentions = 0;
+            self.state.list_changes = self.state.list_changes.wrapping_add(1);
         }
+        vec![Effect::Backend(Command::MarkRead {
+            room,
+            sync: self.state.sync_discord_reads,
+        })]
     }
 
     pub(super) fn list_discord(&mut self) -> Vec<Effect> {
@@ -159,6 +176,23 @@ impl Application {
                 .collect();
             self.discord_index
                 .update(snapshot, self.state.show_hidden_channels);
+            // Clear unread on the conversation actively being read before
+            // `show_lists` copies it into `state.rooms`, so no refresh sees a
+            // transient unread flash while `MarkRead` is in flight.
+            if let Some(room) = self
+                .state
+                .selected
+                .as_deref()
+                .and_then(|id| self.discord_index.rooms().find(|room| room.id == id))
+                .filter(|room| self.should_mark_discord_read(room))
+                .map(|room| room.id.clone())
+            {
+                self.discord_index.clear_unread(&room);
+                effects.push(Effect::Backend(Command::MarkRead {
+                    room,
+                    sync: self.state.sync_discord_reads,
+                }));
+            }
             // A call that starts ringing this account notifies once, unless
             // it's set to Do Not Disturb.
             let silent = self.state.do_not_disturb();

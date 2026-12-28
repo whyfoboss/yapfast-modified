@@ -4,7 +4,7 @@ import { ListView, ScrollView } from "scrollview.slint";
 import { Theme, ThemeStyle, AnimConfig, RoleColorConfig, Tip, Middle, Label, FocusRing, Popup, Looks, I18n } from "theme.slint";
 import { Avatar, Nameplate, PictureStore, StatusText, StyledName, NameStyleRow, VoiceSpot, ServerTagChip } from "controls.slint";
 import { DiscordBadge } from "discord.slint";
-import { PersonRow, LivePill } from "voice.slint";
+import { PersonRow, LivePill, LocalMuteIcon } from "voice.slint";
 
 /// A server in a closed folder's tile: its icon, or its initial.
 export struct FolderServer { initial: string, picture-url: string }
@@ -1423,7 +1423,7 @@ export component ServerRail inherits Rectangle {
                     pinned: true;
                     // The app's logo, as Discord puts its own here.
                     icon: @image-url("icons/logo.svg"); icon-color: ThemeStyle.rail-cards ? Theme.text : Theme.accent; icon-size: ClientStyle.enabled ? 24px : 32px;
-                    label: I18n.t("Direct messages", "Личные сообщения") + (root.dms-badge != "" ? ", " + root.dms-badge + I18n.t(" waiting", " непрочит.") : root.dms-unread ? I18n.t(", unread", ", есть непрочитано") : "");
+                    label: I18n.t("Direct messages", "Личные сообщения") + (root.dms-badge != "" ? (I18n.t(", ", ", запросов: ") + root.dms-badge + (root.dms-badge == "1" ? I18n.t(" request", "") : I18n.t(" requests", ""))) : "");
                     tip: I18n.t("Direct messages", "Личные сообщения");
                     selected: root.dms-selected; unread: root.dms-unread; badge: root.dms-badge;
                     clicked => { root.navigate-dms(); }
@@ -2215,6 +2215,10 @@ export component RoomList inherits Rectangle {
                                     accessible-label: person.name + (person.server-deafened ? I18n.t(" is server deafened", " — звук отключён сервером") : I18n.t(" is deafened", " — звук отключён"));
                                 }
                             }
+                            if person.locally-muted && !person.elsewhere: Middle {
+                                horizontal-stretch: 0;
+                                LocalMuteIcon { }
+                            }
                         }
                     }
                 }
@@ -2361,6 +2365,10 @@ export component RoomList inherits Rectangle {
                                     colorize: person.server-deafened ? Theme.alert-red : Theme.muted; accessible-role: image;
                                     accessible-label: person.name + (person.server-deafened ? I18n.t(" is server deafened", " — звук отключён сервером") : I18n.t(" is deafened", " — звук отключён"));
                                 }
+                            }
+                            if person.locally-muted && !person.elsewhere: Middle {
+                                horizontal-stretch: 0;
+                                LocalMuteIcon { }
                             }
                         }
                     }

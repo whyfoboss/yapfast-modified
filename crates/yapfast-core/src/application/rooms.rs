@@ -607,6 +607,37 @@ impl Application {
                     .any(|server| server.id == discord::server_id(guild))
         });
         if !in_server || self.state.preview || !self.state.discord_online {
+            if !beside && !self.state.preview {
+                self.state.notice = Some(
+                    match discord::parse_room(&id) {
+                        Some((guild, _)) if guild == discord::DM_GUILD => crate::clock::tr(
+                            "That conversation isn't available.",
+                            "Этот чат недоступен.",
+                        ),
+                        Some((guild, _))
+                            if !self
+                                .state
+                                .servers
+                                .iter()
+                                .any(|server| server.id == discord::server_id(guild)) =>
+                        {
+                            crate::clock::tr(
+                                "You aren't a member of that server.",
+                                "Вы не состоите на этом сервере.",
+                            )
+                        }
+                        Some(_) if !self.state.discord_online => crate::clock::tr(
+                            "Discord isn't connected right now.",
+                            "Discord сейчас не подключён.",
+                        ),
+                        _ => crate::clock::tr(
+                            "You don't have access to that channel.",
+                            "У вас нет доступа к этому каналу.",
+                        ),
+                    }
+                    .into(),
+                );
+            }
             return vec![];
         }
         if beside {

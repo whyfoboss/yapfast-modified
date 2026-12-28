@@ -51,7 +51,7 @@ use windows::{
     core::{Interface, PCWSTR, factory},
 };
 
-use super::{CAPTURE_PROFILE, DesktopApartment, Source, next_capture_index, next_frame};
+use super::{CAPTURE_PROFILE, DesktopApartment, Source, effects::Cadence};
 
 const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const WGC_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
@@ -1574,6 +1574,7 @@ struct Latest {
 }
 
 pub(super) struct Producer {
+    rate: Arc<std::sync::atomic::AtomicU32>,
     stop: Arc<AtomicBool>,
     latest: Arc<Mutex<Latest>>,
     thread: Option<JoinHandle<()>>,
@@ -1581,6 +1582,8 @@ pub(super) struct Producer {
 
 impl Producer {
     pub(super) fn start(source: Source, fps: u32) -> Result<Self> {
+        let rate = Arc::new(std::sync::atomic::AtomicU32::new(fps));
+        let current_rate = rate.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let latest = Arc::new(Mutex::new(Latest::default()));
         let stopping = stop.clone();
@@ -1591,10 +1594,11 @@ impl Producer {
                 let run = || -> Result<()> {
                     let _com = DesktopApartment::open()?;
                     let mut desktop = Desktop::open(&source)?;
-                    let started = Instant::now();
-                    let mut frame = 0;
-                    while next_frame(started, frame, fps, &stopping) {
-                        frame = next_capture_index(frame, started.elapsed(), fps);
+                    let mut clock = Cadence::default();
+                    while !stopping.load(Ordering::Relaxed) {
+                        if !clock.ready(current_rate.load(Ordering::Relaxed)) {
+                            continue;
+                        }
                         let started = (*CAPTURE_PROFILE).then(Instant::now);
                         let captured = desktop.capture()?;
                         if let Some(started) = started {
@@ -1623,6 +1627,7 @@ impl Producer {
                 }
             })?;
         Ok(Self {
+            rate,
             stop,
             latest,
             thread: Some(thread),
@@ -2036,11 +2041,11 @@ pub(super) fn share(
     let started = Instant::now();
     let mut health = CaptureHealth::new(started);
     let mut session_started = started;
-    let mut index = 0;
+    let mut clock = Cadence::default();
+    let mut filtered: Option<Readback> = None;
     let mut reported_size = None;
 
-    while next_frame(started, index, sink.fps, stop) {
-        index = next_capture_index(index, started.elapsed(), sink.fps);
+    while !stop.load(Ordering::Relaxed) {
         if let Some(next) = sink.check(report)? {
             if supports(&next) {
                 if next != *source {
@@ -2058,6 +2063,14 @@ pub(super) fn share(
                 return Ok(false);
             }
         }
+        capture.rate.store(sink.fps, Ordering::Relaxed);
+        if let Some((producer, _, _)) = &switching {
+            producer.rate.store(sink.fps, Ordering::Relaxed);
+        }
+        let force_filter = current.is_some() && sink.filter.dirty;
+        if !force_filter && !clock.ready(sink.fps) {
+            continue;
+        }
         let mut fresh = capture.take()?;
         if let Some((pending, next, since)) = &switching {
             match pending.take() {
@@ -2066,7 +2079,8 @@ pub(super) fn share(
                     capture = pending;
                     *source = next;
                     fresh = Some(frame);
-                    if sink.streaming {
+                    filtered = None;
+                    if sink.streaming && !sink.hide_preview {
                         sink.preview_due = Some(Instant::now());
                     }
                 }
@@ -2086,6 +2100,7 @@ pub(super) fn share(
             });
             if changed {
                 processor = None;
+                filtered = None;
                 local_preview = None;
                 thumbnail = None;
                 preview_error = false;
@@ -2132,7 +2147,45 @@ pub(super) fn share(
         };
         let from = frame.surface.size;
         let size = fit(from.0, from.1, max.0, max.1);
-        if processor.is_none() {
+        // The video processor can change output size without a CPU round trip.
+        let size = sink.filter.size(size.0, size.1);
+        // Read back only when a pixel effect is selected. Keep the capture texture,
+        // RTP clock, audio and connection alive across both input transitions.
+        if sink.filter.prefs.pixel_effects() {
+            processor = None;
+            local_preview = None;
+            thumbnail = None;
+            let opening = filtered.as_ref().is_none_or(|rb| rb.size != size);
+            if opening {
+                filtered = Some(Readback::new(&frame.gpu, from, size, sink.fps)?);
+            }
+            let rb = filtered.as_mut().expect("readback");
+            let mut picture = rb.tick(&frame.gpu, &frame.surface, true)?;
+            if picture.is_none() && (opening || sink.filter.dirty) {
+                // SAFETY: flushing ensures the queued CopyResource starts immediately
+                // so a static source updates on the first tick even at 1 FPS.
+                unsafe { frame.gpu.context.Flush() };
+                let wait_until = Instant::now() + Duration::from_millis(25);
+                while picture.is_none() && Instant::now() < wait_until {
+                    std::thread::yield_now();
+                    picture = rb.tick(&frame.gpu, &frame.surface, false)?;
+                }
+            }
+            if let Some(picture) = picture {
+                sink.frame(picture)?;
+                if reported_size != Some(size) {
+                    reported_size = Some(size);
+                    report(Report::Sharing {
+                        width: size.0,
+                        height: size.1,
+                    });
+                }
+            }
+            continue;
+        }
+        filtered = None;
+        let new_picture = std::mem::take(&mut sink.filter.dirty) || new_picture;
+        if processor.is_none() || reported_size != Some(size) {
             processor = Some(Processor::new(&frame.gpu, from, size, sink.fps)?);
         }
         let video_processor = processor.as_ref().expect("created above");
@@ -2301,6 +2354,29 @@ mod tests {
         let mut readback = Readback::new(&gpu, (src_w, src_h), (dst_w, dst_h), 60).unwrap();
         let preview = loop {
             if let Some(pic) = readback.tick(&gpu, &surface, true).unwrap() {
+                let mut fx = crate::stream_worker::effects::Filter::new(
+                    60,
+                    crate::media_fx::VideoFx {
+                        enabled: true,
+                        light: 50,
+                        blur: true,
+                        pixels: true,
+                        ..Default::default()
+                    },
+                );
+                let dim = fx.run(pic);
+                assert!(dim.data().0[0].abs_diff(81) < 6);
+                fx.prefs.height = 144;
+                fx.prefs.damage = 1;
+                let resized = fx.run(pic);
+                assert_eq!((resized.width(), resized.height()), (256, 144));
+                let mut encoder =
+                    Encoder::new(Codec::H264, 256, 144, 60, 1500, Effort::Light, false).unwrap();
+                let packet = encoder.encode_i420(&resized, 0, true).unwrap().unwrap();
+                let mut decoder = Decoder::new(Codec::H264).unwrap();
+                let frame = decoder.decode(packet.data).unwrap().unwrap();
+                assert!(frame.i420().y[0].abs_diff(81) < 8);
+                eprintln!("synthetic GPU readback and effects passed");
                 break (pic.data().0[0], pic.data().1[0], pic.data().2[0]);
             }
             std::thread::sleep(Duration::from_millis(2));

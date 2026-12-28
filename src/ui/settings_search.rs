@@ -447,6 +447,13 @@ const ENTRIES: &[SettingEntry] = &[
         discord_only: true,
     },
     SettingEntry {
+        key: "discord.show-blocked",
+        section: 4,
+        en: "Show all messages from people you blocked",
+        ru: "Показывать все сообщения заблокированных пользователей",
+        discord_only: true,
+    },
+    SettingEntry {
         key: "discord.hide-voice-activity",
         section: 4,
         en: "Hide server voice activity",
@@ -933,6 +940,27 @@ const ENTRIES: &[SettingEntry] = &[
         en: "Fake Deafen",
         ru: "Ложное заглушение",
         discord_only: false,
+    },
+    SettingEntry {
+        key: "plugins.stream-effects",
+        section: 9,
+        en: "Stream Effects",
+        ru: "Эффекты стрима",
+        discord_only: true,
+    },
+    SettingEntry {
+        key: "plugins.voice-echo",
+        section: 9,
+        en: "Voice Echo",
+        ru: "Повторять голос",
+        discord_only: true,
+    },
+    SettingEntry {
+        key: "plugins.voice-studio",
+        section: 9,
+        en: "Voice Studio",
+        ru: "Эффекты голоса и саундпад",
+        discord_only: true,
     },
     SettingEntry {
         key: "plugins.stream-clips",

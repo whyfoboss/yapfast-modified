@@ -55,6 +55,7 @@ mod games;
 mod gifs;
 mod i18n;
 mod keybinds;
+mod media_fx;
 mod menus;
 mod messages;
 mod monitor;
@@ -2438,6 +2439,9 @@ struct Layout {
     pub media_dock_collapsed: bool,
     /// Messages from people this account blocked don't show at all.
     hide_blocked: bool,
+    /// Messages from people this account blocked show in full without a collapsed row.
+    #[serde(default)]
+    show_blocked: bool,
     /// Hide friends' server voice channel activity from the DM list and Friends screen.
     #[serde(default)]
     hide_voice_activity: bool,
@@ -2607,8 +2611,15 @@ struct Layout {
     /// come.
     volumes: std::collections::BTreeMap<String, f32>,
     stream_volumes: std::collections::BTreeMap<String, f32>,
+    /// Independent local media preferences. Active sources stay in the call.
+    #[serde(default)]
+    media_fx: yapfast_core::media_fx::Preferences,
     /// Those muted for this account alone, from their menu in a call.
     muted_people: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    mute_owner: Option<String>,
+    #[serde(default)]
+    account_mutes: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Those whose soundboard sounds this account doesn't hear, from the
     /// same menu.
     soundboard_muted_people: std::collections::BTreeSet<String>,
@@ -3847,7 +3858,13 @@ impl Layout {
         self.apply_custom_games(window);
         self.apply_custom_activity(window);
         window.set_show_idle(self.show_idle.unwrap_or(true));
-        window.set_hide_blocked(self.hide_blocked);
+        let (hide_blocked, show_blocked) = if self.show_blocked {
+            (false, true)
+        } else {
+            (self.hide_blocked, false)
+        };
+        window.set_hide_blocked(hide_blocked);
+        window.set_show_blocked(show_blocked);
         window.set_hide_voice_activity(self.hide_voice_activity);
         self.apply_role_colors(window);
         window.set_message_logger(self.message_logger);
@@ -3960,6 +3977,7 @@ impl Layout {
         window.set_extended_volume_plugin(self.extended_volume_plugin);
         window.set_fake_deafen_plugin(self.fake_deafen_plugin.unwrap_or(false));
         window.set_instant_replay_plugin(self.instant_replay_plugin);
+        media_fx::show(window, self.media_fx);
         window.set_tabs_plugin(self.tabs_plugin);
         window.set_translator_plugin(self.translator_plugin);
         window.set_translator_consented(self.translator_external_consent);
@@ -4580,6 +4598,7 @@ struct Adapter {
     translations_version: u64,
     aside_translations_version: u64,
     /// What the sidebar showed last, so it's built again only once that changes.
+    surface: Option<tiles::Surface>,
     sidebar: Option<SidebarShown>,
     /// What the member roster showed last, so 500+ member rows are skipped on unrelated refreshes.
     members_shown: Option<refresh::MembersShown>,
@@ -5214,7 +5233,11 @@ impl Adapter {
             layout.sync_discord_reads.unwrap_or(true),
         ));
         app.dispatch(Action::ReplyPing(layout.reply_ping.unwrap_or(true)));
+        if layout.show_blocked {
+            layout.hide_blocked = false;
+        }
         app.dispatch(Action::HideBlocked(layout.hide_blocked));
+        app.dispatch(Action::ShowBlocked(layout.show_blocked));
         app.dispatch(Action::SetMessageLogger(layout.message_logger));
         app.dispatch(Action::SkipCallPrompt(layout.skip_call_prompt));
         app.dispatch(Action::ActivityCardsHidden(layout.activity_cards_hidden));
@@ -5288,6 +5311,7 @@ impl Adapter {
                 reset_version: 0,
                 messages: Arc::new(Vec::new()),
                 rows: Vec::new(),
+                surface: None,
                 sidebar: None,
                 account_profile_shown: None,
                 #[cfg(feature = "discord")]
@@ -7064,6 +7088,95 @@ impl Adapter {
         window.set_deafen_on_join(layout.deafen_on_join);
         layout.write(&self.root);
         self.play(sound);
+    }
+
+    /// Computes and saves `unmute_on_join` / `deafen_on_join` for a user
+    /// voice mute or deafen command. Must be called BEFORE `self.action(...)`
+    /// because preview calls mutate `self.app.state.voice` synchronously while
+    /// real Discord/Matrix calls only report the new state later via worker
+    /// `Event::Voice` snapshots.
+    pub(super) fn remember_voice_command(
+        &mut self,
+        window: &YapfastWindow,
+        command: &voice::Command,
+    ) {
+        let voice = &self.app.state.voice;
+        if !voice.active() {
+            return;
+        }
+        let local = voice.participants.iter().find(|person| person.local);
+        let server_muted = local.is_some_and(|person| person.server_muted);
+        let server_deafened = local.is_some_and(|person| person.server_deafened);
+        let (deafen, unmute) = match *command {
+            voice::Command::Mute(muted) => {
+                if server_deafened || server_muted {
+                    return;
+                }
+                if !muted {
+                    (false, true)
+                } else if voice.deafened {
+                    (true, false)
+                } else {
+                    (false, false)
+                }
+            }
+            voice::Command::Deafen(deafened) => {
+                if server_deafened {
+                    return;
+                }
+                if deafened {
+                    let muted_before = if voice.deafened {
+                        voice.muted_before_deafen
+                    } else {
+                        voice.muted
+                    };
+                    (true, !muted_before)
+                } else {
+                    let should_unmute = voice.deafened && !voice.muted_before_deafen;
+                    let muted = if should_unmute { false } else { voice.muted };
+                    (false, !muted)
+                }
+            }
+            _ => return,
+        };
+        if self.layout.deafen_on_join == deafen && self.layout.unmute_on_join == Some(unmute) {
+            return;
+        }
+        self.layout.deafen_on_join = deafen;
+        self.layout.unmute_on_join = Some(unmute);
+        window.set_unmute_on_join(unmute);
+        window.set_deafen_on_join(deafen);
+        self.layout.write(&self.root);
+    }
+
+    /// Re-applies saved `unmute_on_join` when a call connects, guarding
+    /// deferred callbacks against state changes or leaving before they fire.
+    pub(super) fn apply_join_unmuted(&mut self, window: &YapfastWindow) {
+        let voice = &self.app.state.voice;
+        let local = voice.participants.iter().find(|person| person.local);
+        if voice.phase == Phase::Connected
+            && !self.layout.deafen_on_join
+            && self.layout.unmute_on_join.unwrap_or(true)
+            && voice.muted
+            && !local.is_some_and(|person| person.server_muted || person.server_deafened)
+        {
+            self.action(window, Action::UnmuteOnJoin);
+        }
+    }
+
+    /// Re-applies saved `deafen_on_join` when a call connects, guarding
+    /// deferred callbacks against state changes or leaving before they fire.
+    pub(super) fn apply_join_deafened(&mut self, window: &YapfastWindow) {
+        let voice = &self.app.state.voice;
+        let local = voice.participants.iter().find(|person| person.local);
+        if voice.phase == Phase::Connected
+            && self.layout.deafen_on_join
+            && !voice.deafened
+            && !local.is_some_and(|person| person.server_deafened)
+        {
+            let muted_before = !self.layout.unmute_on_join.unwrap_or(true);
+            self.action(window, Action::DeafenOnJoinRemember { muted_before });
+        }
     }
 
     /// Plays a sound on the call's speakers, at the volume set for it.

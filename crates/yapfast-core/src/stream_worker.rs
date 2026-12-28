@@ -47,8 +47,10 @@ use crate::{
     voice::{Resolution, StreamQuality, StreamStats},
 };
 
+mod effects;
 #[cfg(all(windows, hwenc))]
 mod windows_capture;
+use crate::media_fx::VideoFx;
 
 #[cfg(windows)]
 struct DesktopApartment {
@@ -122,6 +124,8 @@ pub enum Job {
     /// frames file at `frames`.
     Share {
         source: Source,
+        #[serde(default)]
+        effects: VideoFx,
         frames: PathBuf,
         width: u32,
         height: u32,
@@ -352,6 +356,11 @@ fn picked(source: Source) -> Source {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Control {
+    Conversation {
+        path: PathBuf,
+        audio: crate::conversation::Transfer,
+    },
+    Effects(VideoFx),
     /// Send the video to the server Discord started the stream on.
     Send(StreamServer),
     /// Updates the worker's effective Discord network settings before opening sockets.
@@ -367,6 +376,7 @@ pub enum Control {
     HidePreview(bool),
     /// Enable or disable 30s Stream Clips replay buffering in a running share/watch worker.
     ReplayEnabled(bool),
+    ReplaySound(bool),
     /// Play a watched stream's sound, or not, as being deafened changes.
     Hear(bool),
     /// Play a watched stream's or a video's sound this loud.
@@ -535,6 +545,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
     let result = job.and_then(|job| match job {
         Job::Share {
             source,
+            effects,
             frames,
             width,
             height,
@@ -562,7 +573,8 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
                 sound: source != Source::TestPattern,
                 include_audio_pid,
                 video: None,
-                fps,
+                filter: effects::Filter::new(fps, effects),
+                fps: effects.rate(fps),
                 effort,
                 hardware,
                 preview_bounds,
@@ -658,6 +670,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
 /// Where each frame goes: the UI's preview, then Discord once the stream
 /// has a server.
 struct Sink {
+    filter: effects::Filter,
     writer: Writer,
     controls: channel::Receiver<Control>,
     /// The server to send to from the next frame, which gives the stream its size.
@@ -817,7 +830,20 @@ impl Sink {
 
     /// Takes a frame at the size it's sent: the preview shows it, scaled
     /// down to fit, and Discord gets it once the stream has a server.
-    fn frame(&mut self, picture: &mut I420Buffer) -> Result<()> {
+    fn frame(&mut self, picture: &I420Buffer) -> Result<()> {
+        self.filter.dirty = false;
+        let size = (picture.width(), picture.height());
+        if self.filter.prefs.pixel_effects() || self.filter.size(size.0, size.1) != size {
+            let output = self.filter.run(picture);
+            let result = self.publish(&output);
+            self.filter.output = Some(output);
+            result
+        } else {
+            self.publish(picture)
+        }
+    }
+
+    fn publish(&mut self, picture: &I420Buffer) -> Result<()> {
         self.write_preview(picture);
         self.write_thumbnail(picture);
         self.submit(Input::I420(picture))
@@ -919,7 +945,10 @@ impl Sink {
         };
         #[cfg(not(all(windows, hwenc)))]
         let changed_input = false;
-        let encoder_recreated = resized || changed_input || codec != video.encoder.codec();
+        let encoder_recreated = std::mem::take(&mut self.filter.reconfigure)
+            || resized
+            || changed_input
+            || codec != video.encoder.codec();
         if encoder_recreated {
             let opened = self.encoder(codec, input);
             let video = self.video.as_mut().expect("checked above");
@@ -1120,6 +1149,30 @@ impl Sink {
             match control {
                 Control::Send(server) => self.server = Some(server),
                 Control::Network(network) => yapfast_discord::net::apply_worker_config(network),
+                Control::Effects(prefs) => {
+                    let prefs = prefs.validated();
+                    if prefs != self.filter.prefs {
+                        let rate = prefs.rate(self.filter.normal);
+                        self.filter.reconfigure |= self.fps != rate;
+                        self.fps = rate;
+                        self.filter.dirty = true;
+                        self.filter.prefs = prefs;
+                        if !prefs.filters() {
+                            self.filter = effects::Filter::new(self.filter.normal, prefs);
+                            self.filter.dirty = true;
+                            self.filter.reconfigure = true;
+                        }
+                        self.thumbnail = None;
+                        self.thumbnail_rx = None;
+                        self.last_local_preview = None;
+                        self.preview_due =
+                            (self.streaming && !self.hide_preview).then(Instant::now);
+                        if let Some(video) = self.video.as_mut() {
+                            video.pending_keyframe = true;
+                            video.sender.set_frame_rate(rate);
+                        }
+                    }
+                }
                 Control::Switch(source) => switch = Some(source),
                 Control::IncludeAudioPid(pid) if self.include_audio_pid != pid => {
                     self.include_audio_pid = pid;
@@ -1139,11 +1192,26 @@ impl Sink {
                         self.preview_due = Some(Instant::now());
                     }
                 }
+                Control::ReplaySound(on) => self.replay.audio.select(on),
                 Control::ReplayEnabled(enabled) => {
                     self.replay.set_enabled(enabled);
                     if enabled && let Some(video) = self.video.as_mut() {
                         video.pending_keyframe = true;
                     }
+                }
+                Control::Conversation { path, audio } => {
+                    let (w, h) = self
+                        .video
+                        .as_ref()
+                        .map(|video| video.encoder.size())
+                        .unwrap_or((0, 0));
+                    if self.replay.enabled
+                        && !self.replay.has_keyframe()
+                        && let Some(video) = self.video.as_mut()
+                    {
+                        video.pending_keyframe = true;
+                    }
+                    self.replay.save_with_audio(w, h, path, Some(audio), report);
                 }
                 Control::SaveClip { path } => {
                     let (w, h) = self
@@ -2334,6 +2402,7 @@ struct ReplayAudioPacket {
 
 struct ReplayAudioBuffer {
     enabled: AtomicBool,
+    selected: AtomicBool,
     inner: Mutex<ReplayAudioInner>,
 }
 
@@ -2347,6 +2416,7 @@ impl ReplayAudioBuffer {
     fn new(enabled: bool) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
+            selected: AtomicBool::new(true),
             inner: Mutex::new(ReplayAudioInner::default()),
         }
     }
@@ -2369,18 +2439,32 @@ impl ReplayAudioBuffer {
         inner.bytes.shrink_to_fit();
     }
 
+    fn select(&self, on: bool) {
+        self.selected.store(on, Ordering::Release);
+        if !on {
+            self.clear();
+        }
+    }
+
     fn push(&self, sound: &ReceivedSound) {
         self.push_at(Instant::now(), sound.ssrc, sound.timestamp, &sound.data);
     }
 
     fn push_at(&self, received_at: Instant, ssrc: u32, rtp_ts: u32, data: &[u8]) {
-        if !self.enabled.load(Ordering::Relaxed) || data.is_empty() || data.len() > 4096 {
+        if !self.enabled.load(Ordering::Relaxed)
+            || !self.selected.load(Ordering::Acquire)
+            || data.is_empty()
+            || data.len() > 4096
+        {
             return;
         }
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.enabled.load(Ordering::Relaxed) || !self.selected.load(Ordering::Acquire) {
+            return;
+        }
         inner.meta.push_back(ReplayAudioMeta {
             received_at,
             rtp_ts,
@@ -2464,6 +2548,34 @@ struct ReplaySnapshotPlan {
 }
 
 impl ReplaySnapshotPlan {
+    fn mix_call(self, transfer: Option<crate::conversation::Transfer>) -> Result<ReplaySnapshot> {
+        let origin = self
+            .entries
+            .first()
+            .context("missing replay keyframe")?
+            .received_at;
+        let mut snapshot = self.materialize()?;
+        if let Some(transfer) = transfer {
+            let until = transfer
+                .cutoff()
+                .saturating_duration_since(origin)
+                .as_millis() as u64;
+            if let Some(last) = snapshot.video.last_mut() {
+                last.duration_ms = until.saturating_sub(last.pts_ms).clamp(1, 1000) as u32;
+                snapshot.duration_ms = until
+                    .max(last.pts_ms + u64::from(last.duration_ms))
+                    .min(60000);
+            }
+            transfer
+                .mix(origin, snapshot.duration_ms, &mut snapshot.audio)
+                .context(crate::clock::tr(
+                    "Could not mix clip audio",
+                    "Не удалось свести звук клипа",
+                ))?;
+        }
+        Ok(snapshot)
+    }
+
     fn materialize(self) -> Result<ReplaySnapshot> {
         let first = self
             .entries
@@ -2496,7 +2608,18 @@ impl ReplaySnapshotPlan {
                     wall_delta.max(1)
                 };
                 last_step_ms = step.clamp(16, 100) as u32;
-                prev_pts_ms.saturating_add(step)
+                let elapsed = entry
+                    .received_at
+                    .saturating_duration_since(origin)
+                    .as_millis() as u64;
+                let rtp = (u64::from(entry.rtp_ts.wrapping_sub(first.rtp_ts)) + 45) / 90;
+                if rtp > prev_pts_ms && rtp.abs_diff(elapsed) <= 80 {
+                    rtp
+                } else if prev_pts_ms.saturating_add(step).abs_diff(elapsed) > 80 {
+                    elapsed.max(prev_pts_ms + 1)
+                } else {
+                    prev_pts_ms.saturating_add(step)
+                }
             };
             prev_pts_ms = pts_ms;
             prev_rtp_ts = entry.rtp_ts;
@@ -2963,11 +3086,22 @@ impl ReplayBuffer {
         self.gc_sealed_segments();
     }
 
+    #[cfg(test)]
     fn snapshot_plan(
         &mut self,
         fallback_width: u32,
         fallback_height: u32,
         audio: &ReplayAudioBuffer,
+    ) -> Result<ReplaySnapshotPlan> {
+        self.plan_until(fallback_width, fallback_height, audio, None)
+    }
+
+    fn plan_until(
+        &mut self,
+        fallback_width: u32,
+        fallback_height: u32,
+        audio: &ReplayAudioBuffer,
+        transfer: Option<&crate::conversation::Transfer>,
     ) -> Result<ReplaySnapshotPlan> {
         let (width, height) = if self.width > 0 && self.height > 0 {
             (self.width, self.height)
@@ -2995,8 +3129,18 @@ impl ReplayBuffer {
                 )
             );
         }
-        let newest = self.frames.back().unwrap().received_at;
-        let target_start = newest.checked_sub(REPLAY_WINDOW);
+        let cutoff =
+            transfer.map_or_else(|| self.frames.back().unwrap().received_at, |t| t.cutoff());
+        let newest = self
+            .frames
+            .iter()
+            .rev()
+            .find(|f| f.received_at <= cutoff)
+            .context("no video before save")?
+            .received_at;
+        let target_start = cutoff
+            .min(newest + Duration::from_secs(1))
+            .checked_sub(REPLAY_WINDOW);
         let start_idx = target_start
             .and_then(|cutoff| {
                 self.frames
@@ -3021,7 +3165,14 @@ impl ReplayBuffer {
             );
         };
 
-        let entries: Vec<ReplayVideoEntry> = self.frames.iter().skip(start_idx).copied().collect();
+        let entries: Vec<ReplayVideoEntry> = self
+            .frames
+            .iter()
+            .skip(start_idx)
+            .take_while(|f| f.received_at <= cutoff)
+            .copied()
+            .collect();
+        anyhow::ensure!(!entries.is_empty(), "no keyframe before save");
         let first = entries[0];
         let codec = first.codec;
         let origin = first.received_at;
@@ -3035,7 +3186,10 @@ impl ReplayBuffer {
                 slot.insert(Arc::clone(seg));
             }
         }
-        let raw_audio = audio.snapshot_window(origin, newest);
+        let mut raw_audio = audio.snapshot_window(origin, cutoff);
+        if let Some(t) = transfer {
+            raw_audio.retain(|pkt| t.game_at(pkt.received_at));
+        }
         Ok(ReplaySnapshotPlan {
             codec,
             width,
@@ -3244,6 +3398,7 @@ enum SpoolCommand {
     Reset,
     SaveClip {
         fallback_width: u32,
+        transfer: Option<crate::conversation::Transfer>,
         fallback_height: u32,
         path: PathBuf,
     },
@@ -3423,6 +3578,7 @@ impl ReplayRecorder {
                                 keyframe_ready.store(false, Ordering::Release);
                             }
                             SpoolCommand::SaveClip {
+                                transfer,
                                 fallback_width,
                                 fallback_height,
                                 path,
@@ -3443,8 +3599,12 @@ impl ReplayRecorder {
                                     .into()));
                                     continue;
                                 }
-                                match buffer.snapshot_plan(fallback_width, fallback_height, &audio)
-                                {
+                                match buffer.plan_until(
+                                    fallback_width,
+                                    fallback_height,
+                                    &audio,
+                                    transfer.as_ref(),
+                                ) {
                                     Ok(plan) => {
                                         let remux_tx = clip_tx.clone();
                                         let busy = clip_saving.clone();
@@ -3485,7 +3645,7 @@ impl ReplayRecorder {
                                                     finished: false,
                                                 };
                                                 let outcome = plan
-                                                    .materialize()
+                                                    .mix_call(transfer)
                                                     .and_then(|snap| write_replay_clip(snap, path))
                                                     .map_err(|e| format!("{e:#}"));
                                                 guard.finished = true;
@@ -3691,6 +3851,16 @@ impl ReplayRecorder {
         path: PathBuf,
         report: &mut dyn FnMut(Report),
     ) {
+        self.save_with_audio(fallback_width, fallback_height, path, None, report)
+    }
+    fn save_with_audio(
+        &self,
+        fallback_width: u32,
+        fallback_height: u32,
+        path: PathBuf,
+        transfer: Option<crate::conversation::Transfer>,
+        report: &mut dyn FnMut(Report),
+    ) {
         if !self.enabled {
             report(Report::ClipFailed {
                 error: crate::clock::tr(
@@ -3723,6 +3893,7 @@ impl ReplayRecorder {
             return;
         };
         match tx.try_send(SpoolCommand::SaveClip {
+            transfer,
             fallback_width,
             fallback_height,
             path,
@@ -3888,12 +4059,35 @@ fn watch(
                     receiver.set_paused(paused);
                     stall.set_paused(paused, receiver.telemetry());
                 }
+                Control::ReplaySound(on) => replay.audio.select(on),
                 Control::ReplayEnabled(enabled) => {
                     replay.set_enabled(enabled);
                     if enabled {
                         replay.last_keyframe_request_at = None;
                         replay.keyframe_request_attempts = 0;
                     }
+                }
+                Control::Conversation { path, audio } => {
+                    if replay.enabled && !replay.has_keyframe() && !paused_remote && !waiting {
+                        match replay.request_keyframe_now(Instant::now()) {
+                            ReplayKeyframeAction::SoftPli => {
+                                state.soft_pli_count += 1;
+                                receiver.request_soft_keyframe_for(last_keyframe_gen);
+                            }
+                            ReplayKeyframeAction::FirNudge => {
+                                state.fir_nudge_count += 1;
+                                receiver.request_fir_nudge_for(last_keyframe_gen);
+                            }
+                            ReplayKeyframeAction::None => {}
+                        }
+                    }
+                    replay.save_with_audio(
+                        state.last_width,
+                        state.last_height,
+                        path,
+                        Some(audio),
+                        report,
+                    );
                 }
                 Control::SaveClip { path } => {
                     if replay.enabled && !replay.has_keyframe() && !paused_remote && !waiting {
@@ -4628,16 +4822,9 @@ fn watch(
 }
 
 /// Sleeps until the next frame is due, or returns false once told to stop.
-fn next_frame(started: Instant, frame: u64, fps: u32, stop: &AtomicBool) -> bool {
-    let due = started + Duration::from_secs(frame) / fps;
-    if let Some(wait) = due.checked_duration_since(Instant::now()) {
-        std::thread::sleep(wait);
-    }
-    !stop.load(Ordering::Relaxed)
-}
-
 /// A late capture can run now, then resumes the original cadence. An old
 /// deadline must not trigger a burst of extra requests to the capturer.
+#[cfg(test)]
 fn next_capture_index(frame: u64, elapsed: Duration, fps: u32) -> u64 {
     let elapsed_frames = elapsed.as_nanos() * u128::from(fps) / Duration::from_secs(1).as_nanos();
     frame
@@ -4653,12 +4840,24 @@ fn test_pattern(
     report: &mut dyn FnMut(Report),
 ) -> Result<()> {
     let (width, height) = (width.min(640), height.min(360));
-    report(Report::Sharing { width, height });
-    let started = Instant::now();
+    let mut reported = None;
+    let mut clock = effects::Cadence::default();
     let mut frame = 0u64;
     let mut rgba = vec![0; (width * height * 4) as usize];
     let mut picture = I420Buffer::new(width, height);
-    while next_frame(started, frame, sink.fps, stop) {
+    while !stop.load(Ordering::Relaxed) {
+        let _ = sink.check(report)?;
+        if !clock.ready(sink.fps) {
+            continue;
+        }
+        let size = sink.filter.size(width, height);
+        if reported != Some(size) {
+            reported = Some(size);
+            report(Report::Sharing {
+                width: size.0,
+                height: size.1,
+            });
+        }
         let shift = (frame * 4) as u32;
         for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
             let (x, y) = (index as u32 % width, index as u32 / width);
@@ -4683,7 +4882,7 @@ fn test_pattern(
             width as i32,
             height as i32,
         );
-        sink.frame(&mut picture)?;
+        sink.frame(&picture)?;
         // Colour bars are all it shares.
         let _switch = sink.check(report)?;
         frame += 1;
@@ -4855,21 +5054,21 @@ fn capture_screen_cpu(
     stop: &AtomicBool,
     report: &mut dyn FnMut(Report),
 ) -> Result<()> {
-    let fps = sink.fps;
+    let mut clock = effects::Cadence::default();
     let sink = Arc::new(Mutex::new(sink));
     let mut capture = Capture::start(source, &sink, max_width, max_height)?;
     // A screen, window or camera to share in its place, until it gives a
     // picture.
     let mut switching: Option<Capture> = None;
-    let started = Instant::now();
-    let mut frame = 0u64;
     let mut reported = None;
-    while next_frame(started, frame, fps, stop) {
-        frame = next_capture_index(frame, started.elapsed(), fps);
-        run_glib();
-        capture.capture_frame();
-        if let Some(next) = &mut switching {
-            next.capture_frame();
+    while !stop.load(Ordering::Relaxed) {
+        let rate = sink.lock().unwrap_or_else(|p| p.into_inner()).fps;
+        if clock.ready(rate) {
+            run_glib();
+            capture.capture_frame();
+            if let Some(next) = &mut switching {
+                next.capture_frame();
+            }
         }
         let seen = capture.seen();
         if let Some(failure) = &seen.failed {
@@ -4880,11 +5079,19 @@ fn capture_screen_cpu(
                 failure.clone()
             });
         }
-        if seen.size != reported
-            && let Some((width, height)) = seen.size
-        {
-            reported = seen.size;
-            report(Report::Sharing { width, height });
+        if let Some((width, height)) = seen.size {
+            let size = sink
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .filter
+                .size(width, height);
+            if reported != Some(size) {
+                reported = Some(size);
+                report(Report::Sharing {
+                    width: size.0,
+                    height: size.1,
+                });
+            }
         }
         drop(seen);
         if let Some(next) = &switching {
@@ -4906,13 +5113,20 @@ fn capture_screen_cpu(
         let switch = {
             let seen = capture.seen();
             let mut sink = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if sink.writer.preview_refresh_requested()
-                && let Some(picture) = seen.last_desktop_picture()
-            {
-                sink.write_preview(picture);
+            let switch = sink.check(report)?;
+            if let Some(picture) = seen.last_desktop_picture() {
+                if sink.filter.dirty {
+                    sink.frame(picture)?;
+                } else if sink.writer.preview_refresh_requested() {
+                    if let Some(filtered) = sink.filter.output.take() {
+                        sink.write_preview(&filtered);
+                        sink.filter.output = Some(filtered);
+                    } else if !sink.filter.prefs.filters() {
+                        sink.write_preview(picture);
+                    }
+                }
             }
-            drop(seen);
-            sink.check(report)?
+            switch
         };
         if let Some(source) = switch {
             // A switch asked for while another waits replaces it.
@@ -5007,7 +5221,9 @@ impl Capture {
                         );
                         Instant::now()
                     });
-                    let size = fit(width, height, max_width, max_height);
+                    let mut sink = into.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let normal = fit(width, height, max_width, max_height);
+                    let size = sink.filter.size(normal.0, normal.1);
                     let shown = scale_i420_into(picture, scaled, size.0, size.1);
                     if let Some(started) = scale_started {
                         eprintln!(
@@ -5015,11 +5231,7 @@ impl Capture {
                             started.elapsed().as_micros()
                         );
                     }
-                    let taken = into
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .frame(shown);
-                    match taken {
+                    match sink.frame(shown) {
                         Ok(()) => seen.size = Some(size),
                         Err(error) => seen.failed = Some(format!("{error:#}")),
                     }
@@ -5065,12 +5277,12 @@ impl Capture {
                 copy_planes(frame, picture);
                 // The camera fits the stream already; an odd size, which
                 // codecs can't take, loses a row or a column.
-                let fitted = fit(size.0, size.1, max_width, max_height);
+                let mut sink = into.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let normal = fit(size.0, size.1, max_width, max_height);
+                let fitted = sink.filter.size(normal.0, normal.1);
                 let shown = scale_i420_into(picture, &mut scaled, fitted.0, fitted.1);
-                let taken = into
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .frame(shown);
+                let taken = sink.frame(shown);
+                drop(sink);
                 let mut seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 match taken {
                     Ok(()) => seen.size = Some(fitted),
@@ -5439,6 +5651,7 @@ impl Worker {
         frames.set_preview_visible(false);
         let job = Job::Share {
             source,
+            effects: crate::media_fx::current().video,
             frames: frames.path().context("the video frames file has no name")?,
             width,
             height,
@@ -5455,7 +5668,10 @@ impl Worker {
             replay_enabled: INSTANT_REPLAY.load(Ordering::Relaxed),
             network: yapfast_discord::net::worker_config(),
         };
-        let (worker, reports) = Self::start(&job)?;
+        let (mut worker, reports) = Self::start(&job)?;
+        if !crate::media_fx::current().call.game {
+            worker.replay_sound(false)?;
+        }
         Ok((worker, frames, reports))
     }
 
@@ -5496,7 +5712,10 @@ impl Worker {
             replay_enabled: INSTANT_REPLAY.load(Ordering::Relaxed),
             network: yapfast_discord::net::worker_config(),
         };
-        let (worker, reports) = Self::start(&job)?;
+        let (mut worker, reports) = Self::start(&job)?;
+        if !crate::media_fx::current().call.game {
+            worker.replay_sound(false)?;
+        }
         Ok((worker, frames, reports))
     }
 
@@ -5549,6 +5768,44 @@ impl Worker {
     }
 
     /// Tells a watching worker to save the last ~30 seconds of the stream.
+    /// Feed an isolated replay worker synthetic call blocks through the same
+    /// snapshot transfer used by the Discord voice loop.
+    #[cfg(feature = "test-fixtures")]
+    pub fn save_fixture_conversation(
+        &mut self,
+        command: crate::voice::Command,
+        blocks: impl IntoIterator<Item = (Instant, bool, [f32; 960])>,
+    ) -> Result<()> {
+        let crate::voice::Command::SaveClip { path, at, .. } = command else {
+            bail!("expected a clip command")
+        };
+        let mut history = crate::conversation::History::default();
+        history.configure(
+            true,
+            crate::media_fx::CallFx {
+                mic: true,
+                people: true,
+                ..Default::default()
+            },
+        );
+        history.game_since(at - Duration::from_secs(35));
+        for (time, mic, samples) in blocks {
+            history.push(time, mic, &samples);
+        }
+        self.save_conversation(path, history.snapshot(at))
+    }
+
+    pub(crate) fn save_conversation(
+        &mut self,
+        path: PathBuf,
+        audio: crate::conversation::Snapshot,
+    ) -> Result<()> {
+        self.control(&Control::Conversation {
+            path,
+            audio: audio.publish()?,
+        })
+    }
+
     pub fn save_clip(&mut self, path: PathBuf) -> Result<()> {
         self.control(&Control::SaveClip { path })
     }
@@ -5575,7 +5832,14 @@ impl Worker {
         self.control(&Control::HidePreview(hide))
     }
 
-    /// Enables or disables 30s Stream Clips replay buffering on a running worker.
+    pub(crate) fn replay_sound(&mut self, on: bool) -> Result<()> {
+        self.control(&Control::ReplaySound(on))
+    }
+
+    pub fn set_effects(&mut self, prefs: VideoFx) -> Result<()> {
+        self.control(&Control::Effects(prefs))
+    }
+
     pub fn set_replay_enabled(&mut self, enabled: bool) -> Result<()> {
         self.control(&Control::ReplayEnabled(enabled))
     }
@@ -6157,6 +6421,7 @@ mod tests {
         let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
         let (_controls, received) = channel::channel();
         let mut sink = Sink {
+            filter: effects::Filter::default(),
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
             server: None,
@@ -6198,6 +6463,7 @@ mod tests {
         let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
         let (_controls, received) = channel::channel();
         let mut sink = Sink {
+            filter: effects::Filter::default(),
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
             server: None,
@@ -6243,6 +6509,7 @@ mod tests {
         let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
         let (_controls, received) = channel::channel();
         let mut sink = Sink {
+            filter: effects::Filter::default(),
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
             server: None,
@@ -6298,6 +6565,7 @@ mod tests {
         let full_frames = Frames::create(SHARE_WIDTH, SHARE_HEIGHT).unwrap();
         let (_full_controls, full_received) = channel::channel();
         let mut full_sink = Sink {
+            filter: effects::Filter::default(),
             writer: Writer::open(&full_frames.path().unwrap()).unwrap(),
             controls: full_received,
             server: None,
@@ -6335,6 +6603,7 @@ mod tests {
         let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
         let (controls, received) = channel::channel();
         let mut sink = Sink {
+            filter: effects::Filter::new(30, VideoFx::default()),
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
             server: None,
@@ -6359,9 +6628,23 @@ mod tests {
         let mut report = |_| {};
         assert_eq!(sink.check(&mut report).unwrap(), None);
         controls.send(Control::Switch(Source::Display(1))).unwrap();
+        let prefs = VideoFx {
+            enabled: true,
+            fps: 13,
+            damage: 1,
+            height: 144,
+            ..Default::default()
+        };
+        controls.send(Control::Effects(prefs)).unwrap();
         controls.send(Control::Switch(Source::Window(2))).unwrap();
         assert_eq!(sink.check(&mut report).unwrap(), Some(Source::Window(2)));
+        assert_eq!(sink.fps, 13);
+        assert_eq!(sink.filter.size(1280, 720), (256, 144));
+        assert_eq!(sink.filter.prefs, prefs);
+        controls.send(Control::Effects(VideoFx::default())).unwrap();
         assert_eq!(sink.check(&mut report).unwrap(), None);
+        assert_eq!(sink.fps, 30);
+        assert_eq!(sink.filter.size(1280, 720), (1280, 720));
     }
 
     #[test]
@@ -6374,6 +6657,7 @@ mod tests {
         let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
         let (controls, received) = channel::channel();
         let mut sink = Sink {
+            filter: effects::Filter::default(),
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
             server: None,
@@ -6410,6 +6694,7 @@ mod tests {
         frames.set_preview_visible(false);
         let (_controls, received) = channel::channel();
         let mut sink = Sink {
+            filter: effects::Filter::default(),
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
             server: None,
@@ -6490,6 +6775,7 @@ mod tests {
     fn serves_a_test_pattern_until_stopped() {
         let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
         let job = Job::Share {
+            effects: VideoFx::default(),
             source: Source::TestPattern,
             frames: frames.path().unwrap(),
             width: PREVIEW_WIDTH,
@@ -6544,6 +6830,7 @@ mod tests {
             .expect("the test pattern camera is listed");
         let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
         let job = Job::Share {
+            effects: VideoFx::default(),
             source: camera.source.clone(),
             frames: frames.path().unwrap(),
             width: PREVIEW_WIDTH,
@@ -6684,6 +6971,7 @@ mod tests {
         for source in sources.clone() {
             let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
             let job = Job::Share {
+                effects: VideoFx::default(),
                 source: source.clone(),
                 frames: frames.path().unwrap(),
                 width: PREVIEW_WIDTH,
@@ -6742,6 +7030,7 @@ mod tests {
         let [screen, window] = sources;
         let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
         let job = Job::Share {
+            effects: VideoFx::default(),
             source: screen,
             frames: frames.path().unwrap(),
             width: PREVIEW_WIDTH,
@@ -6782,6 +7071,7 @@ mod tests {
         // A window closed since it was listed.
         let frames = Frames::create(16, 16).unwrap();
         let gone = Job::Share {
+            effects: VideoFx::default(),
             source: Source::Window(u64::MAX),
             frames: frames.path().unwrap(),
             width: 16,
@@ -7388,6 +7678,379 @@ mod tests {
         assert_eq!(snap.video.len(), 4);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn replay_conversation_at_seven_fps_is_mixed_before_remux() {
+        use crate::media_fx::{Action, Preferences};
+        use yapfast_discord::opus;
+        let start = Instant::now() - Duration::from_secs(42);
+        let cutoff = start + Duration::from_secs(40);
+        let mut p = Preferences::default();
+        p.video.enabled = true;
+        p.video.light = 55;
+        p.video.fps = 7;
+        p.studio.enabled = true;
+        p.studio.tone = 1150;
+        p.call.mic = true;
+        p.call.people = true;
+        p.call.echo = true;
+        let mut bus = crate::call_fx::Bus::default();
+        bus.reset();
+        bus.configure(p, true, true);
+        bus.history.game_since(start);
+        p.call.monitor_echo = true;
+        p.call.monitor_self = true;
+        bus.configure(p, true, true);
+        bus.act(Action::Preview(4));
+        bus.act(Action::Relay(50101));
+        let mut spool = ReplayBuffer::default();
+        let audio = ReplayAudioBuffer::default();
+        let mut enc = Encoder::new(Codec::H264, 320, 180, 7, 1000, Effort::Light, false).unwrap();
+        let mut fx = effects::Filter::new(30, p.video);
+        for frame in 0..287 {
+            let at = start + Duration::from_secs_f64(frame as f64 / 7.);
+            let pic = effects::tests::chart(320, 180, frame);
+            let filtered = fx.run(&pic);
+            let encoded = enc
+                .encode_i420(&filtered, frame as u64, frame % 35 == 0)
+                .unwrap()
+                .unwrap();
+            spool.push_video(
+                Codec::H264,
+                encoded.keyframe,
+                at,
+                (frame * 90000 / 7) as u32,
+                encoded.data,
+            );
+        }
+        let samples = |hz: f32| -> [f32; 1920] {
+            std::array::from_fn(|i| {
+                0.14 * (std::f32::consts::TAU * hz * (i / 2) as f32 / 48000.).sin()
+            })
+        };
+        let a = samples(450.).map(|x| (x * 32767.) as i16);
+        let b = samples(700.).map(|x| (x * 32767.) as i16);
+        let game = samples(250.);
+        let mut opus = opus::Encoder::new(2, opus::Application::Audio, 128000).unwrap();
+        let mut packet = [0; 4000];
+        for i in 0..2050 {
+            let at = start + Duration::from_millis(i * 20);
+            let sec = i / 50;
+            if i == 1250 {
+                bus.act(Action::Censor(true));
+            }
+            if i == 1300 {
+                bus.act(Action::Censor(false));
+            }
+            crate::volume::mute("50102", sec == 23);
+            let mut mic = if sec == 5 || sec >= 40 {
+                samples(1500.)
+            } else if sec == 25 {
+                samples(1700.)
+            } else {
+                samples(950.)
+            };
+            let active = matches!(sec, 5 | 10 | 20 | 23 | 25 | 39 | 40);
+            if active {
+                if sec < 20 {
+                    bus.hear(&[(50101, &a)], at);
+                } else {
+                    bus.hear(&[(50101, &a), (50102, &b)], at);
+                }
+            }
+            bus.send(&mut mic, active, at);
+            let mut local = [0i16; 1920];
+            bus.preview(&mut local);
+            if i == 0 {
+                assert!(local.iter().any(|v| *v != 0));
+            }
+            let size = opus.encode_float(&game, &mut packet).unwrap();
+            audio.push_at(at, 112, (i * 960) as u32, &packet[..size]);
+        }
+        crate::volume::mute("50102", false);
+        let transfer = bus.history.snapshot(cutoff).publish().unwrap();
+        let plan = spool.plan_until(320, 180, &audio, Some(&transfer)).unwrap();
+        let origin = plan.entries[0].received_at;
+        assert_eq!(origin, start + Duration::from_secs(10));
+        let snap = plan.mix_call(Some(transfer)).unwrap();
+        assert!(snap.duration_ms.abs_diff(30000) <= 3);
+        assert!((210..=211).contains(&snap.video.len()));
+        let mut decoder = crate::decode::Decoder::new(Codec::H264).unwrap();
+        let mut peaks = Vec::new();
+        for frame in &snap.video {
+            let pic = decoder.decode(&frame.data).unwrap().unwrap();
+            let y = pic.i420().y;
+            let row = &y[30 * pic.i420().strides[0] as usize..][..320];
+            let peak_x = row
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, v)| **v)
+                .map(|(x, _)| x)
+                .unwrap();
+            peaks.push(peak_x);
+            assert!(y.iter().copied().max().unwrap() < 179);
+        }
+        assert!(peaks.windows(2).filter(|p| p[0] != p[1]).count() > 100);
+        let mut decoder = opus::Decoder::new(2).unwrap();
+        let mut pcm = [0i16; 1920];
+        let mut decoded = Vec::new();
+        for packet in &snap.audio {
+            let n = decoder.decode(&packet.data, &mut pcm, false).unwrap();
+            decoded.extend_from_slice(&pcm[..n * 2]);
+        }
+        assert_conversation(&decoded);
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = write_replay_clip(snap, dir.path().join("conversation")).unwrap();
+        assert!(path.is_file());
+        // Optional independent decoder. No fixture ever opens a media device.
+        if let Some(tool) = std::env::var_os("YAPFAST_TEST_FFMPEG") {
+            let decode = |args: &[&str]| {
+                let output = std::process::Command::new(&tool)
+                    .args(["-nostdin", "-loglevel", "error", "-i"])
+                    .arg(&path)
+                    .args(args)
+                    .arg("pipe:1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success() && output.stderr.is_empty(),
+                    "failed to decode {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                output.stdout
+            };
+            let bytes = decode(&["-vn", "-ac", "2", "-ar", "48000", "-f", "s16le"]);
+            let samples: Vec<_> = bytes
+                .chunks_exact(2)
+                .map(|p| i16::from_le_bytes([p[0], p[1]]))
+                .collect();
+            assert!(samples.len().abs_diff(30 * 96000) < 2 * 1920);
+            assert_conversation(&samples);
+            let raw = decode(&["-an", "-vsync", "0", "-pix_fmt", "gray", "-f", "rawvideo"]);
+            let frames: Vec<_> = raw.chunks_exact(320 * 180).collect();
+            assert!((209..=211).contains(&frames.len()));
+            for i in [0, 104, 204] {
+                assert_ne!(frames[i], frames[i + 3]);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn assert_conversation(pcm: &[i16]) {
+        let level = |sec: usize, hz: f32| {
+            let mut a = 0.;
+            let mut b = 0.;
+            let start = 96000 * sec + 9600;
+            for (i, &v) in pcm[start..start + 19200].iter().step_by(2).enumerate() {
+                let p = std::f32::consts::TAU * hz * i as f32 / 48000.;
+                a += v as f32 * p.sin();
+                b += v as f32 * p.cos();
+            }
+            a.hypot(b) / 9600.
+        };
+        for (s, tones) in [
+            (0, [1, 1, 0, 1, 0]),
+            (4, [1, 0, 0, 0, 0]),
+            (10, [1, 1, 1, 1, 0]),
+            (13, [1, 1, 0, 1, 0]),
+            (15, [1, 1, 1, 0, 1]),
+            (29, [1, 1, 1, 1, 0]),
+        ] {
+            for (hz, expected) in [250., 450., 700., 950., 1150.].into_iter().zip(tones) {
+                let amp = level(s, hz);
+                assert!(
+                    if expected == 1 {
+                        amp > 400.
+                    } else {
+                        amp < 110.
+                    },
+                    "at {s} frequency {hz}, amplitude {amp}"
+                );
+            }
+            for hz in [1500., 1700.] {
+                assert!(level(s, hz) < 95.);
+            }
+        }
+        // The participant stops after one second. The digital relay must not
+        // appear in the call contribution for the following 800 ms.
+        assert!(level(1, 450.) < 90.);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn partial_sources_silent_short_history_retry_and_old_layout_defaults() {
+        use crate::media_fx::{CallFx, Preferences};
+        use yapfast_discord::opus;
+        // Old settings JSON without media_fx fields must leave plugins off and game-only default.
+        let old: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(!old.video.enabled && !old.studio.enabled && !old.call.echo);
+        assert!(old.call.game && !old.call.mic && !old.call.people && !old.call.chosen);
+
+        let dir = tempfile::tempdir().unwrap();
+        let start = Instant::now() - Duration::from_secs(5);
+        let cutoff = start + Duration::from_secs(3);
+        let mut enc = Encoder::new(Codec::H264, 320, 180, 30, 800, Effort::Light, false).unwrap();
+        let mut spool = ReplayBuffer::default();
+        for frame in 0..90 {
+            let at = start + Duration::from_secs_f64(frame as f64 / 30.);
+            let pic = effects::tests::chart(320, 180, frame);
+            let encoded = enc
+                .encode_i420(&pic, frame as u64, frame % 30 == 0)
+                .unwrap()
+                .unwrap();
+            spool.push_video(
+                Codec::H264,
+                encoded.keyframe,
+                at,
+                frame as u32 * 3000,
+                encoded.data,
+            );
+        }
+        let tone = |hz: f32| -> [f32; 960] {
+            std::array::from_fn(|i| 0.25 * (std::f32::consts::TAU * hz * i as f32 / 48000.).sin())
+        };
+        let energy = |pcm: &[i16], hz: f32| -> f32 {
+            let (mut s, mut c) = (0f32, 0f32);
+            for (i, &v) in pcm.iter().step_by(2).enumerate() {
+                let p = std::f32::consts::TAU * hz * i as f32 / 48000.;
+                s += v as f32 * p.sin();
+                c += v as f32 * p.cos();
+            }
+            s.hypot(c) / (pcm.len().max(2) / 2) as f32
+        };
+        let mut opus = opus::Encoder::new(2, opus::Application::Audio, 128000).unwrap();
+        let mut pkt = [0u8; 4000];
+        let game_buf = ReplayAudioBuffer::default();
+        for i in 0..150 {
+            let at = start + Duration::from_millis(i * 20);
+            let g: [f32; 1920] = std::array::from_fn(|j| {
+                0.22 * (std::f32::consts::TAU * 300. * (j / 2) as f32 / 48000.).sin()
+            });
+            let n = opus.encode_float(&g, &mut pkt).unwrap();
+            game_buf.push_at(at, 11, (i * 960) as u32, &pkt[..n]);
+        }
+        let decode_all = |snap: &ReplaySnapshot| -> Vec<i16> {
+            let mut dec = opus::Decoder::new(2).unwrap();
+            let mut out = [0i16; 1920];
+            let mut pcm = Vec::new();
+            for s in &snap.audio {
+                let n = dec.decode(&s.data, &mut out, false).unwrap();
+                pcm.extend_from_slice(&out[..n * 2]);
+            }
+            pcm
+        };
+        // Short history + mic-only, voices-only, stream-only, fully silent.
+        for (name, call, expect_game, expect_mic, expect_voice) in [
+            (
+                "mic_only",
+                CallFx {
+                    game: false,
+                    mic: true,
+                    people: false,
+                    chosen: true,
+                    ..Default::default()
+                },
+                false,
+                true,
+                false,
+            ),
+            (
+                "voices_only",
+                CallFx {
+                    game: false,
+                    mic: false,
+                    people: true,
+                    chosen: true,
+                    ..Default::default()
+                },
+                false,
+                false,
+                true,
+            ),
+            (
+                "stream_only",
+                CallFx {
+                    game: true,
+                    mic: false,
+                    people: false,
+                    chosen: true,
+                    ..Default::default()
+                },
+                true,
+                false,
+                false,
+            ),
+            (
+                "silent",
+                CallFx {
+                    game: false,
+                    mic: false,
+                    people: false,
+                    chosen: true,
+                    ..Default::default()
+                },
+                false,
+                false,
+                false,
+            ),
+        ] {
+            let mut hist = crate::conversation::History::default();
+            hist.configure(true, call);
+            if call.game {
+                hist.game_since(start);
+            }
+            // Place a burst at +1.0s (well inside the 3s short clip) to check alignment offset.
+            // Use integer cycles per 20 ms block (600 Hz = 12, 950 Hz = 19) so blocks stay phase-coherent.
+            for i in 50..100 {
+                let at = start + Duration::from_millis(i * 20);
+                if call.mic {
+                    hist.push(at, true, &tone(600.));
+                }
+                if call.people {
+                    hist.push(at, false, &tone(950.));
+                }
+            }
+            let transfer = hist.snapshot(cutoff).publish().unwrap();
+            let plan = spool
+                .plan_until(320, 180, &game_buf, Some(&transfer))
+                .unwrap();
+            let snap = plan.mix_call(Some(transfer)).unwrap();
+            let pcm = decode_all(&snap);
+            assert_eq!(energy(&pcm, 300.) > 150., expect_game, "{name} game");
+            assert_eq!(energy(&pcm, 600.) > 150., expect_mic, "{name} mic");
+            assert_eq!(energy(&pcm, 950.) > 150., expect_voice, "{name} people");
+            if expect_mic && !pcm.is_empty() {
+                // First energetic 20ms block must land near 1.0s within 1 frame (33ms) + 20ms.
+                let first_block = pcm
+                    .chunks_exact(1920)
+                    .position(|c| energy(c, 600.) > 500.)
+                    .unwrap();
+                let ms = first_block * 20;
+                assert!(ms.abs_diff(1000) <= 53, "mic offset {ms}ms");
+            }
+        }
+        // Consecutive saves + injected write failure preserves earlier file.
+        let base = dir.path().join("retry_clip");
+        let (first, _) = write_replay_clip_bytes(b"ok-first", "mp4", 1000, &base, None, 9).unwrap();
+        assert!(
+            write_replay_clip_bytes(
+                b"bad",
+                "mp4",
+                1000,
+                &base,
+                Some(std::io::ErrorKind::PermissionDenied),
+                9
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&first).unwrap(), b"ok-first");
+        let (second, _) =
+            write_replay_clip_bytes(b"ok-second", "mp4", 1000, &base, None, 9).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"ok-first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"ok-second");
+    }
+
     #[test]
     fn replay_buffer_trims_old_packets_and_aligns_audio() {
         let mut buf = ReplayBuffer::default();
@@ -7553,6 +8216,7 @@ mod tests {
         let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
         let (controls, received) = channel::channel();
         let mut sink = Sink {
+            filter: effects::Filter::default(),
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
             server: None,
@@ -7699,6 +8363,7 @@ mod tests {
         let frames = Frames::create(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
         let (controls, received) = channel::channel();
         let mut sink = Sink {
+            filter: effects::Filter::default(),
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
             server: None,
@@ -9013,6 +9678,7 @@ mod tests {
 
         let frames = Frames::create_i420(PREVIEW_WIDTH, PREVIEW_HEIGHT).unwrap();
         let job = Job::Share {
+            effects: VideoFx::default(),
             source: Source::TestPattern,
             frames: frames.path().unwrap(),
             width: PREVIEW_WIDTH,
@@ -9119,6 +9785,8 @@ mod tests {
             .unwrap();
         let outbound_pkts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let outbound_bg = outbound_pkts.clone();
+        let arrivals = Arc::new(Mutex::new(Vec::<(Instant, u32)>::new()));
+        let peer = arrivals.clone();
         let primed_share = Arc::new(AtomicBool::new(false));
         let primed_share_bg = primed_share.clone();
 
@@ -9139,6 +9807,10 @@ mod tests {
                         if accepted.contains(&from.port()) {
                             if len > 20 {
                                 outbound_bg.fetch_add(1, Ordering::Relaxed);
+                                if buf[1]&0x80!=0 && u32::from_be_bytes(buf[8..12].try_into().unwrap())==101 {
+                                    let stamp=u32::from_be_bytes(buf[4..8].try_into().unwrap());
+                                    peer.lock().unwrap().push((Instant::now(),stamp));
+                                }
                             }
                             continue;
                         }
@@ -9202,10 +9874,10 @@ mod tests {
                             .to_string(),
                         )
                         .await;
-                        tokio::time::sleep(Duration::from_secs(8)).await;
+                        tokio::time::sleep(Duration::from_secs(25)).await;
                     });
                 }
-                tokio::time::sleep(Duration::from_secs(8)).await;
+                tokio::time::sleep(Duration::from_secs(25)).await;
                 udp_task.abort();
             });
             (ws_port, handle)
@@ -9245,6 +9917,126 @@ mod tests {
                 break;
             }
         }
+        worker1.set_replay_enabled(true).unwrap();
+        let sample_rate = |fps: usize| {
+            let begin = Instant::now();
+            std::thread::sleep(Duration::from_secs(1));
+            let end = begin + Duration::from_secs(1);
+            let count = arrivals
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| *t >= begin && *t < end)
+                .count();
+            assert!(
+                count.abs_diff(fps) <= (fps / 10).max(1) && count > 0,
+                "expected {fps} FPS, received {count}"
+            );
+        };
+        for fps in [1, 60, 13, 30] {
+            let before = arrivals.lock().unwrap().len();
+            worker1
+                .set_effects(VideoFx {
+                    enabled: true,
+                    fps,
+                    ..Default::default()
+                })
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            if fps == 60 {
+                let count = arrivals.lock().unwrap().len() - before;
+                assert!(
+                    count > 6,
+                    "1 to 60 should not inherit the long sleep: {count}"
+                );
+            }
+            sample_rate(fps as usize);
+        }
+        worker1
+            .set_effects(VideoFx {
+                enabled: true,
+                fps: 7,
+                height: 144,
+                damage: 1,
+                light: 55,
+                ..Default::default()
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let begin = Instant::now();
+        std::thread::sleep(Duration::from_secs(5));
+        let end = begin + Duration::from_secs(5);
+        let stamps = arrivals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(t, s)| (*t >= begin && *t < end).then_some(*s))
+            .collect::<Vec<_>>();
+        assert!(
+            stamps.len().abs_diff(35) <= 1,
+            "7 FPS over 5 seconds: {}",
+            stamps.len()
+        );
+        assert!(stamps.windows(2).all(|p| p[1] != p[0]));
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = crate::conversation::History::default();
+        history.configure(
+            true,
+            crate::media_fx::CallFx {
+                mic: true,
+                game: false,
+                ..Default::default()
+            },
+        );
+        let signal = std::array::from_fn(|i| {
+            (i as f32 * std::f32::consts::TAU * 650. / 48000.).sin() * 0.15
+        });
+        for i in 0..200 {
+            history.push(begin + Duration::from_millis(i * 20), true, &signal);
+        }
+        worker1
+            .save_conversation(dir.path().join("share"), history.snapshot(end))
+            .unwrap();
+        worker1.set_effects(VideoFx::default()).unwrap();
+        let saved = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(report) = reports1.recv().await {
+                    match report {
+                        Report::ClipSaved { path, .. } => return path,
+                        Report::ClipFailed { error } => panic!("{error}"),
+                        _ => {}
+                    }
+                }
+                panic!("worker closed");
+            })
+            .await
+            .unwrap()
+        });
+        let mut video =
+            crate::video::Video::open(std::io::Cursor::new(std::fs::read(saved).unwrap()), true)
+                .unwrap();
+        assert_eq!((video.width, video.height), (256, 144));
+        let (mut frames, mut heard) = (0, 0usize);
+        loop {
+            match video.decode().unwrap() {
+                crate::video::Next::Picture(_) => frames += 1,
+                crate::video::Next::Sound(_) => {
+                    heard += video
+                        .sound()
+                        .samples
+                        .iter()
+                        .filter(|s| s.abs() > 0.025)
+                        .count()
+                }
+                crate::video::Next::End => break,
+            }
+        }
+        assert!(
+            frames >= 34 && heard > 48000,
+            "{frames} frames, {heard} non-silent samples"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        sample_rate(quality.fps as usize);
         drop(worker1);
         assert!(primed_share.load(Ordering::Relaxed));
         assert!(

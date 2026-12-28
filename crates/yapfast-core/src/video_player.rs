@@ -610,6 +610,9 @@ fn take(shared: &Shared, progress: &Progress, control: Control) {
         | Control::IncludeAudioPid(_)
         | Control::StreamPaused(_)
         | Control::HidePreview(_)
+        | Control::Conversation { .. }
+        | Control::Effects(_)
+        | Control::ReplaySound(_)
         | Control::ReplayEnabled(_)
         | Control::SaveClip { .. } => {}
     }

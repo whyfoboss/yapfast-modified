@@ -45,6 +45,59 @@ impl Tiles {
     }
 }
 
+/// A weak handle distinguishes a replacement stream with the same user id.
+pub(super) struct Surface {
+    room: Option<String>,
+    session: u64,
+    id: String,
+    watched: bool,
+    source: Option<std::sync::Weak<yapfast_core::frames::Frames>>,
+}
+
+impl Surface {
+    fn frames<'a>(
+        voice: &'a yapfast_core::voice::State,
+        id: &str,
+    ) -> Option<&'a std::sync::Arc<yapfast_core::frames::Frames>> {
+        if id == "__local__" {
+            Some(&voice.sharing.as_ref()?.frames)
+        } else {
+            voice
+                .watching
+                .iter()
+                .find(|w| w.user == id)?
+                .frames
+                .as_ref()
+        }
+    }
+    pub(super) fn new(voice: &yapfast_core::voice::State, id: &str, watched: bool) -> Self {
+        Self {
+            room: voice.room.clone(),
+            session: voice.media.session,
+            id: id.into(),
+            watched,
+            source: Self::frames(voice, id).map(std::sync::Arc::downgrade),
+        }
+    }
+    pub(super) fn alive(&self, voice: &yapfast_core::voice::State, id: &str) -> bool {
+        self.id == id
+            && voice.media.session == self.session
+            && voice.room == self.room
+            && self.room.is_some()
+            && (if id == "__local__" {
+                voice.sharing.is_some()
+            } else {
+                voice.watching.iter().any(|w| w.user == id) == self.watched
+                    && voice
+                        .participants
+                        .iter()
+                        .any(|p| p.id == id && (self.watched || p.streaming))
+            })
+            && self.source.as_ref().map(|s| s.as_ptr())
+                == Self::frames(voice, id).map(std::sync::Arc::as_ptr)
+    }
+}
+
 /// The tile the call shows large, as a click on it chose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Focus {

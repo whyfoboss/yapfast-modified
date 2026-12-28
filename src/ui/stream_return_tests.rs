@@ -173,7 +173,7 @@ fn moving_stream_return_latency() {
 }
 #[cfg(feature = "discord")]
 #[path = "../../testing/dual_stream.rs"]
-mod fixture;
+pub(super) mod fixture;
 
 #[cfg(feature = "discord")]
 #[test]

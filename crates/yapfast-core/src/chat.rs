@@ -2296,7 +2296,11 @@ impl ChatMessage {
         match self.delivery {
             Delivery::Sent => false,
             Delivery::Sending | Delivery::Waiting => self.item.starts_with("t:"),
-            Delivery::Failed => self.item.starts_with("t:") || self.item.starts_with("n:"),
+            Delivery::Failed => {
+                self.item.starts_with("t:")
+                    || self.item.starts_with("n:")
+                    || self.item.starts_with("c:")
+            }
         }
     }
 

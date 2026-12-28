@@ -2,10 +2,10 @@
   <img src="packaging/icon.svg" width="96" height="96" alt="">
 </p>
 
-<h1 align="center">Yapfast</h1>
+<h1 align="center">Yapfast Modified</h1>
 
 <p align="center">
-  <a href="https://github.com/yapfast/yapfast/releases/latest"><img src="https://img.shields.io/github/v/release/yapfast/yapfast?label=beta&color=f0b232" alt="The latest release, a beta"></a>
+  <a href="https://github.com/whyfoboss/yapfast-modified/releases/latest"><img src="https://img.shields.io/github/v/release/whyfoboss/yapfast-modified?label=Windows%20x64&color=f0b232" alt="Latest Yapfast Modified release for Windows x64"></a>
   <a href="#get-started"><img src="https://img.shields.io/badge/Windows%20%7C%20Linux-0078D4" alt="Windows and Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/yapfast/yapfast?color=blue" alt="License: GPL 3.0"></a>
   <a href="https://yapfast.com/discord-invite"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Join the Yapfast Discord server"></a>
@@ -247,15 +247,15 @@ Don't want to take my word for it? Fair, the code's all right here.
 ### Windows 10 and 11
 
 1. Download `Yapfast-…-windows-x64-setup.exe` from the
-   [latest release](https://github.com/yapfast/yapfast/releases/latest).
+   [latest Yapfast Modified release](https://github.com/whyfoboss/yapfast-modified/releases/latest).
 2. Run it. It installs just for you, with no administrator prompt. The
    installer isn't signed yet, so SmartScreen may get nervous: choose **More
    info**, then **Run anyway**.
 3. Yapfast shows a QR code. On your phone, open Discord, go to **Settings →
    Scan QR Code**, and point the camera at it.
 
-Rather skip the installer? The release has a portable ZIP too: extract it and
-double-click `yapfast.exe`.
+The source ZIP contains the code for this build. To check the installer,
+compare its SHA-256 hash with the entry in `SHA256SUMS.txt`.
 
 Yapfast starts with Windows and waits in the tray, so messages and calls still
 reach you. Untick that in the installer, or turn it off later in **Settings →

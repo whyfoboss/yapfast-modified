@@ -64,6 +64,9 @@ struct SentCommand {
     /// The interaction's id, which its answer names in
     /// `interaction_metadata`, once Discord gave it.
     interaction: Option<String>,
+    /// The last non-command item in the channel when this was sent, so it
+    /// stays in chronological place rather than jumping below newer messages.
+    after: Option<String>,
     /// Why it failed.
     failed: Option<String>,
 }
@@ -983,6 +986,7 @@ impl Application {
             app_name,
             app_icon,
             interaction: None,
+            after: None,
             failed: None,
         });
         self.send_command(self.state.slash.sent.len() - 1)
@@ -1007,9 +1011,19 @@ impl Application {
                 Err(_) => command_nonce(),
             };
         }
+        let after = self
+            .state
+            .messages
+            .iter()
+            .rev()
+            .find(|message| !message.item.starts_with(SENT_COMMAND))
+            .map(|message| message.item.clone());
         let sent = &mut self.state.slash.sent[index];
         sent.run.nonce = nonce.clone();
         sent.interaction = None;
+        if self.state.selected.as_deref() == Some(sent.run.room.as_str()) {
+            sent.after = after;
+        }
         sent.failed = None;
         let run = sent.run.clone();
         // A form it answers with opens as a control's does.
@@ -1098,7 +1112,7 @@ impl Application {
         self.state.slash.sent.retain(|sent| {
             sent.run.room != room || !sent.interaction.as_ref().is_some_and(answered)
         });
-        let rows: Vec<Arc<ChatMessage>> = self
+        let rows: Vec<(Option<String>, Arc<ChatMessage>)> = self
             .state
             .slash
             .sent
@@ -1106,24 +1120,27 @@ impl Application {
             .filter(|sent| sent.run.room == room)
             .map(|sent| {
                 let item = format!("{SENT_COMMAND}{}", sent.run.nonce);
-                Arc::new(ChatMessage {
-                    id: item.clone(),
-                    item,
-                    application_id: Some(sent.run.application.clone()),
-                    author: sent.app_name.clone(),
-                    avatar: sent.app_icon.clone(),
-                    bot: true,
-                    body: sent
-                        .failed
-                        .clone()
-                        .unwrap_or_else(|| "Sending command…".into()),
-                    delivery: if sent.failed.is_some() {
-                        chat::Delivery::Failed
-                    } else {
-                        chat::Delivery::Sent
-                    },
-                    ..Default::default()
-                })
+                (
+                    sent.after.clone(),
+                    Arc::new(ChatMessage {
+                        id: item.clone(),
+                        item,
+                        application_id: Some(sent.run.application.clone()),
+                        author: sent.app_name.clone(),
+                        avatar: sent.app_icon.clone(),
+                        bot: true,
+                        body: sent
+                            .failed
+                            .clone()
+                            .unwrap_or_else(|| "Sending command…".into()),
+                        delivery: if sent.failed.is_some() {
+                            chat::Delivery::Failed
+                        } else {
+                            chat::Delivery::Sent
+                        },
+                        ..Default::default()
+                    }),
+                )
             })
             .collect();
         let shown = messages
@@ -1146,16 +1163,32 @@ impl Application {
     }
 }
 
-/// `messages` with the command rows `rows` in place of those it had.
-fn with_rows(messages: &[Arc<ChatMessage>], rows: &[Arc<ChatMessage>]) -> TimelineArc {
-    Arc::new(
-        messages
-            .iter()
-            .filter(|message| !message.item.starts_with(SENT_COMMAND))
-            .chain(rows)
-            .cloned()
-            .collect(),
-    )
+/// `messages` with the command rows `rows` placed after their anchor items
+/// (or at the end if an anchor isn't present), replacing previous command rows.
+fn with_rows(
+    messages: &[Arc<ChatMessage>],
+    rows: &[(Option<String>, Arc<ChatMessage>)],
+) -> TimelineArc {
+    let mut out: Vec<Arc<ChatMessage>> = Vec::with_capacity(messages.len() + rows.len());
+    let mut used = vec![false; rows.len()];
+    for message in messages {
+        if message.item.starts_with(SENT_COMMAND) {
+            continue;
+        }
+        out.push(message.clone());
+        for (idx, (after, row)) in rows.iter().enumerate() {
+            if !used[idx] && after.as_deref() == Some(message.item.as_str()) {
+                out.push(row.clone());
+                used[idx] = true;
+            }
+        }
+    }
+    for (idx, (_, row)) in rows.iter().enumerate() {
+        if !used[idx] {
+            out.push(row.clone());
+        }
+    }
+    Arc::new(out)
 }
 
 /// Wraps a command's options in its subcommand and group, as

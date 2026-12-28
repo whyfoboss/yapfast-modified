@@ -210,9 +210,13 @@ impl CommandUse {
     /// uploaded first as `uploads`, as Discord's client does.
     pub fn command_body(&self, session: &str, uploads: &[Upload]) -> Value {
         let mut body = self.body(2, session, self.options.clone());
-        if !uploads.is_empty() {
-            body["data"]["attachments"] = attachments(uploads);
-        }
+        // Discord's client always includes `data.attachments` on type 2
+        // command invocations (empty array when there are no files).
+        body["data"]["attachments"] = if uploads.is_empty() {
+            json!([])
+        } else {
+            attachments(uploads)
+        };
         body["analytics_location"] = json!(CHAT_BAR);
         body
     }
@@ -483,6 +487,7 @@ mod tests {
                     "version": "31", "id": "30", "name": "echo", "type": 1,
                     "application_command": *run.command,
                     "options": [{"type": 3, "name": "text", "value": "hi"}],
+                    "attachments": [],
                 },
             })
         );
@@ -509,6 +514,7 @@ mod tests {
         let body = run.command_body("s", &[]);
         assert_eq!(body["data"]["target_id"], "77");
         assert_eq!(body["data"]["options"], json!([]));
+        assert_eq!(body["data"]["attachments"], json!([]));
         assert_eq!(body["analytics_location"], "slash_ui");
         assert!(body["data"].get("guild_id").is_none());
     }

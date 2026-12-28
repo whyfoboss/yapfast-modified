@@ -1,0 +1,762 @@
+import { Theme, I18n, FocusRing, Tip } from "theme.slint";
+import { ScrollView } from "scrollview.slint";
+import { VolumeSlider } from "controls.slint";
+
+export struct VideoFx {
+    enabled: bool,
+    bypass: bool,
+    fps: int,
+    width: int,
+    height: int,
+    damage: int,
+    compression: int,
+    bleed: int,
+    repeat: bool,
+    pixels: bool,
+    block: int,
+    blur: bool,
+    softness: int,
+    scale: int,
+    light: int,
+    contrast: int,
+    gamma: int,
+    saturation: int,
+    temperature: int,
+    levels: int,
+    detail: int,
+    preset: int,
+}
+
+export struct StudioFx {
+    enabled: bool,
+    preset: int,
+    custom: bool,
+    drive: int,
+    bass: int,
+    pitch: int,
+    crush: int,
+    robot: int,
+    wobble: int,
+    echo: int,
+    delay: int,
+    stutter: int,
+    loss: int,
+    output: int,
+    pads: int,
+    tone: int,
+    beep: int,
+    favorites: int,
+}
+
+export struct CallFx {
+    echo: bool,
+    monitor-self: bool,
+    monitor-echo: bool,
+    delay: int,
+    level: int,
+    game: bool,
+    mic: bool,
+    people: bool,
+    chosen: bool,
+}
+
+export global Media {
+    in-out property <VideoFx> video;
+    in-out property <VideoFx> draft;
+    in-out property <StudioFx> studio;
+    in-out property <CallFx> call;
+    in-out property <bool> open;
+    in-out property <int> preview-scale: 100;
+    pure callback favorites(int) -> [int];
+    in-out property <bool> board;
+    in-out property <length> anchor-x;
+    in-out property <length> anchor-y;
+    in-out property <string> session;
+    in-out property <string> candidate;
+    in-out property <string> speaker;
+    in-out property <string> relay;
+    in-out property <int> normal-rate: 30;
+    in-out property <int> beat;
+    in-out property <int> pad;
+    in-out property <bool> censor;
+    callback apply(bool);
+    callback action(string, int);
+    pure callback level() -> int;
+    pure callback video-choice(VideoFx, int) -> VideoFx;
+    pure callback rate(string, int) -> int;
+    pure callback favorite(int, int) -> bool;
+    out property <string> sources: (self.call.game ? I18n.t("Stream ", "Стрим ") : "")
+        + (self.call.mic ? I18n.t("Mic ", "Микрофон ") : "")
+        + (self.call.people ? I18n.t("Voices", "Голоса") : "")
+        + (!self.call.game && !self.call.mic && !self.call.people ? I18n.t("Video only", "Без звука") : "");
+    public function close() { self.open = false; self.action("censor", 0); }
+}
+
+export component FxButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label: root.text;
+    in property <bool> selected;
+    in property <bool> danger;
+    in property <image> icon;
+    callback clicked;
+    height: 30px;
+    min-width: 0px;
+    horizontal-stretch: 1;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: keys;
+    border-radius: 6px;
+    border-color: Theme.text;
+    border-width: keys.has-focus && FocusRing.keyboard ? 1px : 0px;
+    background: root.selected ? Theme.accent.with-alpha(0.25) : Theme.text.with-alpha(touch.has-hover ? 0.13 : 0.055);
+    if root.icon.width > 0: Image {
+        width: 15px; height: 15px; image-fit: contain;
+        source: root.icon; colorize: root.selected ? Theme.accent : Theme.secondary;
+    }
+    Text {
+        x: 3px; width: max(0px,parent.width - 6px);
+        color: root.danger ? Theme.alert-red : Theme.text;
+        font-size: 12px; font-weight: root.selected ? 700 : 500;
+        text: root.text; horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+    }
+    touch := TouchArea {
+        clicked => { keys.focus(); root.clicked(); }
+        changed has-hover => {
+            if root.icon.width > 0 {
+                if self.has-hover {
+                    Tip.text = root.label; Tip.side = 0;
+                    Tip.x = self.absolute-position.x + self.width / 2; Tip.y = self.absolute-position.y;
+                } else if Tip.text == root.label { Tip.text = ""; }
+            }
+        }
+    }
+    keys := FocusScope {
+        width: 0; height: 0;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+}
+
+export component RelayBar inherits Rectangle {
+    height: 36px; border-radius: 6px; background: Theme.raised;
+    HorizontalLayout {
+        padding: 3px; padding-left: 9px; spacing: 4px;
+        Image { width: 15px; source: @image-url("icons/repeat.svg"); image-fit: contain; colorize: Theme.live; }
+        Text {
+            text: I18n.t("Repeating · ", "Повторяю голос · ") + Media.relay;
+            horizontal-stretch: 1; min-width: 0px; font-size: 12px; font-weight: 600; color: Theme.text;
+            vertical-alignment: center; overflow: elide;
+        }
+        FxButton {
+            width: 30px; icon: @image-url("icons/headphones.svg"); selected: Media.call.monitor-echo;
+            label: I18n.t("Hear repeats locally", "Слышать повтор у себя");
+            clicked => { Media.call.monitor-echo = !Media.call.monitor-echo; Media.apply(true); }
+        }
+        FxButton {
+            width: 54px; text: I18n.t("Stop", "Стоп"); label: I18n.t("Stop", "Остановить"); danger: true;
+            clicked => { Media.action("relay", 0); }
+        }
+    }
+}
+
+component Note inherits Text {
+    font-size: 12px; color: Theme.secondary; wrap: word-wrap;
+}
+
+component Heading inherits Text {
+    font-size: 14px; font-weight: 700; color: Theme.text; overflow: elide;
+}
+
+component StreamSize inherits VerticalLayout {
+    in-out property <VideoFx> fx;
+    in property <bool> draft;
+    callback update(bool);
+    property <bool> custom;
+    property <float> ratio;
+    property <bool> pending;
+    property <int> w: root.fx.width > 0 ? root.fx.width : root.fx.height > 0 ? round(root.fx.height * 8 / 9) * 2 : 1280;
+    property <int> h: root.fx.height > 0 ? root.fx.height : 720;
+    property <bool> exact: root.fx.width > 0;
+    spacing: 5px;
+    init => { root.custom = root.exact; }
+    changed exact => {
+        root.custom = root.exact;
+        if !root.exact { root.ratio = 0; root.pending = false; }
+    }
+    function resize(w: int, h: int) {
+        root.fx.width = w;
+        root.fx.height = h;
+        root.fx.bypass = false;
+        root.pending = !root.draft;
+    }
+    function finish() {
+        root.pending = false;
+        root.update(true);
+    }
+    // Changing dimensions reopens the encoder. Coalesce motion, then commit on release.
+    Timer {
+        running: root.pending;
+        interval: 250ms;
+        triggered => { root.pending = false; root.update(false); }
+    }
+    HorizontalLayout {
+        spacing: 5px;
+        Heading { text: I18n.t("Stream size", "Размер демки"); horizontal-stretch: 1; }
+        FxButton {
+            width: 122px;
+            label: I18n.t("Custom size", "Свой размер");
+            text: root.fx.width > 0 ? root.fx.width + " × " + root.fx.height : self.label;
+            selected: root.custom;
+            clicked => { root.custom = !root.custom; }
+        }
+    }
+    HorizontalLayout {
+        spacing: 3px;
+        for limit in [0, 144, 360, 480, 720, 1080]: FxButton {
+            text: limit == 0 ? I18n.t("Auto", "Авто") : limit + "p";
+            label: I18n.t("Output ", "На выходе ") + self.text;
+            selected: root.fx.width == 0 && root.fx.height == limit;
+            clicked => {
+                root.custom = false; root.ratio = 0;
+                root.resize(0, limit); root.finish();
+            }
+        }
+    }
+    if root.custom: VerticalLayout {
+        spacing: 6px;
+        VolumeSlider {
+            label: I18n.t("Width", "Ширина"); controlled: true; step: 2; full-mark: false;
+            minimum: root.ratio > 0 ? max(64, ceil(32 * root.ratio) * 2) : 64;
+            maximum: root.ratio > 0 ? min(3840, floor(1080 * root.ratio) * 2) : 3840;
+            value: root.w; shown: root.w + " px";
+            changed(v) => {
+                let w = round(v / 2) * 2;
+                root.resize(w, root.ratio > 0 ? clamp(round(w / root.ratio / 2) * 2, 64, 2160) : root.h);
+            }
+            committed(_) => { root.finish(); }
+        }
+        VolumeSlider {
+            label: I18n.t("Height", "Высота"); controlled: true; step: 2; full-mark: false;
+            minimum: root.ratio > 0 ? max(64, ceil(32 / root.ratio) * 2) : 64;
+            maximum: root.ratio > 0 ? min(2160, floor(1920 / root.ratio) * 2) : 2160;
+            value: root.h; shown: root.h + " px";
+            changed(v) => {
+                let h = round(v / 2) * 2;
+                root.resize(root.ratio > 0 ? clamp(round(h * root.ratio / 2) * 2, 64, 3840) : root.w, h);
+            }
+            committed(_) => { root.finish(); }
+        }
+        HorizontalLayout {
+            spacing: 5px;
+            FxButton {
+                text: I18n.t("Lock ratio", "Пропорции"); selected: root.ratio > 0;
+                clicked => { root.ratio = root.ratio > 0 ? 0 : root.w / root.h; }
+            }
+            FxButton {
+                width: 42px; text: "⇄"; label: I18n.t("Swap width and height", "Поменять местами");
+                opacity: root.w > 2160 ? 0.4 : 1;
+                clicked => {
+                    if root.w <= 2160 {
+                        if root.ratio > 0 { root.ratio = 1 / root.ratio; }
+                        root.resize(root.h, root.w); root.finish();
+                    }
+                }
+            }
+            FxButton {
+                text: "600 × 2000"; selected: root.w == 600 && root.h == 2000;
+                clicked => { root.ratio = 0; root.resize(600, 2000); root.finish(); }
+            }
+        }
+    }
+    if !root.draft: HorizontalLayout {
+        spacing: 4px;
+        Text {
+            text: I18n.t("Local preview", "Превью у меня"); color: Theme.secondary;
+            font-size: 12px; vertical-alignment: center; horizontal-stretch: 1;
+        }
+        for scale in [50, 75, 100]: FxButton {
+            width: 46px; text: scale + "%"; selected: Media.preview-scale == scale;
+            label: I18n.t("Preview ", "Превью ") + self.text;
+            clicked => { Media.preview-scale = scale; }
+        }
+    }
+}
+
+component VideoDetails inherits VerticalLayout {
+    in-out property <VideoFx> fx;
+    in property <bool> draft;
+    in property <int> regular;
+    property <bool> advanced;
+    property <bool> color-open;
+    spacing: 7px;
+    function update(done: bool) { if !root.draft { Media.apply(done); } }
+    function choose(id: int) { root.fx = Media.video-choice(root.fx, id); root.update(true); }
+    HorizontalLayout {
+        spacing: 4px;
+        Heading { text: I18n.t("Stream effects", "Эффекты стрима"); horizontal-stretch: 1; }
+        FxButton { width: 72px; text: I18n.t("Bypass", "Обход"); selected: root.fx.bypass; clicked => { root.fx.bypass = !root.fx.bypass; root.update(true); } }
+        FxButton { width: 85px; text: I18n.t("Reset all", "Сбросить всё"); clicked => { root.choose(0); } }
+    }
+    HorizontalLayout {
+        spacing: 5px;
+        FxButton { text: I18n.t("Potato · 7 FPS", "Шакал · 7 FPS"); selected: root.fx.preset == 1; clicked => { root.choose(1); } }
+        FxButton { text: I18n.t("Ruined · 10 FPS", "В хлам · 10 FPS"); selected: root.fx.preset == 2; clicked => { root.choose(2); } }
+    }
+    HorizontalLayout {
+        spacing: 5px;
+        FxButton { text: I18n.t("Darker", "Темнее"); selected: root.fx.preset == 3; clicked => { root.choose(3); } }
+        FxButton { text: I18n.t("Mono", "Монохром"); selected: root.fx.preset == 4; clicked => { root.choose(4); } }
+        FxButton { text: I18n.t("Color", "Цвет"); selected: root.color-open; clicked => { root.color-open = !root.color-open; } }
+    }
+    if root.color-open: VerticalLayout {
+        spacing: 6px;
+        VolumeSlider {
+            label: I18n.t("Internal resolution", "Разрешение обработки"); controlled: true; step: 1; full-mark: false;
+            minimum: 5; maximum: 100; value: root.fx.scale; shown: self.value + "%";
+            changed(v) => { root.fx.scale = v; root.fx.preset = 0; root.update(false); }
+            committed(_) => { root.update(true); }
+        }
+        VolumeSlider {
+            label: I18n.t("Detail loss", "Потеря деталей"); controlled: true; step: 1; full-mark: false;
+            minimum: 0; maximum: 100; value: root.fx.detail; shown: self.value + "%";
+            changed(v) => { root.fx.detail = v; root.fx.preset = 0; root.update(false); }
+            committed(_) => { root.update(true); }
+        }
+        VolumeSlider {
+            label: I18n.t("Color levels", "Уровни цвета"); controlled: true; step: 1; full-mark: false;
+            minimum: 3; maximum: 256; value: root.fx.levels; shown: self.value + "";
+            changed(v) => { root.fx.levels = v; root.fx.preset = 0; root.update(false); }
+            committed(_) => { root.update(true); }
+        }
+        VolumeSlider {
+            label: I18n.t("Brightness", "Яркость"); controlled: true; step: 1; full-mark: false;
+            minimum: 10; maximum: 200; value: root.fx.light; shown: self.value + "%";
+            changed(v) => { root.fx.light = v; root.fx.preset = 0; root.update(false); }
+            committed(_) => { root.update(true); }
+        }
+        VolumeSlider {
+            label: I18n.t("Contrast", "Контраст"); controlled: true; step: 1; full-mark: false;
+            minimum: 0; maximum: 200; value: root.fx.contrast; shown: self.value + "%";
+            changed(v) => { root.fx.contrast = v; root.fx.preset = 0; root.update(false); }
+            committed(_) => { root.update(true); }
+        }
+        VolumeSlider {
+            label: I18n.t("Gamma", "Гамма"); controlled: true; step: 1; full-mark: false;
+            minimum: 20; maximum: 250; value: root.fx.gamma; shown: self.value + "%";
+            changed(v) => { root.fx.gamma = v; root.fx.preset = 0; root.update(false); }
+            committed(_) => { root.update(true); }
+        }
+        VolumeSlider {
+            label: I18n.t("Saturation", "Насыщенность"); controlled: true; step: 1; full-mark: false;
+            minimum: 0; maximum: 200; value: root.fx.saturation; shown: self.value + "%";
+            changed(v) => { root.fx.saturation = v; root.fx.preset = 0; root.update(false); }
+            committed(_) => { root.update(true); }
+        }
+        VolumeSlider {
+            label: I18n.t("Temperature", "Температура"); controlled: true; step: 1; full-mark: false;
+            minimum: -100; maximum: 100; value: root.fx.temperature; shown: self.value + "%";
+            changed(v) => { root.fx.temperature = v; root.fx.preset = 0; root.update(false); }
+            committed(_) => { root.update(true); }
+        }
+        FxButton { text: I18n.t("Reset detail and color", "Сбросить детализацию и цвет"); clicked => { root.choose(6); } }
+    }
+    StreamSize {
+        fx <=> root.fx; draft: root.draft;
+        update(done) => { root.update(done); }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Rectangle {
+            width: 58px; height: 30px; border-radius: 5px; background: Theme.field;
+            rate := TextInput {
+                color: Theme.text; font-size: 14px; horizontal-alignment: center; vertical-alignment: center;
+                accessible-label: I18n.t("Exact FPS", "Точная частота кадров");
+                text: "" + (root.fx.fps > 0 ? root.fx.fps : root.regular);
+                accepted => { root.accept-rate(); }
+                changed has-focus => { if !self.has-focus { root.accept-rate(); } }
+            }
+        }
+        FxButton { text: "7 FPS"; selected: root.fx.fps == 7; clicked => { root.fx.fps = 7; root.fx.preset = 0; root.update(true); } }
+        FxButton { text: I18n.t("Regular", "Обычная") + " · " + root.regular; selected: root.fx.fps == 0; clicked => { root.fx.fps = 0; root.fx.preset = 0; root.update(true); } }
+    }
+    function accept-rate() {
+        let next = Media.rate(rate.text, root.fx.fps);
+        if next != root.fx.fps { root.fx.preset = 0; }
+        root.fx.fps = next;
+        rate.text = "" + (root.fx.fps > 0 ? root.fx.fps : root.regular);
+        root.update(true);
+    }
+    changed fx => { if !rate.has-focus { rate.text = "" + (root.fx.fps > 0 ? root.fx.fps : root.regular); } }
+    VolumeSlider {
+        label: I18n.t("Frame rate", "Частота кадров"); controlled: true; step: 1; full-mark: false;
+        minimum: 1; maximum: 60; value: root.fx.fps > 0 ? root.fx.fps : root.regular; shown: self.value + " FPS";
+        changed(v) => { root.fx.fps = v; root.fx.preset = 0; root.update(false); }
+        committed(_) => { root.update(true); }
+    }
+    Heading { text: "JPEG Damage"; }
+    HorizontalLayout {
+        spacing: 4px;
+        for title[index] in [I18n.t("Off", "Выкл."), "JPEG", I18n.t("Ruined", "В хлам")]: FxButton {
+            text: title; selected: root.fx.damage == index; clicked => { root.fx.damage = index; root.fx.preset = 0; root.update(true); }
+        }
+    }
+    if root.fx.damage != 0: VerticalLayout {
+        spacing: 6px;
+        VolumeSlider {
+            label: I18n.t("Compression", "Сжатие"); controlled: true; step: 1; full-mark: false;
+            minimum: 0; maximum: 100; value: root.fx.compression; shown: self.value + "%";
+            changed(v) => { root.fx.compression = v; root.fx.preset = 0; root.update(false); }
+            committed(_) => { root.update(true); }
+        }
+        VolumeSlider {
+            label: I18n.t("Color bleed", "Растекание цвета"); controlled: true; step: 1; full-mark: false;
+            minimum: 0; maximum: 100; value: root.fx.bleed; shown: self.value + "%";
+            changed(v) => { root.fx.bleed = v; root.fx.preset = 0; root.update(false); }
+            committed(_) => { root.update(true); }
+        }
+        FxButton {
+            text: I18n.t("Recompress · ", "Повторное сжатие · ") + (root.fx.repeat ? I18n.t("On", "Вкл.") : I18n.t("Off", "Выкл."));
+            selected: root.fx.repeat; clicked => { root.fx.repeat = !root.fx.repeat; root.fx.preset = 0; root.update(true); }
+        }
+        FxButton { text: I18n.t("Reset JPEG", "Сбросить JPEG"); clicked => { root.choose(5); } }
+    }
+    FxButton {
+        text: I18n.t("Pixelation & blur", "Пикселизация и размытие") + (root.advanced ? "   −" : "   +");
+        selected: root.fx.pixels || root.fx.blur;
+        clicked => { root.advanced = !root.advanced; }
+    }
+    if root.advanced: VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 5px;
+            FxButton { text: I18n.t("Pixelation", "Пикселизация"); selected: root.fx.pixels; clicked => { root.fx.pixels = !root.fx.pixels; root.fx.preset = 0; root.update(true); } }
+            FxButton { text: I18n.t("Large mosaic", "Крупная мозаика"); clicked => { root.fx.pixels = true; root.fx.block = 18; root.fx.preset = 0; root.update(true); } }
+        }
+        VolumeSlider {
+            label: I18n.t("Block size", "Размер блоков"); controlled: true; step: 1; full-mark: false;
+            minimum: 0; maximum: 96; value: root.fx.block; shown: self.value + " px / 720p";
+            changed(v) => { root.fx.block = v; root.fx.preset = 0; root.update(false); }
+            committed(_) => { root.update(true); }
+        }
+        HorizontalLayout {
+            spacing: 5px;
+            FxButton { text: I18n.t("Reset grid", "Сбросить сетку"); clicked => { root.fx.pixels = false; root.fx.block = 18; root.fx.preset = 0; root.update(true); } }
+            FxButton { text: I18n.t("Blur", "Размытие"); selected: root.fx.blur; clicked => { root.fx.blur = !root.fx.blur; root.fx.preset = 0; root.update(true); } }
+            FxButton { text: I18n.t("Reset blur", "Сбросить"); clicked => { root.fx.blur = false; root.fx.softness = 30; root.fx.preset = 0; root.update(true); } }
+        }
+        VolumeSlider {
+            label: I18n.t("Blur strength", "Сила размытия"); controlled: true; step: 1; full-mark: false;
+            minimum: 0; maximum: 100; value: root.fx.softness; shown: self.value + "%";
+            changed(v) => { root.fx.softness = v; root.fx.preset = 0; root.update(false); }
+            committed(_) => { root.update(true); }
+        }
+    }
+}
+
+
+export component VideoControls inherits VerticalLayout {
+    in-out property <VideoFx> fx;
+    in property <bool> draft;
+    property <bool> expanded: !root.draft;
+    in property <int> regular: Media.normal-rate;
+    spacing: 7px; padding: 10px;
+    if root.draft: FxButton {
+        text: I18n.t("Stream effects", "Эффекты стрима") + (root.expanded ? "   −" : "   +");
+        label: I18n.t("Stream effects", "Эффекты стрима");
+        clicked => { root.expanded = !root.expanded; }
+    }
+    if root.expanded: VideoDetails { fx <=> root.fx; regular: root.regular; draft: root.draft; }
+}
+
+export component VideoPanel inherits Rectangle {
+    in property <int> regular;
+    preferred-height: content.preferred-height + 8px;
+    background: Theme.raised; border-width: 1px; border-color: Theme.edge; border-radius: 9px;
+    TouchArea { }
+    ScrollView {
+        x: 4px; y: 4px; width: parent.width - 8px; height: parent.height - 8px;
+        content-width: self.visible-width; content-height: content.preferred-height;
+        content := VideoControls { width: parent.width; fx <=> Media.video; regular: root.regular; }
+    }
+}
+
+component PadGrid inherits Rectangle {
+    in property <[int]> ids;
+    in property <[string]> sounds;
+    property <int> cols: self.width >= 458px ? 3 : self.width >= 292px ? 2 : 1;
+    height: ceil(root.ids.length / self.cols) * 41px;
+    for id[i] in root.ids: pad := Rectangle {
+        x: mod(i, root.cols) * parent.width / root.cols;
+        y: floor(i / root.cols) * 41px;
+        width: parent.width / root.cols - 4px;
+        height: 37px;
+        property <string> title: root.sounds[id - 1];
+        property <bool> playing: Media.beat == id || Media.pad == id;
+        property <bool> favorite: Media.favorite(Media.studio.favorites, id);
+        background: self.playing ? Theme.live.with-alpha(0.15) : Theme.text.with-alpha(0.055);
+        border-radius: 6px;
+        HorizontalLayout {
+            spacing: 1px; padding: 3px;
+            FxButton {
+                text: pad.title;
+                label: pad.title + (id <= 4 ? I18n.t(" · loop", " · цикл") : I18n.t(" · once", " · один раз"))
+                    + (pad.playing ? I18n.t(" · playing", " · играет") : "");
+                selected: pad.playing;
+                clicked => { Media.action("pad", id); }
+            }
+            FxButton {
+                width: 24px; icon: @image-url("icons/play.svg");
+                label: I18n.t("Preview locally · ", "Прослушать у себя · ") + pad.title;
+                clicked => { Media.action("preview", id); }
+            }
+            FxButton {
+                width: 24px;
+                icon: pad.favorite ? @image-url("icons/star-filled.svg") : @image-url("icons/star.svg");
+                label: I18n.t("Favorite · ", "Избранное · ") + pad.title;
+                selected: pad.favorite;
+                clicked => { Media.action("favorite", id); }
+            }
+        }
+    }
+}
+
+export component StudioPanel inherits FocusScope {
+    in property <string> device;
+    in property <bool> focused;
+    in-out property <bool> expanded;
+    property <bool> beep-settings;
+    property <int> meter;
+    property <int> peak;
+    property <int> cols: self.width < 430px ? 2 : 4;
+    init => { self.focus(); }
+    key-pressed(e) => {
+        if e.text == Key.Escape { Media.close(); return accept; }
+        if !Media.board && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta {
+            if e.text == " " { Media.action("preset", 0); return accept; }
+            if e.text == "r" || e.text == "R" { Media.action("random", 0); return accept; }
+        }
+        return reject;
+    }
+    changed focused => { if !self.focused { Media.action("censor", 0); } }
+    Timer {
+        running: Media.open && !Media.board;
+        interval: 50ms;
+        triggered => { root.meter = Media.level(); root.peak = max(root.meter, root.peak - 3); }
+    }
+    Rectangle {
+        background: Theme.raised; border-color: Theme.edge; border-radius: 12px; border-width: 1px;
+        TouchArea { }
+        VerticalLayout {
+            padding: 12px; spacing: 8px;
+            HorizontalLayout {
+                spacing: 5px;
+                FxButton { text: I18n.t("Voice", "Голос"); selected: !Media.board; clicked => { Media.action("censor", 0); Media.board = false; root.focus(); } }
+                FxButton { text: I18n.t("Soundpad", "Саундпад"); selected: Media.board; clicked => { Media.board = true; root.focus(); } }
+                FxButton {
+                    width: 96px; danger: true;
+                    text: Media.board ? I18n.t("Stop all", "Стоп всё") : I18n.t("Bypass", "Отключить");
+                    clicked => { Media.action(Media.board ? "stop" : "bypass", 0); }
+                }
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width; content-height: body.preferred-height;
+                body := VerticalLayout {
+                    width: parent.width; padding-left: 4px; padding-right: 6px; spacing: 8px;
+                    if !Media.board: VerticalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: root.device + "   →   " + I18n.t("To voice channel", "В голосовой канал");
+                            font-size: 12px; color: Theme.secondary; overflow: elide;
+                        }
+                        Rectangle {
+                            height: 5px; border-radius: 3px; background: Theme.field;
+                            Rectangle { width: parent.width * root.meter / 100; background: Theme.live; border-radius: 3px; }
+                            Rectangle { width: 2px; x: (parent.width - 2px) * root.peak / 100; background: root.peak > 92 ? Theme.alert-red : Theme.text; }
+                        }
+                        if Media.studio.custom: Note { text: I18n.t("Custom", "Свои настройки"); }
+                        Rectangle {
+                            height: (12 / root.cols) * 35px;
+                            for title[i] in I18n.ru ? ["Чисто", "Рация", "Пердёж", "Демон", "Бурундук", "Робот", "Пинг 999", "Подвал", "Кассета", "Пришелец", "Стадион", "8 бит"]
+                                : ["Clean", "Radio", "Fart", "Demon", "Chipmunk", "Robot", "Ping 999", "Basement", "Cassette", "Alien", "Stadium", "8 bit"]: FxButton {
+                                x: mod(i, root.cols) * parent.width / root.cols;
+                                y: floor(i / root.cols) * 35px;
+                                width: parent.width / root.cols - 4px;
+                                text: title; selected: !Media.studio.custom && Media.studio.preset == i;
+                                clicked => { Media.action("preset", i); }
+                            }
+                        }
+                        VolumeSlider {
+                            label: I18n.t("Output volume", "Громкость выхода"); controlled: true; step: 1; full-mark: false;
+                            minimum: 0; maximum: 150; value: Media.studio.output; shown: self.value + "%";
+                            changed(v) => { Media.studio.output = v; Media.studio.custom = true; Media.apply(false); }
+                            committed(_) => { Media.apply(true); }
+                        }
+                        HorizontalLayout {
+                            spacing: 5px;
+                            FxButton {
+                                text: I18n.t("Hear myself", "Слышать себя"); selected: Media.call.monitor-self;
+                                clicked => { Media.call.monitor-self = !Media.call.monitor-self; Media.apply(true); }
+                            }
+                            FxButton { text: I18n.t("Random", "Рандом"); clicked => { Media.action("random", 0); } }
+                            FxButton {
+                                text: I18n.t("Adjust", "Настроить") + (root.expanded ? "   −" : "   +");
+                                selected: root.expanded; clicked => { root.expanded = !root.expanded; }
+                            }
+                        }
+                        if root.expanded: VerticalLayout {
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 14px;
+                                VolumeSlider {
+                                    label: I18n.t("Drive", "Перегруз"); controlled: true; step: 1; full-mark: false;
+                                    minimum: 0; maximum: 30; value: Media.studio.drive; shown: self.value + " dB";
+                                    changed(v) => { Media.studio.drive = v; Media.studio.custom = true; Media.apply(false); }
+                                    committed(_) => { Media.apply(true); }
+                                }
+                                VolumeSlider {
+                                    label: I18n.t("Bass", "Бас"); controlled: true; step: 1; full-mark: false;
+                                    minimum: 0; maximum: 100; value: Media.studio.bass; shown: self.value + "%";
+                                    changed(v) => { Media.studio.bass = v; Media.studio.custom = true; Media.apply(false); }
+                                    committed(_) => { Media.apply(true); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 14px;
+                                VolumeSlider {
+                                    label: I18n.t("Pitch", "Высота голоса"); controlled: true; step: 1; full-mark: false;
+                                    minimum: -12; maximum: 12; value: Media.studio.pitch; shown: self.value + " st";
+                                    changed(v) => { Media.studio.pitch = v; Media.studio.custom = true; Media.apply(false); }
+                                    committed(_) => { Media.apply(true); }
+                                }
+                                VolumeSlider {
+                                    label: I18n.t("Crush", "Дробление"); controlled: true; step: 1; full-mark: false;
+                                    minimum: 0; maximum: 100; value: Media.studio.crush; shown: self.value + "%";
+                                    changed(v) => { Media.studio.crush = v; Media.studio.custom = true; Media.apply(false); }
+                                    committed(_) => { Media.apply(true); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 14px;
+                                VolumeSlider {
+                                    label: I18n.t("Robot", "Робот"); controlled: true; step: 1; full-mark: false;
+                                    minimum: 0; maximum: 100; value: Media.studio.robot; shown: self.value + "%";
+                                    changed(v) => { Media.studio.robot = v; Media.studio.custom = true; Media.apply(false); }
+                                    committed(_) => { Media.apply(true); }
+                                }
+                                VolumeSlider {
+                                    label: I18n.t("Wobble", "Дрожание"); controlled: true; step: 1; full-mark: false;
+                                    minimum: 0; maximum: 100; value: Media.studio.wobble; shown: self.value + "%";
+                                    changed(v) => { Media.studio.wobble = v; Media.studio.custom = true; Media.apply(false); }
+                                    committed(_) => { Media.apply(true); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 14px;
+                                VolumeSlider {
+                                    label: I18n.t("Echo", "Эхо"); controlled: true; step: 1; full-mark: false;
+                                    minimum: 0; maximum: 90; value: Media.studio.echo; shown: self.value + "%";
+                                    changed(v) => { Media.studio.echo = v; Media.studio.custom = true; Media.apply(false); }
+                                    committed(_) => { Media.apply(true); }
+                                }
+                                VolumeSlider {
+                                    label: I18n.t("Echo delay", "Задержка эха"); controlled: true; step: 1; full-mark: false;
+                                    minimum: 35; maximum: 800; value: Media.studio.delay; shown: self.value + " ms";
+                                    changed(v) => { Media.studio.delay = v; Media.studio.custom = true; Media.apply(false); }
+                                    committed(_) => { Media.apply(true); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 14px;
+                                VolumeSlider {
+                                    label: I18n.t("Stutter", "Заикание"); controlled: true; step: 1; full-mark: false;
+                                    minimum: 0; maximum: 100; value: Media.studio.stutter; shown: self.value + "%";
+                                    changed(v) => { Media.studio.stutter = v; Media.studio.custom = true; Media.apply(false); }
+                                    committed(_) => { Media.apply(true); }
+                                }
+                                VolumeSlider {
+                                    label: I18n.t("Dropout", "Потери связи"); controlled: true; step: 1; full-mark: false;
+                                    minimum: 0; maximum: 100; value: Media.studio.loss; shown: self.value + "%";
+                                    changed(v) => { Media.studio.loss = v; Media.studio.custom = true; Media.apply(false); }
+                                    committed(_) => { Media.apply(true); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 5px;
+                                FxButton { text: I18n.t("Reset", "Сбросить"); clicked => { Media.action("preset", Media.studio.preset); } }
+                                FxButton { text: I18n.t("Clean voice", "Чистый голос"); clicked => { Media.action("preset", 0); } }
+                            }
+                        }
+                    }
+                    if Media.board: VerticalLayout {
+                        spacing: 6px;
+                        Note { text: I18n.t("Name sends to call. ▶ previews locally.", "Название — в звонок. ▶ — только у тебя."); }
+                        VolumeSlider {
+                            label: I18n.t("Pad volume", "Громкость звуков"); controlled: true; step: 1; full-mark: false;
+                            minimum: 0; maximum: 100; value: Media.studio.pads; shown: self.value + "%";
+                            changed(v) => { Media.studio.pads = v; Media.apply(false); }
+                            committed(_) => { Media.apply(true); }
+                        }
+                        if Media.studio.favorites != 0: VerticalLayout {
+                            spacing: 4px;
+                            Heading { text: I18n.t("Favorites", "Избранное"); }
+                            PadGrid { ids: Media.favorites(Media.studio.favorites); sounds: root.sounds; }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                        Rectangle {
+                            height: 36px; horizontal-stretch: 1; background: hold.pressed || Media.censor ? Theme.alert-red.with-alpha(0.4) : Theme.accent.with-alpha(0.2);
+                            border-radius: 7px;
+                            accessible-role: button; accessible-label: I18n.t("Hold to censor", "Удерживать для запикивания");
+                            Text { text: parent.accessible-label; color: Theme.text; font-size: 12px; overflow: elide; horizontal-alignment: center; vertical-alignment: center; }
+                            hold := TouchArea {
+                                changed pressed => { Media.action("censor", self.pressed && root.focused ? 1 : 0); }
+                                pointer-event(e) => {
+                                    if e.kind == PointerEventKind.cancel || e.kind == PointerEventKind.up {
+                                        Media.action("censor", 0);
+                                    }
+                                }
+                            }
+                        }
+                            FxButton {
+                                text: I18n.t("Tone", "Сигнал"); width: 84px; selected: root.beep-settings;
+                                clicked => { root.beep-settings = !root.beep-settings; }
+                            }
+                        }
+                        if root.beep-settings: HorizontalLayout {
+                            spacing: 10px;
+                        VolumeSlider {
+                            label: I18n.t("Tone", "Частота"); controlled: true; step: 1; full-mark: false;
+                            minimum: 220; maximum: 1800; value: Media.studio.tone; shown: self.value + " Hz";
+                            changed(v) => { Media.studio.tone = v; Media.apply(false); }
+                            committed(_) => { Media.apply(true); }
+                        }
+                        VolumeSlider {
+                            label: I18n.t("Beep volume", "Громкость сигнала"); controlled: true; step: 1; full-mark: false;
+                            minimum: 0; maximum: 100; value: Media.studio.beep; shown: self.value + "%";
+                            changed(v) => { Media.studio.beep = v; Media.apply(false); }
+                            committed(_) => { Media.apply(true); }
+                        }
+                        }
+                        Heading { text: I18n.t("Reactions", "Реакции"); }
+                        PadGrid { ids: [12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30]; sounds: root.sounds; }
+                        Heading { text: I18n.t("Beats · loop / BPM", "Биты · по кругу / BPM"); }
+                        PadGrid { ids: [1,2,3,4]; sounds: root.sounds; }
+                        Heading { text: I18n.t("Hits & beeps", "Удары и сигналы"); }
+                        PadGrid { ids: [5,6,7,8,9,10,11]; sounds: root.sounds; }
+                    }
+                }
+            }
+        }
+    }
+    property <[string]> sounds: I18n.ru ?
+        ["Хип-хоп 96", "Лоу-фай 80", "Хаус 125", "DnB 174", "Бочка", "Малый", "Хлопок", "Хай-хэт", "Бас", "Пик", "Двойной",
+         "Аплодисменты", "Ба-дум-тс", "Сверчки", "Тромбон", "Гудок", "Скретч", "Ошибка", "Успех", "Низкий удар",
+         "Лазер", "Капля", "Пружина", "Сирена", "Монетка", "Свисток", "Шум волны", "Радар", "Хруст", "Гонг"] :
+        ["Hip-hop 96", "Lo-fi 80", "House 125", "DnB 174", "Kick", "Snare", "Clap", "Hi-hat", "Bass hit", "Beep", "Double beep",
+         "Applause", "Rimshot", "Crickets", "Trombone", "Air horn", "Scratch", "Buzzer", "Success", "Low impact",
+         "Laser", "Drop", "Spring", "Siren", "Coin", "Whistle", "Wave", "Radar", "Crunch", "Gong"];
+}

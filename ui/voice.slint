@@ -1,3 +1,4 @@
+import { Media, VideoControls, FxButton, RelayBar } from "media-fx.slint";
 import { ScrollView, ListView } from "scrollview.slint";
 import { Theme, ThemeStyle, RoleColorConfig, Middle, Label, Tip, FocusRing, Popup, Looks, AnimConfig, MenuSurface, I18n } from "theme.slint";
 import { ActionButton, IconButton, Avatar, CallButton, VolumeSlider, MenuItem, Motion } from "controls.slint";
@@ -15,6 +16,7 @@ export struct PersonRow {
     /// This account, in the call on another client: dimmed, without icons.
     elsewhere: bool,
     /// Muted or deafened by the Discord server, whose icons show in red.
+    locally-muted: bool,
     server-muted: bool,
     server-deafened: bool,
     /// Who they are across calls, by Discord or Matrix user id, which their
@@ -35,6 +37,21 @@ export struct PersonRow {
     /// Voice stage tile background colour (profile theme/accent/banner or avatar dominant colour).
     tile-color: color,
     has-tile-color: bool,
+}
+
+export component LocalMuteIcon inherits Image {
+    in property <bool> interactive: true;
+    width: 16px; height: 16px; image-fit: contain;
+    source: @image-url("icons/mic-server-off.svg"); colorize: Theme.muted;
+    accessible-role: image; accessible-label: I18n.t("Muted for you", "Заглушён для вас");
+    if root.interactive: TouchArea {
+        changed has-hover => {
+            if self.has-hover {
+                Tip.text = root.accessible-label; Tip.side = 0;
+                Tip.x = self.absolute-position.x + self.width / 2; Tip.y = self.absolute-position.y;
+            } else if Tip.text == root.accessible-label { Tip.text = ""; }
+        }
+    }
 }
 
 export struct WatchedStreamRow {
@@ -486,6 +503,10 @@ export component VoiceDock inherits Rectangle {
     background: ThemeStyle.tui-chrome ? transparent : ThemeStyle.spotify-dock ? Theme.edge : Theme.panel;
     VerticalLayout {
         padding-top: 10px; padding-bottom: 8px; padding-right: 8px; spacing: 6px;
+        if Media.relay != "": HorizontalLayout {
+            padding-left: 8px;
+            RelayBar { }
+        }
         HorizontalLayout {
             spacing: 0px;
             Rectangle {
@@ -630,7 +651,7 @@ export component VoiceDock inherits Rectangle {
                     IconButton {
                         size: 28px; glyph: 18px; radius: 7px;
                         icon: @image-url("icons/scissors.svg");
-                        label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)");
+                        label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)"); tooltip: self.label + " · " + Media.sources;
                         clicked => { root.save-stream-clip("__local__"); }
                     }
                 }
@@ -959,6 +980,7 @@ export component StreamPip inherits Rectangle {
     callback stop;
     callback save-clip;
     callback dropped;
+    callback stream-menu(length,length);
     width: 320px; height: 180px; border-radius: 8px; clip: true;
     background: #000000;
     border-width: 1px; border-color: Theme.edge;
@@ -987,6 +1009,10 @@ export component StreamPip inherits Rectangle {
             }
         }
         pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                root.stream-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                return;
+            }
             if event.kind != PointerEventKind.up || event.button != PointerEventButton.left { return; }
             if root.dragging {
                 root.dragging = false;
@@ -1011,7 +1037,7 @@ export component StreamPip inherits Rectangle {
                 y: parent.height - self.size - 8px;
                 height: self.size;
                 icon: @image-url("icons/scissors.svg");
-                label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)");
+                label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)"); tooltip: self.label + " · " + Media.sources;
                 tint: #ffffff;
                 fill: #000000a6;
                 radius: 16px;
@@ -1210,7 +1236,7 @@ component StageTile inherits Rectangle {
                 y: parent.height - self.size - 10px;
                 height: self.size;
                 icon: @image-url("icons/scissors.svg");
-                label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)");
+                label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)"); tooltip: self.label + " · " + Media.sources;
                 tint: #ffffff;
                 fill: #000000a6;
                 radius: 16px;
@@ -1449,6 +1475,7 @@ export component ParticipantGrid inherits Flickable {
     callback set-layout-mode(bool);
     /// A right click on someone, with where it was in the window.
     callback open-volume(PersonRow, length, length);
+    callback stream-menu(string, string, bool, length, length);
     /// Where the tiles are, so cameras are decoded only for tiles in sight,
     /// at their size: the columns, a tile's width and height, the gap, the
     /// first row's top, how far the grid is scrolled and its height; then
@@ -1741,6 +1768,7 @@ export component ParticipantGrid inherits Flickable {
     in property <length> banner-inset;
     if root.sharing: StageTile {
         property <int> slot: 0;
+        right-clicked(x,y) => { root.stream-menu("__local__", "", true, x,y); }
         source-id: "local"; last-source <=> root.last-source;
         property <bool> is-large: root.dm-call-mode ? (root.is-focus-mode && self.slot == root.large-slot) : (root.has-active-streams && !root.compact ? (root.is-focus-mode && self.slot == root.large-slot) : (root.focusing && self.slot == root.large-slot));
         property <bool> in-strip: !root.dm-call-mode && root.is-focus-mode && !self.is-large;
@@ -1784,7 +1812,12 @@ export component ParticipantGrid inherits Flickable {
             if on && root.focused != 0 { root.focus-tile(0); }
             root.full-screen(on);
         }
-        Image { width: parent.width; height: parent.height; source: root.share-frame; image-fit: contain; }
+        Image {
+            width: parent.width * Media.preview-scale / 100;
+            height: parent.height * Media.preview-scale / 100;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            source: root.share-frame; image-fit: contain;
+        }
         if root.share-frame.width == 0: VerticalLayout {
             alignment: center; spacing: 10px;
             Image { height: 34px; source: @image-url("icons/screen-share.svg"); image-fit: contain; colorize: Theme.muted; }
@@ -1880,7 +1913,7 @@ export component ParticipantGrid inherits Flickable {
                 }
             }
         }
-        right-clicked(x, y) => { root.open-volume(self.person, x, y); }
+        right-clicked(x, y) => { root.stream-menu(self.person.id, self.person.person, self.watched, x,y); }
         stop => { root.stop-watching(self.person.id); }
         full-screen(on) => {
             if on && root.focused != self.slot { root.focus-tile(self.slot); }
@@ -2062,6 +2095,9 @@ export component ParticipantGrid inherits Flickable {
             larger-compact-name: (root.is-focus-mode || root.focusing) && tile.in-strip;
             hover-only: tile.video-ready || root.dm-call-mode || ((root.is-focus-mode || root.focusing) && tile.in-strip);
             hovered: (root.is-focus-mode || root.focusing) && tile.in-strip ? root.stage-hovered : (root.dm-call-mode ? (root.stage-hovered || tile.has-hover) : tile.has-hover);
+            if tile.person.locally-muted: Middle {
+                LocalMuteIcon { width: 15px; height: 15px; colorize: #d0d3dc; }
+            }
             if tile.person.server-muted || (tile.person.muted && !tile.person.deafened && !tile.person.server-deafened): Image {
                 source: tile.person.server-muted ? @image-url("icons/mic-server-off.svg") : @image-url("icons/mic-off.svg");
                 width: 12px; image-fit: contain;
@@ -2073,16 +2109,21 @@ export component ParticipantGrid inherits Flickable {
                 colorize: tile.person.server-deafened ? Theme.alert-red : #ffffff;
             }
         }
-        if tile.person.muted || tile.person.deafened || tile.person.server-muted || tile.person.server-deafened: Rectangle {
+        if tile.person.locally-muted || tile.person.muted || tile.person.deafened || tile.person.server-muted || tile.person.server-deafened: Rectangle {
             property <bool> both: tile.person.server-muted && (tile.person.deafened || tile.person.server-deafened);
             x: person-chip.x; y: person-chip.y;
-            width: self.both ? (tile.height <= 110px ? 40px : 44px) : (tile.height <= 110px ? 24px : 28px);
+            property <bool> other: tile.person.muted || tile.person.deafened || tile.person.server-muted || tile.person.server-deafened;
+            width: (tile.height <= 110px ? 12px : 16px) + (tile.person.locally-muted ? (self.other ? 19px : 15px) : 0px)
+                + (self.both ? 28px : self.other ? 12px : 0px);
             height: person-chip.height;
             border-radius: person-chip.border-radius; background: #000000a6;
             opacity: 1 - person-chip.opacity;
             visible: self.opacity > 0;
             HorizontalLayout {
                 alignment: center; spacing: 4px;
+                if tile.person.locally-muted: Middle {
+                    LocalMuteIcon { width: 15px; height: 15px; colorize: #d0d3dc; }
+                }
                 if tile.person.server-muted || (tile.person.muted && !tile.person.deafened && !tile.person.server-deafened): Middle {
                     Image {
                         width: 12px; height: 12px;
@@ -2158,10 +2199,10 @@ export component CallControls inherits Rectangle {
     callback open-soundboard-volume(length, length);
     callback leave-voice;
     property <bool> tight: self.width > 0px && self.width < 600px;
-    property <length> btn-size: self.tight ? 40px : 46px;
+    property <length> btn-size: self.tight ? min(40px, max(20px,(root.width - 176px) / (2 + (root.show-fake-deafen ? 1 : 0) + (Media.studio.enabled && Media.session != "" ? 1 : 0) + (root.can-film ? 1 : 0) + (root.can-soundboard ? 1 : 0) + (root.can-share || root.sharing ? 1 : 0)))) : 46px;
     property <length> btn-glyph: self.tight ? 18px : 20px;
     private property <int> focused-controls: 0;
-    property <bool> reveal: root.shown-overlay || bar-hover.has-hover
+    property <bool> reveal: root.shown-overlay || Media.open || bar-hover.has-hover
         || (FocusRing.keyboard && root.focused-controls > 0);
     property <bool> moving: Motion.playing && !Motion.surface-paused
         && Looks.better-animations && AnimConfig.anim-ui-menus;
@@ -2215,6 +2256,33 @@ export component CallControls inherits Rectangle {
             enabled: root.voice-ready;
             fill: self.alert ? Theme.alert-red.with-alpha(0.22) : Theme.raised;
             clicked => { root.toggle-deafen(); }
+        }
+        if Media.studio.enabled && Media.session != "": studio-btn := Rectangle {
+            width: root.btn-size; height: root.btn-size;
+            property <bool> playing: Media.beat > 0 || Media.pad > 0;
+            property <bool> effect-on: Media.studio.preset != 0 || Media.studio.custom || Media.censor;
+            property <string> state-note: self.playing ? I18n.t(" · playing", " · играет") : self.effect-on ? I18n.t(" · active effect", " · эффект включён") : Media.open ? I18n.t(" · open", " · открыто") : I18n.t(" · idle", " · выключено");
+            IconButton {
+                keyboard-focus(on) => { root.focused-controls += on ? 1 : -1; }
+                size: root.btn-size; glyph: root.btn-glyph; radius: root.btn-size / 2;
+                icon: @image-url("icons/voice-fx.svg");
+                label: I18n.t("Voice effects and soundpad", "Эффекты голоса и саундпад") + studio-btn.state-note;
+                tooltip: I18n.t("Voice & sounds", "Голос и звуки");
+                context-menu-enabled: true;
+                tint: studio-btn.playing ? Theme.live : studio-btn.effect-on ? Theme.accent : Theme.text;
+                fill: Media.open ? Theme.accent.with-alpha(0.28) : Theme.raised;
+                clicked => {
+                    Media.anchor-x = self.absolute-position.x + self.width / 2;
+                    Media.anchor-y = self.absolute-position.y;
+                    if Media.open { Media.close(); } else { Media.open = true; }
+                }
+                right-clicked(x, y) => { Media.action("stop", 0); }
+            }
+            if studio-btn.playing || studio-btn.effect-on || Media.open: Rectangle {
+                x: studio-btn.width - 9px; y: 2px; width: 8px; height: 8px; border-radius: 4px;
+                background: studio-btn.playing ? Theme.live : Theme.accent;
+                border-width: 1px; border-color: Theme.raised;
+            }
         }
         if root.can-soundboard: IconButton {
             keyboard-focus(on) => { root.focused-controls += on ? 1 : -1; }
@@ -2398,9 +2466,9 @@ export component DmCallControls inherits Rectangle {
     property <bool> compact-bar: root.width < 790px;
     property <bool> two-rows: root.has-media && root.compact-bar;
     property <length> side-y: self.two-rows ? 2px : (self.height - 38px) / 2;
-    property <length> btn-sz: self.compact-bar ? clamp((root.width - 110px) / 7, 22px, 36px) : 40px;
+    property <length> btn-sz: self.compact-bar ? clamp((root.width - 154px) / (2 + (root.show-fake-deafen ? 1 : 0) + (Media.studio.enabled && Media.session != "" ? 1 : 0) + (root.can-film ? 1 : 0) + (root.can-soundboard ? 1 : 0) + (root.can-share || root.sharing ? 1 : 0) + (root.watching ? 1 : 0)), 18px, 36px) : 40px;
     property <length> glyph-sz: self.compact-bar ? 17px : 19px;
-    property <bool> reveal: root.shown-overlay || bar-hover.has-hover
+    property <bool> reveal: root.shown-overlay || Media.open || bar-hover.has-hover
         || (FocusRing.keyboard && root.focused-controls > 0);
     private property <int> focused-controls: 0;
     property <bool> moving: Motion.playing && !Motion.surface-paused
@@ -2498,6 +2566,33 @@ export component DmCallControls inherits Rectangle {
                     tint: #ffffff; enabled: root.voice-ready;
                     fill: root.camera-on ? Theme.live.with-alpha(0.32) : transparent;
                     clicked => { root.toggle-camera(); }
+                }
+                if Media.studio.enabled && Media.session != "": dm-studio-btn := Rectangle {
+                    width: root.btn-sz; height: root.btn-sz;
+                    property <bool> playing: Media.beat > 0 || Media.pad > 0;
+                    property <bool> effect-on: Media.studio.preset != 0 || Media.studio.custom || Media.censor;
+                    property <string> state-note: self.playing ? I18n.t(" · playing", " · играет") : self.effect-on ? I18n.t(" · active effect", " · эффект включён") : Media.open ? I18n.t(" · open", " · открыто") : I18n.t(" · idle", " · выключено");
+                    IconButton {
+                        keyboard-focus(on) => { root.focused-controls += on ? 1 : -1; }
+                        size: root.btn-sz; glyph: root.glyph-sz; radius: 9px;
+                        icon: @image-url("icons/voice-fx.svg");
+                        label: I18n.t("Voice effects and soundpad", "Эффекты голоса и саундпад") + dm-studio-btn.state-note;
+                        tooltip: I18n.t("Voice & sounds", "Голос и звуки");
+                        context-menu-enabled: true;
+                        tint: dm-studio-btn.playing ? Theme.live : dm-studio-btn.effect-on ? Theme.accent : #ffffff;
+                        fill: Media.open ? Theme.accent.with-alpha(0.28) : transparent;
+                        clicked => {
+                            Media.anchor-x = self.absolute-position.x + self.width / 2;
+                            Media.anchor-y = self.absolute-position.y;
+                            if Media.open { Media.close(); } else { Media.open = true; }
+                        }
+                        right-clicked(x, y) => { Media.action("stop", 0); }
+                    }
+                    if dm-studio-btn.playing || dm-studio-btn.effect-on || Media.open: Rectangle {
+                        x: dm-studio-btn.width - 7px; y: 1px; width: 7px; height: 7px; border-radius: 3.5px;
+                        background: dm-studio-btn.playing ? Theme.live : Theme.accent;
+                        border-width: 1px; border-color: #1e1f24;
+                    }
                 }
                 IconButton {
                     keyboard-focus(on) => { root.focused-controls += on ? 1 : -1; }
@@ -2598,7 +2693,7 @@ export component DmCallControls inherits Rectangle {
         if root.can-save-clip: IconButton {
                     keyboard-focus(on) => { root.focused-controls += on ? 1 : -1; }
             size: 38px; glyph: 17px; radius: 10px;
-            icon: @image-url("icons/scissors.svg"); label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)");
+            icon: @image-url("icons/scissors.svg"); label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)"); tooltip: self.label + " · " + Media.sources;
             tint: #ffffff; fill: #1e1f24e6;
             clicked => { root.save-clip(); }
         }
@@ -2978,9 +3073,12 @@ export component ShareMenu inherits MenuSurface {
                     for fps in [15, 30, 60]: MenuItem {
                         build: root.build; build-above: root.from-bottom;
                         build-position: (self.absolute-position.y - choices.absolute-position.y) / max(1px, choices.height - self.height);
-                        text: fps + I18n.t(" fps", " FPS"); checked: fps == root.pick-fps;
-                        clicked => { root.pick-fps = fps; }
+                        text: fps + I18n.t(" fps", " FPS"); checked: fps == root.pick-fps && (!Media.video.enabled || Media.draft.fps == 0 || Media.draft.bypass);
+                        clicked => { root.pick-fps = fps; Media.draft.fps = 0; }
                     }
+                }
+                if !root.switching && Media.video.enabled: VideoControls {
+                    draft: true; fx <=> Media.draft; regular: root.pick-fps;
                 }
                 if !root.switching: HorizontalLayout {
                     padding-left: 8px; padding-top: 8px; padding-bottom: 4px;
@@ -3006,12 +3104,26 @@ export component ShareMenu inherits MenuSurface {
                 }
             }
         }
-        start := HorizontalLayout {
+        start := VerticalLayout {
             opacity: root.part(1, 1);
-            padding: 4px; padding-top: 10px;
-            ActionButton {
-                text: root.switching ? I18n.t("Switch", "Переключить") : I18n.t("Go Live", "Начать стрим"); icon: @image-url("icons/screen-share.svg"); primary: true; horizontal-stretch: 1;
-                clicked => { root.go-live(root.pick-source, root.pick-resolution, root.pick-fps, root.pick-high-quality); }
+            padding: 4px; padding-top: 8px; spacing: 5px;
+            if !root.switching && Media.video.enabled: Text {
+                font-size: 12px; color: Theme.secondary; horizontal-alignment: center; overflow: elide;
+                property <string> preset-name: Media.draft.bypass ? I18n.t("Bypass", "Обход")
+                    : Media.draft.preset == 1 ? I18n.t("Potato · 7 FPS", "Шакал · 7 FPS")
+                    : Media.draft.preset == 2 ? I18n.t("Ruined · 10 FPS", "В хлам · 10 FPS")
+                    : Media.draft.preset == 3 ? I18n.t("Darker", "Темнее")
+                    : Media.draft.preset == 4 ? I18n.t("Mono", "Монохром")
+                    : (Media.draft.damage != 0 || Media.draft.pixels || Media.draft.blur || Media.draft.scale != 100 || Media.draft.detail != 0 || Media.draft.levels != 256 || Media.draft.light != 100 || Media.draft.contrast != 100 || Media.draft.gamma != 100 || Media.draft.saturation != 100 || Media.draft.temperature != 0) ? I18n.t("Custom", "Свои настройки")
+                    : I18n.t("Normal", "Обычно");
+                property <int> effective-fps: Media.draft.enabled && !Media.draft.bypass && Media.draft.fps > 0 ? Media.draft.fps : max(1, root.pick-fps);
+                text: I18n.t("Effects: ", "Эффекты: ") + self.preset-name + " · " + self.effective-fps + " FPS";
+            }
+            HorizontalLayout {
+                ActionButton {
+                    text: root.switching ? I18n.t("Switch", "Переключить") : I18n.t("Go Live", "Начать стрим"); icon: @image-url("icons/screen-share.svg"); primary: true; horizontal-stretch: 1;
+                    clicked => { if !root.switching && Media.video.enabled { Media.video = Media.draft; Media.apply(true); } root.go-live(root.pick-source, root.pick-resolution, root.pick-fps, root.pick-high-quality); }
+                }
             }
         }
     }
@@ -3156,6 +3268,44 @@ export component StreamPreviewCard inherits Rectangle {
 
 // Someone's volumes, from a right click on them in a call: their voice, and
 // their stream's while they share their screen.
+export component StreamMenu inherits Rectangle {
+    in property <bool> own;
+    in property <bool> watching;
+    in property <bool> detached;
+    in property <bool> fullscreen;
+    in property <bool> can-save;
+    in property <bool> effects;
+    in property <int> maximum;
+    in-out property <int> volume;
+    callback action(string);
+    callback adjust(int,bool);
+    background: Theme.raised; border-radius: 8px; border-width: 1px; border-color: Theme.edge;
+    height: content.preferred-height;
+    accessible-role: groupbox; accessible-label: I18n.t("Stream controls", "Управление стримом");
+    content := VerticalLayout {
+        padding: 8px; spacing: 2px;
+        if !root.own && root.watching: VerticalLayout {
+            padding: 6px;
+            VolumeSlider {
+                label: I18n.t("Stream volume", "Громкость стрима");
+                maximum: root.maximum; value <=> root.volume;
+                changed(v) => { root.adjust(v, false); }
+                committed(v) => { root.adjust(v, true); }
+            }
+        }
+        if !root.watching: MenuItem { plain: true; text: I18n.t("Watch stream", "Смотреть стрим"); clicked => { root.action("watch"); } }
+        if !root.watching: MenuItem { plain: true; text: I18n.t("Add stream", "Добавить стрим"); clicked => { root.action("add"); } }
+        if root.own && root.effects: MenuItem { plain: true; text: I18n.t("Stream effects", "Эффекты стрима"); submenu: true; clicked => { root.action("effects"); } }
+        if root.own && !root.detached: MenuItem { plain: true; text: I18n.t("Switch source", "Сменить источник"); clicked => { root.action("source"); } }
+        if root.watching && !root.detached && !root.fullscreen: MenuItem { plain: true; text: I18n.t("Focus stream", "Развернуть стрим"); clicked => { root.action("focus"); } }
+        if root.watching && !root.detached: MenuItem { plain: true; text: root.fullscreen ? I18n.t("Exit fullscreen", "Выйти из полноэкранного режима") : I18n.t("Fullscreen", "На весь экран"); clicked => { root.action("full"); } }
+        if root.watching && !root.detached: MenuItem { plain: true; text: I18n.t("Pop out", "В отдельное окно"); clicked => { root.action("pop"); } }
+        if root.can-save: MenuItem { plain: true; subtitle: Media.sources; text: I18n.t("Save clip", "Сохранить клип"); clicked => { root.action("save"); } }
+        if root.watching: Rectangle { height: 1px; background: Theme.edge; }
+        if root.watching: MenuItem { plain: true; danger: true; text: root.own ? I18n.t("Stop sharing", "Остановить показ") : I18n.t("Stop watching", "Прекратить просмотр"); clicked => { root.action("stop"); } }
+    }
+}
+
 export component VolumeMenu inherits Rectangle {
     in property <float> build: 1.0;
     in property <bool> build-above;

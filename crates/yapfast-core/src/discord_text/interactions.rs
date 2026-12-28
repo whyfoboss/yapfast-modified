@@ -18,7 +18,7 @@ const TOO_FAST: &str = "Slow down! You're clicking too fast.";
 /// Why an interaction Discord didn't take failed, as Discord's client says
 /// it: a refusal in its words, anything else in Yapfast's.
 fn refused(error: &anyhow::Error) -> String {
-    tracing::debug!("Discord refused an interaction: {error:#}");
+    tracing::warn!("Discord refused an interaction: {error:#}");
     match error.downcast_ref::<yapfast_discord::api::Refused>() {
         Some(refused) if refused.rate_limited() => TOO_FAST.to_owned(),
         Some(_) => FAILED.to_owned(),

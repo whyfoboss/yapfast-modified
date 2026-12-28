@@ -536,6 +536,33 @@ pub(super) fn menu(adapter: &Adapter, id: &str, person: bool) -> Menu {
             rows[insert_at + 1].separated = true;
         }
     }
+    if let Some((room, user)) = in_voice
+        && adapter.layout.media_fx.call.echo
+        && state.voice.media.session != 0
+        && state.voice.room.as_deref() == Some(room)
+        && let Some(p) = state
+            .voice
+            .participants
+            .iter()
+            .find(|p| p.id == user && !p.local && p.connected)
+        && let Ok(person) = p.person.parse::<u64>()
+        && !yapfast_core::volume::muted(&p.person)
+    {
+        let text = if state.voice.media.relay == person {
+            super::i18n::tr("Stop repeating", "Остановить повтор")
+        } else {
+            super::i18n::tr("Repeat voice", "Повторять голос")
+        };
+        rows.insert(
+            0,
+            MenuRow {
+                id: "ui:relay".into(),
+                text: text.into(),
+                plain,
+                ..Default::default()
+            },
+        );
+    }
     if let Some((voice_room, voice_user)) = in_voice
         && state.voice.active()
         && state.voice.room.as_deref() == Some(voice_room)
@@ -1286,6 +1313,32 @@ pub(super) fn choose(
         }
         return;
     }
+    if id == "ui:relay" {
+        let voice = &adapter.app.state.voice;
+        if let Some((room, user)) = voice_target(&target)
+            && voice.room.as_deref() == Some(room)
+            && let Some(p) = voice
+                .participants
+                .iter()
+                .find(|p| p.id == user && !p.local && p.connected)
+            && let Ok(person) = p.person.parse::<u64>()
+            && adapter.layout.media_fx.call.echo
+            && voice.media.session != 0
+        {
+            if voice.media.relay == person {
+                let cmd = voice::Command::Media(
+                    voice.media.session,
+                    yapfast_core::media_fx::Action::Relay(0),
+                );
+                adapter.action(window, Action::Voice(cmd));
+            } else {
+                let fx = window.global::<yapfast_ui::Media>();
+                fx.set_speaker(p.user.clone().into());
+                fx.set_candidate(p.person.clone().into());
+            }
+        }
+        return;
+    }
     if id == "ui:add-stream" {
         let user = voice_target(&target)
             .map(|(_, user)| user.to_owned())
@@ -1505,6 +1558,16 @@ pub(super) fn choose(
         MenuChoice::LocalMute => {
             if let Some(muted) = ticked {
                 yapfast_core::volume::mute(&target, muted);
+                let status = adapter.app.state.voice.media;
+                if muted && status.relay != 0 && target.parse::<u64>().ok() == Some(status.relay) {
+                    adapter.action(
+                        window,
+                        Action::Voice(voice::Command::Media(
+                            status.session,
+                            yapfast_core::media_fx::Action::Relay(0),
+                        )),
+                    );
+                }
                 let people = &mut adapter.layout.muted_people;
                 if muted {
                     people.insert(target.clone());
@@ -1512,6 +1575,10 @@ pub(super) fn choose(
                     people.remove(&target);
                 }
                 adapter.layout.write(&adapter.root);
+                adapter.sidebar = None;
+                adapter.show_sidebar(window);
+                adapter.show_voice(window);
+                adapter.sync_overlay(window);
             }
             None
         }
@@ -1613,6 +1680,9 @@ pub(super) fn choose(
     };
     let pins = matches!(action, Action::Pin { .. } | Action::CloseDm(_));
     let auto_translate = matches!(action, Action::ToggleAutoTranslateRoom(_));
+    if let Action::Voice(ref command) = action {
+        adapter.remember_voice_command(window, command);
+    }
     adapter.action(window, action);
     if pins {
         adapter.layout.pinned = adapter.app.state.pinned.clone();

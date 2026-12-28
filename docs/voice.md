@@ -466,3 +466,30 @@ can't move it to another address, such as an unchecked plain-HTTP one.
 - **Hide server voice activity**: **Settings → Discord** includes a per-device
   switch (`layout.hide_voice_activity`) hiding which server voice channel
   friends are in from the DM list and Friends screen.
+
+## Discord call effects
+
+Choose **Mute** on a person to silence only their voice for your account.
+The gray microphone with a prohibition badge appears beside their name, on
+their call tile and in the overlay. Their stream volume is independent.
+
+In **Settings → Plugins**, enable either of the following independently.
+
+- **Voice Echo** adds **Repeat voice** to another participant's call menu.
+  Confirm that you have their permission. Everyone hears a delayed copy
+  through your account. Set delay (200–3000 ms) and volume in Plugins.
+  Use the headphones by the caller's name in the voice dock to hear that
+  delayed copy locally. **Stop** drops queued audio immediately.
+- **Voice Studio** adds an equalizer next to the headphones. Open **Voice**
+  for presets and output level. **Adjust** reveals the custom controls.
+  **Hear myself** monitors the processed microphone and pads locally.
+  Both monitoring switches start off and affect only speaker playback.
+  **Soundpad** includes four percussion loops and 26 one-shots. Click a
+  name to send it to the call or the triangle for local preview. Hold the
+  censor pad to replace your microphone with a tone. Right-click the
+  equalizer to stop pads. **Bypass** also restores clean voice. Assign
+  optional censor and stop shortcuts in **Settings → Keybinds**.
+
+Closing the panel keeps the chosen effect. Mute, deafen and push-to-talk
+still apply. A new call never inherits an active relay, beat or censor hold.
+The server Soundboard keeps its own controls and permissions.

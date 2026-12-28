@@ -39,8 +39,10 @@ pub struct VerificationDialog {
     /// Server display name and icon for the dialog header.
     pub name: String,
     pub icon: Option<String>,
-    /// Target channel room id to open once approved (if known).
+    /// Target channel room id to open once approved (if known), and whether
+    /// it is a voice channel to join on approval.
     pub room: Option<String>,
+    pub voice: bool,
     /// Invite code used to join, if opened immediately after accepting an invite.
     pub invite_code: Option<String>,
     /// True while loading the form from Discord.
@@ -158,7 +160,7 @@ impl Application {
         // A clicked link to a server this account is in goes there, as in
         // Discord.
         if join.member && join.from_link {
-            return self.open_joined(&preview.server, preview.room);
+            return self.open_joined(&preview.server, preview.room, preview.voice);
         }
         join.preview = Some(preview);
         vec![]
@@ -179,7 +181,7 @@ impl Application {
             return vec![];
         };
         if join.member {
-            return self.open_joined(&preview.server, preview.room);
+            return self.open_joined(&preview.server, preview.room, preview.voice);
         }
         if self.state.preview {
             return vec![];
@@ -235,10 +237,14 @@ impl Application {
                 join.error = None;
                 if let Some(preview) = preview {
                     self.pending_open = Some(preview.room);
+                    self.pending_call = preview.voice;
                 }
                 vec![]
             }
             Ok(JoinOutcome::Joined(joined)) => {
+                let voice = preview
+                    .as_ref()
+                    .is_some_and(|p| p.voice && p.room == joined.room);
                 if joined.form {
                     let guild = discord::parse_room(&joined.room)
                         .map(|(guild, _)| guild.to_owned())
@@ -256,6 +262,7 @@ impl Application {
                         .unwrap_or_else(|| (guild.clone(), None));
                     self.state.join = None;
                     self.pending_open = Some(joined.room.clone());
+                    self.pending_call = voice;
                     let saw_pending = self
                         .state
                         .servers
@@ -267,6 +274,7 @@ impl Application {
                         name,
                         icon,
                         room: Some(joined.room),
+                        voice,
                         invite_code: Some(code.clone()),
                         loading: true,
                         fallback_url,
@@ -280,7 +288,7 @@ impl Application {
                         },
                     ))];
                 }
-                self.open_joined(&joined.server, joined.room)
+                self.open_joined(&joined.server, joined.room, voice)
             }
             Err(error) => {
                 join.error = Some(error.message);
@@ -288,6 +296,7 @@ impl Application {
                     join.browser_fallback = Some(format!("https://discord.com/invite/{code}"));
                     if let Some(preview) = preview {
                         self.pending_open = Some(preview.room);
+                        self.pending_call = preview.voice;
                     }
                 }
                 vec![]
@@ -475,9 +484,10 @@ impl Application {
                 if form.fields.is_empty() {
                     let server = dialog.server.clone();
                     let room = dialog.room.clone();
+                    let voice = dialog.voice;
                     self.state.verification = None;
                     return match room {
-                        Some(room) => self.open_joined(&server, room),
+                        Some(room) => self.open_joined(&server, room, voice),
                         None => vec![],
                     };
                 }
@@ -509,6 +519,7 @@ impl Application {
             Ok(VerificationStatus::Approved) => {
                 let server = dialog.server.clone();
                 let room = dialog.room.clone();
+                let voice = dialog.voice;
                 self.state.verification = None;
                 // Clear pending optimistically until GUILD_MEMBER_UPDATE arrives.
                 for listed in &mut self.state.servers {
@@ -517,7 +528,7 @@ impl Application {
                     }
                 }
                 match room {
-                    Some(room) => self.open_joined(&server, room),
+                    Some(room) => self.open_joined(&server, room, voice),
                     None => vec![],
                 }
             }
@@ -566,11 +577,12 @@ impl Application {
             } else if dialog.saw_pending || dialog.submitted {
                 let server_id = dialog.server.clone();
                 let room = dialog.room.clone();
+                let voice = dialog.voice;
                 self.state.verification = None;
                 if let Some(room) = room {
                     let already_there = self.state.selected.as_ref() == Some(&room);
                     if !already_there {
-                        return self.open_joined(&server_id, room);
+                        return self.open_joined(&server_id, room, voice);
                     }
                 }
             }
@@ -579,16 +591,31 @@ impl Application {
     }
 
     /// Closes the dialog and opens the invite's channel, now or once it
-    /// lists, or else its server.
-    fn open_joined(&mut self, server: &str, room: String) -> Vec<Effect> {
+    /// lists, or else its server. For a voice channel, also joins it via
+    /// [`Action::RequestJoinVoice`], keeping switch-call confirmation and
+    /// permission checks.
+    pub(super) fn open_joined(&mut self, server: &str, room: String, voice: bool) -> Vec<Effect> {
         self.state.join = None;
-        if self.state.rooms.iter().any(|listed| listed.id == room) {
-            return self.dispatch(Action::Open(room));
+        if let Some(listed) = self.state.rooms.iter().find(|listed| listed.id == room) {
+            let join_voice = voice || listed.voice;
+            let mut effects = self.dispatch(Action::Open(room.clone()));
+            if join_voice {
+                effects.extend(self.dispatch(Action::RequestJoinVoice(room)));
+            }
+            return effects;
         }
         if self.state.servers.iter().any(|listed| listed.id == server) {
+            self.state.notice = Some(
+                crate::clock::tr(
+                    "You don't have access to that channel.",
+                    "У вас нет доступа к этому каналу.",
+                )
+                .into(),
+            );
             return self.dispatch(Action::Navigate(Navigation::Server(server.to_owned())));
         }
         self.pending_open = Some(room);
+        self.pending_call = voice;
         vec![]
     }
 }

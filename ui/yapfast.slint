@@ -1,3 +1,5 @@
+import { Media, VideoPanel, StudioPanel, FxButton, RelayBar } from "media-fx.slint";
+export { Media, VideoFx, StudioFx, CallFx } from "media-fx.slint";
 import { AccountPopover } from "yapfast/account-popover.slint";
 import { AccountEditStep, AccountSettingsDetails, AccountEditorView, AccountEditorDialog, RecoveryCode } from "yapfast/account-editor.slint";
 import { ClientStyle } from "yapfast/style.slint";
@@ -46,7 +48,7 @@ import { AccountSwitcherFlyout } from "yapfast/account-popover.slint";
 import { GifPicker, GifTile, PickerTab } from "gifs.slint";
 import { StickerPicker, StickerGridTile } from "stickers.slint";
 import { ActionButton, IconButton, PingToggle, DeviceToggle, Avatar, TextField, MessagesSkeleton, ContextMenu, MenuItem, MenuRow, QuickDeviceMenu, HeaderToggle, Banner, StatusText, Nameplate, AccountLook, PictureStore, Motion, VolumeSlider } from "controls.slint";
-import { PersonRow, WatchedStreamRow, StreamViewersRow, LivePill, ViewerStack, CallLink, CallLinkCard, LinkTouch, SignalIcon, VoiceDock, StreamPip, CallInvite, JoinVoice, ParticipantGrid, CallControls, DmCallControls, IncomingCall, SwitchDialog, InputLevel, ShareMenu, ShareScreen, StreamPreviewCard, VolumeMenu, Soundboard, SoundRow } from "voice.slint";
+import { PersonRow, WatchedStreamRow, StreamViewersRow, LivePill, ViewerStack, CallLink, CallLinkCard, LinkTouch, SignalIcon, VoiceDock, StreamPip, StreamMenu, CallInvite, JoinVoice, ParticipantGrid, CallControls, DmCallControls, IncomingCall, SwitchDialog, InputLevel, ShareMenu, ShareScreen, StreamPreviewCard, VolumeMenu, Soundboard, SoundRow } from "voice.slint";
 import { ServerRow, RoomRow, StatusDot, ServerRail, ServerHeader, RoomList } from "rail.slint";
 import { StagedFile, StagedTile, Composer, MentionRow, MentionList, EmojiSuggestions, RequestBar, CompressionPromptBar, CompressionProgressBar } from "composer.slint";
 import { EmojiCell, EmojiRow, EmojiTile, EmojiSection, RailSection, EmojiCard, EmojiCardView, MessageStickerCard, MessageStickerCardView, MessageRow, ServerInviteCard, InviteCards, ReactionToggle, EmojiButton, EmojiPicker, MessageHover, MessageMenu, MessageGallery, MessageStickers, FileCard, MessageContent, EmbedView, BotTag, NoConversation, ConversationStart, HistoryEdge, UnreadBar, PresentBar, ImageViewer, VideoViewer, VideoPlayer, AttachmentErrors, Polls } from "messages.slint";
@@ -804,6 +806,8 @@ export component YapfastWindow inherits Window {
     callback clear-custom-activity;
     in-out property <bool> hide-blocked;
     callback hide-blocked-toggled(bool);
+    in-out property <bool> show-blocked;
+    callback show-blocked-toggled(bool);
     in-out property <bool> hide-voice-activity;
     callback hide-voice-activity-toggled(bool);
     /// Server usernames show their highest role's colour.
@@ -1405,6 +1409,7 @@ export component YapfastWindow inherits Window {
     changed stage-full-active => { root.set-window-fullscreen(root.stage-full-active); }
     /// Whose stream is watched: their participant id.
     in property <string> watch-user;
+    in property <string> watch-person;
     /// What the corner shows while the call is off screen: nothing (0), the
     /// watched stream (1), this account's screen (2) or the camera of the
     /// participant at pip-person (3); and its tile's place, which a click on
@@ -2372,6 +2377,47 @@ export component YapfastWindow inherits Window {
         root.prepare-menu(root.menu-target, true);
         if root.voice-menu-volume || root.voice-menu-rows { voice-menu.show(); }
     }
+    property <bool> surface-fx;
+    in-out property <string> surface-id;
+    property <string> surface-person;
+    property <bool> surface-watched;
+    property <int> surface-volume;
+    property <length> surface-x;
+    property <length> surface-y;
+    callback surface-slot(string, bool, bool) -> int;
+    function open-stream-menu(id:string, person:string, watched:bool, x:length, y:length) {
+        if root.surface-slot(id, watched, true) < 0 { return; }
+        root.surface-watched = watched;
+        root.surface-fx = false;
+        root.surface-person = person;
+        root.surface-volume = root.volume-of(person, true);
+        root.surface-x = x; root.surface-y = y;
+        root.surface-id = id;
+    }
+    function surface-action(action:string, id:string, slot:int) {
+        if action == "effects" && slot >= 0 { root.surface-fx = true; return; }
+        root.surface-id = "";
+        if slot < 0 { return; }
+        if action == "watch" { root.watch-stream(id); }
+        if action == "add" { root.add-stream(id); }
+        if action == "source" { root.open-share-menu(root.surface-x, root.surface-y); }
+        if action == "focus" || action == "full" {
+            if root.stage-full {
+                root.stage-full = false;
+                if action == "focus" { root.focus-tile(slot); }
+                return;
+            }
+            if root.pip-shown { root.open-conversation(root.voice-channel); }
+            root.compact-call = false;
+            root.focus-tile(slot);
+            if action == "full" { root.stage-full = true; }
+        }
+        if action == "pop" { root.popout-stream(id); }
+        if action == "save" { root.save-stream-clip(id); }
+        if action == "stop" {
+            if id == "__local__" { root.toggle-share(); } else { root.stop-watching(id); }
+        }
+    }
     callback stop-watching(string);
     callback set-layout-mode(bool);
     callback leave-voice;
@@ -3145,7 +3191,7 @@ export component YapfastWindow inherits Window {
     changed compact-call => { root.stream-tick(); }
     changed voice-grid-mode => { root.stream-tick(); }
     in property <bool> stream-surface-hidden;
-    changed window-focused => { root.stream-tick(); }
+    changed window-focused => { root.stream-tick(); if !root.window-focused && Media.open { Media.action("censor", 0); } }
     changed stream-surface-hidden => { root.stream-tick(); }
     // The camera films for the preview only while the voice settings show it and the surface is active.
     property <bool> camera-filming: !Motion.surface-paused && root.settings-open && root.settings-section == 1 && root.camera-testing;
@@ -3246,6 +3292,7 @@ export component YapfastWindow inherits Window {
         root.pick-fps = root.share-fps;
         root.pick-high-quality = root.share-high-quality;
         root.pick-switch = root.sharing;
+        Media.draft = Media.video;
         // Shown once the list is in, so it opens at its full height.
         root.list-share-sources();
     }
@@ -3354,7 +3401,7 @@ export component YapfastWindow inherits Window {
         x: max(8px, min(root.width - self.width - 8px, root.menu-x - 6px));
         y: max(8px, root.menu-y - self.height - 6px);
         // Wider for the screens' pictures.
-        width: root.share-screens.length > 0 ? 336px : 240px;
+        width: Media.video.enabled && !root.pick-switch ? min(396px, root.width - 16px) : root.share-screens.length > 0 ? 336px : 240px;
         // No taller than the window has room for: with many windows and
         // cameras listed, or the window short or zoomed, its choices scroll.
         height: min(share-content.full-height, root.height - 16px);
@@ -5609,7 +5656,7 @@ export component YapfastWindow inherits Window {
                                     x: 0px; y: 0px;
                                     width: parent.width;
                                     height: max(0px, parent.height - server-controls.height);
-                                    stage-hovered: stage-hover.has-hover || server-controls.hovered || root.soundboard-open;
+                                    stage-hovered: stage-hover.has-hover || server-controls.hovered || root.soundboard-open || Media.open || root.surface-id != "";
                                     controls-height: server-controls.height;
                                     participants: root.participants; frames: root.participant-frames;
                                     stream-frames: root.stream-frames;
@@ -5653,6 +5700,7 @@ export component YapfastWindow inherits Window {
                                         root.set-layout-mode(mode);
                                     }
                                     open-volume(person, x, y) => { root.open-voice-menu(root.voice-channel, person, x, y); }
+                                    stream-menu(id, person, watched, x, y) => { root.open-stream-menu(id, person, watched, x, y); }
                                     tiles(columns, width, height, gap, top, scrolled, shown, focused, focus-width, focus-height) => {
                                         root.call-tiles(columns, width, height, gap, top, scrolled, shown, focused, focus-width, focus-height);
                                     }
@@ -5694,7 +5742,8 @@ export component YapfastWindow inherits Window {
                                     width: parent.width;
                                     shown-overlay: stage-hover.has-hover || input-menu.is-open || output-menu.is-open
                                         || share-menu.is-open || soundboard-volume-menu.is-open || root.soundboard-open
-                                        || watch-stop-menu.is-open || context-menu.is-open || voice-menu.is-open || root.inspector-id != "";
+                                        || watch-stop-menu.is-open || context-menu.is-open || voice-menu.is-open || root.inspector-id != ""
+                                        || Media.open || root.surface-id != "";
                                     muted: root.muted; deafened: root.deafened;
                                     server-muted: root.server-muted; server-deafened: root.server-deafened;
                                     show-fake-deafen: root.show-fake-deafen; fake-deafened: root.fake-deafened;
@@ -5956,7 +6005,7 @@ export component YapfastWindow inherits Window {
                                         header-owns-stream-hud: true;
                                         banner-inset: root.voice-error != "" ? dm-problem.height + 8px : 0px;
                                         width: parent.width; height: parent.height;
-                                        stage-hovered: dm-stage-hover.has-hover || dm-controls.hovered || root.soundboard-open;
+                                        stage-hovered: dm-stage-hover.has-hover || dm-controls.hovered || root.soundboard-open || Media.open || root.surface-id != "";
                                         controls-height: dm-controls.height;
                                         participants: root.participants; frames: root.participant-frames;
                                         stream-frames: root.stream-frames;
@@ -6000,6 +6049,7 @@ export component YapfastWindow inherits Window {
                                             root.set-layout-mode(mode);
                                         }
                                         open-volume(person, x, y) => { root.open-voice-menu(root.voice-channel, person, x, y); }
+                                    stream-menu(id, person, watched, x, y) => { root.open-stream-menu(id, person, watched, x, y); }
                                         tiles(columns, width, height, gap, top, scrolled, shown, focused, focus-width, focus-height) => {
                                             root.call-tiles(columns, width, height, gap, top, scrolled, shown, focused, focus-width, focus-height);
                                         }
@@ -6024,7 +6074,8 @@ export component YapfastWindow inherits Window {
                                         width: parent.width;
                                         shown-overlay: dm-stage-hover.has-hover || input-menu.is-open || output-menu.is-open
                                             || share-menu.is-open || soundboard-volume-menu.is-open || root.soundboard-open
-                                            || watch-stop-menu.is-open || context-menu.is-open || voice-menu.is-open || root.inspector-id != "";
+                                            || watch-stop-menu.is-open || context-menu.is-open || voice-menu.is-open || root.inspector-id != ""
+                                            || Media.open || root.surface-id != "";
                                         voice-only: dm-stage-grid.dm-voice-only;
                                         has-media: !dm-stage-grid.dm-voice-only;
                                         grid-mode: root.voice-grid-mode;
@@ -7652,6 +7703,10 @@ export component YapfastWindow inherits Window {
         can-save-clip: root.instant-replay-plugin && ((root.pip-kind == 1 && root.watch-frame.width > 0) || (root.pip-kind == 2 && root.share-live));
         viewers: root.pip-kind == 1 ? root.watch-viewers : root.pip-kind == 2 ? root.share-viewers : [];
         viewer-names: root.pip-kind == 1 ? root.watch-viewer-names : root.pip-kind == 2 ? root.share-viewer-names : "";
+        stream-menu(x,y) => {
+            if root.pip-kind == 1 { root.open-stream-menu(root.watch-user, root.watch-person, true, x, y); }
+            if root.pip-kind == 2 { root.open-stream-menu("__local__", "", true, x, y); }
+        }
         open-call => {
             root.focus-tile(root.pip-slot);
             root.open-conversation(root.voice-channel);
@@ -7677,7 +7732,7 @@ export component YapfastWindow inherits Window {
             || input-menu.is-open || output-menu.is-open
             || share-menu.is-open || soundboard-volume-menu.is-open || root.soundboard-open
             || watch-stop-menu.is-open || context-menu.is-open || voice-menu.is-open
-            || root.inspector-id != "";
+            || root.inspector-id != "" || Media.open || root.surface-id != "";
         property <bool> fs-hud-shown: self.fs-hud-active || self.fs-hud-pinned;
         function wake-fs-hud(y: length) {
             self.fs-pointer-in-bar = y >= self.height - fs-controls.height;
@@ -7747,6 +7802,7 @@ export component YapfastWindow inherits Window {
                     root.set-layout-mode(mode);
                 }
                 open-volume(person, x, y) => { root.open-voice-menu(root.voice-channel, person, x, y); }
+                                    stream-menu(id, person, watched, x, y) => { root.open-stream-menu(id, person, watched, x, y); }
                 tiles(columns, width, height, gap, top, scrolled, shown, focused, focus-width, focus-height) => {
                     root.call-tiles(columns, width, height, gap, top, scrolled, shown, focused, focus-width, focus-height);
                 }
@@ -8247,7 +8303,17 @@ export component YapfastWindow inherits Window {
             unlink-discord => { root.unlink-discord(); }
             show-idle-toggled(shown) => { root.show-idle = shown; root.show-idle-toggled(shown); }
             hide-blocked: root.hide-blocked;
-            hide-blocked-toggled(hide) => { root.hide-blocked = hide; root.hide-blocked-toggled(hide); }
+            hide-blocked-toggled(hide) => {
+                root.hide-blocked = hide;
+                if hide { root.show-blocked = false; }
+                root.hide-blocked-toggled(hide);
+            }
+            show-blocked: root.show-blocked;
+            show-blocked-toggled(show) => {
+                root.show-blocked = show;
+                if show { root.hide-blocked = false; }
+                root.show-blocked-toggled(show);
+            }
             hide-voice-activity: root.hide-voice-activity;
             hide-voice-activity-toggled(hide) => { root.hide-voice-activity = hide; root.hide-voice-activity-toggled(hide); }
             streamer-mode: root.streamer-mode;
@@ -9497,4 +9563,63 @@ export component YapfastWindow inherits Window {
         y: max(4px, BadgeTip.y - self.height - 10px);
     }
     if Autoscroll.shown: AutoscrollMarker {}
+    if root.surface-id != "": FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => { if e.text == Key.Escape { root.surface-id = ""; return accept; } return reject; }
+        TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { root.surface-id = ""; } } }
+        if root.surface-fx: VideoPanel {
+            width: min(382px, parent.width - 12px); height: min(self.preferred-height, 620px, parent.height - 12px);
+            x: clamp(root.surface-x + self.width <= parent.width - 6px ? root.surface-x : root.surface-x - self.width, 6px, max(6px, parent.width - self.width - 6px));
+            y: clamp(root.surface-y + self.height <= parent.height - 6px ? root.surface-y : root.surface-y - self.height, 6px, max(6px, parent.height - self.height - 6px));
+            regular: root.share-fps;
+        }
+        if !root.surface-fx: StreamMenu {
+            effects: Media.video.enabled;
+            width: min(252px, parent.width - 12px);
+            x: clamp(root.surface-x + self.width <= parent.width - 6px ? root.surface-x : root.surface-x - self.width, 6px, max(6px, parent.width - self.width - 6px));
+            y: clamp(root.surface-y + self.height <= parent.height - 6px ? root.surface-y : root.surface-y - self.height, 6px, max(6px, parent.height - self.height - 6px));
+            own: root.surface-id == "__local__"; watching: root.surface-watched;
+            fullscreen: root.stage-full; maximum: root.extended-volume-plugin ? 400 : 200;
+            can-save: root.instant-replay-plugin && root.surface-watched && (!self.own || root.share-live);
+            volume <=> root.surface-volume;
+            adjust(v, done) => {
+                if root.surface-slot(root.surface-id, true, false) >= 0 { root.volume-changed(root.surface-person, true, v, done); }
+            }
+            action(a) => { root.surface-action(a, root.surface-id, root.surface-slot(root.surface-id, root.surface-watched, false)); }
+        }
+    }
+
+    if Media.open && Media.studio.enabled: Rectangle {
+        TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { Media.close(); } } }
+        StudioPanel {
+            width: min(520px, parent.width - 16px);
+            height: min(Media.board || self.expanded ? 576px : self.width < 430px ? 422px : 316px, max(140px, Media.anchor-y - 16px), parent.height - 16px);
+            x: clamp(Media.anchor-x - self.width / 2, 8px, parent.width - self.width - 8px);
+            y: clamp(Media.anchor-y - self.height - 8px, 8px, max(8px, parent.height - self.height - 8px));
+            focused: root.window-focused;
+            device: root.microphone-index >= 0 && root.microphone-index < root.microphones.length ? root.microphones[root.microphone-index] : I18n.t("Default input", "Вход по умолчанию");
+        }
+    }
+    if Media.relay != "" && (root.stage-full-active || !root.voice-visible): RelayBar {
+        width: min(340px, parent.width - 16px);
+        x: (parent.width - self.width) / 2;
+        y: root.stage-full-active ? 8px : root.title-height + root.tabs-height + 6px;
+    }
+    if Media.candidate != "": FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => { if e.text == Key.Escape { Media.candidate = ""; return accept; } return reject; }
+        Rectangle { background: #0007; TouchArea { clicked => { Media.candidate = ""; } } }
+        Rectangle {
+            width: min(398px,parent.width - 16px); height: consent.preferred-height;
+            background: Theme.raised; border-radius: 9px;
+            consent := VerticalLayout {
+                padding: 14px; spacing: 12px;
+                Text { color: Theme.text; font-size: 16px; font-weight: 700; overflow: elide; text: I18n.t("Repeat voice · ", "Повторять голос · ") + Media.speaker; }
+                Text { color: Theme.secondary; font-size: 14px; wrap: word-wrap; text: I18n.t("Everyone in this call will hear this participant again from your account. Confirm their permission to start.", "Все в звонке ещё раз услышат голос участника с вашего аккаунта. Для запуска подтвердите его согласие."); }
+                FxButton { text: I18n.t("I have their permission", "У меня есть разрешение"); clicked => { Media.action("relay", 1); Media.candidate = ""; } }
+                FxButton { text: I18n.t("Cancel", "Отмена"); clicked => { Media.candidate = ""; } }
+            }
+        }
+    }
+
 }

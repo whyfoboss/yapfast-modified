@@ -420,6 +420,7 @@ pub(super) fn demo_rows() -> Vec<OverlayPersonRow> {
             tint: tint("demo-1"),
             picture: slint::Image::default(),
             speaking: true,
+            locally_muted: false,
             muted: false,
             deafened: false,
             camera: true,
@@ -432,6 +433,7 @@ pub(super) fn demo_rows() -> Vec<OverlayPersonRow> {
             tint: tint("demo-2"),
             picture: slint::Image::default(),
             speaking: false,
+            locally_muted: false,
             muted: true,
             deafened: true,
             camera: false,
@@ -444,6 +446,7 @@ pub(super) fn demo_rows() -> Vec<OverlayPersonRow> {
             tint: tint("demo-3"),
             picture: slint::Image::default(),
             speaking: false,
+            locally_muted: false,
             muted: true,
             deafened: false,
             camera: false,
@@ -480,6 +483,7 @@ fn build_rows(
                     .map(super::pictures::avatar_picture)
                     .unwrap_or_default(),
                 speaking: p.speaking && !p.muted && !p.server_muted,
+                locally_muted: !p.local && yapfast_core::volume::muted(&p.person),
                 muted: p.muted || p.server_muted,
                 deafened: p.deafened || p.server_deafened,
                 camera: p.video.is_some(),
@@ -511,6 +515,7 @@ fn rows_signature(rows: &[OverlayPersonRow], avatar_urls: &[Option<String>]) -> 
         size.width.hash(&mut hasher);
         size.height.hash(&mut hasher);
         row.speaking.hash(&mut hasher);
+        row.locally_muted.hash(&mut hasher);
         row.muted.hash(&mut hasher);
         row.deafened.hash(&mut hasher);
         row.camera.hash(&mut hasher);
@@ -1484,6 +1489,8 @@ mod win32 {
         tf_semibold: Typeface,
         tf_bold: Typeface,
         tf_extrabold: Typeface,
+        mic_local: Option<Path>,
+        mic_local_body: Option<Path>,
         mic_off_arc: Option<Path>,
         headphone_off: Option<Path>,
         camera: Option<Path>,
@@ -1508,6 +1515,12 @@ mod win32 {
                 tf_bold: load_tf(Weight::BOLD),
                 tf_extrabold: load_tf(Weight::EXTRA_BOLD),
                 font_mgr,
+                mic_local_body: Path::from_svg(
+                    "M11.8 3.05A3.8 3.8 0 0 0 6.2 6.4v4.6a3.8 3.8 0 0 0 7.3 1.5A6.3 6.3 0 0 1 11.8 3.05Z",
+                ),
+                mic_local: Path::from_svg(
+                    "M3.8 10.8v.4a6.2 6.2 0 0 0 11.7 2.9M10 17.6v3.4M6.8 21h6.4M21.8 6.8a4.6 4.6 0 1 1-9.2 0a4.6 4.6 0 1 1 9.2 0M14.1 9.9 20.3 3.7",
+                ),
                 mic_off_arc: Path::from_svg(MIC_OFF_ARC_SVG),
                 headphone_off: Path::from_svg(HEADPHONE_OFF_SVG),
                 camera: Path::from_svg(VIDEO_CAM_SVG),
@@ -2934,6 +2947,9 @@ mod win32 {
                 let cam_sz = 14.0 * s;
 
                 let mut trailing_w = 0.0f32;
+                if row.locally_muted {
+                    trailing_w += gap + icon_sz;
+                }
                 if row.muted {
                     trailing_w += gap + icon_sz;
                 }
@@ -2977,6 +2993,27 @@ mod win32 {
                 );
                 cx += name_w;
 
+                if row.locally_muted {
+                    cx += gap;
+                    if let Some(path) = &assets.mic_local {
+                        let mut pen = Paint::default();
+                        pen.set_anti_alias(true);
+                        pen.set_color(icon_color);
+                        pen.set_style(PaintStyle::Stroke);
+                        pen.set_stroke_width(2.0);
+                        pen.set_stroke_cap(PaintCap::Round);
+                        canvas.save();
+                        canvas.translate((cx, center_y - icon_sz * 0.5));
+                        canvas.scale((icon_sz / 24., icon_sz / 24.));
+                        canvas.draw_path(path, &pen);
+                        if let Some(body) = &assets.mic_local_body {
+                            pen.set_style(PaintStyle::Fill);
+                            canvas.draw_path(body, &pen);
+                        }
+                        canvas.restore();
+                    }
+                    cx += icon_sz;
+                }
                 if row.muted {
                     cx += gap;
                     draw_mic_off_icon(
@@ -3236,6 +3273,73 @@ mod tests {
             &[Some("https://cdn.example/b.png".into()), None, None],
         );
         assert_ne!(sig_a, sig_b);
+    }
+
+    #[test]
+    fn rows_signature_and_build_rows_reflect_local_mute_without_affecting_local_user() {
+        use yapfast_core::voice::{Participant, Phase};
+        let mut voice = yapfast_core::voice::State {
+            phase: Phase::Connected,
+            room: Some("room-1".into()),
+            participants: vec![
+                Participant {
+                    id: "local-1".into(),
+                    user: "Me".into(),
+                    person: "local-1".into(),
+                    local: true,
+                    muted: false,
+                    deafened: false,
+                    server_muted: false,
+                    server_deafened: false,
+                    speaking: false,
+                    connected: true,
+                    problem: None,
+                    avatar: None,
+                    color: None,
+                    streaming: false,
+                    video: None,
+                },
+                Participant {
+                    id: "peer-1".into(),
+                    user: "Alice".into(),
+                    person: "peer-1".into(),
+                    local: false,
+                    muted: false,
+                    deafened: false,
+                    server_muted: false,
+                    server_deafened: false,
+                    speaking: true,
+                    connected: true,
+                    problem: None,
+                    avatar: None,
+                    color: None,
+                    streaming: false,
+                    video: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let cfg = OverlayConfig {
+            enabled: true,
+            ..OverlayConfig::default()
+        };
+        yapfast_core::volume::mute("local-1", true);
+        yapfast_core::volume::mute("peer-1", false);
+        let (rows_unmuted, urls) = build_rows(&voice, &cfg);
+        assert!(!rows_unmuted[0].locally_muted);
+        assert!(!rows_unmuted[1].locally_muted);
+        let sig_unmuted = rows_signature(&rows_unmuted, &urls);
+
+        yapfast_core::volume::mute("peer-1", true);
+        let (rows_muted, urls2) = build_rows(&voice, &cfg);
+        assert!(!rows_muted[0].locally_muted);
+        assert!(rows_muted[1].locally_muted);
+        let sig_muted = rows_signature(&rows_muted, &urls2);
+        assert_ne!(sig_unmuted, sig_muted);
+
+        yapfast_core::volume::mute("local-1", false);
+        yapfast_core::volume::mute("peer-1", false);
+        voice.phase = Phase::Disconnected;
     }
 
     #[test]

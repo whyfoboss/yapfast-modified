@@ -117,6 +117,7 @@ export component PingToggle inherits Rectangle {
 export component IconButton inherits Rectangle {
     in property <image> icon;
     in property <string> label;
+    in property <string> tooltip: root.label;
     in property <bool> enabled: true;
     in property <bool> context-menu-enabled;
     /// A state worth warning about, such as a muted microphone: drawn in red.
@@ -201,7 +202,7 @@ export component IconButton inherits Rectangle {
             }
             changed has-hover => {
                 if self.has-hover {
-                    Tip.text = root.label;
+                    Tip.text = root.tooltip;
                     Tip.side = root.tip-side;
                     Tip.x = root.tip-side == 1 ? face.absolute-position.x + root.size : face.absolute-position.x + root.size / 2;
                     Tip.y = (root.tip-side == 0 || root.tip-side == 4) ? face.absolute-position.y : root.tip-side == 1 ? face.absolute-position.y + root.size / 2 : face.absolute-position.y + root.size;
@@ -1642,6 +1643,7 @@ export component ContextMenu inherits Rectangle {
 // last through `committed`; the arrow keys move 5% at a time. Other amounts
 // set `shown`, `step` and `full-mark`.
 export component VolumeSlider inherits Rectangle {
+    in property <bool> controlled;
     in property <string> label;
     in-out property <int> value: 100;
     in property <int> minimum: 0;
@@ -1669,7 +1671,7 @@ export component VolumeSlider inherits Rectangle {
     function set(value: int) {
         let clamped = max(root.minimum, min(root.maximum, value));
         if clamped != root.value {
-            root.value = clamped;
+            if !root.controlled { root.value = clamped; }
             root.changed(clamped);
         }
     }

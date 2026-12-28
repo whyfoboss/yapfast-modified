@@ -171,6 +171,7 @@ impl Application {
 
     pub(super) fn close_aside(&mut self) -> Vec<Effect> {
         self.pending_aside = None;
+        self.aside_with_blocked = None;
         // A new thread's first message stays in its composer.
         self.first_message = None;
         if self.state.aside.take().is_none() {
@@ -204,15 +205,26 @@ impl Application {
     }
 
     /// The thread beside shows its newest messages, and reads them.
-    pub(super) fn aside_timeline(&mut self, mut messages: Vec<Arc<ChatMessage>>) -> Vec<Effect> {
-        if self.state.hide_blocked {
-            messages.retain(|message| !message.blocked);
-        }
+    pub(super) fn aside_timeline(&mut self, messages: Vec<Arc<ChatMessage>>) -> Vec<Effect> {
+        let all: TimelineArc = Arc::new(messages);
+        let shown = if self.state.hide_blocked && all.iter().any(|message| message.blocked) {
+            let filtered: TimelineArc = Arc::new(
+                all.iter()
+                    .filter(|message| !message.blocked)
+                    .cloned()
+                    .collect(),
+            );
+            self.aside_with_blocked = Some((all.clone(), filtered.clone()));
+            filtered
+        } else {
+            self.aside_with_blocked = None;
+            all
+        };
         let Some(aside) = self.state.aside.as_mut() else {
             return vec![];
         };
         if let Some(first) = aside.messages.first()
-            && !messages.iter().any(|message| message.item == first.item)
+            && !shown.iter().any(|message| message.item == first.item)
         {
             aside.history_start = false;
         }
@@ -220,9 +232,9 @@ impl Application {
         // A thread is Discord's, ordered by snowflakes, so only one never
         // read needs its newest.
         if aside.seen.is_none() {
-            aside.seen = messages.last().map(|newest| newest.item.clone());
+            aside.seen = shown.last().map(|newest| newest.item.clone());
         }
-        aside.messages = Arc::new(messages);
+        aside.messages = shown;
         let room = aside.room.clone();
         let mut effects = self.mark_aside_read();
         // A thread just started gets the first message its form held.

@@ -370,6 +370,7 @@ pub enum CameraPhase {
 
 #[derive(Clone, Debug)]
 pub struct State {
+    pub media: crate::media_fx::Status,
     pub stream_revision: u64,
     pub phase: Phase,
     pub room: Option<String>,
@@ -459,6 +460,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             stream_revision: 0,
+            media: Default::default(),
             phase: Phase::Disconnected,
             room: None,
             name: String::new(),
@@ -560,6 +562,7 @@ impl State {
         self.fake_deafen = false;
         self.warning = None;
         self.sharing = None;
+        self.media = Default::default();
         self.watching.clear();
         self.reconnecting_watches.clear();
         self.watch_stats.clear();
@@ -633,6 +636,7 @@ impl StreamRequest {
 
 #[derive(Clone)]
 pub enum Command {
+    Media(u64, crate::media_fx::Action),
     Join(String),
     Leave,
     Mute(bool),
@@ -681,6 +685,9 @@ pub enum Command {
     SaveClip {
         user: String,
         path: PathBuf,
+        at: std::time::Instant,
+        session: u64,
+        revision: u64,
     },
     /// Remove memberships this device left in voice channels, for example
     /// after Yapfast was killed. Ignored during a call.

@@ -4244,6 +4244,7 @@ fn dark_plus_card_matches_widest_message_in_each_group() {
         restyle: false,
         card_font_size: Some(16.),
         decorations: true,
+        show_blocked: false,
     };
     show_timeline(&model, &mut rows, &[], &messages, &marks, message_row_plain);
     assert_eq!(rows[0].card_width, rows[1].card_width);
@@ -4625,6 +4626,7 @@ fn older_messages_go_in_above_without_moving_those_shown() {
         revealed: &revealed,
         restyle: false,
         decorations: true,
+        show_blocked: false,
     };
     let model = Rc::new(VecModel::default());
     let mut rows = Vec::new();
@@ -5020,6 +5022,420 @@ fn callbacks_preserve_drafts_scope_voice_and_clear_session_inputs() {
     assert!(!window.get_workspace() && !window.get_voice_active());
     assert!(window.get_password().is_empty() && window.get_recovery().is_empty());
     assert!(!window.get_settings_open());
+}
+
+#[test]
+fn in_call_mute_and_deafen_persist_across_restarts() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join(LAYOUT),
+        serde_json::to_vec(&serde_json::json!({
+            "unmute_on_join": true,
+            "deafen_on_join": true,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let open = || {
+        let window = classic_window();
+        let adapter = Adapter::new(
+            Arc::new(BackgroundRuntime::new().unwrap()),
+            directory.path().into(),
+            &window,
+        )
+        .unwrap();
+        bind_callbacks(&window, &adapter);
+        (window, adapter)
+    };
+    let read_saved = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(directory.path().join(LAYOUT)).unwrap()).unwrap()
+    };
+
+    // Reproduces the stuck state: layout starts deafened with unmute_on_join enabled.
+    let (window, adapter) = open();
+    assert!(window.get_unmute_on_join() && window.get_deafen_on_join());
+    window.invoke_explore_preview();
+    let voice_room = adapter
+        .borrow()
+        .app
+        .state
+        .rooms
+        .iter()
+        .find(|room| room.voice)
+        .unwrap()
+        .id
+        .clone();
+    window.invoke_select_room(voice_room.into());
+    assert!(window.get_voice_active());
+    window.set_voice_ready(true);
+    slint::platform::update_timers_and_animations();
+    assert!(window.get_deafened() && window.get_muted());
+
+    // Undeafening inside a call clears deafen_on_join and keeps unmute_on_join enabled.
+    window.invoke_toggle_deafen();
+    assert!(!window.get_deafened() && !window.get_muted());
+    assert!(!window.get_deafen_on_join() && window.get_unmute_on_join());
+    let saved = read_saved();
+    assert_eq!(saved["deafen_on_join"], false);
+    assert_eq!(saved["unmute_on_join"], true);
+
+    // Restarting loads both headphones and microphone enabled.
+    let (window, adapter) = open();
+    assert!(!window.get_deafen_on_join() && window.get_unmute_on_join());
+    window.invoke_explore_preview();
+    let voice_room = adapter
+        .borrow()
+        .app
+        .state
+        .rooms
+        .iter()
+        .find(|room| room.voice)
+        .unwrap()
+        .id
+        .clone();
+    window.invoke_select_room(voice_room.into());
+    window.set_voice_ready(true);
+    slint::platform::update_timers_and_animations();
+    assert!(!window.get_deafened() && !window.get_muted());
+
+    // Muting in-call persists unmute_on_join = false across restart.
+    window.invoke_toggle_mute();
+    assert!(!window.get_deafened() && window.get_muted());
+    assert!(!window.get_deafen_on_join() && !window.get_unmute_on_join());
+    let saved = read_saved();
+    assert_eq!(saved["deafen_on_join"], false);
+    assert_eq!(saved["unmute_on_join"], false);
+
+    // Deafening while muted remembers muted_before_deafen, and undeafening stays muted.
+    window.invoke_toggle_deafen();
+    assert!(window.get_deafened() && window.get_muted());
+    let saved = read_saved();
+    assert_eq!(saved["deafen_on_join"], true);
+    assert_eq!(saved["unmute_on_join"], false);
+    window.invoke_toggle_deafen();
+    assert!(!window.get_deafened() && window.get_muted());
+    let saved = read_saved();
+    assert_eq!(saved["deafen_on_join"], false);
+    assert_eq!(saved["unmute_on_join"], false);
+
+    // Deafening then unmuting inside a call clears deafen_on_join and sets unmute_on_join = true.
+    window.invoke_toggle_deafen();
+    assert!(window.get_deafened() && window.get_muted());
+    window.invoke_toggle_mute();
+    assert!(!window.get_deafened() && !window.get_muted());
+    let saved = read_saved();
+    assert_eq!(saved["deafen_on_join"], false);
+    assert_eq!(saved["unmute_on_join"], true);
+
+    // Server deafen/mute prevents changing the saved preference.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.participants = vec![yapfast_core::voice::Participant {
+            id: "local".into(),
+            user: "You".into(),
+            person: "local".into(),
+            local: true,
+            muted: false,
+            deafened: false,
+            server_muted: true,
+            server_deafened: true,
+            speaking: false,
+            connected: true,
+            problem: None,
+            streaming: false,
+            video: None,
+            avatar: None,
+            color: None,
+        }];
+        ad.show_voice(&window);
+    }
+    window.invoke_toggle_mute();
+    window.invoke_toggle_deafen();
+    let saved = read_saved();
+    assert_eq!(saved["deafen_on_join"], false);
+    assert_eq!(saved["unmute_on_join"], true);
+}
+
+#[test]
+fn non_preview_in_call_mute_and_deafen_persist_and_reapply_on_rejoin() {
+    i_slint_backend_testing::init_no_event_loop();
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join(LAYOUT),
+        serde_json::to_vec(&serde_json::json!({
+            "unmute_on_join": true,
+            "deafen_on_join": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let window = classic_window();
+    let adapter = Adapter::new(
+        Arc::new(BackgroundRuntime::new().unwrap()),
+        directory.path().into(),
+        &window,
+    )
+    .unwrap();
+    bind_callbacks(&window, &adapter);
+    adapter.borrow_mut().capture_commands = Some(Vec::new());
+
+    let read_saved = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(directory.path().join(LAYOUT)).unwrap()).unwrap()
+    };
+    let take_commands = |adapter: &Rc<RefCell<Adapter>>| -> Vec<Command> {
+        adapter
+            .borrow_mut()
+            .capture_commands
+            .as_mut()
+            .unwrap()
+            .drain(..)
+            .collect()
+    };
+    let deliver = |adapter: &Rc<RefCell<Adapter>>,
+                   window: &YapfastWindow,
+                   voice: yapfast_core::voice::State| {
+        let mut ad = adapter.borrow_mut();
+        let reach = ad.apply(Event::Voice(voice));
+        ad.show(window, reach);
+    };
+    let connected_state = |room: &str, muted: bool, deafened: bool, muted_before_deafen: bool| {
+        yapfast_core::voice::State {
+            phase: Phase::Connected,
+            room: Some(room.into()),
+            name: "Voice".into(),
+            muted,
+            deafened,
+            muted_before_deafen,
+            participants: vec![yapfast_core::voice::Participant {
+                id: "me".into(),
+                user: "Me".into(),
+                person: "me".into(),
+                local: true,
+                muted,
+                deafened,
+                server_muted: false,
+                server_deafened: false,
+                speaking: false,
+                connected: true,
+                problem: None,
+                streaming: false,
+                video: None,
+                avatar: None,
+                color: None,
+            }],
+            ..Default::default()
+        }
+    };
+    let disconnected_state = || yapfast_core::voice::State::default();
+
+    // 1. Join undeafened & unmuted in non-preview mode, then deafen in-call.
+    // Core does NOT mutate app.state.voice synchronously here — persistence
+    // must still record the intended new state before Event::Voice arrives.
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:2", false, false, false),
+    );
+    slint::platform::update_timers_and_animations();
+    take_commands(&adapter);
+    window.invoke_toggle_deafen();
+    assert!(window.get_deafen_on_join() && window.get_unmute_on_join());
+    assert_eq!(read_saved()["deafen_on_join"], true);
+    assert_eq!(read_saved()["unmute_on_join"], true);
+    assert!(matches!(
+        take_commands(&adapter).as_slice(),
+        [Command::Voice(yapfast_core::voice::Command::Deafen(true))]
+    ));
+
+    // 2. Worker confirms deafen, then user leaves and rejoins the voice channel.
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:2", true, true, false),
+    );
+    deliver(&adapter, &window, disconnected_state());
+    slint::platform::update_timers_and_animations();
+    take_commands(&adapter);
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:2", true, false, false),
+    );
+    slint::platform::update_timers_and_animations();
+    assert!(matches!(
+        take_commands(&adapter).as_slice(),
+        [Command::Voice(yapfast_core::voice::Command::DeafenOnJoin {
+            muted_before: false
+        })]
+    ));
+
+    // 3. Undeafen in-call -> immediately persists deafen_on_join = false, unmute_on_join = true.
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:2", true, true, false),
+    );
+    take_commands(&adapter);
+    window.invoke_toggle_deafen();
+    assert!(!window.get_deafen_on_join() && window.get_unmute_on_join());
+    assert_eq!(read_saved()["deafen_on_join"], false);
+    assert_eq!(read_saved()["unmute_on_join"], true);
+    assert!(matches!(
+        take_commands(&adapter).as_slice(),
+        [Command::Voice(yapfast_core::voice::Command::Deafen(false))]
+    ));
+
+    // 4. Mute -> deafen -> leave -> rejoin -> undeafen preserves muted_before_deafen = true.
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:2", false, false, false),
+    );
+    window.invoke_toggle_mute();
+    assert!(!window.get_deafen_on_join() && !window.get_unmute_on_join());
+    assert_eq!(read_saved()["unmute_on_join"], false);
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:2", true, false, false),
+    );
+    window.invoke_toggle_deafen();
+    assert!(window.get_deafen_on_join() && !window.get_unmute_on_join());
+    assert_eq!(read_saved()["deafen_on_join"], true);
+    assert_eq!(read_saved()["unmute_on_join"], false);
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:2", true, true, true),
+    );
+    deliver(&adapter, &window, disconnected_state());
+    slint::platform::update_timers_and_animations();
+    take_commands(&adapter);
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:2", true, false, false),
+    );
+    slint::platform::update_timers_and_animations();
+    assert!(matches!(
+        take_commands(&adapter).as_slice(),
+        [Command::Voice(yapfast_core::voice::Command::DeafenOnJoin {
+            muted_before: true
+        })]
+    ));
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:2", true, true, true),
+    );
+    window.invoke_toggle_deafen();
+    assert!(!window.get_deafen_on_join() && !window.get_unmute_on_join());
+    assert_eq!(read_saved()["deafen_on_join"], false);
+    assert_eq!(read_saved()["unmute_on_join"], false);
+
+    // 5. Right-click self menu (`self-deafen` / `self-mute`) persists too.
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:2", true, false, false),
+    );
+    take_commands(&adapter);
+    window.set_menu_rows(ModelRc::new(VecModel::from(vec![MenuRow {
+        id: "self-deafen".into(),
+        checkbox: true,
+        checked: false,
+        ..Default::default()
+    }])));
+    menus::choose(
+        &mut adapter.borrow_mut(),
+        &window,
+        "me".into(),
+        true,
+        "self-deafen",
+    );
+    assert!(window.get_deafen_on_join() && !window.get_unmute_on_join());
+    assert_eq!(read_saved()["deafen_on_join"], true);
+    assert_eq!(read_saved()["unmute_on_join"], false);
+    assert!(matches!(
+        take_commands(&adapter).as_slice(),
+        [Command::Voice(yapfast_core::voice::Command::Deafen(true))]
+    ));
+
+    // 6. Direct coalesced room switch while already voice-ready still reapplies deafen.
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:2", true, true, true),
+    );
+    take_commands(&adapter);
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:3", true, false, false),
+    );
+    slint::platform::update_timers_and_animations();
+    assert!(matches!(
+        take_commands(&adapter).as_slice(),
+        [Command::Voice(yapfast_core::voice::Command::DeafenOnJoin {
+            muted_before: true
+        })]
+    ));
+
+    // 7. Deferred single-shot guard: clearing deafen_on_join before timer fires skips DeafenOnJoin.
+    deliver(&adapter, &window, disconnected_state());
+    slint::platform::update_timers_and_animations();
+    take_commands(&adapter);
+    deliver(
+        &adapter,
+        &window,
+        connected_state("discord:1:2", true, false, false),
+    );
+    adapter.borrow_mut().layout.deafen_on_join = false;
+    slint::platform::update_timers_and_animations();
+    assert!(take_commands(&adapter).is_empty());
+
+    // 8. Server-deafened / server-muted self menu cannot overwrite saved preference.
+    let mut restricted = connected_state("discord:1:2", true, false, false);
+    restricted.participants[0].server_deafened = true;
+    restricted.participants[0].server_muted = true;
+    adapter.borrow_mut().layout.deafen_on_join = false;
+    adapter.borrow_mut().layout.unmute_on_join = Some(true);
+    adapter.borrow().layout.write(directory.path());
+    deliver(&adapter, &window, restricted);
+    window.set_menu_rows(ModelRc::new(VecModel::from(vec![
+        MenuRow {
+            id: "self-deafen".into(),
+            checkbox: true,
+            checked: false,
+            ..Default::default()
+        },
+        MenuRow {
+            id: "self-mute".into(),
+            checkbox: true,
+            checked: false,
+            ..Default::default()
+        },
+    ])));
+    menus::choose(
+        &mut adapter.borrow_mut(),
+        &window,
+        "me".into(),
+        true,
+        "self-deafen",
+    );
+    menus::choose(
+        &mut adapter.borrow_mut(),
+        &window,
+        "me".into(),
+        true,
+        "self-mute",
+    );
+    assert_eq!(read_saved()["deafen_on_join"], false);
+    assert_eq!(read_saved()["unmute_on_join"], true);
+
+    window.hide().unwrap();
 }
 
 #[test]
@@ -12133,6 +12549,7 @@ fn call_tiles_remove_only_the_active_call_control_outlines() {
 #[test]
 fn call_tiles_use_round_avatars_and_share_mute_and_deafen_color() {
     use i_slint_core::items::{BasicBorderRectangle, BorderRectangle, ClippedImage, ImageItem};
+    use slint::platform::WindowEvent;
     use std::ops::ControlFlow;
 
     let window = showing(vec![]);
@@ -12203,6 +12620,11 @@ fn call_tiles_use_round_avatars_and_share_mute_and_deafen_color() {
         theme::style_for(Some(theme_name), &[]).apply(&window);
         theme::find(theme_name).unwrap().theme.apply(&window);
         settle(&window);
+        // Pointer activity on the call stage reveals the auto-hiding toolbar.
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(700., 330.),
+        });
+        settle(&window);
         let palette = window.global::<Theme>();
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
         settle(&window);
@@ -12256,7 +12678,9 @@ fn call_tiles_use_round_avatars_and_share_mute_and_deafen_color() {
         }
         for name in ["Unmute", "Undeafen"] {
             let control = find_accessible_item(&window, name).unwrap();
-            assert!(has_icon(&control, 22.0, tint), "{theme_name}: {name}");
+            // The full-width call bar uses a 20 px glyph inside a 46 px button.
+            assert!(control.is_visible(), "{theme_name}: {name} hidden");
+            assert!(has_icon(&control, 20.0, tint), "{theme_name}: {name}");
             let face_border = control
                 .visit_descendants(|child| {
                     let Some(face) = child.clone().downcast::<BasicBorderRectangle>() else {
@@ -25109,6 +25533,62 @@ fn delivery_error_and_timeout_icon_map_to_message_row() {
 }
 
 #[test]
+fn failed_command_row_shows_dismiss_and_retry_controls() {
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let prev_lang = yapfast_core::clock::language();
+    yapfast_core::clock::set_language(yapfast_core::clock::Language::English);
+    let window = classic_window();
+    window.global::<I18n>().set_ru(false);
+    window.set_preview(false);
+    window.set_workspace(true);
+    let failed = yapfast_core::chat::ChatMessage {
+        id: "c:42".into(),
+        item: "c:42".into(),
+        author: "Music Bot".into(),
+        bot: true,
+        body: "This interaction failed".into(),
+        delivery: yapfast_core::chat::Delivery::Failed,
+        ..Default::default()
+    };
+    let row = super::messages::message_row(&failed, &HashSet::new());
+    assert!(row.delivery_failed && row.can_retry && row.can_cancel);
+    window.set_messages(ModelRc::new(VecModel::from(vec![row])));
+    let cancelled = Rc::new(RefCell::new(Vec::<String>::new()));
+    let seen = cancelled.clone();
+    window.on_cancel_send(move |item| seen.borrow_mut().push(item.to_string()));
+    let retried = Rc::new(RefCell::new(Vec::<String>::new()));
+    let seen = retried.clone();
+    window.on_retry(move |item| seen.borrow_mut().push(item.to_string()));
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1120., 760.));
+    slint::platform::update_timers_and_animations();
+    assert!(find_accessible_item(&window, "Not sent.").is_none());
+    let click_label = |label: &str| {
+        let item = find_accessible_item(&window, label)
+            .unwrap_or_else(|| panic!("missing control {label:?}"));
+        let center = item.map_to_window(item.geometry().center());
+        let position = slint::LogicalPosition::new(center.x, center.y);
+        let button = PointerEventButton::Left;
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    click_label("Dismiss message");
+    click_label("Retry");
+    assert_eq!(*cancelled.borrow(), ["c:42"]);
+    assert_eq!(*retried.borrow(), ["c:42"]);
+    window.hide().unwrap();
+    yapfast_core::clock::set_language(prev_lang);
+}
+
+#[test]
 fn account_restriction_formats_en_and_ru_with_optional_timer() {
     use yapfast_core::chat::{AccountRestriction, RestrictionKind};
     use yapfast_core::clock::{Language, set_language};
@@ -29847,6 +30327,7 @@ fn granular_role_colors_toggle_messages_commands_replies_mentions_gradients_and_
             mentions: true,
             gradients: false,
         },
+        false,
     );
     assert!(!row.has_color);
     assert!(!row.command_has_color);
@@ -29868,6 +30349,7 @@ fn granular_role_colors_toggle_messages_commands_replies_mentions_gradients_and_
             mentions: false,
             gradients: true,
         },
+        false,
     );
     assert!(row2.has_color);
     assert!(row2.command_has_color);
@@ -29883,6 +30365,7 @@ fn granular_role_colors_toggle_messages_commands_replies_mentions_gradients_and_
         &message,
         &HashSet::new(),
         super::messages::MessageRoleColors::all(true),
+        false,
     );
     assert!(row3.reply_name_style.row_count() > 0);
 
@@ -36237,4 +36720,330 @@ fn system24_tab_icons_centered_and_stream_action_borders_match_theme() {
         "non-system24 hovered watch button should keep 0px border, got {def_hover_bw}"
     );
     window.hide().unwrap();
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn dm_rail_and_badges_stay_clear_while_reading_and_show_when_unfocused_or_scrolled_up() {
+    use yapfast_discord::service::{Conversation, Snapshot, Status};
+    let (window, adapter, _directory) = discord_server_window();
+    let dm_snap = |unread: bool, mentions: u64, last_read: u64| {
+        Event::Discord(Arc::new(Snapshot {
+            status: Status::Online,
+            user_id: Some("1".into()),
+            conversations: vec![Arc::new(Conversation {
+                id: "30".into(),
+                name: "Ann".into(),
+                person: Some("7".into()),
+                people: 2,
+                unread,
+                mentions,
+                last_read,
+                ..Default::default()
+            })],
+            ..Default::default()
+        }))
+    };
+    let has_dm_on_rail = |window: &YapfastWindow| {
+        window
+            .get_servers()
+            .iter()
+            .any(|row| row.dm && row.id == "discord:@me:30")
+    };
+
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.apply(dm_snap(false, 0, 100));
+        ad.app.dispatch(Action::Open("discord:@me:30".into()));
+        ad.app.apply(Event::Timeline {
+            room: "discord:@me:30".into(),
+            messages: vec![Arc::new(ChatMessage {
+                id: "100".into(),
+                item: "d:100".into(),
+                author: "Ann".into(),
+                body: "Hi".into(),
+                ..Default::default()
+            })],
+        });
+        ad.app.dispatch(Action::Reading(true));
+        ad.refresh(&window);
+    }
+
+    // Incoming message while reading: no rail row, no home badge/pill, no taskbar badge.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.apply(dm_snap(true, 1, 100));
+        ad.refresh(&window);
+        assert_eq!(shell::unread_badge_count(&ad.app.state.rooms), 0);
+    }
+    assert!(!has_dm_on_rail(&window));
+    assert!(!window.get_dms_unread());
+    assert_eq!(window.get_dms_badge(), "");
+
+    // Negative case: window unfocused (reading = false).
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.dispatch(Action::Reading(false));
+        ad.app.apply(dm_snap(true, 1, 100));
+        ad.refresh(&window);
+        assert_eq!(shell::unread_badge_count(&ad.app.state.rooms), 1);
+    }
+    assert!(has_dm_on_rail(&window));
+    assert!(!window.get_dms_unread());
+    assert_eq!(window.get_dms_badge(), "");
+
+    // Reading clears it, then scrolled up (reading = false) shows the next message on the rail.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.dispatch(Action::Reading(true));
+        ad.refresh(&window);
+        assert_eq!(shell::unread_badge_count(&ad.app.state.rooms), 0);
+        assert!(!has_dm_on_rail(&window));
+
+        ad.app.dispatch(Action::Reading(false));
+        ad.app.apply(dm_snap(true, 2, 100));
+        ad.refresh(&window);
+        assert_eq!(shell::unread_badge_count(&ad.app.state.rooms), 2);
+    }
+    assert!(has_dm_on_rail(&window));
+    assert!(!window.get_dms_unread());
+    assert_eq!(window.get_dms_badge(), "");
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn dm_home_badge_counts_requests_not_dms_on_every_screen() {
+    use yapfast_core::chat::{ChatRoom, FriendRequest, RequestPreview};
+    let (window, adapter, _directory) = discord_server_window();
+    let base_dm = |id: &str, person: &str, category: &str, request: bool| ChatRoom {
+        id: id.into(),
+        network: Network::Discord,
+        capabilities: Network::Discord.capabilities(),
+        name: person.into(),
+        direct: true,
+        voice: false,
+        encrypted: false,
+        members: 2,
+        user_limit: 0,
+        unread: 1,
+        mentions: 0,
+        muted: false,
+        last_read: None,
+        locked: false,
+        join_locked: false,
+        read_only: request,
+        reacts: Reacts::None,
+        slowed: false,
+        timed_out_until: None,
+        category: category.into(),
+        category_id: None,
+        request,
+        person: Some(person.into()),
+        participants: vec![],
+        people: Vec::new(),
+        ringing: Vec::new(),
+        incoming: false,
+        avatar: None,
+        decoration: None,
+        nameplate: None,
+        style: None,
+        upload_limit: 0,
+        presence: None,
+        activity: None,
+        activities: Default::default(),
+        parent: None,
+        forum: false,
+        mark: Default::default(),
+        unlisted: false,
+        tag: None,
+        official: false,
+        empty: false,
+        preview: request.then(|| {
+            Box::new(RequestPreview {
+                text: "Hello".into(),
+                at: 1_700_000_000_000,
+            })
+        }),
+    };
+    let req_room =
+        |id: &str, person: &str, category: &str| Arc::new(base_dm(id, person, category, true));
+    {
+        let mut ad = adapter.borrow_mut();
+        // Unread DM mention gives no DM home badge or pill.
+        let mut dm = base_dm("discord:@me:50", "Chatty", "", false);
+        dm.unread = 3;
+        dm.mentions = 3;
+        ad.app.state.rooms.push(Arc::new(dm));
+        ad.app.state.list_changes += 1;
+        ad.refresh(&window);
+    }
+    assert!(!window.get_dms_unread());
+    assert_eq!(window.get_dms_badge(), "");
+
+    {
+        let mut ad = adapter.borrow_mut();
+        // Erin has both a friend request and a message request -> counts as 1.
+        // Gil has only a message request -> counts as +1 (total 2).
+        // Dave is outgoing -> 0. Zed (spam friend req) and Frank (spam msg req) -> 0.
+        ad.app.state.friend_requests = vec![
+            FriendRequest {
+                id: "erin".into(),
+                name: "Erin".into(),
+                avatar: None,
+                incoming: true,
+                spam: false,
+            },
+            FriendRequest {
+                id: "dave".into(),
+                name: "Dave".into(),
+                avatar: None,
+                incoming: false,
+                spam: false,
+            },
+            FriendRequest {
+                id: "zed".into(),
+                name: "Zed".into(),
+                avatar: None,
+                incoming: true,
+                spam: true,
+            },
+        ];
+        ad.app.state.rooms.push(req_room(
+            "discord:@me:101",
+            "erin",
+            yapfast_core::discord::REQUESTS,
+        ));
+        ad.app.state.rooms.push(req_room(
+            "discord:@me:102",
+            "gil",
+            yapfast_core::discord::REQUESTS,
+        ));
+        ad.app.state.rooms.push(req_room(
+            "discord:@me:103",
+            "frank",
+            yapfast_core::discord::SPAM,
+        ));
+        ad.app.state.navigation = Navigation::DirectMessages;
+        ad.app.state.list_changes += 1;
+        ad.refresh(&window);
+    }
+    assert_eq!(window.get_dms_badge(), "2");
+    assert_eq!(window.get_requests_badge(), "2");
+    assert!(!window.get_dms_unread());
+
+    // Opening a server keeps the exact same request count on the DM home icon.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app
+            .dispatch(Action::Navigate(Navigation::Server("discord:10".into())));
+        ad.refresh(&window);
+    }
+    assert_eq!(window.get_dms_badge(), "2");
+    assert!(!window.get_dms_unread());
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn show_blocked_toggle_renders_full_message_and_disables_hide_blocked() {
+    let (window, adapter, _directory) = discord_server_window();
+    let normal = Arc::new(ChatMessage {
+        id: "m1".into(),
+        item: "d:1".into(),
+        author: "Alice".into(),
+        body: "Hello".into(),
+        ..Default::default()
+    });
+    let blocked = Arc::new(ChatMessage {
+        id: "m2".into(),
+        item: "d:2".into(),
+        author: "Mallory".into(),
+        body: "Blocked body".into(),
+        avatar: Some("https://cdn.example/mallory.png".into()),
+        blocked: true,
+        ..Default::default()
+    });
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.messages = Arc::new(vec![normal, blocked]);
+        ad.refresh(&window);
+    }
+    // Collapsed by default.
+    assert_eq!(window.get_messages().row_count(), 2);
+    assert_eq!(
+        window.get_messages().row_data(1).unwrap().body.as_str(),
+        "Blocked message."
+    );
+
+    // Hide blocked removes the row.
+    window.invoke_hide_blocked_toggled(true);
+    assert!(window.get_hide_blocked());
+    assert!(!window.get_show_blocked());
+    assert_eq!(window.get_messages().row_count(), 1);
+
+    // Turning show_blocked on disables hide_blocked and renders the full row immediately.
+    window.invoke_show_blocked_toggled(true);
+    assert!(!window.get_hide_blocked());
+    assert!(window.get_show_blocked());
+    assert!(!adapter.borrow().layout.hide_blocked);
+    assert!(adapter.borrow().layout.show_blocked);
+    assert_eq!(window.get_messages().row_count(), 2);
+    let shown = window.get_messages().row_data(1).unwrap();
+    assert_eq!(shown.author.as_str(), "Mallory");
+    assert_eq!(shown.body.as_str(), "Blocked body");
+
+    // Settings search finds the new toggle in RU and EN with the expected labels.
+    let ru_hits = settings_search::search("заблок", true, true);
+    let ru_entry = ru_hits
+        .iter()
+        .find(|hit| hit.key == "discord.show-blocked")
+        .expect("discord.show-blocked must appear in RU search");
+    assert_eq!(
+        ru_entry.title.as_str(),
+        "Показывать все сообщения заблокированных пользователей"
+    );
+    let en_hits = settings_search::search("blocked", true, false);
+    let en_entry = en_hits
+        .iter()
+        .find(|hit| hit.key == "discord.show-blocked")
+        .expect("discord.show-blocked must appear in EN search");
+    assert_eq!(
+        en_entry.title.as_str(),
+        "Show all messages from people you blocked"
+    );
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn voice_invite_card_shows_voice_state_and_joined_status_and_link_notice() {
+    let (window, adapter, _directory) = discord_server_window();
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.invite_cards.insert(
+            "vc-in".into(),
+            yapfast_core::application::InviteCardState::Ready(Box::new(
+                yapfast_core::chat::InvitePreview {
+                    code: "vc-in".into(),
+                    server: "discord:10".into(),
+                    name: "Test".into(),
+                    icon: None,
+                    room: "discord:10:14".into(),
+                    channel: "Lounge".into(),
+                    channel_type: 2,
+                    voice: true,
+                    members: Some(12),
+                    online: Some(4),
+                },
+            )),
+        );
+        let cards = messages::server_invite_cards(&ad.app.state, &["vc-in".into()]);
+        assert_eq!(cards.row_count(), 1);
+        let card = cards.row_data(0).unwrap();
+        assert!(card.joined, "server id matches discord:10");
+        assert!(card.voice, "voice invite card carries voice flag");
+        assert_eq!(card.channel.as_str(), "Lounge");
+    }
+
+    // Clicking a message link to a non-member server while online shows a notice.
+    window.invoke_open_link("https://discord.com/channels/50/51/99".into());
+    assert!(adapter.borrow().app.state.notice.is_some());
 }

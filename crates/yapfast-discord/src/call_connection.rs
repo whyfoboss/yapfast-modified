@@ -407,6 +407,34 @@ struct Media {
     inbound_media_confirmed: bool,
 }
 
+/// One tick, even when VAD supplies no microphone samples. Release the mic
+/// locks before calling the per-call effect mixer.
+fn prepare_outgoing(
+    pcm: &mut [f32],
+    sending: &Mutex<Option<Sending>>,
+    listener: &dyn Listener,
+) -> bool {
+    let playing = {
+        let sending = lock(sending);
+        match sending.as_ref() {
+            Some(sending) if sending.playing.load(Ordering::Relaxed) => {
+                let mut buffer = lock(&sending.buffer);
+                let count = buffer.len().min(FRAME);
+                for (out, sample) in pcm.chunks_exact_mut(2).zip(buffer.drain(..count)) {
+                    out.fill(sample);
+                }
+                pcm[count * 2..].fill(0.0);
+                true
+            }
+            _ => false,
+        }
+    };
+    if !playing {
+        pcm.fill(0.0);
+    }
+    listener.outgoing(pcm, playing)
+}
+
 impl Media {
     fn new(video: VideoSink, stats: Arc<CallStats>) -> Result<Self> {
         Ok(Self {
@@ -530,7 +558,7 @@ impl Media {
                                 .wrapping_add(skipped as u32 * FRAME as u32);
                             ticks.reset();
                         }
-                        self.send(connection, sending).await?;
+                        self.send(connection, sending,listener).await?;
                         // After a stall the ticks missed come at once, and
                         // the select may run them before the packets that
                         // came meanwhile are read: the speakers would then
@@ -697,22 +725,9 @@ impl Media {
         &mut self,
         connection: &mut Connection,
         sending: &Mutex<Option<Sending>>,
+        listener: &Arc<dyn Listener>,
     ) -> Result<()> {
-        let playing = {
-            let sending = lock(sending);
-            match sending.as_ref() {
-                Some(sending) if sending.playing.load(Ordering::Relaxed) => {
-                    let mut buffer = lock(&sending.buffer);
-                    let count = buffer.len().min(FRAME);
-                    for (out, sample) in self.pcm.chunks_exact_mut(2).zip(buffer.drain(..count)) {
-                        out.fill(sample);
-                    }
-                    self.pcm[count * 2..].fill(0.0);
-                    true
-                }
-                _ => false,
-            }
-        };
+        let playing = prepare_outgoing(&mut self.pcm, sending, listener.as_ref());
         let marker = playing && !self.speaking;
         if marker {
             send_json(
@@ -1151,6 +1166,41 @@ impl Speaker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outgoing_mix_has_a_clock_when_the_gate_is_shut_and_no_old_pcm() {
+        struct Inject(AtomicBool);
+        impl Listener for Inject {
+            fn disconnected(&self, _: &str) {}
+            fn tick(&self, _: &[(u64, &[i16])]) {}
+            fn outgoing(&self, pcm: &mut [f32], playing: bool) -> bool {
+                if self.0.load(Ordering::Relaxed) {
+                    for sample in pcm {
+                        *sample += 0.125;
+                    }
+                    true
+                } else {
+                    playing
+                }
+            }
+        }
+        let listener = Inject(AtomicBool::new(true));
+        let mic = Mutex::new(None);
+        let mut data = [1.; 2 * FRAME];
+        assert!(prepare_outgoing(&mut data, &mic, &listener));
+        assert!(data.iter().all(|&x| x == 0.125));
+        let playing = Arc::new(AtomicBool::new(true));
+        *lock(&mic) = Some(Sending {
+            buffer: Arc::new(Mutex::new(VecDeque::from([0.25, 0.5]))),
+            playing: playing.clone(),
+        });
+        assert!(prepare_outgoing(&mut data, &mic, &listener));
+        assert_eq!(&data[..6], &[0.375, 0.375, 0.625, 0.625, 0.125, 0.125]);
+        playing.store(false, Ordering::Relaxed);
+        listener.0.store(false, Ordering::Relaxed);
+        assert!(!prepare_outgoing(&mut data, &mic, &listener));
+        assert_eq!(data, [0.; FRAME * 2]);
+    }
 
     fn tone(encoder: &mut opus::Encoder, frame: usize) -> Vec<u8> {
         let pcm: Vec<f32> = (0..FRAME)

@@ -36,6 +36,7 @@ const SPEAKING_FLOOR: f32 = -50.0;
 /// Hears a Discord call: mixes everyone into the speakers, with the
 /// soundboard's sounds, and notes who spoke.
 pub struct Hearing {
+    pub(crate) bus: Mutex<crate::call_fx::Bus>,
     output: Mutex<Option<SyncSender<Vec<i16>>>>,
     deafened: AtomicBool,
     heard: Mutex<HashMap<u64, Instant>>,
@@ -57,6 +58,7 @@ const SOUNDS_AT_ONCE: usize = 8;
 impl Hearing {
     pub fn new(ended: UnboundedSender<String>) -> Self {
         Self {
+            bus: Mutex::default(),
             output: Mutex::default(),
             deafened: AtomicBool::new(false),
             heard: Mutex::default(),
@@ -108,6 +110,10 @@ impl Hearing {
 }
 
 impl Listener for Hearing {
+    fn outgoing(&self, pcm: &mut [f32], playing: bool) -> bool {
+        self.bus.lock().unwrap().send(pcm, playing, Instant::now())
+    }
+
     fn tick(&self, voices: &[(u64, &[i16])]) {
         let now = Instant::now();
         let someone_speaking = {
@@ -123,6 +129,7 @@ impl Listener for Hearing {
         if self.deafened.load(Ordering::Relaxed) {
             return;
         }
+        self.bus.lock().unwrap().hear(voices, now);
         let mut output = self.output.lock().unwrap();
         let Some(sender) = output.as_ref() else {
             return;
@@ -140,6 +147,7 @@ impl Listener for Hearing {
             &mut frame,
         );
         drop(sounds);
+        self.bus.lock().unwrap().preview(&mut frame);
         // A full queue means the speakers are behind; dropping a frame keeps
         // the delay from growing.
         match sender.try_send(frame) {
@@ -938,9 +946,23 @@ fn run_capture<S>(
     while let Ok(played) = reverse.try_recv() {
         recycle(played);
     }
+    let mut generation = crate::call_fx::fence();
     let mut block = [0i16; BLOCK];
     while !stop.load(Ordering::Acquire) {
         read(&mut stream, &mut block);
+        // Discard any block spanning a hold edge. A censored block never enters
+        // the APM, VAD pre-roll, pitch shifter or replay history.
+        let fence = crate::call_fx::fence();
+        if fence != generation || fence & 1 != 0 {
+            if generation != fence {
+                processing.gate = Gate::default();
+                set_playing(false);
+                talking.store(false, Ordering::Relaxed);
+                generation = fence;
+            }
+            block.fill(0);
+            continue;
+        }
         while let Ok(mut played) = reverse.try_recv() {
             processing.played(&mut played);
             recycle(played);
@@ -954,6 +976,9 @@ fn run_capture<S>(
             set_playing(open);
         }
         for samples in sent {
+            if generation != crate::call_fx::fence() {
+                break;
+            }
             push(samples);
         }
     }
@@ -1451,6 +1476,31 @@ mod tests {
         connection.read_to_string(&mut response).unwrap();
         let body = response.split_once("\r\n\r\n").unwrap().1;
         serde_json::from_str(body).unwrap()
+    }
+
+    #[test]
+    fn monitoring_reaches_only_the_speaker_queue_and_obeys_deafen() {
+        let (ended, _) = tokio::sync::mpsc::unbounded_channel();
+        let hearing = Hearing::new(ended);
+        let (tx, rx) = mpsc::sync_channel(4);
+        hearing.set_output(Some(tx));
+        let mut p = crate::media_fx::Preferences::default();
+        p.studio.enabled = true;
+        p.studio.output = 50;
+        p.call.monitor_self = true;
+        hearing.bus.lock().unwrap().configure(p, true, false);
+        let mut mic = [0.2; FRAME_SAMPLES];
+        assert!(hearing.outgoing(&mut mic, true));
+        hearing.tick(&[]);
+        let out = rx.try_recv().unwrap();
+        assert!(out.iter().all(|v| v.abs_diff(3277) < 4));
+        let mut silent = [0.; FRAME_SAMPLES];
+        assert!(!hearing.outgoing(&mut silent, false));
+        hearing.tick(&[]);
+        assert!(rx.try_recv().unwrap().iter().all(|&v| v == 0));
+        hearing.set_deafened(true);
+        hearing.tick(&[]);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

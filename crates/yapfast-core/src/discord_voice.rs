@@ -282,6 +282,10 @@ impl Share {
             stream_worker::Source::Screen
         };
         let (worker, frames, reports) = Worker::share(source, quality, include_audio_pid)?;
+        let mut worker = worker;
+        if !crate::media_fx::current().call.game {
+            let _ = worker.replay_sound(false);
+        }
         state.sharing = Some(Sharing {
             phase: SharePhase::Choosing,
             frames: Arc::new(frames),
@@ -645,8 +649,11 @@ impl Watch {
     /// the server it was on before.
     fn open(&mut self, server: &StreamServer, state: &mut State, duck: f32) -> Result<()> {
         let volume = crate::volume::heard(crate::volume::Kind::Stream, &self.user) * duck;
-        let (worker, frames, reports) =
+        let (mut worker, frames, reports) =
             Worker::watch(server, state.speaker.clone(), false, volume, self.paused)?;
+        if !crate::media_fx::current().call.game {
+            let _ = worker.replay_sound(false);
+        }
         self.opening = None;
         self.waiting_for_gateway = false;
         self.generation = self.generation.wrapping_add(1);
@@ -978,6 +985,10 @@ pub(crate) async fn call(
         let lost = tokio::time::sleep(MOVE_GRACE);
         tokio::pin!(lost);
         let mut last_duck: f32 = 1.0;
+        hearing.bus.lock().unwrap().reset();
+        let mut in_transition=false;
+        let mut media_changes=crate::media_fx::changes();
+        let mut previous_media=*media_changes.borrow_and_update();
         let mut desired_replay = stream_worker::instant_replay();
         loop {
             if let Some(going) = share.as_mut()
@@ -1145,11 +1156,47 @@ pub(crate) async fn call(
                     .then(|| Ringer::start(Tone::Outgoing, state.speaker.as_deref()))
                     .and_then(|started| started.inspect_err(|error| tracing::warn!(%error, "could not play the ringback")).ok());
             }
+            let transition=moving.is_some() || rejoining_voice.is_some() || reconnecting_call.is_some() || gateway_grace.is_offline();
+            let prefs=crate::media_fx::current();
+            let authorized=if guild==PRIVATE {true} else {
+                let snapshot=discord_states.borrow();
+                snapshot.servers.iter().find(|s|s.id==guild).is_some_and(|server|{
+                    server.voice_channels.iter().find(|c|c.id==channel).is_some_and(|room|
+                        server.channel_permissions(room,&me,&server.marks.roles)&yapfast_discord::ready::permission::SPEAK!=0)
+                })
+            };
+            let allowed=authorized && !transition && !state.muted && !state.deafened && capture.is_some()
+                && !state.participants.iter().any(|p|p.local && (p.server_muted || p.server_deafened));
+            {
+                let mut bus=hearing.bus.lock().unwrap();
+                if transition!=in_transition {bus.reset(); microphone.clear();in_transition=transition;}
+                bus.configure(prefs,allowed,desired_replay && !transition && (share.is_some() || watches.iter().any(|w|w.worker.is_some())));
+                if bus.status.relay!=0 && !state.participants.iter().any(|p| !p.local && p.connected && p.person.parse::<u64>().ok()==Some(bus.status.relay)){
+                    bus.act(crate::media_fx::Action::Relay(0));
+                }
+                let feedback=std::mem::take(&mut bus.feedback);
+                if feedback {
+                    state.report_error(Some(crate::clock::tr("Voice Echo stopped to prevent feedback.","Повтор голоса остановлен из-за обратной связи.").into()));
+                }
+                if state.media!=bus.status || feedback {
+                    state.media=bus.status;
+                    snapshots.send_replace(state.clone());
+                }
+            }
             tokio::select! {
                 command = commands.recv() => {
                     match command {
                         None | Some(Command::Leave) => break,
                         Some(Command::Join(_)) => state.report_error(Some("Leave your current voice channel before joining another.".into())),
+                        Some(Command::Media(session,action)) => {
+                            use crate::media_fx::Action;
+                            if session!=state.media.session || transition {continue;}
+                            if let Action::Relay(id)=action && id!=0 && !state.participants.iter().any(|p|
+                                !p.local && p.connected && p.person.parse::<u64>().ok()==Some(id)) {continue;}
+                            let mut bus=hearing.bus.lock().unwrap();
+                            if matches!(action,Action::Censor(_)|Action::Bypass){microphone.clear();}
+                            bus.act(action);
+                        }
                         Some(Command::Mute(true)) => {
                             capture = None;
                             state.muted = true;
@@ -1253,6 +1300,8 @@ pub(crate) async fn call(
                         }
                         Some(Command::Devices) => { let _ = devices(state); }
                         Some(Command::Microphone(id)) => {
+                            hearing.bus.lock().unwrap().stop();
+                            microphone.clear();
                             state.microphone = Some(id);
                             Chosen::write(remembered, state);
                             if capture.take().is_some() {
@@ -1266,6 +1315,8 @@ pub(crate) async fn call(
                             }
                         }
                         Some(Command::Speaker(id)) => {
+                            hearing.bus.lock().unwrap().stop();
+                            microphone.clear();
                             state.speaker = Some(id);
                             Chosen::write(remembered, state);
                             if let Some(old) = speakers.as_ref() {
@@ -1480,7 +1531,12 @@ pub(crate) async fn call(
                         Some(Command::FocusStream(target)) => {
                             focused_stream = target;
                         }
-                        Some(Command::SaveClip { user, path }) => {
+                        Some(Command::SaveClip { user, path, at, session, revision }) => {
+                            if session!=state.media.session || revision!=state.stream_revision || transition {
+                                state.report_clip_failed(user,crate::clock::tr("Stream changed before saving.","Стрим изменился до сохранения.").into());
+                                snapshots.send_replace(state.clone());
+                                continue;
+                            }
                             let target = if user == "__local__" || (!me.is_empty() && user == me) {
                                 "__local__".to_owned()
                             } else {
@@ -1510,6 +1566,14 @@ pub(crate) async fn call(
                                 snapshots.send_replace(state.clone());
                                 continue;
                             }
+                            if (target=="__local__" && share.as_ref().is_some_and(|s|s.pending_clip))
+                                || watches.iter().any(|w|w.user==target && w.pending_clip) {
+                                state.report_clip_failed(target,crate::clock::tr(
+                                    "Already saving a clip — wait a moment.","Клип уже сохраняется — подождите секунду.").into());
+                                snapshots.send_replace(state.clone());
+                                continue;
+                            }
+                            let audio=hearing.bus.lock().unwrap().history.snapshot(at);
                             let result = if target == "__local__" {
                                 if let Some(going) = share.as_mut() {
                                     if going.replay_synced != Some(true) {
@@ -1517,14 +1581,14 @@ pub(crate) async fn call(
                                             Some(Err(err))
                                         } else {
                                             going.replay_synced = Some(true);
-                                            let res = going.worker.save_clip(path);
+                                            let res = going.worker.save_conversation(path,audio);
                                             if res.is_ok() {
                                                 going.pending_clip = true;
                                             }
                                             Some(res)
                                         }
                                     } else {
-                                        let res = going.worker.save_clip(path);
+                                        let res = going.worker.save_conversation(path,audio);
                                         if res.is_ok() {
                                             going.pending_clip = true;
                                         }
@@ -1552,10 +1616,10 @@ pub(crate) async fn call(
                                     if let Err(err) = worker.set_replay_enabled(true) {
                                         (false, Err(err))
                                     } else {
-                                        (true, worker.save_clip(path))
+                                        (true, worker.save_conversation(path,audio))
                                     }
                                 } else {
-                                    (true, worker.save_clip(path))
+                                    (true, worker.save_conversation(path,audio))
                                 };
                                 if synced {
                                     w.replay_synced = Some(true);
@@ -1829,6 +1893,23 @@ pub(crate) async fn call(
                             state.report_error(Some(error));
                             snapshots.send_replace(state.clone());
                         }
+                    }
+                }
+                () = crate::media_fx::status_notify().notified() => {}
+                Ok(()) = media_changes.changed() => {
+                    let prefs=*media_changes.borrow_and_update();
+                    let previous=std::mem::replace(&mut previous_media,prefs);
+                    if prefs.call.game!=previous.call.game {
+                        for worker in share.iter_mut().map(|s|&mut s.worker)
+                            .chain(watches.iter_mut().filter_map(|w|Some(&mut w.worker.as_mut()?.0))){
+                            if let Err(error)=worker.replay_sound(prefs.call.game) {
+                                state.report_error(Some(format!("{error:#}")));
+                            }
+                        }
+                    }
+                    if prefs.video!=previous.video && let Some(going)=share.as_mut()
+                        && let Err(error)=going.worker.set_effects(prefs.video) {
+                        state.report_error(Some(format!("{error:#}")));
                     }
                 }
                 Ok(()) = volumes.changed() => {
@@ -2546,6 +2627,8 @@ pub(crate) async fn call(
         Ok(())
     }
     .await;
+    hearing.bus.lock().unwrap().reset();
+    state.media = Default::default();
     if let Some(stopped) = share.take() {
         stopped.stop(discord, state);
     }

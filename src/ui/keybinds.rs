@@ -248,6 +248,15 @@ pub(super) fn toggled(window: &YapfastWindow, action: KeyAction) {
         }
         KeyAction::ToggleFakeDeafen => window.invoke_toggle_fake_deafen(),
         KeyAction::ToggleStreamPopout => window.invoke_toggle_stream_popout(),
+        KeyAction::StudioCensor => {
+            let held = crate::keybinds::STUDIO_HELD.load(std::sync::atomic::Ordering::Acquire);
+            window
+                .global::<yapfast_ui::Media>()
+                .invoke_action("censor".into(), i32::from(held));
+        }
+        KeyAction::StudioStop => window
+            .global::<yapfast_ui::Media>()
+            .invoke_action("stop".into(), 0),
         KeyAction::Unassigned | KeyAction::PushToTalk | KeyAction::PushToMute => {}
     }
 }

@@ -1614,7 +1614,7 @@ fn stream_clips_real_clicks_banner_pip_popout_and_errors() {
     assert!(
         save_cmds.iter().any(|c| matches!(
             c,
-            yapfast_core::chat::Command::Voice(yapfast_core::voice::Command::SaveClip { user, path })
+            yapfast_core::chat::Command::Voice(yapfast_core::voice::Command::SaveClip { user, path, .. })
                 if user == "u1" && path.starts_with(clips_dir.path())
         )),
         "expected SaveClip(u1) from real stage Scissors click (got {} cmds)",
@@ -2468,4 +2468,1330 @@ fn ui_01_new_tab_plus_has_no_tooltip_in_ru_and_en() {
     }
 
     window.hide().unwrap();
+}
+
+#[cfg(feature = "discord")]
+fn media_fixture() -> (YapfastWindow, Rc<RefCell<Adapter>>, tempfile::TempDir) {
+    let (window, adapter, _dir) =
+        discord_server_window_granting(yapfast_core::yapfast_discord::ready::permission::CONNECT);
+
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280.0, 800.0));
+
+    let (_voice_id, _other_id) = {
+        let mut ad = adapter.borrow_mut();
+        ad.clip_dir_override = Some(_dir.path().to_path_buf());
+        ad.capture_commands = Some(Vec::new());
+        ad.app.state.account = Some("me".into());
+        ad.app.state.discord_user = Some("me".into());
+        let srv_id = ad.app.state.servers[0].id.clone();
+        let voice_id = ad
+            .app
+            .state
+            .rooms
+            .iter()
+            .find(|r| r.voice)
+            .unwrap()
+            .id
+            .clone();
+        let other_id = ad
+            .app
+            .state
+            .rooms
+            .iter()
+            .find(|r| !r.voice && !r.direct)
+            .unwrap()
+            .id
+            .clone();
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.media.session = 77;
+        ad.app.state.voice.room = Some(voice_id.clone());
+        ad.app.state.voice_chat = false;
+        ad.app.state.voice.participants = vec![
+            mk_participant("me", "Self", true, true),
+            mk_participant("u1", "Alice", false, true),
+            mk_participant("u2", "Bob", false, true),
+        ];
+        if let Some(room) = ad.app.state.rooms.iter_mut().find(|r| r.id == voice_id) {
+            Arc::make_mut(room).people = vec![
+                yapfast_core::chat::VoicePerson {
+                    id: "me".into(),
+                    name: "Self".into(),
+                    streaming: true,
+                    ..Default::default()
+                },
+                yapfast_core::chat::VoicePerson {
+                    id: "u1".into(),
+                    name: "Alice".into(),
+                    streaming: true,
+                    ..Default::default()
+                },
+                yapfast_core::chat::VoicePerson {
+                    id: "u2".into(),
+                    name: "Bob".into(),
+                    streaming: true,
+                    ..Default::default()
+                },
+            ];
+        }
+        ad.app.state.voice.sharing = Some(Sharing {
+            phase: SharePhase::Live,
+            frames: synthetic_frame(),
+            viewers: vec![],
+        });
+        ad.app.state.voice.watching = vec![
+            Watching {
+                user: "u1".into(),
+                name: "Alice".into(),
+                opening: false,
+                frames: Some(synthetic_frame()),
+                viewers: vec![],
+            },
+            Watching {
+                user: "u2".into(),
+                name: "Bob".into(),
+                opening: false,
+                frames: Some(synthetic_frame()),
+                viewers: vec![],
+            },
+        ];
+        ad.action(&window, Action::Navigate(Navigation::Server(srv_id)));
+        ad.action(&window, Action::SelectRoom(voice_id.clone()));
+        ad.call_focus = Some(super::tiles::Focus::Stream("u1".into()));
+        ad.refresh(&window);
+        (voice_id, other_id)
+    };
+    settle(&window);
+    (window, adapter, _dir)
+}
+
+#[cfg(feature = "discord")]
+fn media_click(window: &YapfastWindow, label: &str, relative: [f32; 2]) {
+    settle(window);
+    let item = find_all_accessible_items(window, label)
+        .into_iter()
+        .find(|n| n.is_visible() && n.geometry().width() > 0. && n.geometry().height() > 0.)
+        .unwrap_or_else(|| panic!("missing {label}"));
+    let rect = item.geometry();
+    let point = i_slint_core::lengths::LogicalPoint::new(
+        rect.min_x() + rect.width() * relative[0],
+        rect.min_y() + rect.height() * relative[1],
+    );
+    let pos = item.map_to_window(point);
+    let position = slint::LogicalPosition::new(pos.x, pos.y);
+    let button = PointerEventButton::Left;
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    settle(window);
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn stream_surface_targets_the_clicked_tile() {
+    let (window, adapter, _dir) = media_fixture();
+    let right = |label: &str| {
+        settle(&window);
+        let node = find_all_accessible_items(&window, label)
+            .into_iter()
+            .find(|node| node.is_visible() && node.geometry().width() > 0.)
+            .expect("visible tile");
+        let component = i_slint_core::window::WindowInner::from_pub(window.window()).component();
+        let p = node.map_to_item_tree(node.geometry().center(), &component);
+        let position = slint::LogicalPosition::new(p.x, p.y);
+        let button = PointerEventButton::Right;
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle(&window);
+    };
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let record = opened.clone();
+    window.on_prepare_menu(move |id, _| record.borrow_mut().push(id.to_string()));
+    right("Bob's screen");
+    assert!(
+        opened.borrow().is_empty(),
+        "the stream opened a person menu"
+    );
+    assert_eq!(window.get_surface_id(), "u2");
+    assert!(
+        find_all_accessible_items(&window, "Stream controls")
+            .iter()
+            .any(|item| item.is_visible())
+    );
+    let voice = window.invoke_volume_of("u2".into(), false);
+    let other = window.invoke_volume_of("u1".into(), true);
+    let previous = window.invoke_volume_of("u2".into(), true);
+    media_click(&window, "Stream volume", [0.77, 0.8]);
+    assert_ne!(window.invoke_volume_of("u2".into(), true), previous);
+    assert_eq!(window.invoke_volume_of("u2".into(), false), voice);
+    assert_eq!(window.invoke_volume_of("u1".into(), true), other);
+    window.invoke_volume_changed("u2".into(), true, previous, true);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.watching[1].frames = Some(synthetic_frame());
+        ad.show_voice(&window);
+    }
+    assert!(window.get_surface_id().is_empty());
+    assert_eq!(window.invoke_surface_slot("u2".into(), true, false), -1);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.participants.swap(1, 2);
+        ad.app.state.voice.watching.swap(0, 1);
+        ad.refresh(&window);
+    }
+    right("Bob's screen");
+    assert_eq!(window.get_surface_id(), "u2");
+    window.set_surface_id(Default::default());
+    right(&format!("Your screen, {}", window.get_share_status()));
+    assert_eq!(window.get_surface_id(), "__local__");
+    assert!(find_all_accessible_items(&window, "Stream volume").is_empty());
+    assert!(!find_all_accessible_items(&window, "Switch source").is_empty());
+    assert!(find_all_accessible_items(&window, "Preview 75%").is_empty());
+    let media = window.global::<yapfast_ui::Media>();
+    assert_eq!(media.get_video().height, 0);
+    let mut video = media.get_video();
+    video.enabled = true;
+    media.set_video(video);
+    media.invoke_apply(true);
+    media_click(&window, "Stream effects", [0.5, 0.5]);
+    media_click(&window, "Preview 75%", [0.5, 0.5]);
+    media_click(&window, "Custom size", [0.5, 0.5]);
+    let size = || {
+        let p = adapter.borrow().layout.media_fx.video;
+        (p.width, p.height)
+    };
+    let width = find_all_accessible_items(&window, "Width")
+        .into_iter()
+        .find(|item| item.is_visible() && item.geometry().width() > 100.)
+        .unwrap();
+    let point = |fraction| {
+        let rect = width.geometry();
+        let pos = width.map_to_window(i_slint_core::lengths::LogicalPoint::new(
+            rect.min_x() + rect.width() * fraction,
+            rect.max_y() - 9.,
+        ));
+        slint::LogicalPosition::new(pos.x, pos.y)
+    };
+    let button = PointerEventButton::Left;
+    let send = |event| {
+        window.window().dispatch_event(event);
+        settle(&window);
+    };
+    send(WindowEvent::PointerMoved {
+        position: point(0.25),
+    });
+    send(WindowEvent::PointerPressed {
+        position: point(0.25),
+        button,
+    });
+    send(WindowEvent::PointerMoved {
+        position: point(0.5),
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    settle(&window);
+    assert_eq!(size(), (0, 0), "drag does not save intermediate sizes");
+    assert_eq!(yapfast_core::media_fx::current().video.width, 1952);
+    send(WindowEvent::PointerReleased {
+        position: point(0.5),
+        button,
+    });
+    assert_eq!(size(), (1952, 720));
+    media_click(&window, "Height", [0.5, 0.8]);
+    assert_eq!(size(), (1952, 1112));
+    tap(&window, slint::platform::Key::RightArrow.into());
+    assert_eq!(size(), (1952, 1114));
+    media_click(&window, "600 × 2000", [0.5, 0.5]);
+    assert_eq!(size(), (600, 2000));
+    media_click(&window, "Swap width and height", [0.5, 0.5]);
+    assert_eq!(size(), (2000, 600));
+    media_click(&window, "Lock ratio", [0.5, 0.5]);
+    media_click(&window, "Width", [0.5, 0.8]);
+    let (w, h) = size();
+    assert_ne!(w, 2000);
+    assert!((w * 3 - h * 10).abs() <= 10);
+    assert_eq!((w | h) & 1, 0);
+    media_click(&window, "Output 144p", [0.5, 0.5]);
+    assert_eq!(size(), (0, 144));
+    assert_eq!(media.get_preview_scale(), 75);
+    media_click(&window, "7 FPS", [0.5, 0.5]);
+    assert_eq!(adapter.borrow().layout.media_fx.video.fps, 7);
+    media_click(&window, "JPEG", [0.5, 0.5]);
+    assert_eq!(adapter.borrow().layout.media_fx.video.damage, 1);
+    window.set_surface_id(Default::default());
+    let bob = window
+        .get_participants()
+        .iter()
+        .find(|p| p.id == "u2")
+        .unwrap();
+    right(&format!("Bob, {}", bob.status));
+    assert!(opened.borrow().iter().any(|id| id.ends_with("/u2")));
+    assert!(window.get_surface_id().is_empty());
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn media_plugins_picker_studio_and_clips() {
+    let (window, adapter, _dir) = media_fixture();
+    let fx = window.global::<yapfast_ui::Media>();
+    assert!(!fx.get_studio().enabled && !fx.get_call().echo && !fx.get_video().enabled);
+    let button = "Voice effects and soundpad · idle";
+    assert!(
+        find_all_accessible_items(&window, button).is_empty()
+            && find_all_accessible_items(&window, "Voice effects and soundpad").is_empty()
+    );
+    let mut studio = fx.get_studio();
+    studio.enabled = true;
+    fx.set_studio(studio);
+    fx.invoke_apply(true);
+    assert_eq!(fx.get_session(), "77");
+    let tile = find_all_accessible_items(&window, "Alice's screen")
+        .into_iter()
+        .find(|n| n.is_visible())
+        .expect("visible stream tile");
+    let pt = tile.map_to_window(tile.geometry().center());
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(pt.x, pt.y),
+    });
+    settle(&window);
+    media_click(&window, button, [0.5, 0.5]);
+    assert!(fx.get_open());
+    // Moving off the stage keeps the toolbar pinned while Voice Studio is open.
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(10.0, 10.0),
+    });
+    settle(&window);
+    assert!(
+        find_all_accessible_items(&window, "Voice effects and soundpad · open")
+            .iter()
+            .any(|n| n.is_visible())
+    );
+    media_click(&window, "Robot", [0.5, 0.5]);
+    assert_eq!(
+        adapter.borrow().layout.media_fx.studio.preset,
+        5,
+        "studio={:?} custom={} open={} board={} robot_items={:?}",
+        adapter.borrow().layout.media_fx.studio,
+        fx.get_studio().custom,
+        fx.get_open(),
+        fx.get_board(),
+        find_all_accessible_items(&window, "Robot")
+            .iter()
+            .map(|n| (
+                n.is_visible(),
+                n.accessible_role(),
+                n.map_to_window(n.geometry().center())
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        find_all_accessible_items(&window, "Voice effects and soundpad · active effect")
+            .iter()
+            .any(|n| n.is_visible())
+    );
+    media_click(&window, "Hear myself", [0.5, 0.5]);
+    assert!(adapter.borrow().layout.media_fx.call.monitor_self);
+    media_click(&window, "Soundpad", [0.5, 0.5]);
+    assert!(fx.get_board());
+    let center = |label| {
+        let item = find_all_accessible_items(&window, label)
+            .into_iter()
+            .find(|item| item.is_visible() && item.geometry().width() > 0.)
+            .expect("visible pad");
+        item.map_to_window(item.geometry().center())
+    };
+    let points = [
+        "Applause · once",
+        "Rimshot · once",
+        "Crickets · once",
+        "Trombone · once",
+    ]
+    .map(center);
+    assert!(points[0].x < points[1].x && points[1].x < points[2].x && points[2].y == points[0].y);
+    assert!(points[3].x == points[0].x && points[3].y > points[0].y);
+    media_click(&window, "Preview locally · Applause", [0.5, 0.5]);
+    media_click(&window, "Applause · once", [0.5, 0.5]);
+    {
+        use yapfast_core::media_fx::Action as FxAction;
+        let ad = adapter.borrow();
+        let commands = ad.capture_commands.as_ref().unwrap();
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            yapfast_core::chat::Command::Voice(voice::Command::Media(77, FxAction::Preview(12)))
+        )));
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            yapfast_core::chat::Command::Voice(voice::Command::Media(77, FxAction::Pad(12)))
+        )));
+    }
+    media_click(&window, "Favorite · Applause", [0.5, 0.5]);
+    assert_eq!(fx.get_studio().favorites, 1 << 11);
+    media_click(&window, "Stop all", [0.5, 0.5]);
+    assert!(
+        adapter
+            .borrow()
+            .capture_commands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(
+                c,
+                yapfast_core::chat::Command::Voice(voice::Command::Media(
+                    77,
+                    yapfast_core::media_fx::Action::Stop
+                ))
+            ))
+    );
+    let mut studio = fx.get_studio();
+    studio.enabled = false;
+    fx.set_studio(studio);
+    fx.invoke_apply(true);
+    settle(&window);
+    assert!(!fx.get_open());
+    assert!(
+        find_all_accessible_items(&window, "Voice effects and soundpad · idle").is_empty()
+            && find_all_accessible_items(&window, "Voice effects and soundpad · open").is_empty()
+            && find_all_accessible_items(&window, "Voice effects and soundpad · active effect")
+                .is_empty()
+    );
+    let mut video = fx.get_video();
+    video.enabled = true;
+    fx.set_video(video.clone());
+    fx.invoke_apply(true);
+    fx.set_draft(fx.invoke_video_choice(video, 2));
+    assert_eq!(fx.get_draft().fps, 10);
+    assert_eq!(fx.get_video().fps, 0);
+    assert_eq!(fx.invoke_rate(" 7 ".into(), 0), 7);
+    assert_eq!(fx.invoke_rate("".into(), 7), 7);
+    assert_eq!(fx.invoke_rate("0".into(), 7), 1);
+    assert_eq!(fx.invoke_rate("900".into(), 7), 60);
+    assert_eq!(fx.invoke_rate("1.5".into(), 7), 7);
+    assert!(fx.get_call().game && !fx.get_call().mic && !fx.get_call().people);
+    window.invoke_instant_replay_plugin_toggled(true);
+    assert!(fx.get_call().game && fx.get_call().mic && fx.get_call().people);
+    window.invoke_instant_replay_plugin_toggled(false);
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn local_mute_marker_updates_without_roster_event() {
+    use yapfast_core::volume::{self, Kind};
+    let (window, adapter, _dir) = media_fixture();
+    {
+        let mut ad = adapter.borrow_mut();
+        let members = &mut ad.app.state.voice.participants;
+        members[1].user = "Same".into();
+        members[2].user = "Same".into();
+        members[2].server_muted = true;
+        members[2].deafened = true;
+        members[2].speaking = true;
+        ad.refresh(&window);
+    }
+    let target = SharedString::from(format!("in-voice:{}/u2", window.get_voice_channel()));
+    let voice = volume::get(Kind::Voice, "u2");
+    let stream = volume::get(Kind::Stream, "u2");
+    for on in [true, false] {
+        window.invoke_prepare_menu(target.clone(), false);
+        window.invoke_choose_menu(target.clone(), false, "local-mute".into());
+        settle(&window);
+        assert_eq!(volume::muted("u2"), on);
+        assert_eq!(
+            volume::heard(Kind::Voice, "u2"),
+            if on { 0. } else { voice }
+        );
+        assert_eq!(volume::get(Kind::Stream, "u2"), stream);
+        let people = window.get_participants();
+        let bob = people.iter().find(|p| p.id == "u2").unwrap();
+        assert_eq!(bob.locally_muted, on);
+        assert!(bob.server_muted && bob.deafened);
+        assert!(!people.iter().find(|p| p.id == "u1").unwrap().locally_muted);
+        let icons = find_all_accessible_items(&window, "Muted for you")
+            .into_iter()
+            .filter(|i| i.is_visible())
+            .count();
+        if on {
+            assert!(icons >= 2, "rail + tile: {icons}");
+        } else {
+            assert_eq!(icons, 0);
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "discord"))]
+#[test]
+#[ignore = "requires a matching isolated test-fixtures worker and loopback server"]
+fn media_plugins_scissors_to_watched_worker() {
+    use std::time::Instant;
+    use yapfast_core::{
+        stream_worker::{Report, Worker},
+        video::{Next, Video},
+    };
+    assert!(std::env::var_os("YAPFAST_TEST_AUDIO").is_none());
+    assert!(std::env::var_os("YAPFAST_STREAM_WORKER").is_some());
+    let (window, adapter, _dir) = media_fixture();
+    window.invoke_instant_replay_plugin_toggled(true);
+    let server = super::stream_return::fixture::DualStreamServer::with_tracks(None);
+    let (mut worker, frames, mut reports) = Worker::watch(
+        &server.server_for("1400000000000000013", "selected"),
+        None,
+        true,
+        0.,
+        false,
+    )
+    .unwrap();
+    let (_other, _x, _events) = Worker::watch(
+        &server.server_for("1400000000000000011", "secondary"),
+        None,
+        true,
+        0.,
+        false,
+    )
+    .unwrap();
+    worker.set_replay_enabled(true).unwrap();
+    let frames = Arc::new(frames);
+    let start = Instant::now();
+    let mut count = 0;
+    while start.elapsed() < Duration::from_millis(2800) {
+        if frames.take_stream(|_, _, _, _| ()).is_some() {
+            count += 1;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(count > 10);
+    let rendered_frame = {
+        let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(16, 9);
+        buf.make_mut_bytes().fill(255);
+        slint::Image::from_rgba8(buf)
+    };
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.watching[0].frames = Some(frames.clone());
+        ad.live_watched_streams.borrow_mut().insert("u1".into());
+        ad.refresh(&window);
+    }
+    window.set_watch_frame(rendered_frame.clone());
+    if let Some(model) = window
+        .get_stream_frames()
+        .as_any()
+        .downcast_ref::<VecModel<slint::Image>>()
+    {
+        if model.row_count() > 1 {
+            model.set_row_data(1, rendered_frame);
+        }
+    }
+    settle(&window);
+    let tile = find_all_accessible_items(&window, "Alice's screen")
+        .into_iter()
+        .find(|n| n.is_visible())
+        .unwrap();
+    let tile_center = tile.map_to_window(tile.geometry().center());
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(tile_center.x, tile_center.y),
+    });
+    settle(&window);
+    // Pick Alice's stage scissors (to the right of the left sidebar, where the
+    // own-share panel's "__local__" scissors button lives).
+    let scissors = find_all_accessible_items(&window, "Save Clip (30s)")
+        .into_iter()
+        .filter(|n| n.is_visible() && n.map_to_window(n.geometry().center()).x > 300.0)
+        .min_by_key(|n| {
+            let pt = n.map_to_window(n.geometry().center());
+            ((pt.x - tile_center.x).abs() + (pt.y - tile_center.y).abs()) as i32
+        })
+        .expect("Alice's visible stage Save Clip button");
+    let pt = scissors.map_to_window(scissors.geometry().center());
+    let position = slint::LogicalPosition::new(pt.x, pt.y);
+    let button = PointerEventButton::Left;
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    settle(&window);
+    let mut ad = adapter.borrow_mut();
+    let cmd = ad
+        .capture_commands
+        .as_mut()
+        .unwrap()
+        .drain(..)
+        .find_map(|c| match c {
+            yapfast_core::chat::Command::Voice(cmd @ voice::Command::SaveClip { .. }) => Some(cmd),
+            _ => None,
+        })
+        .expect("real save button");
+    let voice::Command::SaveClip { ref user, at, .. } = cmd else {
+        unreachable!()
+    };
+    assert_eq!(user, "u1");
+    let tone = |freq: f32| {
+        std::array::from_fn(|i| 0.23 * (i as f32 * std::f32::consts::TAU * freq / 48000.).sin())
+    };
+    let blocks = (0..50).flat_map(|i| {
+        let t = at - Duration::from_millis(1300 - i * 20);
+        [(t, true, tone(650.)), (t, false, tone(1050.))]
+    });
+    worker.save_fixture_conversation(cmd, blocks).unwrap();
+    ad.call_focus = Some(super::tiles::Focus::Stream("u2".into()));
+    ad.refresh(&window);
+    drop(ad);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let path = loop {
+        assert!(Instant::now() < deadline);
+        match reports.try_recv() {
+            Ok(Report::ClipSaved { path, .. }) => break path,
+            Ok(Report::ClipFailed { error }) => panic!("{error}"),
+            _ => std::thread::sleep(Duration::from_millis(4)),
+        }
+    };
+    let bytes = std::fs::read(&path).unwrap();
+    let mut video = Video::open(std::io::Cursor::new(bytes.clone()), true).unwrap_or_else(|| {
+        panic!(
+            "Video::open returned None for path={} len={} head={:02x?}",
+            path.display(),
+            bytes.len(),
+            &bytes[..bytes.len().min(32)]
+        )
+    });
+    let mut pictures = 0;
+    let mut samples = Vec::new();
+    loop {
+        match video.decode().unwrap() {
+            Next::Picture(_) => pictures += 1,
+            Next::Sound(_) => {
+                let s = video.sound();
+                samples.extend(s.samples.iter().copied().step_by(s.channels.max(1)));
+            }
+            Next::End => break,
+        }
+    }
+    assert!(pictures > 10);
+    for freq in [650., 1050.] {
+        let peak = samples
+            .chunks_exact(4800)
+            .map(|part| {
+                let (mut a, mut b) = (0., 0.);
+                for (i, &sample) in part.iter().enumerate() {
+                    let phase = i as f32 * std::f32::consts::TAU * freq / 48000.;
+                    a += sample * phase.sin();
+                    b += sample * phase.cos();
+                }
+                a.hypot(b) / 4800.
+            })
+            .fold(0., f32::max);
+        assert!(peak > 0.03, "{freq} missing");
+    }
+    window.invoke_instant_replay_plugin_toggled(false);
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn stream_surface_edge_flip_popout_unwatched_and_dm() {
+    use yapfast_core::volume::{self, Kind};
+    let (window, adapter, _dir) = media_fixture();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(900.0, 560.0));
+    // Enable Extended Volume (400%) and verify unwatched stream menu never subscribes.
+    window.invoke_extended_volume_plugin_toggled(true);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.watching.retain(|w| w.user != "u2");
+        if let Some(u2) = ad
+            .app
+            .state
+            .voice
+            .participants
+            .iter_mut()
+            .find(|p| p.id == "u2")
+        {
+            u2.streaming = true;
+        }
+        ad.refresh(&window);
+    }
+    settle(&window);
+    assert_eq!(window.invoke_surface_slot("u2".into(), false, true), -1);
+    // In a DM/group call, unwatched remote streams get their own tile and offer only Watch/Add.
+    let dm_id = "discord:@me:dm-fx-surface".to_owned();
+    {
+        let mut ad = adapter.borrow_mut();
+        let template = (*ad.app.state.rooms[0]).clone();
+        ad.app
+            .state
+            .rooms
+            .push(Arc::new(yapfast_core::chat::ChatRoom {
+                id: dm_id.clone(),
+                network: yapfast_core::network::Network::Discord,
+                capabilities: yapfast_core::network::Network::Discord.capabilities(),
+                name: "Group FX".into(),
+                direct: true,
+                members: 3,
+                voice: false,
+                ..template
+            }));
+        ad.app.state.navigation = yapfast_core::application::Navigation::DirectMessages;
+        ad.app.state.selected = Some(dm_id.clone());
+        ad.app.state.voice.room = Some(dm_id.clone());
+        ad.refresh(&window);
+    }
+    settle(&window);
+    assert!(window.invoke_surface_slot("u2".into(), false, true) >= 0);
+    window.set_surface_id("u2".into());
+    assert!(
+        adapter
+            .borrow()
+            .capture_commands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|c| !matches!(
+                c,
+                yapfast_core::chat::Command::Voice(voice::Command::Watch(_))
+            )),
+        "opening menu must never subscribe"
+    );
+    window.set_surface_id(Default::default());
+    // Right-click near bottom-right corner on watched stream (u1): menu flips inside viewport.
+    let watches_before = adapter.borrow().app.state.voice.watching.len();
+    assert!(watches_before >= 1);
+    window.set_surface_id("u1".into());
+    assert_eq!(
+        window.invoke_surface_slot("u1".into(), true, true) >= 0,
+        true
+    );
+    // Escape closes the stream menu.
+    window.window().dispatch_event(WindowEvent::KeyPressed {
+        text: slint::platform::Key::Escape.into(),
+    });
+    settle(&window);
+    assert!(window.get_surface_id().is_empty());
+
+    // Popout window uses the participant's stable person key and preserves menu when Stream Effects turns off.
+    let prev_vol = volume::get(Kind::Stream, "u1");
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.popout
+            .open(&window, adapter.clone(), "u1".into(), "Alice".into());
+        ad.popout.update_effects(&window);
+    }
+    let fx = window.global::<yapfast_ui::Media>();
+    let mut video = fx.get_video();
+    video.enabled = true;
+    fx.set_video(video.clone());
+    fx.invoke_apply(true);
+    let pop = adapter.borrow().popout.test_window().upgrade().unwrap();
+    pop.set_menu(true);
+    pop.set_menu_fx(true);
+    pop.invoke_adjust_stream(350, true);
+    assert_eq!(
+        volume::to_slider(volume::get(Kind::Stream, "u1")).round() as i32,
+        350
+    );
+    video.enabled = false;
+    fx.set_video(video);
+    fx.invoke_apply(true);
+    {
+        let ad = adapter.borrow();
+        let (menu, menu_fx) = ad.popout.test_menu_state();
+        assert!(!menu_fx, "effects subpanel must close on plugin disable");
+        assert!(
+            menu,
+            "compact stream menu stays open when only effects disable"
+        );
+    }
+    volume::set(Kind::Stream, "u1", prev_vol);
+    adapter.borrow_mut().popout.close(&window);
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn local_mute_persists_isolates_accounts_and_excludes_self() {
+    use yapfast_core::volume;
+    let (window, adapter, dir) = media_fixture();
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.layout.mute_owner = Some("me".into());
+        ad.refresh(&window);
+    }
+    // Mutating self's volume key must never show the local mute marker on self in rail or tiles.
+    volume::mute("me", true);
+    adapter.borrow_mut().refresh(&window);
+    settle(&window);
+    assert!(
+        !window
+            .get_participants()
+            .iter()
+            .find(|p| p.local)
+            .unwrap()
+            .locally_muted
+    );
+    let self_muted_icons = find_all_accessible_items(&window, "Muted for you")
+        .into_iter()
+        .filter(|n| n.is_visible())
+        .count();
+    assert_eq!(
+        self_muted_icons, 0,
+        "local user must never show local mute in rail or tile"
+    );
+    volume::mute("me", false);
+
+    // Mute u2 on account "me" and persist.
+    let target = SharedString::from(format!("in-voice:{}/u2", window.get_voice_channel()));
+    window.invoke_prepare_menu(target.clone(), true);
+    window.invoke_choose_menu(target, true, "local-mute".into());
+    assert!(volume::muted("u2"));
+    assert!(adapter.borrow().layout.muted_people.contains("u2"));
+    // No moderation request is emitted for local mute.
+    assert!(
+        adapter
+            .borrow()
+            .capture_commands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|c| !matches!(
+                c,
+                yapfast_core::chat::Command::Discord(
+                    yapfast_core::chat::DiscordCommand::Member { .. }
+                )
+            ))
+    );
+
+    // Reload from disk verifies restart persistence.
+    let loaded = Layout::read(dir.path());
+    assert!(loaded.muted_people.contains("u2"));
+
+    // Switching to another Discord account isolates local mutes and persists the swap.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.discord_user = Some("other_account".into());
+        ad.refresh(&window);
+    }
+    assert!(!volume::muted("u2"));
+    assert!(
+        Layout::read(dir.path())
+            .account_mutes
+            .get("me")
+            .is_some_and(|s| s.contains("u2"))
+    );
+    // Switching back restores account "me"'s local mute immediately.
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.discord_user = Some("me".into());
+        ad.refresh(&window);
+    }
+    assert!(volume::muted("u2"));
+    volume::mute("u2", false);
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn voice_echo_consent_banner_studio_focus_and_short_share() {
+    let (window, adapter, _dir) = media_fixture();
+    let fx = window.global::<yapfast_ui::Media>();
+
+    // F1: Short window ShareMenu with Stream Effects ON keeps Go Live button reachable and cancel doesn't overwrite.
+    let mut video = fx.get_video();
+    video.enabled = true;
+    video.fps = 0;
+    fx.set_video(video.clone());
+    fx.invoke_apply(true);
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(800.0, 560.0));
+    window.set_share_lists(true);
+    window.set_share_screens(ModelRc::new(VecModel::from(vec![ShareScreen {
+        title: "Entire screen".into(),
+        picture: Default::default(),
+    }])));
+    window.invoke_show_share_menu();
+    settle(&window);
+    let mut draft = fx.get_draft();
+    draft.fps = 7;
+    draft.preset = 1;
+    fx.set_draft(draft);
+    settle(&window);
+    // Cancelling picker without pressing Go Live leaves committed Media.video untouched.
+    window.window().dispatch_event(WindowEvent::KeyPressed {
+        text: slint::platform::Key::Escape.into(),
+    });
+    settle(&window);
+    assert_eq!(
+        fx.get_video().fps,
+        0,
+        "cancelled picker must not overwrite committed prefs"
+    );
+
+    // F3: Voice Echo consent dialog Cancel sends nothing; Confirm sends Relay(person); Stop clears it.
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280.0, 800.0));
+    let mut call = fx.get_call();
+    call.echo = true;
+    fx.set_call(call);
+    fx.invoke_apply(true);
+    let u2_target = SharedString::from(format!("in-voice:{}/u2", window.get_voice_channel()));
+    adapter.borrow_mut().app.state.voice.participants[2].person = "50002".into();
+    adapter.borrow_mut().refresh(&window);
+    window.invoke_prepare_menu(u2_target.clone(), true);
+    window.invoke_choose_menu(u2_target, true, "ui:relay".into());
+    settle(&window);
+    assert_eq!(fx.get_candidate(), "50002");
+    media_click(&window, "Cancel", [0.5, 0.5]);
+    assert_eq!(fx.get_candidate(), "");
+    assert!(
+        adapter
+            .borrow()
+            .capture_commands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|c| !matches!(
+                c,
+                yapfast_core::chat::Command::Voice(voice::Command::Media(
+                    _,
+                    yapfast_core::media_fx::Action::Relay(_)
+                ))
+            ))
+    );
+    fx.set_candidate("50002".into());
+    fx.set_speaker("Bob".into());
+    settle(&window);
+    media_click(&window, "I have their permission", [0.5, 0.5]);
+    assert!(
+        adapter
+            .borrow()
+            .capture_commands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(
+                c,
+                yapfast_core::chat::Command::Voice(voice::Command::Media(
+                    77,
+                    yapfast_core::media_fx::Action::Relay(50002)
+                ))
+            )),
+        "cand={:?} sess={:?} cmds={}",
+        fx.get_candidate(),
+        fx.get_session(),
+        adapter.borrow().capture_commands.as_ref().unwrap().len()
+    );
+    fx.set_relay("Bob".into());
+    settle(&window);
+    media_click(&window, "Hear repeats locally", [0.5, 0.5]);
+    assert!(adapter.borrow().layout.media_fx.call.monitor_echo);
+    media_click(&window, "Stop", [0.5, 0.5]);
+    assert!(
+        adapter
+            .borrow()
+            .capture_commands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(
+                c,
+                yapfast_core::chat::Command::Voice(voice::Command::Media(
+                    77,
+                    yapfast_core::media_fx::Action::Relay(0)
+                ))
+            ))
+    );
+
+    // F6: Studio tab switch and focus loss release censor; Space/R ignored when closed.
+    let mut studio = fx.get_studio();
+    studio.enabled = true;
+    fx.set_studio(studio);
+    fx.invoke_apply(true);
+    adapter
+        .borrow_mut()
+        .capture_commands
+        .as_mut()
+        .unwrap()
+        .clear();
+    fx.set_open(false);
+    window
+        .window()
+        .dispatch_event(WindowEvent::KeyPressed { text: "r".into() });
+    assert!(!adapter.borrow().layout.media_fx.studio.custom);
+    fx.set_board(true);
+    window.set_window_focused(true);
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(760., 340.),
+    });
+    settle(&window);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    media_click(&window, "Voice effects and soundpad · idle", [0.5, 0.5]);
+    assert!(fx.get_open());
+    media_click(&window, "Voice", [0.5, 0.5]);
+    assert!(
+        adapter
+            .borrow()
+            .capture_commands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(
+                c,
+                yapfast_core::chat::Command::Voice(voice::Command::Media(
+                    77,
+                    yapfast_core::media_fx::Action::Censor(false)
+                ))
+            ))
+    );
+    let key = |text: slint::SharedString| {
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        settle(&window);
+    };
+    key("r".into());
+    assert!(fx.get_studio().custom);
+    key(" ".into());
+    assert!(!fx.get_studio().custom);
+    assert_eq!(fx.get_studio().preset, 0);
+    media_click(&window, "Soundpad", [0.5, 0.5]);
+    window.set_window_focused(true);
+    settle(&window);
+    let control = find_all_accessible_items(&window, "Hold to censor")
+        .into_iter()
+        .find(|item| item.is_visible())
+        .unwrap();
+    let pt = control.map_to_window(control.geometry().center());
+    let position = slint::LogicalPosition::new(pt.x, pt.y);
+    let button = PointerEventButton::Left;
+    let last_censor = || {
+        adapter
+            .borrow()
+            .capture_commands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                yapfast_core::chat::Command::Voice(voice::Command::Media(
+                    77,
+                    yapfast_core::media_fx::Action::Censor(pressed),
+                )) => Some(*pressed),
+                _ => None,
+            })
+    };
+    for blur in [false, true] {
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        settle(&window);
+        assert_eq!(
+            last_censor(),
+            Some(true),
+            "focus={} open={} position={position:?} blur={blur}",
+            window.get_window_focused(),
+            fx.get_open()
+        );
+        if blur {
+            window.set_window_focused(false);
+            settle(&window);
+            assert_eq!(last_censor(), Some(false));
+        }
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle(&window);
+        assert_eq!(last_censor(), Some(false));
+    }
+    fx.set_open(false);
+    fx.invoke_action("censor".into(), 0);
+}
+
+#[test]
+#[cfg(feature = "discord")]
+#[ignore = "renders offscreen Skia PNGs for S1-S6 visual verification"]
+fn dump_media_fx_skia_pngs() {
+    let out_dir = std::env::temp_dir().join("yapfast-fx-review");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let _ = slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: false,
+            threading: true,
+            renderer_name: Some("skia".into()),
+        },
+    )));
+    let (window, adapter, _dir) = discord_server_on_active_backend(0, |_, _| {});
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280.0, 800.0));
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.clip_dir_override = Some(_dir.path().to_path_buf());
+        ad.capture_commands = Some(Vec::new());
+        ad.app.state.account = Some("me".into());
+        ad.app.state.discord_user = Some("me".into());
+        let srv_id = ad.app.state.servers[0].id.clone();
+        let voice_id = ad
+            .app
+            .state
+            .rooms
+            .iter()
+            .find(|r| r.voice)
+            .unwrap()
+            .id
+            .clone();
+        ad.app.state.voice.phase = Phase::Connected;
+        ad.app.state.voice.media.session = 77;
+        ad.app.state.voice.room = Some(voice_id.clone());
+        ad.app.state.voice_chat = false;
+        ad.app.state.voice.participants = vec![
+            mk_participant("me", "Self", true, true),
+            mk_participant("u1", "Alice", false, true),
+            mk_participant("u2", "Bob", false, true),
+        ];
+        if let Some(room) = ad.app.state.rooms.iter_mut().find(|r| r.id == voice_id) {
+            Arc::make_mut(room).people = vec![
+                yapfast_core::chat::VoicePerson {
+                    id: "me".into(),
+                    name: "Self".into(),
+                    streaming: true,
+                    ..Default::default()
+                },
+                yapfast_core::chat::VoicePerson {
+                    id: "u1".into(),
+                    name: "Alice".into(),
+                    streaming: true,
+                    ..Default::default()
+                },
+                yapfast_core::chat::VoicePerson {
+                    id: "u2".into(),
+                    name: "Bob".into(),
+                    streaming: true,
+                    ..Default::default()
+                },
+            ];
+        }
+        ad.app.state.voice.sharing = Some(Sharing {
+            phase: SharePhase::Live,
+            frames: synthetic_frame(),
+            viewers: vec![],
+        });
+        ad.app.state.voice.watching = vec![
+            Watching {
+                user: "u1".into(),
+                name: "Alice".into(),
+                opening: false,
+                frames: Some(synthetic_frame()),
+                viewers: vec![],
+            },
+            Watching {
+                user: "u2".into(),
+                name: "Bob".into(),
+                opening: false,
+                frames: Some(synthetic_frame()),
+                viewers: vec![],
+            },
+        ];
+        ad.action(&window, Action::Navigate(Navigation::Server(srv_id)));
+        ad.action(&window, Action::SelectRoom(voice_id));
+        ad.call_focus = Some(super::tiles::Focus::Stream("u1".into()));
+        ad.refresh(&window);
+    }
+    let save = |win: &YapfastWindow, name: &str| {
+        settle(win);
+        let buf = win.window().take_snapshot().expect("skia snapshot");
+        image::RgbaImage::from_raw(buf.width(), buf.height(), buf.as_bytes().to_vec())
+            .unwrap()
+            .save(out_dir.join(name))
+            .unwrap();
+    };
+    window.global::<yapfast_ui::I18n>().set_ru(true);
+    {
+        let mut ad = adapter.borrow_mut();
+        ad.app.state.voice.participants[2].user = "очень длинное имя участника звонка".into();
+        ad.app.state.voice.participants[2].server_muted = true;
+        ad.app.state.voice.participants[2].deafened = true;
+        yapfast_core::volume::mute("u2", true);
+        ad.refresh(&window);
+    }
+    let fx = window.global::<yapfast_ui::Media>();
+    let mut studio = fx.get_studio();
+    studio.enabled = true;
+    studio.preset = 6;
+    fx.set_studio(studio);
+    let mut video = fx.get_video();
+    video.enabled = true;
+    video.damage = 1;
+    video.repeat = true;
+    video.bleed = 100;
+    fx.set_video(video);
+    fx.invoke_apply(true);
+    window.set_show_fake_deafen(true);
+    window.set_can_soundboard(true);
+    window.set_can_film(true);
+    window.set_can_share(true);
+
+    // Reveal server call controls + S1 rail/tile + S6 server toolbar.
+    if let Some(tile) = find_all_accessible_items(&window, "Экран Alice")
+        .into_iter()
+        .find(|n| n.is_visible())
+    {
+        let pt = tile.map_to_window(tile.geometry().center());
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(pt.x, pt.y),
+        });
+    }
+    save(&window, "s1_s6_server_ru_dark.png");
+
+    let right_click = |label: &str| {
+        settle(&window);
+        if let Some(node) = find_all_accessible_items(&window, label)
+            .into_iter()
+            .find(|n| n.is_visible() && n.geometry().width() > 0.)
+        {
+            let component =
+                i_slint_core::window::WindowInner::from_pub(window.window()).component();
+            let p = node.map_to_item_tree(node.geometry().center(), &component);
+            let position = slint::LogicalPosition::new(p.x, p.y);
+            let button = PointerEventButton::Right;
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+        }
+    };
+    // S3 compact StreamMenu on watched stream.
+    right_click("Экран Alice");
+    save(&window, "s3_stream_menu_compact.png");
+    window.set_surface_id(Default::default());
+    // S2 VideoPanel / JPEG Damage via real right-click on own share.
+    right_click(&format!("Ваш экран, {}", window.get_share_status()));
+    if find_all_accessible_items(&window, "Эффекты стрима")
+        .iter()
+        .any(|n| n.is_visible())
+    {
+        media_click(&window, "Эффекты стрима", [0.5, 0.5]);
+    }
+    save(&window, "s2_video_panel_ru_dark.png");
+    window.set_surface_id(Default::default());
+
+    // S5 StudioPanel Voice tab (RU dark, light, EN 150%, narrow, Soundpad).
+    fx.set_anchor_x(640.0);
+    fx.set_anchor_y(720.0);
+    fx.set_open(true);
+    fx.set_board(false);
+    fx.set_relay("Alice".into());
+    save(&window, "s5_studio_voice_ru_dark.png");
+    fx.set_board(true);
+    save(&window, "s5_studio_soundpad_ru_dark.png");
+    fx.set_board(false);
+    window.global::<yapfast_ui::I18n>().set_ru(false);
+    let theme = window.global::<yapfast_ui::Theme>();
+    let saved_bg = (
+        theme.get_dark(),
+        theme.get_raised(),
+        theme.get_field(),
+        theme.get_text(),
+        theme.get_secondary(),
+        theme.get_edge(),
+    );
+    theme.set_dark(false);
+    theme.set_raised(slint::Color::from_rgb_u8(247, 248, 250));
+    theme.set_field(slint::Color::from_rgb_u8(232, 235, 240));
+    theme.set_text(slint::Color::from_rgb_u8(24, 26, 32));
+    theme.set_secondary(slint::Color::from_rgb_u8(90, 96, 110));
+    theme.set_edge(slint::Color::from_rgb_u8(204, 209, 218));
+    save(&window, "s5_studio_voice_en_light.png");
+    window
+        .window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.5 });
+    // The testing backend always interprets set_size at 1x. Keep its
+    // 1280 x 800 backing surface, then send the 1.5x logical client bounds.
+    window.window().dispatch_event(WindowEvent::Resized {
+        size: slint::LogicalSize::new(1280. / 1.5, 800. / 1.5),
+    });
+    save(&window, "s5_studio_voice_en_150.png");
+    window
+        .window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    theme.set_dark(saved_bg.0);
+    theme.set_raised(saved_bg.1);
+    theme.set_field(saved_bg.2);
+    theme.set_text(saved_bg.3);
+    theme.set_secondary(saved_bg.4);
+    theme.set_edge(saved_bg.5);
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(500.0, 620.0));
+    save(&window, "s5_studio_narrow.png");
+    fx.set_board(true);
+    save(&window, "soundpad_narrow.png");
+    fx.set_board(false);
+
+    // S6 DM call controls with Voice Studio + Fake Deafen + Soundboard + Stop Watching.
+    fx.set_open(false);
+    fx.set_relay(Default::default());
+    window.global::<yapfast_ui::I18n>().set_ru(true);
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280.0, 800.0));
+    let dm_id = "discord:@me:dm-s6".to_owned();
+    {
+        let mut ad = adapter.borrow_mut();
+        let template = (*ad.app.state.rooms[0]).clone();
+        ad.app
+            .state
+            .rooms
+            .push(Arc::new(yapfast_core::chat::ChatRoom {
+                id: dm_id.clone(),
+                network: yapfast_core::network::Network::Discord,
+                capabilities: yapfast_core::network::Network::Discord.capabilities(),
+                name: "Group S6".into(),
+                direct: true,
+                members: 3,
+                voice: false,
+                ..template
+            }));
+        ad.app.state.navigation = yapfast_core::application::Navigation::DirectMessages;
+        ad.app.state.selected = Some(dm_id.clone());
+        ad.app.state.voice.room = Some(dm_id.clone());
+        ad.refresh(&window);
+    }
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(640.0, 300.0),
+    });
+    save(&window, "s6_dm_controls_ru_dark.png");
+
+    // Short ShareMenu with Stream Effects ON.
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(800.0, 560.0));
+    window.set_share_fps(30);
+    window.set_share_lists(true);
+    window.set_share_screens(ModelRc::new(VecModel::from(vec![ShareScreen {
+        title: "Entire screen".into(),
+        picture: Default::default(),
+    }])));
+    window.invoke_show_share_menu();
+    save(&window, "share_menu_short_fx.png");
+    yapfast_core::volume::mute("u2", false);
 }

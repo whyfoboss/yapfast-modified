@@ -7,14 +7,69 @@ pub(super) fn open(page: &str) {
         tracing::warn!("refused to open an unsafe link in the browser");
         return;
     }
+    #[cfg(windows)]
+    {
+        if let Err(error) = windows_shell_open(page) {
+            tracing::warn!(%error, "could not open a page in the browser");
+        }
+        return;
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     match xdg_open(page) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return tracing::warn!(%error, "could not open a page in the browser"),
         Ok(()) => return,
     }
+    #[cfg(not(windows))]
     if let Err(error) = webbrowser::open(page) {
         tracing::warn!(%error, "could not open a page in the browser");
+    }
+}
+
+/// Opens a validated `http`/`https` URL via `ShellExecuteW` with an explicit
+/// `"open"` verb. On Windows 11, `webbrowser` passes a null verb to
+/// `AssocQueryStringW("http", NULL)` into a fixed 512-UTF-16 buffer, which
+/// returns `ERROR_NO_ASSOCIATION` (`0x80070483`) or overflows when the default
+/// ProgId (e.g. under `UserChoiceLatest`) defines `shell\open\command` without
+/// a default `shell` verb or uses a long command line.
+#[cfg(windows)]
+fn windows_shell_open(page: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let target = windows_shell_target(page);
+    let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let file: Vec<u16> = OsStr::new(target.as_ref())
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result as isize;
+    if code <= 32 {
+        return Err(format!("ShellExecuteW failed with code {code}"));
+    }
+    Ok(())
+}
+
+/// Percent-encodes raw double quotes so Windows Shell `%1` expansion cannot
+/// split the URL argument.
+#[cfg(any(windows, test))]
+fn windows_shell_target(page: &str) -> std::borrow::Cow<'_, str> {
+    if page.contains('"') {
+        std::borrow::Cow::Owned(page.replace('"', "%22"))
+    } else {
+        std::borrow::Cow::Borrowed(page)
     }
 }
 
@@ -178,5 +233,17 @@ mod tests {
         );
         assert!(super::windows_explorer_select_arg(Path::new("C:\\bad\"quote\\a.mp4")).is_none());
         assert!(super::windows_explorer_select_arg(Path::new("C:\\bad\nline\\a.mp4")).is_none());
+    }
+
+    #[test]
+    fn windows_shell_target_escapes_quotes() {
+        assert_eq!(
+            super::windows_shell_target("https://example.com/a?b=1"),
+            "https://example.com/a?b=1"
+        );
+        assert_eq!(
+            super::windows_shell_target(r#"https://example.com/a"b"#),
+            "https://example.com/a%22b"
+        );
     }
 }

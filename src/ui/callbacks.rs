@@ -669,6 +669,7 @@ pub(super) fn add_stream(adapter: &mut Adapter, window: &YapfastWindow, id: &str
 }
 
 pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
+    super::media_fx::bind(window, adapter);
     #[cfg(feature = "discord")]
     super::account_settings::bind(window, adapter);
     super::app_commands::bind(window, adapter);
@@ -1908,9 +1909,17 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     default_clip_base_path(&ad.root)
                 }
             };
+            let session = ad.app.state.voice.media.session;
+            let revision = ad.app.state.voice.stream_revision;
             ad.action(
                 &window,
-                Action::Voice(yapfast_core::voice::Command::SaveClip { user: target, path }),
+                Action::Voice(yapfast_core::voice::Command::SaveClip {
+                    user: target,
+                    path,
+                    session,
+                    revision,
+                    at: std::time::Instant::now(),
+                }),
             );
         });
     }
@@ -3903,10 +3912,19 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         // it, and in the browser otherwise. An invite shows its server
         // first and joins only when asked, whatever the text says.
         #[cfg(feature = "discord")]
-        if let Some(route) =
-            yapfast_core::discord::discord_route(links::masked(&link).unwrap_or(&link))
-                .filter(|route| state.borrow().app.state.opens_discord_route(route))
-        {
+        if let Some(route) = yapfast_core::discord::discord_route(
+            links::masked(&link).unwrap_or(&link),
+        )
+        .filter(|route| {
+            let adapter = state.borrow();
+            adapter.app.state.opens_discord_route(route)
+                || (adapter.app.state.discord_online
+                    && matches!(
+                        route,
+                        discord::DiscordRoute::Channel { .. }
+                            | discord::DiscordRoute::Message { .. }
+                    ))
+        }) {
             if let Some(window) = weak.upgrade() {
                 state
                     .borrow_mut()
@@ -4832,6 +4850,37 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             state.borrow_mut().reset_all_custom_sounds(&window);
         }
     });
+    let state = adapter.clone();
+    window.on_surface_slot(move |id, watched, opening| {
+        let mut ad = state.borrow_mut();
+        if opening {
+            ad.surface = Some(super::tiles::Surface::new(
+                &ad.app.state.voice,
+                &id,
+                watched,
+            ));
+        }
+        let voice = &ad.app.state.voice;
+        if !ad.surface.as_ref().is_some_and(|s| s.alive(voice, &id)) {
+            return -1;
+        }
+        let stage = Stage {
+            participants: &voice.participants,
+            sharing: voice.sharing.is_some(),
+            watching: &voice.watching,
+            include_unwatched_streams: voice
+                .room
+                .as_deref()
+                .and_then(|id| ad.app.state.rooms.iter().find(|r| r.id == id))
+                .is_some_and(|r| r.direct && r.capabilities.dm_calls),
+        };
+        let focus = if id == "__local__" {
+            super::tiles::Focus::OwnScreen
+        } else {
+            super::tiles::Focus::Stream(id.to_string())
+        };
+        stage.slot(&focus).map_or(-1, |i| i as i32)
+    });
     window.on_volume_of(|person, stream| {
         let kind = if stream {
             yapfast_core::volume::Kind::Stream
@@ -4899,9 +4948,37 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     window.on_hide_blocked_toggled(move |hide| {
         let mut adapter = state.borrow_mut();
         adapter.layout.hide_blocked = hide;
+        if hide {
+            adapter.layout.show_blocked = false;
+        }
         adapter.layout.write(&adapter.root);
         if let Some(window) = weak.upgrade() {
+            window.set_hide_blocked(hide);
+            if hide {
+                window.set_show_blocked(false);
+            }
+            adapter.restyle = true;
+            adapter.aside_restyle = true;
             adapter.action(&window, Action::HideBlocked(hide));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_show_blocked_toggled(move |show| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.show_blocked = show;
+        if show {
+            adapter.layout.hide_blocked = false;
+        }
+        adapter.layout.write(&adapter.root);
+        if let Some(window) = weak.upgrade() {
+            window.set_show_blocked(show);
+            if show {
+                window.set_hide_blocked(false);
+            }
+            adapter.restyle = true;
+            adapter.aside_restyle = true;
+            adapter.action(&window, Action::ShowBlocked(show));
         }
     });
     let state = adapter.clone();
@@ -5056,6 +5133,16 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let weak = window.as_weak();
     window.on_instant_replay_plugin_toggled(move |on| {
         let mut adapter = state.borrow_mut();
+        if on && !adapter.layout.instant_replay_plugin && !adapter.layout.media_fx.call.chosen {
+            let call = &mut adapter.layout.media_fx.call;
+            call.chosen = true;
+            call.mic = true;
+            call.people = true;
+            call.game = true;
+            if let Some(window) = weak.upgrade() {
+                super::media_fx::show(&window, adapter.layout.media_fx);
+            }
+        }
         adapter.layout.instant_replay_plugin = on;
         adapter.layout.write(&adapter.root);
         #[cfg(feature = "discord")]
@@ -5986,9 +6073,10 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 adapter.show_voice(&window);
                 return;
             }
-            state
-                .borrow_mut()
-                .action(&window, Action::Voice(voice::Command::Mute(!muted)));
+            let mut adapter = state.borrow_mut();
+            let command = voice::Command::Mute(!muted);
+            adapter.remember_voice_command(&window, &command);
+            adapter.action(&window, Action::Voice(command));
         }
     });
     let state = adapter.clone();
@@ -6995,12 +7083,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     window.on_join_unmuted(move || {
         if let Some(window) = weak.upgrade() {
             if let Ok(mut ad) = state.try_borrow_mut() {
-                ad.action(&window, Action::UnmuteOnJoin);
+                ad.apply_join_unmuted(&window);
             } else {
                 let (state, weak) = (Rc::downgrade(&state), weak.clone());
                 slint::Timer::single_shot(Duration::ZERO, move || {
                     if let (Some(state), Some(window)) = (state.upgrade(), weak.upgrade()) {
-                        state.borrow_mut().action(&window, Action::UnmuteOnJoin);
+                        state.borrow_mut().apply_join_unmuted(&window);
                     }
                 });
             }
@@ -7011,16 +7099,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     window.on_join_deafened(move || {
         if let Some(window) = weak.upgrade() {
             if let Ok(mut ad) = state.try_borrow_mut() {
-                let muted_before = !ad.layout.unmute_on_join.unwrap_or(true);
-                ad.action(&window, Action::DeafenOnJoinRemember { muted_before });
+                ad.apply_join_deafened(&window);
             } else {
                 let (state, weak) = (Rc::downgrade(&state), weak.clone());
                 slint::Timer::single_shot(Duration::ZERO, move || {
                     if let (Some(state), Some(window)) = (state.upgrade(), weak.upgrade()) {
-                        let muted_before = !state.borrow().layout.unmute_on_join.unwrap_or(true);
-                        state
-                            .borrow_mut()
-                            .action(&window, Action::DeafenOnJoinRemember { muted_before });
+                        state.borrow_mut().apply_join_deafened(&window);
                     }
                 });
             }
@@ -7065,9 +7149,10 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 adapter.show_voice(&window);
                 return;
             }
-            state
-                .borrow_mut()
-                .action(&window, Action::Voice(voice::Command::Deafen(!deafened)));
+            let mut adapter = state.borrow_mut();
+            let command = voice::Command::Deafen(!deafened);
+            adapter.remember_voice_command(&window, &command);
+            adapter.action(&window, Action::Voice(command));
         }
     });
     let state = adapter.clone();

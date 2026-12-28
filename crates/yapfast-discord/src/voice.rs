@@ -38,6 +38,11 @@ pub const FRAME: usize = SAMPLE_RATE as usize / 50;
 
 /// Receives a call's audio and connection changes, on the call's thread.
 pub trait Listener: Send + Sync + 'static {
+    /// Mix permitted contributions on the sender clock, after draining the single mic writer.
+    fn outgoing(&self, _pcm: &mut [f32], playing: bool) -> bool {
+        playing
+    }
+
     /// Every 20 ms: each speaking user's decoded audio, as interleaved stereo
     /// at 48 kHz, by Discord user id.
     fn tick(&self, voices: &[(u64, &[i16])]);

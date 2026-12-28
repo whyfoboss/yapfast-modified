@@ -502,6 +502,74 @@ impl MapBacking {
     }
 }
 
+/// A one-shot, pagefile-backed transfer. The parent owns the mapping until the
+/// reader acknowledges its immutable view. No sample bytes travel over control IPC.
+#[cfg(all(windows, feature = "discord"))]
+pub(crate) mod snapshot {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    use std::time::{Duration, Instant};
+    pub fn publish(len: usize, fill: impl FnOnce(&mut [u8]) + Send + 'static) -> Result<String> {
+        ensure!(len > 0 && len <= 8_000_000);
+        static OUTSTANDING: AtomicU32 = AtomicU32::new(0);
+        struct Slot;
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                OUTSTANDING.fetch_sub(1, Ordering::Release);
+            }
+        }
+        anyhow::ensure!(
+            OUTSTANDING
+                .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| (n < 5)
+                    .then_some(n + 1))
+                .is_ok(),
+            "{}",
+            crate::clock::tr("Clip export busy", "Сохранение клипов занято")
+        );
+        let slot = Slot;
+        let (mut map, name) = win_section::SectionMap::create(len + 4)?;
+        map.commit_range(0, len + 4)?;
+        std::thread::Builder::new()
+            .name("clip-audio".into())
+            .spawn(move || {
+                let _slot = slot;
+                // SAFETY: Fresh section, page aligned and fully committed. Publication
+                // is a release store after the final exclusive write to the payload.
+                unsafe {
+                    let ptr = map.as_mut_ptr();
+                    fill(std::slice::from_raw_parts_mut(ptr.add(4), len));
+                    (*ptr.cast::<AtomicU32>()).store(len as u32, Ordering::Release);
+                }
+                map.wait_fresh(Duration::from_secs(12));
+            })?;
+        Ok(name)
+    }
+    pub fn read<T>(name: &str, consume: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+        ensure!(name.starts_with(win_section::SECTION_PREFIX));
+        let map = win_section::SectionMap::open(name)?;
+        ensure!(map.len() >= 4);
+        let start = Instant::now();
+        // SAFETY: The parent commits the entire section before sending its name.
+        // A successful acquire protects the immutable data until this view drops.
+        let size = unsafe { &*map.as_ptr().cast::<AtomicU32>() };
+        let len = loop {
+            let n = size.load(Ordering::Acquire) as usize;
+            if n != 0 {
+                break n;
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(3),
+                "clip audio timed out"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        ensure!(len <= 8_000_000 && len <= map.len() - 4);
+        map.signal_fresh();
+        // SAFETY: Size checked above. The worker keeps the view alive through consume.
+        consume(unsafe { std::slice::from_raw_parts(map.as_ptr().add(4), len) })
+    }
+}
+
 struct Mapping {
     map: MapBacking,
     capacity: usize,

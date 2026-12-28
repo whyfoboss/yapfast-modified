@@ -339,6 +339,7 @@ struct Shared {
     nack_asked: AtomicU64,
     rtt_ms: AtomicU64,
     jitter_ms: AtomicU64,
+    frame_rate: AtomicU64,
     size: Mutex<(u32, u32)>,
     /// Sending: the bit/s to encode at, as [`Controller`] decides.
     target: AtomicU64,
@@ -389,6 +390,7 @@ impl Shared {
             nack_asked: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
             jitter_ms: AtomicU64::new(0),
+            frame_rate: AtomicU64::new(0),
             size: Mutex::new(size),
             target: AtomicU64::new(congestion::start(max_bitrate(size.1).into())),
             offers: Mutex::new(vec![SEND_CODEC]),
@@ -493,6 +495,7 @@ impl StreamSender {
     ) -> Result<Self> {
         let (user, channel, _) = ids(&server)?;
         let shared = Shared::new((width, height));
+        shared.frame_rate.store(fps.into(), Ordering::Relaxed);
         *lock(&shared.offers) = offers;
         // Enough slack to absorb keyframe pacing bursts without cascading drops.
         let (frames, receiver) = mpsc::channel(SEND_QUEUE_CAPACITY);
@@ -523,7 +526,13 @@ impl StreamSender {
         }
     }
 
-    /// Announces a new frame size with the next frame.
+    /// Advertise and pace the next frame at the new capture rate.
+    pub fn set_frame_rate(&self, fps: u32) {
+        self.shared
+            .frame_rate
+            .store(u64::from(fps.clamp(1, 60)), Ordering::Relaxed);
+    }
+
     pub fn resize(&self, width: u32, height: u32) {
         *lock(&self.shared.size) = (width, height);
     }
@@ -1207,6 +1216,10 @@ async fn send_once(
 ) -> Result<()> {
     let mut connection = open(server, user, channel, Role::Send, shared).await?;
     let (ssrc, video, rtx) = (connection.ssrc, connection.video, connection.rtx);
+    let mut fps = match shared.frame_rate.load(Ordering::Relaxed) as u32 {
+        0 => fps,
+        n => n.clamp(1, 60),
+    };
     let mut size = *lock(&shared.size);
     let mut pacing = Controller::new(max_bitrate(size.1).into());
     shared.target.store(pacing.target(), Ordering::Relaxed);
@@ -1274,7 +1287,9 @@ async fn send_once(
                     return Ok(());
                 };
                 let wanted = *lock(&shared.size);
-                if wanted != size {
+                let rate=(shared.frame_rate.load(Ordering::Relaxed) as u32).clamp(1,60);
+                if wanted != size || rate!=fps {
+                    fps=rate;
                     size = wanted;
                     send_json(&mut connection.ws, 12, video_attributes(ssrc, video, rtx, size, fps)).await?;
                     if let Some(reason) = pacing.set_cap(max_bitrate(size.1).into()) {
@@ -3359,6 +3374,26 @@ async fn receive_stream_once(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frame_rate_updates_advertising_and_pacing_without_a_resize() {
+        let sender = StreamSender {
+            frames: mpsc::channel(1).0,
+            sounds: mpsc::channel(1).0,
+            shared: Shared::new((1280, 720)),
+        };
+        for (input, expected) in [(0, 1), (7, 7), (10, 10), (60, 60), (192, 60), (13, 13)] {
+            sender.set_frame_rate(input);
+            let fps = sender.shared.frame_rate.load(Ordering::Relaxed) as u32;
+            let params = video_attributes(1, 2, 3, *lock(&sender.shared.size), fps);
+            assert_eq!(params["streams"][0]["max_framerate"], expected);
+            assert_eq!(params["streams"][0]["max_resolution"]["width"], 1280);
+            assert_eq!(
+                pacing_rate(600000, 120000, fps),
+                pacing_rate(600000, 120000, expected)
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

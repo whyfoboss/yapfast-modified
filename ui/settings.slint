@@ -1,3 +1,5 @@
+import { Media, FxButton } from "media-fx.slint";
+import { VolumeSlider as FxSlider } from "controls.slint";
 import { SettingsToggle } from "yapfast/settings-toggle.slint";
 import { SettingsNavigation, SettingsSearchHit } from "yapfast/settings-nav.slint";
 export { SettingsSearchHit }
@@ -1047,8 +1049,8 @@ export component KeybindSettings inherits VerticalLayout {
                     SettingsHeading { text: I18n.t("ACTION", "ДЕЙСТВИЕ"); }
                     Picker {
                         model: I18n.ru
-                            ? ["Не назначено", "Нажать для разговора", "Нажать для мута", "Перекл. микрофон", "Перекл. звук", "Перекл. активацию голосом", "Вкл/выкл голосовой оверлей", "Вкл/выкл ложное заглушение", "Открыть/закрыть окно стрима"]
-                            : ["Unassigned", "Push to Talk (Normal)", "Push to Mute", "Toggle Mute", "Toggle Deafen", "Toggle VAD", "Toggle Voice Overlay", "Toggle Fake Deafen", "Toggle Stream Popout"];
+                            ? ["Не назначено", "Нажать для разговора", "Нажать для мута", "Перекл. микрофон", "Перекл. звук", "Перекл. активацию голосом", "Вкл/выкл голосовой оверлей", "Вкл/выкл ложное заглушение", "Открыть/закрыть окно стрима", "Удерживать для запикивания", "Остановить саундпад"]
+                            : ["Unassigned", "Push to Talk (Normal)", "Push to Mute", "Toggle Mute", "Toggle Deafen", "Toggle VAD", "Toggle Voice Overlay", "Toggle Fake Deafen", "Toggle Stream Popout", "Hold to censor", "Stop soundpad"];
                         chosen: row.action; accessible-label: I18n.t("Action", "Действие");
                         selected => { root.action-chosen(index, self.current-index); }
                     }
@@ -4226,6 +4228,7 @@ export component DiscordSettings inherits VerticalLayout {
     in property <bool> sync-discord-reads;
     in property <bool> show-idle;
     in property <bool> hide-blocked;
+    in property <bool> show-blocked;
     in property <bool> hide-voice-activity;
     in property <bool> streamer-mode;
     in property <bool> streamer-mode-auto-obs;
@@ -4237,6 +4240,7 @@ export component DiscordSettings inherits VerticalLayout {
     /// How many of them show; Discord's list shows five more at a time.
     private property <int> blocked-shown: 5;
     callback hide-blocked-toggled(bool);
+    callback show-blocked-toggled(bool);
     callback hide-voice-activity-toggled(bool);
     callback streamer-mode-toggled(bool);
     callback streamer-mode-auto-obs-toggled(bool);
@@ -4277,6 +4281,13 @@ export component DiscordSettings inherits VerticalLayout {
         description: I18n.t("Leaves them out entirely, rather than showing a line you can open.", "Полностью убирает их вместо свёрнутой строки.");
         checked: root.hide-blocked;
         toggled(hide) => { root.hide-blocked-toggled(hide); }
+    }
+    SettingsSwitch {
+        search-key: "discord.show-blocked";
+        text: I18n.t("Show all messages from people you blocked", "Показывать все сообщения заблокированных пользователей");
+        description: I18n.t("Shows them in full right away instead of a collapsed line.", "Показывает их сразу полностью, без свёрнутой строки.");
+        checked: root.show-blocked;
+        toggled(show) => { root.show-blocked-toggled(show); }
     }
     SettingsSwitch {
         search-key: "discord.hide-voice-activity";
@@ -5381,6 +5392,50 @@ export component PluginsSettings inherits VerticalLayout {
         toggled(on) => { root.fake-deafen-plugin-toggled(on); }
     }
 
+    SettingsSwitch {
+        search-key: "plugins.stream-effects";
+        text: "Stream Effects";
+        description: I18n.t("Adjust FPS, pixelation, blur and color before or during Go Live.", "Частота кадров, пикселизация, размытие и цвет перед запуском и во время стрима.");
+        checked: Media.video.enabled; controlled: true;
+        toggled(on) => { Media.video.enabled = on; Media.apply(true); }
+    }
+
+    SettingsSwitch {
+        search-key: "plugins.voice-echo";
+        text: "Voice Echo";
+        description: I18n.t("Repeat one participant through your account with their permission. Start from their call menu.", "Повторяйте голос одного участника со своего аккаунта с его разрешения. Запуск из меню участника звонка.");
+        checked: Media.call.echo; controlled: true;
+        toggled(on) => { Media.call.echo = on; Media.apply(true); }
+    }
+    if Media.call.echo: VerticalLayout {
+        spacing: 6px;
+        SettingsSwitch {
+            text: I18n.t("Hear repeats locally", "Слышать повтор у себя");
+            checked: Media.call.monitor-echo; controlled: true;
+            toggled(on) => { Media.call.monitor-echo = on; Media.apply(true); }
+        }
+        FxSlider {
+            label: I18n.t("Repeat delay", "Задержка повтора"); controlled: true; step: 1; full-mark: false;
+            minimum: 200; maximum: 3000; value: Media.call.delay; shown: self.value + " ms";
+            changed(v) => { Media.call.delay = v; Media.apply(false); }
+            committed(_) => { Media.apply(true); }
+        }
+        FxSlider {
+            label: I18n.t("Repeat volume", "Громкость повтора"); controlled: true; step: 1; full-mark: false;
+            minimum: 0; maximum: 100; value: Media.call.level; shown: self.value + "%";
+            changed(v) => { Media.call.level = v; Media.apply(false); }
+            committed(_) => { Media.apply(true); }
+        }
+    }
+
+    SettingsSwitch {
+        search-key: "plugins.voice-studio";
+        text: "Voice Studio";
+        description: I18n.t("Adds voice effects and an offline soundpad to Discord calls. Right-click the equalizer to stop pads.", "Добавляет эффекты голоса и саундпад в звонки Discord. ПКМ по эквалайзеру останавливает звуки.");
+        checked: Media.studio.enabled; controlled: true;
+        toggled(on) => { Media.studio.enabled = on; Media.apply(true); }
+    }
+
     // 11. Stream Clips
     SettingsSwitch {
         search-key: "plugins.stream-clips";
@@ -5389,6 +5444,31 @@ export component PluginsSettings inherits VerticalLayout {
         checked: root.instant-replay-plugin;
         controlled: true;
         toggled(on) => { root.instant-replay-plugin-toggled(on); }
+    }
+
+    if root.instant-replay-plugin: VerticalLayout {
+        spacing: 6px;
+        Text {
+            font-size: 13px; color: Theme.secondary; wrap: word-wrap;
+            text: I18n.t("The last 30 seconds of selected audio stay in memory while sharing or watching. Mic includes your voice effects, censor and sent pads, excluding Voice Echo. Turning a source off clears its history.",
+                "Выбранный звук за последние 30 секунд хранится в памяти при показе или просмотре. Микрофон включает эффекты, запикивание и отправленные звуки без Voice Echo. Отключение источника очищает его историю.");
+        }
+        if !Media.call.chosen: FxButton {
+            text: I18n.t("Include mic and voices (recommended)", "Добавить микрофон и голоса (рекомендуется)");
+            clicked => { Media.call.chosen = true; Media.call.game = true; Media.call.mic = true; Media.call.people = true; Media.apply(true); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Stream audio", "Звук стрима"); controlled: true; checked: Media.call.game;
+            toggled(on) => { Media.call.game = on; Media.call.chosen = true; Media.apply(true); }
+        }
+        SettingsSwitch {
+            text: I18n.t("My microphone", "Мой микрофон"); controlled: true; checked: Media.call.mic;
+            toggled(on) => { Media.call.mic = on; Media.call.chosen = true; Media.apply(true); }
+        }
+        SettingsSwitch {
+            text: I18n.t("Participant voices", "Голоса участников"); controlled: true; checked: Media.call.people;
+            toggled(on) => { Media.call.people = on; Media.call.chosen = true; Media.apply(true); }
+        }
     }
 
     // 11b. Tabs (experimental)

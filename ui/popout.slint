@@ -1,3 +1,5 @@
+import { Media, VideoPanel } from "media-fx.slint";
+import { StreamMenu } from "voice.slint";
 import { Theme, Middle, I18n } from "theme.slint";
 import { Avatar, IconButton } from "controls.slint";
 
@@ -9,6 +11,7 @@ export struct OverlayPersonRow {
     tint: color,
     picture: image,
     speaking: bool,
+    locally-muted: bool,
     muted: bool,
     deafened: bool,
     camera: bool,
@@ -29,6 +32,43 @@ export component StreamPopoutWindow inherits Window {
     in property <bool> clip-notice-error: false;
     in property <bool> clip-notice-can-open: false;
     in-out property <bool> pinned-top: false;
+    in-out property <bool> menu-fx;
+    in property <int> frame-rate: 30;
+    in-out property <bool> menu;
+    in-out property <int> stream-volume;
+    in property <int> maximum: 200;
+    property <length> mx;
+    property <length> my;
+    callback adjust-stream(int,bool);
+    callback read-volume() -> int;
+    if root.menu: FocusScope {
+        z: 50;
+        init => { self.focus(); }
+        key-pressed(e) => { if e.text == Key.Escape { root.menu = false; return accept; } return reject; }
+        TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { root.menu = false; } } }
+        if root.menu-fx: VideoPanel {
+            width: min(378px, parent.width - 8px); height: min(610px, parent.height - 8px);
+            regular: root.frame-rate;
+            x: clamp(root.mx + self.width <= parent.width - 4px ? root.mx : root.mx - self.width, 4px, max(4px, parent.width - self.width - 4px));
+            y: clamp(root.my + self.height <= parent.height - 4px ? root.my : root.my - self.height, 4px, max(4px, parent.height - self.height - 4px));
+        }
+        if !root.menu-fx: StreamMenu {
+            effects: Media.video.enabled;
+            width: min(236px,parent.width - 8px);
+            x: clamp(root.mx + self.width <= parent.width - 4px ? root.mx : root.mx - self.width, 4px, max(4px, parent.width - self.width - 4px));
+            y: clamp(root.my + self.height <= parent.height - 4px ? root.my : root.my - self.height, 4px, max(4px, parent.height - self.height - 4px));
+            own: root.is-sharing; watching: true; detached: true;
+            can-save: root.can-save-clip; maximum: root.maximum;
+            volume <=> root.stream-volume;
+            adjust(v,done) => {root.adjust-stream(v,done);}
+            action(a) => {
+                if a == "effects" { root.menu-fx = true; return; }
+                root.menu = false;
+                if a == "save" { root.save-clip(); }
+                if a == "stop" { root.stop-watching(); }
+            }
+        }
+    }
     callback toggle-pinned(bool);
     callback stop-watching;
     callback save-clip;
@@ -51,6 +91,12 @@ export component StreamPopoutWindow inherits Window {
     always-on-top: root.pinned-top;
 
     touch := TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                root.stream-volume = root.read-volume();
+                root.mx = self.mouse-x; root.my = self.mouse-y; root.menu-fx = false; root.menu = true;
+            }
+        }
         width: parent.width;
         height: parent.height;
         double-clicked => {
@@ -59,8 +105,9 @@ export component StreamPopoutWindow inherits Window {
         }
 
         if root.frame.width > 0: Image {
-            width: parent.width;
-            height: parent.height;
+            width: parent.width * (root.is-sharing ? Media.preview-scale : 100) / 100;
+            height: parent.height * (root.is-sharing ? Media.preview-scale : 100) / 100;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
             source: root.frame;
             image-fit: contain;
         }
@@ -128,7 +175,7 @@ export component StreamPopoutWindow inherits Window {
                 if root.can-save-clip && (root.is-sharing ? root.share-live : root.frame.width > 0): Middle {
                     IconButton {
                         icon: @image-url("icons/scissors.svg");
-                        label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)");
+                        label: I18n.t("Save Clip (30s)", "Сохранить клип (30с)"); tooltip: self.label + " · " + Media.sources;
                         tint: #ffffff;
                         fill: #00000099;
                         size: 28px;
@@ -351,6 +398,16 @@ export component VoiceOverlayWindow inherits Window {
                                 overflow: elide;
                                 min-width: 0px;
                                 horizontal-stretch: 1;
+                            }
+                            if person.locally-muted: Middle {
+                                horizontal-stretch: 0;
+                                Image {
+                                    source: @image-url("icons/mic-server-off.svg");
+                                    width: 13px * root.s;
+                                    height: 13px * root.s;
+                                    image-fit: contain;
+                                    colorize: #ffffffcc;
+                                }
                             }
                             if person.muted: Middle {
                                 horizontal-stretch: 0;

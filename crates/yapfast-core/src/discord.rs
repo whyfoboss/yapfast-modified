@@ -404,6 +404,38 @@ impl Index {
         self.servers.iter().map(|indexed| &indexed.server)
     }
 
+    /// Clears unread and mention counts on a listed room in place without
+    /// replacing its snapshot source entry, so a room being read never flashes
+    /// unread before the backend acknowledges `MarkRead`.
+    pub fn clear_unread(&mut self, room_id: &str) -> bool {
+        if let Some(room) = self.dms.iter_mut().find(|room| room.id == room_id) {
+            if room.unread > 0 || room.mentions > 0 {
+                let updated = Arc::make_mut(room);
+                updated.unread = 0;
+                updated.mentions = 0;
+                if let Some((DM_GUILD, dm_id)) = parse_room(room_id)
+                    && let Some(indexed) = self.dm_sources.get_mut(dm_id)
+                {
+                    indexed.room = room.clone();
+                }
+                return true;
+            }
+            return false;
+        }
+        for indexed in &mut self.servers {
+            if let Some(room) = indexed.rooms.iter_mut().find(|room| room.id == room_id) {
+                if room.unread > 0 || room.mentions > 0 {
+                    let updated = Arc::make_mut(room);
+                    updated.unread = 0;
+                    updated.mentions = 0;
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
+    }
+
     /// Lists `snapshot`, making again only the servers that changed; see
     /// [`Self::rooms`] and [`Self::servers`].
     pub fn update(&mut self, snapshot: &Snapshot, show_hidden: bool) {

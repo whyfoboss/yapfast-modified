@@ -49,6 +49,8 @@ pub(super) struct Marks<'a> {
     pub card_font_size: Option<f32>,
     /// Decorations show around authors' avatars, as the profile switches say.
     pub decorations: bool,
+    /// Render blocked users' messages in full instead of collapsed.
+    pub show_blocked: bool,
 }
 
 /// What a row shows of the messages around it, and of its author's picture.
@@ -225,7 +227,7 @@ pub(super) fn show_timeline(
                 || unread_start
                 || before.is_none_or(|before| !continues(before, message)),
             day: new_day.then(|| day(message.timestamp)),
-            picture_url: if collapsed(message, marks.revealed) {
+            picture_url: if collapsed(message, marks.revealed, marks.show_blocked) {
                 ""
             } else {
                 message.avatar.as_deref().unwrap_or_default()
@@ -235,7 +237,9 @@ pub(super) fn show_timeline(
                 .as_ref()
                 .and_then(|reply| reply.avatar.as_deref())
                 .unwrap_or_default(),
-            decoration_url: if collapsed(message, marks.revealed) || !marks.decorations {
+            decoration_url: if collapsed(message, marks.revealed, marks.show_blocked)
+                || !marks.decorations
+            {
                 ""
             } else {
                 message.decoration.as_deref().unwrap_or_default()
@@ -740,6 +744,7 @@ pub(super) fn message_row_with_role_colors(
         revealed,
         None,
         MessageRoleColors::all(role_colors),
+        false,
     )
 }
 
@@ -747,8 +752,9 @@ pub(super) fn message_row_with_granular_role_colors(
     message: &ChatMessage,
     revealed: &HashSet<String>,
     role_colors: MessageRoleColors,
+    show_blocked: bool,
 ) -> MessageRow {
-    message_row_within_with_granular_role_colors(message, revealed, None, role_colors)
+    message_row_within_with_granular_role_colors(message, revealed, None, role_colors, show_blocked)
 }
 
 /// [`message_row`] with its pictures, and its link previews', shrunk to fit
@@ -764,6 +770,7 @@ pub(super) fn message_row_within(
         revealed,
         fit,
         MessageRoleColors::all(true),
+        false,
     )
 }
 
@@ -772,6 +779,7 @@ pub(super) fn message_row_within_with_granular_role_colors(
     revealed: &HashSet<String>,
     fit: Option<i32>,
     role_colors: MessageRoleColors,
+    show_blocked: bool,
 ) -> MessageRow {
     let laid_out =
         |previews: &[Preview<'_>], covered: &dyn Fn(usize) -> bool, room: Option<i32>| match room {
@@ -1273,7 +1281,7 @@ pub(super) fn message_row_within_with_granular_role_colors(
         translation_error: false,
         has_translation: false,
     };
-    if collapsed(message, revealed) {
+    if collapsed(message, revealed, show_blocked) {
         // Discord shows nothing of a blocked message until asked.
         let note = if super::i18n::is_ru() {
             format!(
@@ -1471,6 +1479,7 @@ pub(super) fn server_invite_cards(
                     tint: tint(code),
                     online: 0,
                     members: 0,
+                    voice: false,
                     joined: false,
                     loading: true,
                     invalid: false,
@@ -1486,16 +1495,14 @@ pub(super) fn server_invite_cards(
                     tint: tint(code),
                     online: 0,
                     members: 0,
+                    voice: false,
                     joined: false,
                     loading: false,
                     invalid: true,
                 }
             }
             Some(yapfast_core::application::InviteCardState::Ready(preview)) => {
-                let joined = state
-                    .servers
-                    .iter()
-                    .any(|s| s.id.rsplit(':').next() == Some(preview.server.as_str()));
+                let joined = state.servers.iter().any(|s| s.id == preview.server);
                 yapfast_ui::ServerInviteCard {
                     code: code.as_str().into(),
                     name: preview.name.as_str().into(),
@@ -1505,6 +1512,7 @@ pub(super) fn server_invite_cards(
                     tint: tint(&preview.server),
                     online: i32::try_from(preview.online.unwrap_or(0)).unwrap_or(i32::MAX),
                     members: i32::try_from(preview.members.unwrap_or(0)).unwrap_or(i32::MAX),
+                    voice: preview.voice,
                     joined,
                     loading: false,
                     invalid: false,
@@ -1555,8 +1563,9 @@ pub(super) fn mark_reportable(
     room: Option<&str>,
     message: &ChatMessage,
     revealed: &HashSet<String>,
+    show_blocked: bool,
 ) {
-    row.can_report = !collapsed(message, revealed)
+    row.can_report = !collapsed(message, revealed, show_blocked)
         && room.is_some_and(|room| yapfast_core::report::can_report_message(room, message));
 }
 
@@ -2111,8 +2120,12 @@ pub(super) fn fold_key(item: &str) -> String {
 }
 
 /// Whether a message shows collapsed, being from someone blocked.
-pub(super) fn collapsed(message: &ChatMessage, revealed: &HashSet<String>) -> bool {
-    message.blocked && !revealed.contains(&format!("{}/blocked", message.item))
+pub(super) fn collapsed(
+    message: &ChatMessage,
+    revealed: &HashSet<String>,
+    show_blocked: bool,
+) -> bool {
+    !show_blocked && message.blocked && !revealed.contains(&format!("{}/blocked", message.item))
 }
 
 fn default_emoji() -> &'static str {

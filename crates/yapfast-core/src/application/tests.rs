@@ -14404,6 +14404,30 @@ fn a_sent_command_shows_until_its_answer_and_a_failed_one_retries() {
     let nonce = send(effects);
     app.apply(Event::InteractionSettled(nonce.clone()));
     assert_eq!(rows(&app)[0].1, chat::Delivery::Failed);
+    let failed_row = app
+        .state
+        .messages
+        .iter()
+        .find(|message| message.item == format!("c:{nonce}"))
+        .unwrap();
+    assert!(failed_row.can_cancel_send());
+    // A newer message arriving keeps the failed command above it instead of
+    // sticking the failed row at the bottom.
+    app.apply(Event::Timeline {
+        room: room.clone(),
+        messages: timeline(vec![
+            message("d:1", true),
+            message("d:2", false),
+            message("d:3", false),
+        ]),
+    });
+    let order: Vec<&str> = app
+        .state
+        .messages
+        .iter()
+        .map(|message| message.item.as_str())
+        .collect();
+    assert_eq!(order, ["d:1", "d:2", &format!("c:{nonce}"), "d:3"]);
     app.dispatch(Action::CancelSend(format!("c:{nonce}")));
     assert!(rows(&app).is_empty());
 }
@@ -17124,4 +17148,452 @@ fn send_voice_message_validates_account_generation_network_room_and_permissions(
         app.dispatch(payload("discord:10:21", Some("200"), Some(gen_a + 1)))
             .is_empty()
     );
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn incoming_dm_while_reading_does_not_surface_unread_before_mark_read_ack() {
+    use yapfast_discord::service::{Conversation, Snapshot, Status};
+    let dm_snapshot = |dm: Arc<Conversation>| Snapshot {
+        status: Status::Online,
+        user_id: Some("1".into()),
+        conversations: vec![dm],
+        ..Default::default()
+    };
+    let make_dm = |unread: bool, mentions: u64, last_read: u64| {
+        Arc::new(Conversation {
+            id: "30".into(),
+            name: "Ann".into(),
+            person: Some("7".into()),
+            people: 2,
+            unread,
+            mentions,
+            last_read,
+            ..Default::default()
+        })
+    };
+    fn dm_room(app: &Application) -> &chat::ChatRoom {
+        app.state
+            .rooms
+            .iter()
+            .find(|room| room.id == "discord:@me:30")
+            .unwrap()
+    }
+
+    let has_mark_read = |effects: &[Effect], expected_sync: bool| {
+        effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Backend(Command::MarkRead { room, sync })
+                    if room == "discord:@me:30" && *sync == expected_sync
+            )
+        })
+    };
+
+    let mut app = Application::default();
+    app.dispatch(Action::SyncDiscordReads(true));
+    app.apply(discord_event(dm_snapshot(make_dm(false, 0, 100))));
+    app.dispatch(Action::Open("discord:@me:30".into()));
+    app.apply(Event::Timeline {
+        room: "discord:@me:30".into(),
+        messages: timeline(vec![message("d:100", false)]),
+    });
+    app.dispatch(Action::Reading(true));
+
+    // Incoming message while reading with sync_discord_reads = true:
+    // MarkRead is emitted and the room never turns unread in state.rooms.
+    let unread_dm = make_dm(true, 1, 100);
+    let effects = app.apply(discord_event(dm_snapshot(unread_dm.clone())));
+    assert!(has_mark_read(&effects, true));
+    assert_eq!(dm_room(&app).unread, 0);
+    assert_eq!(dm_room(&app).mentions, 0);
+
+    // An unrelated snapshot sharing the same Conversation Arc keeps it read.
+    let mut same_arc_snap = dm_snapshot(unread_dm);
+    same_arc_snap.show_game = true;
+    let effects = app.apply(discord_event(same_arc_snap));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::Backend(Command::MarkRead { .. })))
+    );
+    assert_eq!(dm_room(&app).unread, 0);
+    assert_eq!(dm_room(&app).mentions, 0);
+
+    // Same behavior with sync_discord_reads = false.
+    app.dispatch(Action::SyncDiscordReads(false));
+    let effects = app.apply(discord_event(dm_snapshot(make_dm(true, 2, 100))));
+    assert!(has_mark_read(&effects, false));
+    assert_eq!(dm_room(&app).unread, 0);
+    assert_eq!(dm_room(&app).mentions, 0);
+
+    // Negative case: not reading (window unfocused or scrolled up).
+    app.dispatch(Action::Reading(false));
+    let effects = app.apply(discord_event(dm_snapshot(make_dm(true, 1, 100))));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::Backend(Command::MarkRead { .. })))
+    );
+    assert_eq!(dm_room(&app).unread, 1);
+    assert_eq!(dm_room(&app).mentions, 1);
+
+    // Resuming reading clears unread immediately as well as emitting MarkRead.
+    let effects = app.dispatch(Action::Reading(true));
+    assert!(has_mark_read(&effects, false));
+    assert_eq!(dm_room(&app).unread, 0);
+    assert_eq!(dm_room(&app).mentions, 0);
+
+    // Negative case: detached window of older history.
+    app.state.detached = true;
+    let effects = app.apply(discord_event(dm_snapshot(make_dm(true, 1, 100))));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::Backend(Command::MarkRead { .. })))
+    );
+    assert_eq!(dm_room(&app).unread, 1);
+    assert_eq!(dm_room(&app).mentions, 1);
+    app.state.detached = false;
+
+    // Negative case: pending jump (seeking).
+    app.seeking = Some(Seeking {
+        item: "d:101".into(),
+        unread: false,
+    });
+    let effects = app.apply(discord_event(dm_snapshot(make_dm(true, 1, 100))));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::Backend(Command::MarkRead { .. })))
+    );
+    assert_eq!(dm_room(&app).unread, 1);
+    assert_eq!(dm_room(&app).mentions, 1);
+    app.seeking = None;
+
+    // Negative case: user explicitly marked the DM unread.
+    app.dispatch(Action::MarkUnread {
+        room: "discord:@me:30".into(),
+        message: "100".into(),
+    });
+    let effects = app.apply(discord_event(dm_snapshot(make_dm(true, 1, 99))));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::Backend(Command::MarkRead { .. })))
+    );
+    assert_eq!(dm_room(&app).unread, 1);
+    assert_eq!(dm_room(&app).mentions, 1);
+
+    // Another room open keeps the DM unread.
+    let mut app = Application::default();
+    app.apply(discord_event(Snapshot {
+        status: Status::Online,
+        user_id: Some("1".into()),
+        conversations: vec![
+            make_dm(false, 0, 100),
+            Arc::new(Conversation {
+                id: "31".into(),
+                name: "Bob".into(),
+                person: Some("8".into()),
+                people: 2,
+                ..Default::default()
+            }),
+        ],
+        ..Default::default()
+    }));
+    app.dispatch(Action::Open("discord:@me:31".into()));
+    app.apply(Event::Timeline {
+        room: "discord:@me:31".into(),
+        messages: timeline(vec![message("d:1", false)]),
+    });
+    app.dispatch(Action::Reading(true));
+    let effects = app.apply(discord_event(Snapshot {
+        status: Status::Online,
+        user_id: Some("1".into()),
+        conversations: vec![
+            make_dm(true, 1, 100),
+            Arc::new(Conversation {
+                id: "31".into(),
+                name: "Bob".into(),
+                person: Some("8".into()),
+                people: 2,
+                ..Default::default()
+            }),
+        ],
+        ..Default::default()
+    }));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::Backend(Command::MarkRead { .. })))
+    );
+    assert_eq!(dm_room(&app).unread, 1);
+    assert_eq!(dm_room(&app).mentions, 1);
+}
+
+#[test]
+fn show_blocked_and_hide_blocked_are_mutually_exclusive_and_restore_aside() {
+    let mut app = connected();
+    let blocked = ChatMessage {
+        id: "m-blocked".into(),
+        item: "i-blocked".into(),
+        author: "Blocked".into(),
+        body: "Hidden text".into(),
+        blocked: true,
+        ..Default::default()
+    };
+    let normal = ChatMessage {
+        id: "m-ok".into(),
+        item: "i-ok".into(),
+        author: "Alice".into(),
+        body: "Visible text".into(),
+        ..Default::default()
+    };
+    app.apply(Event::Timeline {
+        room: "dm".into(),
+        messages: timeline(vec![normal.clone(), blocked.clone()]),
+    });
+    app.state.aside = Some(crate::application::aside::Aside {
+        room: "thread-1".into(),
+        ..Default::default()
+    });
+    app.apply(Event::Timeline {
+        room: "thread-1".into(),
+        messages: timeline(vec![normal, blocked]),
+    });
+    assert!(!app.state.hide_blocked && !app.state.show_blocked);
+
+    app.dispatch(Action::HideBlocked(true));
+    assert!(app.state.hide_blocked && !app.state.show_blocked);
+    assert_eq!(app.state.messages.len(), 1);
+    assert_eq!(app.state.aside.as_ref().unwrap().messages.len(), 1);
+
+    // Turning show_blocked on disables hide_blocked and restores both timelines.
+    app.dispatch(Action::ShowBlocked(true));
+    assert!(app.state.show_blocked && !app.state.hide_blocked);
+    assert_eq!(app.state.messages.len(), 2);
+    assert_eq!(app.state.aside.as_ref().unwrap().messages.len(), 2);
+
+    // Turning hide_blocked back on disables show_blocked and hides again.
+    app.dispatch(Action::HideBlocked(true));
+    assert!(app.state.hide_blocked && !app.state.show_blocked);
+    assert_eq!(app.state.messages.len(), 1);
+    assert_eq!(app.state.aside.as_ref().unwrap().messages.len(), 1);
+
+    app.dispatch(Action::ShowBlocked(false));
+    assert!(app.state.hide_blocked && !app.state.show_blocked);
+    app.dispatch(Action::HideBlocked(false));
+    assert!(!app.state.hide_blocked && !app.state.show_blocked);
+    assert_eq!(app.state.messages.len(), 2);
+    assert_eq!(app.state.aside.as_ref().unwrap().messages.len(), 2);
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn invite_card_and_link_share_navigation_and_voice_join_from_dms() {
+    use yapfast_discord::service::{Conversation, Snapshot, Status};
+    let mut app = discord_server();
+    change_server(&mut app, |server| {
+        let bits = yapfast_discord::ready::permission::VIEW_CHANNEL
+            | yapfast_discord::ready::permission::SEND_MESSAGES
+            | yapfast_discord::ready::permission::CREATE_INSTANT_INVITE
+            | yapfast_discord::ready::permission::CONNECT;
+        server.put_role(
+            &serde_json::json!({"id": "10", "name": "@everyone", "position": 0,
+                                "permissions": bits.to_string()}),
+        );
+    });
+    // Add a DM and start on the DM screen.
+    let mut snap = Snapshot::clone(app.discord.as_ref().unwrap());
+    snap.status = Status::Online;
+    snap.conversations.push(Arc::new(Conversation {
+        id: "99".into(),
+        name: "Friend".into(),
+        person: Some("7".into()),
+        people: 2,
+        ..Default::default()
+    }));
+    app.apply(discord_event(snap));
+    app.dispatch(Action::Open("discord:@me:99".into()));
+    assert_eq!(app.state.navigation, Navigation::DirectMessages);
+
+    // Inviting from the voice channel's menu targets the voice channel itself.
+    assert_eq!(
+        app.invite_channel("discord:10:14").as_deref(),
+        Some("discord:10:14")
+    );
+
+    // Member text channel invite via card navigates out of DMs to server 10 / #news.
+    let text_preview = invite_to("text1", "10", "12");
+    app.state.invite_cards.insert(
+        "text1".into(),
+        InviteCardState::Ready(Box::new(text_preview.clone())),
+    );
+    let card_effects = app.dispatch(Action::JoinInviteCard("text1".into()));
+    assert_eq!(
+        app.state.navigation,
+        Navigation::Server("discord:10".into())
+    );
+    assert_eq!(app.state.selected.as_deref(), Some("discord:10:12"));
+    assert!(card_effects.iter().any(|e| matches!(
+        e,
+        Effect::Backend(Command::Open(room)) if room == "discord:10:12"
+    )));
+
+    // Text link produces the same navigation and selection from DMs.
+    app.dispatch(Action::Open("discord:@me:99".into()));
+    app.dispatch(Action::OpenInviteLink("text1".into()));
+    let link_effects = app.apply(Event::InviteResolved {
+        code: "text1".into(),
+        result: Ok(text_preview),
+    });
+    assert_eq!(
+        app.state.navigation,
+        Navigation::Server("discord:10".into())
+    );
+    assert_eq!(app.state.selected.as_deref(), Some("discord:10:12"));
+    assert!(link_effects.iter().any(|e| matches!(
+        e,
+        Effect::Backend(Command::Open(room)) if room == "discord:10:12"
+    )));
+
+    // Member voice channel invite from DMs navigates AND joins voice via RequestJoinVoice.
+    app.dispatch(Action::Open("discord:@me:99".into()));
+    let voice_preview = chat::InvitePreview {
+        channel_type: 2,
+        voice: true,
+        ..invite_to("vc1", "10", "14")
+    };
+    app.state.invite_cards.insert(
+        "vc1".into(),
+        InviteCardState::Ready(Box::new(voice_preview.clone())),
+    );
+    let effects = app.dispatch(Action::JoinInviteCard("vc1".into()));
+    assert_eq!(
+        app.state.navigation,
+        Navigation::Server("discord:10".into())
+    );
+    assert_eq!(app.state.selected.as_deref(), Some("discord:10:14"));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::Backend(Command::Voice(voice::Command::Join(room))) if room == "discord:10:14"
+    )));
+
+    // Switch-call confirmation stays intact when already in another call.
+    app.dispatch(Action::Open("discord:@me:99".into()));
+    app.state.voice.phase = Phase::Connected;
+    app.state.voice.room = Some("discord:10:15".into());
+    let effects = app.dispatch(Action::JoinInviteCard("vc1".into()));
+    assert_eq!(app.state.switch_voice.as_deref(), Some("discord:10:14"));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::Backend(Command::Voice(voice::Command::Join(_)))))
+    );
+
+    // Non-member voice invite joins voice after GUILD_CREATE lists the server.
+    app.state.voice = voice::State::default();
+    app.state.switch_voice = None;
+    let new_vc = chat::InvitePreview {
+        channel_type: 2,
+        voice: true,
+        ..invite_to("newvc", "40", "41")
+    };
+    app.dispatch(Action::OpenInviteLink("newvc".into()));
+    app.apply(Event::InviteResolved {
+        code: "newvc".into(),
+        result: Ok(new_vc),
+    });
+    app.dispatch(Action::JoinServer);
+    app.apply(Event::ServerJoined {
+        code: "newvc".into(),
+        result: Ok(chat::JoinOutcome::Joined(chat::JoinedServer {
+            server: "discord:40".into(),
+            room: "discord:40:41".into(),
+            form: false,
+        })),
+    });
+    let mut snap = Snapshot::clone(app.discord.as_ref().unwrap());
+    let joined = yapfast_discord::ready::server(&serde_json::json!({
+        "id": "40", "owner_id": "99",
+        "properties": {"name": "VoiceClub"},
+        "roles": [{"id": "40", "name": "@everyone", "position": 0,
+                   "permissions": (yapfast_discord::ready::permission::VIEW_CHANNEL
+                       | yapfast_discord::ready::permission::CONNECT).to_string()}],
+        "channels": [{"id": "41", "type": 2, "name": "Party", "position": 0}],
+    }))
+    .unwrap();
+    snap.servers.push(MarkedServer::from(joined));
+    let effects = app.apply(discord_event(snap));
+    assert_eq!(app.state.selected.as_deref(), Some("discord:40:41"));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::Backend(Command::Voice(voice::Command::Join(room))) if room == "discord:40:41"
+    )));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn message_link_from_dm_triggers_around_load_and_missing_access_sets_notice() {
+    use yapfast_discord::service::{Conversation, Snapshot};
+    let mut app = discord_server();
+    let mut snap = Snapshot::clone(app.discord.as_ref().unwrap());
+    snap.conversations.push(Arc::new(Conversation {
+        id: "99".into(),
+        name: "Friend".into(),
+        person: Some("7".into()),
+        people: 2,
+        ..Default::default()
+    }));
+    app.apply(discord_event(snap));
+    app.dispatch(Action::Open("discord:@me:99".into()));
+
+    // Jump to an unloaded message on server 10 from DMs triggers Command::Around.
+    let effects = app.dispatch(Action::JumpInRoom {
+        room: "discord:10:11".into(),
+        item: "d:999".into(),
+    });
+    assert_eq!(
+        app.state.navigation,
+        Navigation::Server("discord:10".into())
+    );
+    assert_eq!(app.state.selected.as_deref(), Some("discord:10:11"));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::Backend(Command::Around { room, item }) if room == "discord:10:11" && item == "d:999"
+    )));
+
+    // Non-member server link sets a clear notice.
+    app.state.notice = None;
+    app.dispatch(Action::JumpInRoom {
+        room: "discord:50:51".into(),
+        item: "d:1".into(),
+    });
+    assert!(app.state.notice.is_some());
+
+    // Unknown DM link sets a clear notice.
+    app.state.notice = None;
+    app.dispatch(Action::JumpInRoom {
+        room: "discord:@me:777".into(),
+        item: "d:1".into(),
+    });
+    assert!(app.state.notice.is_some());
+
+    // Locked channel link sets a clear notice instead of silently clearing seeking.
+    app.state.notice = None;
+    if let Some(room) = app
+        .state
+        .rooms
+        .iter_mut()
+        .map(Arc::make_mut)
+        .find(|room| room.id == "discord:10:13")
+    {
+        room.locked = true;
+    }
+    app.dispatch(Action::JumpInRoom {
+        room: "discord:10:13".into(),
+        item: "d:5".into(),
+    });
+    assert!(app.state.notice.is_some());
 }

@@ -365,6 +365,43 @@ The fake server (`testing/fake_discord.ts`) checks what a stream sends, without
 DAVE, and streams its recordings to viewers; its header lists the controls
 that add a viewer or change a stream's codec.
 
+## Stream controls, effects and clips
+
+Right-click the video for controls specific to that stream. A watched
+stream has its own volume, independent of the person's voice. Right-click
+the avatar for the participant menu. Opening either menu leaves your
+subscriptions unchanged.
+
+**Settings → Plugins → Stream Effects** enables controls without changing
+the picture. Set them in the share picker before **Go Live**, or right-click
+your own video and choose **Stream effects** while sharing. Cancelling the
+picker discards the draft. Custom FPS is independent of the usual 15/30/60
+selection. Height presets preserve the source ratio. In **Stream effects**
+choose **Custom size** and drag the width and height sliders. Both show
+pixels. The picture updates during a drag and saves on release. Use the
+arrow keys for 2 px steps or choose **600 × 2000** in one click.
+**Lock ratio** links the sliders. The swap button exchanges the dimensions
+when the new height fits within 2160 px.
+**Auto** restores the normal size. **Local preview** scales only your view.
+**Bypass** restores your usual frame rate and picture. JPEG Damage
+quantizes 8×8 cosine coefficients and filters chroma independently.
+Pixelation and blur operate on the reconstructed frame. On
+Windows, picture effects use an I420 readback before encoding. FPS alone
+leaves the accelerated path available.
+
+**Stream Clips** keeps roughly 30 seconds of the selected stream, starting
+at a decodable keyframe. Use the scissors to save the time before the click.
+Newly enabling the plugin selects stream audio, your sent microphone and
+audible callers. Existing stream-only installations can add voices in
+Plugins. Turn all three sources off for silent video. Enabling a source
+starts its history then. Disabling it drops pending audio for future clips.
+
+The microphone contribution includes voice effects, censor tones and pads
+sent to the call. Local previews, Discord Soundboard and the extra Voice
+Echo copy are excluded. Call audio stays in memory until a save and never
+joins the live Go Live track. **Open** in the saved notice uses the finished
+file. H.264 saves as MP4, HEVC as MKV, and VP8, VP9 and AV1 as WebM.
+
 ## Choosing the H264 encoder
 
 OpenH264, in libwebrtc's archive, doesn't suit Go Live: on anything that moves

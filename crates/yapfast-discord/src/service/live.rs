@@ -54,10 +54,18 @@ pub(super) fn live_events(
         }],
         Event::InteractionModalCreate => vec![Live::InteractionModal(data.clone())],
         Event::InteractionIframeModalCreate => vec![Live::InteractionPage(data.clone())],
-        Event::InteractionFailure => vec![Live::InteractionFailure {
-            nonce: data["nonce"].as_str().unwrap_or_default().to_owned(),
-            reason: data["reason_code"].as_u64().unwrap_or_default(),
-        }],
+        Event::InteractionFailure => {
+            let reason = data["reason_code"].as_u64().unwrap_or_default();
+            tracing::warn!(
+                reason_code = reason,
+                has_reason_code = data.get("reason_code").is_some(),
+                "Discord reported INTERACTION_FAILURE"
+            );
+            vec![Live::InteractionFailure {
+                nonce: data["nonce"].as_str().unwrap_or_default().to_owned(),
+                reason,
+            }]
+        }
         Event::InteractionSuccess => vec![Live::InteractionSuccess {
             nonce: data["nonce"].as_str().unwrap_or_default().to_owned(),
         }],

@@ -17,6 +17,8 @@ mod audio_io;
 pub use audio_io::silence_audio;
 pub mod backend;
 pub mod blocks;
+#[cfg(feature = "discord")]
+mod call_fx;
 #[cfg(feature = "matrix")]
 pub mod calls;
 pub mod camera;
@@ -26,6 +28,8 @@ pub mod cli;
 pub mod clip;
 pub mod clock;
 pub mod compress;
+#[cfg(feature = "discord")]
+mod conversation;
 #[cfg(feature = "discord")]
 mod declick;
 #[cfg(feature = "discord")]
@@ -62,6 +66,7 @@ mod matrix_media;
 mod matrix_video;
 #[cfg(feature = "matrix")]
 mod matrix_voice;
+pub mod media_fx;
 pub mod mention;
 pub mod meter;
 pub mod mux;

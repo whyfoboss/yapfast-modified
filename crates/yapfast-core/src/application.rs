@@ -767,6 +767,7 @@ pub struct AppState {
     /// Messages from people this account blocked don't show at all, rather
     /// than collapsed.
     pub hide_blocked: bool,
+    pub show_blocked: bool,
     /// Whether message logger is enabled.
     pub message_logger: bool,
     /// A call from someone's menu starts without asking first.
@@ -2947,6 +2948,7 @@ pub enum Action {
     /// Leave out messages from people this account blocked, rather than
     /// collapsing them.
     HideBlocked(bool),
+    ShowBlocked(bool),
     /// Whether a call from someone's menu starts without asking first.
     SkipCallPrompt(bool),
     /// The window gained or lost focus.
@@ -3107,6 +3109,7 @@ pub struct Application {
     /// Kept with the timeline shown from it, so it's used only while that
     /// still shows.
     with_blocked: Option<(TimelineArc, TimelineArc)>,
+    aside_with_blocked: Option<(TimelineArc, TimelineArc)>,
     /// The timeline whose pictures were asked for, so an unchanged one isn't
     /// gone through again.
     pictured_timeline: Arc<Vec<Arc<ChatMessage>>>,
@@ -5031,12 +5034,15 @@ impl Application {
                 effects
             }
             Action::JoinInviteCard(code) => {
-                if let Some(InviteCardState::Ready(preview)) = self.state.invite_cards.get(&code) {
+                if let Some(InviteCardState::Ready(preview)) = self.state.invite_cards.get(&code)
+                    && self
+                        .state
+                        .servers
+                        .iter()
+                        .any(|server| server.id == preview.server)
+                {
                     let preview = (**preview).clone();
-                    if self.state.rooms.iter().any(|room| room.id == preview.room) {
-                        return self.select(preview.room);
-                    }
-                    return self.open_invite_link(code);
+                    return self.open_joined(&preview.server, preview.room, preview.voice);
                 }
                 self.open_invite_link(code)
             }
@@ -5475,15 +5481,25 @@ impl Application {
                 vec![]
             }
             Action::HideBlocked(hide) => {
-                if self.state.hide_blocked == hide {
+                if self.state.hide_blocked == hide && !(hide && self.state.show_blocked) {
                     return vec![];
                 }
                 self.state.hide_blocked = hide;
-                let all = match self.with_blocked.take() {
-                    Some((all, shown)) if Arc::ptr_eq(&shown, &self.state.messages) => all,
-                    _ => self.state.messages.clone(),
-                };
-                self.state.messages = self.without_blocked(all);
+                if hide {
+                    self.state.show_blocked = false;
+                }
+                self.reapply_blocked_filter();
+                vec![]
+            }
+            Action::ShowBlocked(show) => {
+                if self.state.show_blocked == show && !(show && self.state.hide_blocked) {
+                    return vec![];
+                }
+                self.state.show_blocked = show;
+                if show {
+                    self.state.hide_blocked = false;
+                }
+                self.reapply_blocked_filter();
                 vec![]
             }
             Action::ShowHiddenChannels(shown) => {
@@ -5527,6 +5543,35 @@ impl Application {
             }
             Action::SetFakeDeafenPlugin(on) => self.set_fake_deafen_plugin(on),
             Action::ToggleFakeDeafen => self.toggle_fake_deafen(),
+        }
+    }
+
+    fn reapply_blocked_filter(&mut self) {
+        let all = match self.with_blocked.take() {
+            Some((all, shown)) if Arc::ptr_eq(&shown, &self.state.messages) => all,
+            _ => self.state.messages.clone(),
+        };
+        self.state.messages = self.without_blocked(all);
+        if let Some(aside) = self.state.aside.as_mut() {
+            let all = match self.aside_with_blocked.take() {
+                Some((all, shown)) if Arc::ptr_eq(&shown, &aside.messages) => all,
+                _ => aside.messages.clone(),
+            };
+            let shown = if self.state.hide_blocked && all.iter().any(|message| message.blocked) {
+                let filtered: TimelineArc = Arc::new(
+                    all.iter()
+                        .filter(|message| !message.blocked)
+                        .cloned()
+                        .collect(),
+                );
+                self.aside_with_blocked = Some((all, filtered.clone()));
+                filtered
+            } else {
+                all
+            };
+            aside.messages = shown;
+        } else {
+            self.aside_with_blocked = None;
         }
     }
 
