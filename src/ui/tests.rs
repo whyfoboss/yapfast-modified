@@ -32054,7 +32054,7 @@ fn instant_replay_clip_notice_and_ui_wiring_work() {
         target: "__local__".into(),
         ok: true,
         path: Some(PathBuf::from(
-            r"C:\Users\whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4",
+            r"C:\Users\Guest\Videos\Yapfast Clips\clip-20261210-131927.mp4",
         )),
         duration_ms: 28_400,
         error: None,
@@ -32064,7 +32064,7 @@ fn instant_replay_clip_notice_and_ui_wiring_work() {
         target: "__local__".into(),
         ok: true,
         path: Some(PathBuf::from(
-            "C:/Users/whyfo/Videos/Yapfast Clips/clip-20261210-131927.mp4",
+            "C:/Users/Guest/Videos/Yapfast Clips/clip-20261210-131927.mp4",
         )),
         duration_ms: 28_400,
         error: None,
@@ -32095,15 +32095,15 @@ fn instant_replay_clip_notice_and_ui_wiring_work() {
     };
     assert_eq!(
         refresh::format_clip_notice(&user_clip, false),
-        r"Saved 28s clip: whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4"
+        r"Saved 28s clip: Guest\Videos\Yapfast Clips\clip-20261210-131927.mp4"
     );
     assert_eq!(
         refresh::format_clip_notice(&user_clip, true),
-        r"Клип сохранён (28с): whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4"
+        r"Клип сохранён (28с): Guest\Videos\Yapfast Clips\clip-20261210-131927.mp4"
     );
     assert_eq!(
         refresh::format_clip_notice(&forward_user_clip, false),
-        r"Saved 28s clip: whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4"
+        r"Saved 28s clip: Guest\Videos\Yapfast Clips\clip-20261210-131927.mp4"
     );
     assert_eq!(
         refresh::format_clip_notice(&saved_clip, false),
@@ -32168,7 +32168,7 @@ fn instant_replay_clip_notice_and_ui_wiring_work() {
             window
                 .get_notice()
                 .as_str()
-                .contains(r"whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4"),
+                .contains(r"Guest\Videos\Yapfast Clips\clip-20261210-131927.mp4"),
             "unexpected clip notice: {:?}",
             window.get_notice()
         );
@@ -32183,7 +32183,7 @@ fn instant_replay_clip_notice_and_ui_wiring_work() {
             window
                 .get_notice()
                 .as_str()
-                .contains(r"whyfo\Videos\Yapfast Clips\clip-20261210-131927.mp4")
+                .contains(r"Guest\Videos\Yapfast Clips\clip-20261210-131927.mp4")
         );
         assert!(matches!(
             window.get_notice_action().as_str(),

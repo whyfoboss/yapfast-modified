@@ -47,10 +47,10 @@ Use installed tools intentionally instead of guessing APIs or brute-forcing:
 
 | Task | Tool / Skill / MCP | How to use |
 | :--- | :--- | :--- |
-| `.slint` UI markup, layouts, overlays, animations, theming, Rust interop | `slint` skill (`C:\Users\whyfo\.gemini\config\skills\slint\SKILL.md`) | Read `SKILL.md` and only the matching `guidance/reference/*.md` file **before** editing `.slint` to avoid extra 2–4 min UI recompiles. |
-| Rust architecture, allocations, RAM/CPU perf, `unsafe` soundness | `rust-best-practices` skill (`C:\Users\whyfo\.gemini\config\skills\rust-best-practices\SKILL.md`) | Read only the relevant `references/*.md` (`allocation.md`, `performance.md`, `ownership.md`, `unsafe.md`, `errors.md`) for hot paths, FFI/Win32 `unsafe`, and RAM optimization. |
-| Non-trivial bugs, regressions, flaky UI/state behavior | `systematic-debugging` skill (`C:\Users\whyfo\.gemini\config\skills\systematic-debugging\SKILL.md`) | Trace the root cause with evidence before patching; never stack speculative fixes or trigger blind `.slint` rebuilds. |
-| Keeping diffs minimal, avoiding bloat / over-engineering | `ponytail` skill (`C:\Users\whyfo\.gemini\config\skills\ponytail\SKILL.md`) | Default to `full` (or `lite`): reuse existing Yapfast helpers/layers, pick the smallest complete change, skip unrequested abstractions. |
+| `.slint` UI markup, layouts, overlays, animations, theming, Rust interop | `slint` skill (`%USERPROFILE%\.gemini\config\skills\slint\SKILL.md`) | Read `SKILL.md` and only the matching `guidance/reference/*.md` file **before** editing `.slint` to avoid extra 2–4 min UI recompiles. |
+| Rust architecture, allocations, RAM/CPU perf, `unsafe` soundness | `rust-best-practices` skill (`%USERPROFILE%\.gemini\config\skills\rust-best-practices\SKILL.md`) | Read only the relevant `references/*.md` (`allocation.md`, `performance.md`, `ownership.md`, `unsafe.md`, `errors.md`) for hot paths, FFI/Win32 `unsafe`, and RAM optimization. |
+| Non-trivial bugs, regressions, flaky UI/state behavior | `systematic-debugging` skill (`%USERPROFILE%\.gemini\config\skills\systematic-debugging\SKILL.md`) | Trace the root cause with evidence before patching; never stack speculative fixes or trigger blind `.slint` rebuilds. |
+| Keeping diffs minimal, avoiding bloat / over-engineering | `ponytail` skill (`%USERPROFILE%\.gemini\config\skills\ponytail\SKILL.md`) | Default to `full` (or `lite`): reuse existing Yapfast helpers/layers, pick the smallest complete change, skip unrequested abstractions. |
 | Rust symbol lookup, references, hover types, diagnostics, safe renames | `rust-analyzer` MCP (`rust_analyzer_*`) | Prefer `rust_analyzer_definition`, `rust_analyzer_references`, `rust_analyzer_hover`, `rust_analyzer_symbols`, `rust_analyzer_diagnostics`, and `rust_analyzer_rename` over text grep. Call `rust_analyzer_set_workspace` with `c:\Dev\yapfast-upstream-041` if CWD differs. `checkOnSave=false` is intentional to save RAM. |
 | Crate & library APIs (`slint 1.19`, `tokio`, `image`, `skia-safe`, `windows-sys`) | `context7` MCP (`context7-mcp` skill) | Verify exact signatures and feature flags against version-specific docs instead of guessing. |
 | UI/UX design, themes, contrast, spacing, custom controls | `ui-ux-pro-max`, `unslop` (and `mobbin` MCP if enabled) | Adapt principles to native Slint (no web-only idioms). Read Mobbin `best-practices` and `search` skills before calling Mobbin MCP tools. |
@@ -90,7 +90,7 @@ Use installed tools intentionally instead of guessing APIs or brute-forcing:
   - **Single native Windows release build:** End with Windows `cargo fmt --all -- --check` + targeted `clippy`/tests, and when producing `yapfast.exe`, build **only** `cargo build --locked --profile release --bin yapfast` + `.\target\release\yapfast.exe --smoke-test` (do NOT also compile Linux binaries, `--profile measure`, or `--profile fast` app binaries unless benchmarks were requested).
 - **Start Menu & Packaging (only when explicitly requested):**
   - Copy `yapfast.exe` to a dedicated `target\*-candidate\` directory before
-    pointing `C:\Users\whyfo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Yapfast.lnk`
+    pointing `%USERPROFILE%\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Yapfast.lnk`
     to it, so running Yapfast never locks `target\release\yapfast.exe`.
   - Local Inno Setup compiler: `c:\Dev\yapfast-upstream-041\.local\inno-setup\ISCC.exe`.
   - Fork GitHub remote: `github` -> `https://github.com/whyfoboss/yapfast-modified.git`.

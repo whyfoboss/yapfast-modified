@@ -219,17 +219,17 @@ mod tests {
         use std::path::Path;
         assert_eq!(
             super::windows_explorer_select_arg(Path::new(
-                r"C:\Users\whyfo\Videos\Yapfast Clips\clip-20261213.mp4"
+                r"C:\Users\Guest\Videos\Yapfast Clips\clip-20261213.mp4"
             ))
             .as_deref(),
-            Some(r#"/select,"C:\Users\whyfo\Videos\Yapfast Clips\clip-20261213.mp4""#)
+            Some(r#"/select,"C:\Users\Guest\Videos\Yapfast Clips\clip-20261213.mp4""#)
         );
         assert_eq!(
             super::windows_explorer_select_arg(Path::new(
-                r"\\?\C:/Users/whyfo/Videos/Yapfast Clips/clip.mp4"
+                r"\\?\C:/Users/Guest/Videos/Yapfast Clips/clip.mp4"
             ))
             .as_deref(),
-            Some(r#"/select,"C:\Users\whyfo\Videos\Yapfast Clips\clip.mp4""#)
+            Some(r#"/select,"C:\Users\Guest\Videos\Yapfast Clips\clip.mp4""#)
         );
         assert!(super::windows_explorer_select_arg(Path::new("C:\\bad\"quote\\a.mp4")).is_none());
         assert!(super::windows_explorer_select_arg(Path::new("C:\\bad\nline\\a.mp4")).is_none());

@@ -1696,11 +1696,11 @@ mod tests {
                 "Minecraft",
             ),
             (
-                Some(r"C:\Users\whyfo\AppData\Roaming\PrismLauncher\java\bin\javaw.exe"),
+                Some(r"C:\Users\Guest\AppData\Roaming\PrismLauncher\java\bin\javaw.exe"),
                 "Minecraft",
             ),
             (
-                Some(r"C:\Users\whyfo\AppData\Roaming\.tlauncher\jvms\jre\bin\javaw.exe"),
+                Some(r"C:\Users\Guest\AppData\Roaming\.tlauncher\jvms\jre\bin\javaw.exe"),
                 "Minecraft",
             ),
             (
@@ -1736,7 +1736,7 @@ mod tests {
                     "--version",
                     "1.21.4",
                     "--gameDir",
-                    r"C:\Users\whyfo\AppData\Roaming\.minecraft",
+                    r"C:\Users\Guest\AppData\Roaming\.minecraft",
                     "--assetIndex",
                     "19",
                 ]),
@@ -1749,7 +1749,7 @@ mod tests {
         // Prism Launcher
         assert!(
             minecraft_match(
-                r"C:\Users\whyfo\AppData\Roaming\PrismLauncher\java\bin\javaw.exe",
+                r"C:\Users\Guest\AppData\Roaming\PrismLauncher\java\bin\javaw.exe",
                 &to_args(&[
                     "javaw.exe",
                     "-cp",
@@ -1772,12 +1772,12 @@ mod tests {
         // Modrinth (Fabric)
         assert!(
             minecraft_match(
-                r"C:\Users\whyfo\AppData\Roaming\ModrinthApp\meta\java_versions\zulu21\bin\javaw.exe",
+                r"C:\Users\Guest\AppData\Roaming\ModrinthApp\meta\java_versions\zulu21\bin\javaw.exe",
                 &to_args(&[
                     "javaw.exe",
                     "net.fabricmc.loader.impl.launch.knot.KnotClient",
                     "--gameDir",
-                    r"C:\Users\whyfo\AppData\Roaming\ModrinthApp\profiles\SMP",
+                    r"C:\Users\Guest\AppData\Roaming\ModrinthApp\profiles\SMP",
                 ]),
             )
             .is_some()
@@ -1786,7 +1786,7 @@ mod tests {
         // CurseForge (Forge / BootstrapLauncher)
         assert!(
             minecraft_match(
-                r"C:\Users\whyfo\curseforge\minecraft\Install\runtime\bin\javaw.exe",
+                r"C:\Users\Guest\curseforge\minecraft\Install\runtime\bin\javaw.exe",
                 &to_args(&[
                     "javaw.exe",
                     "cpw.mods.bootstraplauncher.BootstrapLauncher",
@@ -1800,12 +1800,12 @@ mod tests {
         // TLauncher launched game (must match!)
         assert!(
             minecraft_match(
-                r"C:\Users\whyfo\AppData\Roaming\.tlauncher\jvms\jre\bin\javaw.exe",
+                r"C:\Users\Guest\AppData\Roaming\.tlauncher\jvms\jre\bin\javaw.exe",
                 &to_args(&[
                     "javaw.exe",
                     "net.minecraft.client.main.Main",
                     "--gameDir",
-                    r"C:\Users\whyfo\AppData\Roaming\.minecraft",
+                    r"C:\Users\Guest\AppData\Roaming\.minecraft",
                     "--assetIndex",
                     "17",
                 ]),
@@ -1816,7 +1816,7 @@ mod tests {
         // TLauncher's own launcher GUI JVM (must NOT match as a running game!)
         assert!(
             minecraft_match(
-                r"C:\Users\whyfo\AppData\Roaming\.tlauncher\jvms\jre\bin\javaw.exe",
+                r"C:\Users\Guest\AppData\Roaming\.tlauncher\jvms\jre\bin\javaw.exe",
                 &to_args(&["javaw.exe", "org.tlauncher.tlauncher.rmo.TLauncher"]),
             )
             .is_none()
@@ -1978,7 +1978,7 @@ mod tests {
             ),
             (r"C:\Games\Subnautica\Subnautica.exe", Some("Subnautica")),
             (
-                r"C:\Users\whyfo\AppData\Local\Roblox\Versions\version-abc\RobloxPlayerBeta.exe",
+                r"C:\Users\Guest\AppData\Local\Roblox\Versions\version-abc\RobloxPlayerBeta.exe",
                 Some("Roblox"),
             ),
             (

@@ -214,7 +214,7 @@ mkdir -p /mnt/c/Dev/yapfast
 ### Step 2: Clone complete Git repository
 To preserve 100% of Git history, commit graph, tags, and local branches while stripping all transient Linux build caches (`target/`):
 ```bash
-git clone /home/whyfo/yapfast /mnt/c/Dev/yapfast
+git clone $HOME/yapfast /mnt/c/Dev/yapfast
 ```
 
 ### Step 3: Fast-forward local `main`
@@ -229,8 +229,8 @@ git merge --ff-only feat/game-activity-rich-presence
 To save Codex 15–20 minutes of recompiling Skia:
 ```bash
 mkdir -p /mnt/c/Dev/yapfast/.local/windows/skia-static-production/prepared/
-cp /home/whyfo/yapfast/.local/windows/skia-static-production/prepared/*.tar.gz /mnt/c/Dev/yapfast/.local/windows/skia-static-production/prepared/
-cp -r /home/whyfo/yapfast/work /mnt/c/Dev/yapfast/work
+cp $HOME/yapfast/.local/windows/skia-static-production/prepared/*.tar.gz /mnt/c/Dev/yapfast/.local/windows/skia-static-production/prepared/
+cp -r $HOME/yapfast/work /mnt/c/Dev/yapfast/work
 ```
 
 ---
